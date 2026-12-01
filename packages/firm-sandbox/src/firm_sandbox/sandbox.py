@@ -70,9 +70,6 @@ SAMPLE_TIMEOUT = 10
 NO_MAC = "No Mac station is configured; add [mac] to sandbox.toml"
 DISCARDED = "discarded.json"
 LOGGER = logging.getLogger(__name__)
-# Every run and task reaches the network through its role's proxy URL. The URL carries
-# the role's proxy credential, so it travels as a secret, as the activation token does.
-PROXY_SECRET = "egress-proxy"
 # set_allowed_hosts runs inside its caller's database write: these bound it to ~6 s.
 HOSTS_LOCK_WAIT = 1.0
 HOSTS_TIMEOUT = 3.0
@@ -86,19 +83,14 @@ NO_PROXY = "localhost,127.0.0.1,::1"
 PASSED_OVER = (STATION_BUSY, NEEDS_RECOVERY, SESSION_NOT_READY, DISK_FULL)
 
 
-def proxied(url, env, secrets, secret_env):
-    """``env``, ``secrets`` and ``secret_env`` with the egress proxy settings added.
+def proxied(url: str, env: dict[str, str], secret_env: dict[str, str]):
+    """``env`` and ``secret_env`` with the role's egress proxy settings added.
 
     ``NO_PROXY`` keeps guest loopback, where the runtime's tunnel and the shared drive
     are, off the proxy. The proxy settings replace any the caller supplied.
     """
-    if PROXY_SECRET in secrets:
-        raise ValueError(f"The secret name {PROXY_SECRET} is reserved for the egress proxy")
-    return (
-        {**env, "NO_PROXY": NO_PROXY, "no_proxy": NO_PROXY},
-        {**secrets, PROXY_SECRET: url.encode()},
-        {**secret_env, **dict.fromkeys(PROXY_VARIABLES, PROXY_SECRET)},
-    )
+    proxy = {**dict.fromkeys(PROXY_VARIABLES, url), "NO_PROXY": NO_PROXY, "no_proxy": NO_PROXY}
+    return {**env, **proxy}, {key: name for key, name in secret_env.items() if key not in proxy}
 
 
 class Sandbox:
@@ -1333,8 +1325,8 @@ class Sandbox:
         run_id = spec.run_id or "run-" + uuid4().hex[:16]
         if not self.linux._state()["ready"]:
             raise RequestRefused("Call up() before starting roles")
-        env, secrets, secret_env = proxied(
-            self.linux.network.proxy_url(spec.role_id), spec.env, spec.secrets, spec.secret_env
+        env, secret_env = proxied(
+            self.linux.network.proxy_url(spec.role_id), spec.env, spec.secret_env
         )
         payload = dict(
             role_id=spec.role_id,
@@ -1346,7 +1338,7 @@ class Sandbox:
             stdin=base64.b64encode(spec.stdin).decode(),
             organization=spec.organization.address if spec.organization else None,
             drive=drive,
-            secrets={key: base64.b64encode(value).decode() for key, value in secrets.items()},
+            secrets={key: base64.b64encode(value).decode() for key, value in spec.secrets.items()},
             secret_env=secret_env,
         )
         # The guest steps its clock to the host's before each launch; the time is read

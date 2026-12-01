@@ -296,7 +296,7 @@ def test_local_llm_failure_never_creates_account_hold(tmp_path, code):
         )
     logs = encode([{"type": "firm.launch_failed", "kind": "launcher_setup", "code": code}])
     result = runtime.llm_service.finish("tok-local", exit_code=71, logs=logs)
-    assert result["status"] == "unavailable" and result["reason"] == "provider_failure"
+    assert result["status"] == "unavailable" and result["reason"] == "launcher_setup"
     assert runtime.accounts.status()["incidents"] == []
 
 
@@ -318,8 +318,10 @@ def test_guest_reported_mirror_errors_never_hold_the_shared_account(tmp_path, co
         )
     logs = encode([{"type": "error", "error": {"code": code}}])
     result = runtime.llm_service.finish("tok-forged", exit_code=72, logs=logs)
+    # A refused login is authentication; any other error records the failure kind.
+    reason = "authentication" if code == "authentication_failed" else "turn_failed"
     assert result == {
-        "status": "unavailable", "reason": "provider_failure", "session_id": None,
+        "status": "unavailable", "reason": reason, "session_id": None,
         "controls_notice": result["controls_notice"],
     }
     assert runtime.accounts.status()["incidents"] == []

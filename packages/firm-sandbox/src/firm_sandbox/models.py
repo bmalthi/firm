@@ -228,11 +228,10 @@ class VMSettings:
     """What one VM driver needs from the firm; ``Sandbox`` takes it from ``Config``.
 
     ``root`` is the VM's own directory, ``durable/linux`` or ``durable/mac``: its
-    record, its Lima disk, the saved egress decision, the granted hosts, the proxy key
-    and its host network's reconstructible files. ``firm_locks`` is the firm's lock
-    directory, where every lifecycle operation of the firm locks; a VM keeps no lock
-    of its own. ``egress_mode``, ``allow_hosts`` and ``tooling_hosts`` are the firm's
-    ``[network]``.
+    record, its Lima disk, the saved egress decision, the granted hosts and its host
+    network's reconstructible files. ``firm_locks`` is the firm's lock directory, where
+    every lifecycle operation of the firm locks; a VM keeps no lock of its own.
+    ``egress_mode``, ``allow_hosts`` and ``tooling_hosts`` are the firm's ``[network]``.
     """
 
     root: Path

@@ -61,7 +61,7 @@ def test_agy_continue_is_refused_rather_than_marking_a_fresh_run_resumed(capsys,
 def test_claude_continue_still_resumes():
     parsed = llm_cli._validate_and_parse("claude", ["-p", "-c", "more"])
     assert parsed["resumed"] is True
-    assert parsed["forwarded"] == ["-c", "more"]
+    assert parsed["forwarded"] == ["-c", "--", "more"]
 
 
 @pytest.mark.parametrize(
@@ -78,7 +78,7 @@ def test_claude_resume_is_detected_in_every_spelling(spelling):
     parsed = llm_cli._validate_and_parse("claude", ["-p", *spelling, "more"])
     assert parsed["resumed"] is True
     assert parsed["has_positional"] is True
-    assert parsed["forwarded"] == [*spelling, "more"]
+    assert parsed["forwarded"] == [*spelling, "--", "more"]
 
 
 def test_unknown_agy_options_never_join_the_instruction_text(capsys):

@@ -191,7 +191,9 @@ It validates credentials from stdin (or a paste ended with Ctrl-D) and installs 
 outside the repository and firm directories. Accounts without `auth_file` use that path;
 initialization and `firm configure` record it.
 
-When a provider refuses an account with a structured error Firm recognizes, or a saved
+When a provider refuses an account with a structured error Firm recognizes (for Codex,
+also its own terminal refusal notice, `workspace routing discovery unauthorized (401)`,
+recorded as the code `unauthorized`), or a saved
 login can no longer be read or renewed, Firm pauses that account with an `auth` incident
 and records the cause on it: the provider's own code, or Firm's credential code such as
 `credential_refresh_rejected`. The notice carries the cause known when the incident
@@ -417,8 +419,24 @@ configuration error there, or on AGY a CLI model the host cannot map, refuses th
 `configuration` and pauses nothing; Operations tells you once per model and code so you can
 correct `[llm.<provider>]`. A failure the CLI reports from inside the VM (an invalid model,
 failed CLI setup, a refused login or a spent allowance) refuses only that call, as
-`configuration` or `provider_failure`. That report comes from the role's own account, so the
-host derives no account hold, allowance reading or owner notice from it. Each wrapper strips
+`configuration`, `authentication` or `provider_failure`. `configuration` prints "`<provider>` CLI settings were
+rejected; continue directly or try another configured CLI"; `provider_failure` prints
+"`<provider>` credentials are currently unavailable; try again later, continue directly or try
+another configured CLI" and exits 75; `authentication` (a login the provider refused) prints
+"the provider refused the `<provider>` login; retrying will not help; continue directly or try
+another configured CLI" and returns the CLI's own exit status. Any other CLI failure settles the call with the
+provider's failure kind (`process_exit`, `turn_failed`, `result_error`, `launcher_setup`, ...)
+as its stored reason and returns the CLI's own exit status. The role sees no code: a CLI that
+exits before any turn prints "`<provider>` stopped before answering; check the command's
+arguments, then retry or continue directly", a failed sandbox preparation prints "`<provider>`
+CLI could not be prepared in this sandbox; continue directly or try another configured CLI",
+and the rest print "`<provider>` did not complete the call; try again later, continue directly
+or try another configured CLI". That report comes from the role's own account, so the
+host derives no account hold, allowance reading or owner notice from it. The `claude` wrapper
+puts the caller's prompt after a single `--`, after all options, so the variadic `--tools` and
+`--mcp-config` never read it as a value; each caller option takes one value (comma-separated
+lists, not space-separated). The `codex` wrapper drops caller copies of the flags it adds
+itself. Each wrapper strips
 `FIRM_*`, `GH_TOKEN`, `GITHUB_TOKEN`, and raw API key environment variables, sets
 `FIRM_LLM_CHILD=1` so a nested wrapper call refuses to start, stages credentials only
 transiently on `/run` during the live lease, persists transcripts under

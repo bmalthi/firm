@@ -314,6 +314,21 @@ def _event_code(event: dict) -> str | None:
     return None
 
 
+_TERMINAL_AUTH_NOTICES = frozenset({"workspace routing discovery unauthorized (401)"})
+
+
+def _terminal_auth_code(event: dict | None) -> str | None:
+    """Recognize the CLI's own terminal login refusal, never ordinary role prose.
+
+    Codex reports a refused login as bare text with no code field, so the whole
+    message must equal a notice recorded from a real refused turn.
+    """
+    if text(event, "type") not in ("turn.failed", "error"):
+        return None
+    notice = text(mapping(event, "error"), "message") or text(event, "message")
+    return "unauthorized" if notice in _TERMINAL_AUTH_NOTICES else None
+
+
 def _telemetry(event: dict) -> bool:
     return text(event, "type") == "firm.telemetry" and text(event, "provider") == "codex"
 
@@ -503,6 +518,7 @@ def parse_result(logs: bytes | str, exit_code: int) -> ProviderResult:
     completed = False
     turn_failed = False
     failed_event = None
+    turn_failed_event = None
     native_failure = None
     launcher_failure = None
     for _, event in json_objects(logs):
@@ -534,6 +550,7 @@ def parse_result(logs: bytes | str, exit_code: int) -> ProviderResult:
         elif event_type == "turn.failed":
             turn_failed = True
             failed_event = event
+            turn_failed_event = event
         elif event_type == "error":
             native_failure = event
 
@@ -548,16 +565,14 @@ def parse_result(logs: bytes | str, exit_code: int) -> ProviderResult:
         assert failed_event is not None
         detail = mapping(failed_event, "error")
         evidence = [failed_event] if detail is None else [detail, failed_event]
+        code = _event_code(failed_event)
+        if code is None:
+            code = _terminal_auth_code(turn_failed_event) or _terminal_auth_code(native_failure)
         return ProviderResult(
             None if invalid_session else session_id,
             False,
             None,
-            _error(
-                "turn_failed",
-                exit_code,
-                _event_code(failed_event),
-                *evidence,
-            ),
+            _error("turn_failed", exit_code, code, *evidence),
         )
     if invalid_session or session_id is None:
         return ProviderResult(

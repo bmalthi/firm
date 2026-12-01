@@ -1054,6 +1054,73 @@ def test_codex_preserves_structured_error_before_generic_turn_failure():
     assert "private" not in repr(result)
 
 
+REFUSED_NOTICE = "workspace routing discovery unauthorized (401)"
+
+
+def _refused_stream(*tail):
+    # The first two lines are as a real `codex exec --json` emitted them with a refused
+    # login. The failure event's shape is inferred: the message text is recorded from run 04.
+    events = [
+        {"type": "thread.started", "thread_id": "01a22306-6056-77d1-b476-6322486ecfe5"},
+        {"type": "turn.started"},
+        *tail,
+    ]
+    return "\n".join(json.dumps(e) for e in events)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        [{"type": "turn.failed", "error": {"message": REFUSED_NOTICE}}],
+        [{"type": "error", "message": REFUSED_NOTICE}, {"type": "turn.failed", "error": {}}],
+        [
+            {"type": "error", "message": REFUSED_NOTICE},
+            {"type": "turn.failed", "error": {"message": REFUSED_NOTICE}},
+        ],
+    ],
+)
+def test_codex_terminal_login_refusal_is_an_auth_failure_without_the_text(tail):
+    result = parse_result(_refused_stream(*tail), 1)
+    assert not result.success
+    assert (result.error.category, result.error.code) == ("auth", "unauthorized")
+    assert REFUSED_NOTICE not in repr(result)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        [{"type": "turn.failed", "error": {"message": "turn timed out after 401 ms"}}],
+        [{"type": "turn.failed", "error": {"message": f"MCP server firm: {REFUSED_NOTICE}"}}],
+        [{"type": "turn.failed", "error": {"message": REFUSED_NOTICE + " again"}}],
+        [
+            {
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": REFUSED_NOTICE},
+            },
+            {"type": "turn.failed", "error": {"message": "boom"}},
+        ],
+    ],
+)
+def test_codex_other_failure_text_stays_unclassified(tail):
+    result = parse_result(_refused_stream(*tail), 1)
+    assert (result.error.category, result.error.code) == ("unknown", None)
+
+
+def test_codex_structured_code_wins_over_the_refusal_notice():
+    error = {"code": "usage_limit_reached", "message": REFUSED_NOTICE}
+    event = {"type": "turn.failed", "error": error}
+    assert parse_result(_refused_stream(event), 1).error.code == "usage_limit_reached"
+
+
+def test_codex_non_terminal_refusal_notice_does_not_fail_a_completed_turn():
+    tail = [
+        {"type": "error", "message": REFUSED_NOTICE},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "done"}},
+        {"type": "turn.completed"},
+    ]
+    assert parse_result(_refused_stream(*tail), 0).success
+
+
 def test_launcher_never_interleaves_native_lines_with_rollout_telemetry(
     tmp_path, monkeypatch, capsys
 ):

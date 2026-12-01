@@ -539,6 +539,17 @@ def test_credential_refusal_is_printed_when_the_host_gives_no_reason(
     assert "claude credentials are currently unavailable" in capsys.readouterr().err
 
 
+def test_refused_login_is_reported_plainly_and_is_not_a_transient_refusal(capsys):
+    rc = llm_cli._report_outcome(
+        "codex", "medium", 60, None, {"status": "unavailable", "reason": "authentication"},
+        200, None, 1,
+    )
+    err = capsys.readouterr().err
+    assert "the provider refused the codex login" in err
+    assert "credentials are currently unavailable" not in err
+    assert rc == 1
+
+
 def test_agy_token_too_close_to_expiry_releases_the_mirror_and_settles(
     tmp_path, monkeypatch, capsys
 ):
@@ -695,3 +706,133 @@ print('{"type": "firm.launch_failed", "n": -Infinity}')
     (logs,) = finished
     for line in logs.splitlines():
         json.loads(line, parse_constant=lambda name: pytest.fail(f"{name} in the telemetry"))
+
+
+_MCP_EMPTY = '{"mcpServers":{}}'
+
+
+@pytest.mark.parametrize(
+    ("args", "tail"),
+    [
+        (["-p", "hi"], ["--mcp-config", _MCP_EMPTY, "--", "hi"]),
+        (["-p", "--tools", "", "hi"], ["--tools", "", "--", "hi"]),
+        (["-p", "hi", "--tools", ""], ["--tools", "", "--", "hi"]),
+        (["-p", "--tools", "", "--", "hi"], ["--tools", "", "--", "hi"]),
+        (["-p", "--resume", "ID", "more"], ["--resume", "ID", "--", "more"]),
+        (["-p", "--name", "x", "hi"], ["--name", "x", "--", "hi"]),
+    ],
+)
+def test_claude_prompt_follows_one_double_dash_after_every_option(tmp_path, args, tail):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(
+        fake_bin,
+        "claude",
+        """
+import json, sys
+print(json.dumps({"type": "system", "subtype": "init",
+                  "session_id": "11111111-1111-4111-8111-111111111111"}))
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                  "session_id": "11111111-1111-4111-8111-111111111111",
+                  "result": json.dumps(sys.argv[1:])}))
+""",
+    )
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    with LoopbackBroker(runtime) as broker:
+        _state_dir, _creds, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        result = run_shim(bin_dir, "claude", args, env)
+    assert result.returncode == 0, result.stderr
+    argv = json.loads(result.stdout)
+    assert argv[-len(tail) :] == tail
+    assert argv.count("--") == 1
+
+
+def test_claude_piped_stdin_and_a_positional_instruction_both_arrive(tmp_path):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(
+        fake_bin,
+        "claude",
+        """
+import json, sys
+data = sys.stdin.read()
+print(json.dumps({"type": "system", "subtype": "init",
+                  "session_id": "11111111-1111-4111-8111-111111111111"}))
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                  "session_id": "11111111-1111-4111-8111-111111111111",
+                  "result": json.dumps({"argv": sys.argv[1:], "stdin": data})}))
+""",
+    )
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    with LoopbackBroker(runtime) as broker:
+        _state_dir, _creds, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        result = run_shim(
+            bin_dir, "claude", ["-p", "--tools", "", "Repeat it"], env, input="the sky is green"
+        )
+    assert result.returncode == 0, result.stderr
+    seen = json.loads(result.stdout)
+    assert seen["argv"][-4:] == ["--tools", "", "--", "Repeat it"]
+    assert seen["stdin"] == "the sky is green"
+
+
+def test_claude_stdin_without_a_positional_gets_no_double_dash():
+    parsed = llm_cli._validate_and_parse("claude", ["-p", "--tools", ""])
+    assert isinstance(parsed, dict)
+    assert parsed["has_positional"] is False
+    assert parsed["forwarded"] == ["--tools", ""]
+
+
+def test_codex_drops_caller_duplicates_of_the_flags_the_wrapper_adds(tmp_path):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(
+        fake_bin,
+        "codex",
+        """
+import json, sys
+print(json.dumps({"type": "thread.started",
+                  "thread_id": "22222222-2222-4222-8222-222222222222"}))
+print(json.dumps({"type": "item.completed",
+                  "item": {"id": "i1", "type": "agent_message", "text": json.dumps(sys.argv[1:])}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}))
+""",
+    )
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    with LoopbackBroker(runtime) as broker:
+        _state_dir, _creds, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        result = run_shim(
+            bin_dir,
+            "codex",
+            ["exec", "--skip-git-repo-check", "--ignore-rules", "--ignore-user-config", "x"],
+            env,
+        )
+    assert result.returncode == 0, result.stderr
+    argv = json.loads(result.stdout)
+    for flag in ("--skip-git-repo-check", "--ignore-rules", "--ignore-user-config"):
+        assert argv.count(flag) == 1, flag
+
+
+def test_child_that_exits_with_an_error_is_not_reported_as_a_credentials_problem(tmp_path):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(fake_bin, "claude", "import sys\nsys.exit(3)\n")
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    with LoopbackBroker(runtime) as broker:
+        _state_dir, _creds, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        result = run_shim(bin_dir, "claude", ["-p", "hi"], env)
+    assert result.returncode == 3, result.stderr
+    assert (
+        "firm: claude stopped before answering; "
+        "check the command's arguments, then retry or continue directly"
+    ) in result.stderr
+    assert "credentials" not in result.stderr
+    assert "process_exit" not in result.stderr
+    assert _llm_row(runtime) == ("unavailable", "process_exit")

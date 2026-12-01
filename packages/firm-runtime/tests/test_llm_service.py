@@ -263,6 +263,25 @@ def test_finish_token_accounting_differs_between_fresh_and_resumed_runs(tmp_path
     assert resumed_row["input_tokens"] is None and resumed_row["output_tokens"] is None
 
 
+def test_finish_stores_the_providers_failure_kind_not_a_credentials_reason(tmp_path):
+    runtime = _setup_runtime(tmp_path, max_active=2)
+    founder = _start_founder(runtime)
+
+    # A CLI that exits before printing any event: the kind is process_exit.
+    grant = runtime.llm_service.start(founder.token, "claude")
+    result = runtime.llm_service.finish(grant["run_token"], exit_code=1, logs="")
+    assert result["status"] == "unavailable" and result["reason"] == "process_exit"
+    assert _run_row(runtime, grant["run_id"])["reason"] == "process_exit"
+
+    # A reason the guest sends itself (its own credential refusal) is stored as sent.
+    grant = runtime.llm_service.start(founder.token, "claude")
+    result = runtime.llm_service.finish(
+        grant["run_token"], exit_code=75, logs="", reason="provider_failure"
+    )
+    assert result["reason"] == "provider_failure"
+    assert _run_row(runtime, grant["run_id"])["reason"] == "provider_failure"
+
+
 def test_lease_expiry_runtime_finish_cleanup_and_controls_notice(tmp_path):
     now = [1000.0]
     runtime = _setup_runtime(tmp_path, max_active=1, clock=lambda: now[0])

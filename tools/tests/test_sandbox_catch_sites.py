@@ -379,7 +379,7 @@ PLAIN_RAISES = {
     ("firm_sandbox/host_paths.py", "remove_directory"):
         "a platform without symlink-safe deletion is one the sandbox does not run on",
     ("firm_sandbox/host_network.py", "HostNetwork.proxy_url"):
-        "only the Linux VM's runs ask for proxy credentials; asking the Mac's proxy, "
+        "only the Linux VM's runs ask for a per-role proxy URL; asking the Mac's proxy, "
         "which names its one role itself, is a bug",
 }
 

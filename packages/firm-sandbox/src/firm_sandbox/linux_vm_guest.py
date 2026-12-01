@@ -638,9 +638,8 @@ PROXY_VARIABLES = ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "http_proxy", "https
 def start_services(info, environment=None, *, timeout=None):
     """The user manager and the rootless daemon, started at run start under the slice.
 
-    The daemon pulls images through the run's egress proxy: the user manager imports the
-    proxy variables from this call's environment, never from argv, where every account
-    could read the role's proxy credential.
+    The daemon pulls images through the run's egress proxy, imported into the user
+    manager from this call's environment.
     """
     deadline = time.monotonic() + timeout if timeout is not None else None
 
@@ -731,7 +730,7 @@ def link_shared_browsers(info):
 
 
 def strip_docker_proxies(info):
-    """Remove the run proxy Docker would keep injecting, and its credential, at retirement."""
+    """Remove the run proxy Docker would keep injecting at retirement."""
 
     def strip(config):
         proxies = config.get("proxies")
@@ -747,7 +746,8 @@ def update_role_json(info, directories, name, update, *, create=True):
     """Apply ``update`` to a JSON object under the role's home, creating what is missing.
 
     Done as the account without following links, so the role's own home can never steer
-    a root write; the file is 0600 because it may hold the role's proxy credential. The
+    a root write; the file is 0600, private to the account (``~/.docker/config.json``
+    also holds registry logins). The
     role writes this file, so it is read with ``strict_json``: an unreadable file, or one
     that is not a strict JSON object, starts from an empty object. Without ``create`` a
     missing file or directory is left missing.

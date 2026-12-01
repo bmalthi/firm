@@ -14,7 +14,7 @@ from .errors import FirmError, InvalidLlmTokenError
 from .execution_activity import record_activity
 from .guest import guest_support, llm_cli, support_files
 from .prompt_resources import prompt
-from .provider_contract import ProviderResult, ProviderSetupError
+from .provider_contract import ProviderResult, ProviderSetupError, summary_error
 from .provider_definitions import (
     PROVIDER_DEFINITIONS,
     PROVIDER_NAMES,
@@ -530,7 +530,7 @@ class LlmService:
                 return {"status": "already_settled"}
             now = self.store.clock()
             latency_ms = max(0, round((now - current["started_at"]) * 1000))
-            state, final_reason = self._final_state(reason, parsed)
+            state, final_reason = self._final_state(reason, parsed, exit_code)
             self._record_settlement(
                 db, row["run_id"], now, state, final_reason, latency_ms, usage
             )
@@ -572,14 +572,26 @@ class LlmService:
         return parsed, usage
 
     @staticmethod
-    def _final_state(reason: str | None, parsed: ProviderResult) -> tuple[str, str | None]:
+    def _final_state(
+        reason: str | None, parsed: ProviderResult, exit_code: int
+    ) -> tuple[str, str | None]:
         """The run's settled state and reason: the guest's reason, a provider error, or success."""
         if reason is not None:
             state, final_reason = "unavailable", reason
         elif parsed.error is not None:
             error = parsed.error
             rejected_setup = error.category == "config" or error.code == "model_quota_reached"
-            final_reason = "configuration" if rejected_setup else "provider_failure"
+            # A refused login is authentication and a spent allowance provider_failure (the
+            # credentials sentence). Anything else records the provider's short failure kind,
+            # so a CLI that exits before any turn is process_exit and the wrapper says so.
+            if rejected_setup:
+                final_reason = "configuration"
+            elif error.category == "auth":
+                final_reason = "authentication"
+            elif error.category == "quota":
+                final_reason = "provider_failure"
+            else:
+                final_reason = summary_error(parsed, exit_code)
             state = "unavailable"
         else:
             state, final_reason = "summarized", None

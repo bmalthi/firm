@@ -60,6 +60,7 @@ def test_builds_fresh_spec_with_explicit_settings_and_secret_token(tmp_path):
     assert spec.env["FIRM_ACTIVATION_START_URL"] == ("http://firm.local:8421/activation/start")
     assert spec.env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
     assert spec.env["CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS"] == "0"
+    assert spec.env["CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS"] == "1"
 
     command = json.loads(spec.env["FIRM_CLAUDE_ARGV"])
     assert command[:2] == [f"{Layout().tools}/claude", "-p"]
@@ -174,6 +175,7 @@ def test_isolated_claude_turn_always_has_an_empty_tool_set_and_no_mcp(
     assert "--strict-mcp-config" in command
     assert spec.env["FIRM_SUMMARY_RUN"] == "1"
     assert "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS" not in spec.env
+    assert "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS" not in spec.env
     assert "CLAUDE_CODE_MAX_OUTPUT_TOKENS" not in spec.env
 
 

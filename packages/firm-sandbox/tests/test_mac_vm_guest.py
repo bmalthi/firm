@@ -884,6 +884,19 @@ def test_sweep_caches_trust_across_processes_and_passes_but_not_reports(
         calls.append(value)
         return True
 
+    # The fingerprint covers every directory up to /, and the ones above this test's tree
+    # are shared with anything else writing to the temporary root. Compare only the
+    # test's own tree, as test_station_trust_rechecks_changed_files does.
+    fingerprint = guest.trust_fingerprint
+    owned = tmp_path.resolve()
+
+    def own_tree(value, xcode):
+        entries = fingerprint(value, xcode)
+        if entries is None:
+            return None
+        return [entry for entry in entries if Path(entry[0]).is_relative_to(owned)]
+
+    monkeypatch.setattr(guest, "trust_fingerprint", own_tree)
     monkeypatch.setattr(guest, "trusted_program", trusted)
     monkeypatch.setattr(guest, "trusted_service_path", trusted)
     monkeypatch.setattr(guest, "installed_xcode", lambda deadline: None)

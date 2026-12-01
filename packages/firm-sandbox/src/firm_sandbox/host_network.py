@@ -33,14 +33,12 @@ from .egress_proxy import (
     EgressProxy,
     RequestLog,
     read_hosts,
-    token,
 )
 from .errors import RequestRefused, SandboxUnavailable, failing_as_unavailable
 from .host_paths import (
     UnsafeDirectory,
     atomic_write_json,
     atomic_write_text,
-    create_if_absent,
     private_directory,
     read_private_json,
 )
@@ -81,10 +79,9 @@ def locations(root: Path, socket_root: Path) -> dict[str, Path]:
         "config": scratch / "network.json",
         "log": scratch / "network.log",
         # The owner's cutoff decision and grants must survive scratch removal; keep them
-        # beside the VM record, with the proxy key that never enters the guest.
+        # beside the VM record.
         "egress": root / "egress.json",
         "hosts": hosts_file(root),
-        "key": root / "proxy.key",
         "traffic": scratch / "traffic.json",
         "requests": scratch / "egress.jsonl",
         "summary": scratch / "egress-summary.json",
@@ -135,29 +132,6 @@ def write_hosts(path: Path, hosts) -> tuple[str, ...]:
     hosts = host_entries(hosts)
     _write_json(path, {"hosts": list(hosts)})
     return hosts
-
-
-def read_proxy_key(path: Path) -> bytes:
-    """The VM's proxy key as the running proxy holds it; never made here, so a key lost
-    while the proxy runs cannot be replaced by one it would reject."""
-    try:
-        key = path.read_bytes()
-    except FileNotFoundError:
-        raise SandboxUnavailable(f"proxy key missing; stop and start the VM ({path})") from None
-    if len(key) != 32:
-        raise SandboxUnavailable(f"Invalid proxy key: {path}")
-    return key
-
-
-def create_proxy_key(path: Path) -> bytes:
-    """The VM's 32-byte proxy key, created once with mode 0600 and never sent to the guest.
-
-    Only a filter's start makes it, before the proxy that will check it reads it.
-    """
-    if not path.exists():
-        private_directory(path.parent)
-        create_if_absent(path, os.urandom(32))  # A concurrent creator's key wins.
-    return read_proxy_key(path)
 
 
 class Boundary(enum.Enum):
@@ -252,9 +226,9 @@ def control(path: Path, command: bytes, timeout: float = 1.0) -> tuple[Control, 
 
 class HostNetwork:
     """One VM's filter and proxy. ``proxy_role`` names the one role every proxied request
-    belongs to (the Mac); without it each request names its role with credentials.
-    ``tooling_hosts`` keeps the tooling tranche in the proxy's baseline beside the model
-    providers."""
+    belongs to (the Mac); without it each request labels its role in
+    ``Proxy-Authorization`` (or is ``unknown``). ``tooling_hosts`` keeps the tooling
+    tranche in the proxy's baseline beside the model providers."""
 
     def __init__(
         self, settings, commands, *, socket_root: Path, subnet="192.168.5.0/24",
@@ -294,24 +268,13 @@ class HostNetwork:
             "allow_hosts": list(self.settings.allow_hosts),
         })
 
-    def create_key(self) -> None:
-        """Make the proxy key if there is none. Only while no filter runs: ``start`` calls
-        it before launching one."""
-        if self.proxy_role is None:
-            create_proxy_key(self.paths["key"])
-
     def proxy_url(self, identity: str) -> str:
-        """``http://<identity>:<token>@<gateway>:<port>``, the Linux guest's proxy setting.
-
-        The token is the only secret in it, and it names only ``identity``: the key it is
-        derived from stays on the host.
-        """
+        """``http://<identity>@<gateway>:<port>``, the Linux guest's proxy setting."""
         if self.proxy_role is not None:
-            # A bug, never a failure: only the Linux VM's runs ask, and its proxy has a key.
-            raise RuntimeError("This VM's proxy takes no credentials")
+            # A bug, never a failure: only the Linux VM's runs ask for a per-role URL.
+            raise RuntimeError("This VM's proxy takes no role label")
         identifier(identity)
-        secret = token(read_proxy_key(self.paths["key"]), identity)
-        return f"http://{identity}:{secret}@{self.gateway}:{self.proxy_port}"
+        return f"http://{identity}@{self.gateway}:{self.proxy_port}"
 
     def _control(self, command: bytes, timeout: float = 1.0) -> tuple[Control, dict | None]:
         self._verify()
@@ -430,7 +393,6 @@ class HostNetwork:
             # A filter that answers, or that is too busy to, holds the port and the
             # sockets a new one needs.
             raise RequestRefused("Stop the VM before changing its host network policy")
-        self.create_key()
         self.paths["pid"].parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         with self.paths["log"].open("wb") as log:
             process = subprocess.Popen(
@@ -781,7 +743,6 @@ def serve(configuration: Path) -> None:
     proxy = EgressProxy(
         port=port, mode=mode, log=RequestLog(paths["requests"]),
         allow_hosts=settings["allow_hosts"], role=proxy_role,
-        key=None if proxy_role is not None else read_proxy_key(paths["key"]),
         hosts_path=paths["hosts"],
         baseline=BASELINE_HOSTS if tooling else PROVIDER_BASELINE_HOSTS,
         reserve=FILTER_DESCRIPTORS,

@@ -99,14 +99,14 @@ Each VM's network interface is spliced through a host-owned userspace packet fil
 
 ```text
 [ Guest Role / Container ]
-        |  HTTP_PROXY / HTTPS_PROXY (with per-role proxy credential on Linux)
+        |  HTTP_PROXY / HTTPS_PROXY (with per-role label on Linux)
         v
 [ Host Userspace Packet Filter ]  <-- Drops all UDP, raw DNS, LAN/loopback, and direct IPs;
         |                             only passes DHCP, management SSH, and TCP to proxy.
         v
 [ Host Egress Proxy ]             <-- Resolves DNS on host, checks TLS SNI in both modes;
         |                             enforces allowlist in enforce mode, blocks private IPs,
-        |                             logs {role, host, port, bytes}.
+        |                             logs {role, host, port, bytes} (untagged as unknown).
         v
 [ Public Internet ]
 ```

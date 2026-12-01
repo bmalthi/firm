@@ -405,9 +405,11 @@ Anything else is refused with `403`, which a role reads as a host the firm has n
 allowed yet and asks for with `request_access`; see
 [owner requests](runtime.md#owner-requests).
 
-Every role's run carries the proxy in its environment with a credential that names
-the role, so `curl`, `git`, `uv`, `npm`, `apt`, Claude Code, Codex and AGY go through it
-unchanged and each request is attributed. The role's rootless Docker daemon pulls
+Every role's run carries `http://<role>@<gateway>:<port>` in its proxy environment
+variables, so `curl`, `git`, `uv`, `npm`, `apt`, Claude Code, Codex and AGY go through
+it unchanged and label their requests with the role; clients that omit userinfo, such
+as Chromium, go through the proxy under the same firm-wide rules and are logged as
+`unknown`. The role's rootless Docker daemon pulls
 through it, and its Docker client configuration passes the same settings into every
 container and build. A tool that resolves names itself fails fast, because the guest's
 resolver points nowhere. Web search needs none of this: Claude Code's WebSearch,

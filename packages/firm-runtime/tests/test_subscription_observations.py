@@ -173,9 +173,12 @@ def test_guest_llm_finish_never_creates_shared_evidence(observation_system, even
         "tok-guest", exit_code=0 if outcome == "completed" else 1, logs=logs,
         reason="cancelled" if outcome == "cancelled" else None,
     )
-    expected = {"completed": None, "cancelled": "cancelled", "config": "configuration"}.get(
-        outcome, "provider_failure"
-    )
+    expected = {
+        "completed": None,
+        "cancelled": "cancelled",
+        "config": "configuration",
+        "auth": "authentication",
+    }.get(outcome, "provider_failure")
     assert result["reason"] == expected
     with runtime.store.read() as db:
         assert runtime.accounts.subscription_reading(db, "a") is None

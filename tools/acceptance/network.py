@@ -81,16 +81,20 @@ REVOKE_SECONDS = 5
 KEPT_HOST = "github.com"
 TUNNEL_DONE = "tunnel-done"
 # Held TLS tunnels through the role's proxy, one per host argument. It prints JSON events
-# (`held`, `closed`, `usable`, `unusable`, `done`) and never the proxy URL or its
-# credential. It reads each tunnel until the proxy or the server closes it, or until the
-# check publishes the `tunnel-done` credential; then it sends one GET on each tunnel still
-# open, and a tunnel is `usable` only when an HTTP status line answers that GET.
+# (`held`, `closed`, `usable`, `unusable`, `done`) and never the proxy URL. It reads each
+# tunnel until the proxy or the server closes it, or until the check publishes the
+# `tunnel-done` credential; then it sends one GET on each tunnel still open, and a tunnel
+# is `usable` only when an HTTP status line answers that GET.
 TUNNEL_PROGRAM = r"""import base64, json, os, socket, ssl, sys, time
 from pathlib import Path
 from urllib.parse import urlsplit
 
 proxy = urlsplit(os.environ["HTTPS_PROXY"])
-secret = base64.b64encode(f"{proxy.username}:{proxy.password}".encode()).decode()
+auth = (
+    "Proxy-Authorization: Basic "
+    + base64.b64encode(f"{proxy.username}:{proxy.password or ''}".encode()).decode()
+    + "\r\n"
+) if proxy.username else ""
 done = Path(os.environ["FIRM_CREDENTIALS_DIR"]) / "tunnel-done"
 
 
@@ -100,8 +104,7 @@ def say(event, **values):
 
 def tunnel(host):
     raw = socket.create_connection((proxy.hostname, proxy.port), timeout=15)
-    raw.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n"
-                f"Proxy-Authorization: Basic {secret}\r\n\r\n".encode())
+    raw.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n{auth}\r\n".encode())
     head = b""
     while not head.endswith(b"\r\n\r\n"):
         byte = raw.recv(1)  # One byte at a time, so no TLS byte is consumed here.

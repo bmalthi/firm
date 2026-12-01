@@ -67,7 +67,7 @@ def test_probe_commands_keep_the_proxy_out_only_where_asked():
 
 def test_tunnel_events_and_program():
     compile(network.TUNNEL_PROGRAM, "tunnel-program", "exec")
-    assert "print(proxy" not in network.TUNNEL_PROGRAM and "secret)" not in network.TUNNEL_PROGRAM
+    assert "print(proxy" not in network.TUNNEL_PROGRAM and "auth)" not in network.TUNNEL_PROGRAM
     output = "\n".join([
         json.dumps({"event": "held", "hosts": ["example.com", "api.github.com"]}),
         "Traceback (most recent call last):",
@@ -190,7 +190,7 @@ def test_the_tunnel_program_reads_the_answer_to_its_final_get(tmp_path, server, 
     try:
         result = subprocess.run(
             [sys.executable, "-I", "-c", network.TUNNEL_PROGRAM, host],
-            env={"HTTPS_PROXY": f"http://role:secret@127.0.0.1:{port}",
+            env={"HTTPS_PROXY": f"http://role@127.0.0.1:{port}",
                  "FIRM_CREDENTIALS_DIR": str(tmp_path), "SSL_CERT_FILE": str(ca)},
             capture_output=True, text=True, timeout=60,
         )

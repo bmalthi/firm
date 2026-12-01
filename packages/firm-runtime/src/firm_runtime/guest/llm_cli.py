@@ -86,6 +86,19 @@ CLAUDE_VALUE_FLAGS = {
     "--mcp-config",
     "--add-dir",
     "--agent",
+    "--agents",
+    "--betas",
+    "--debug-file",
+    "--file",
+    "-n",
+    "--name",
+    "--plugin-dir",
+    "--plugin-url",
+    "--autocompact",
+    "--environment",
+    "--permission-prompts",
+    "--system-prompt-snapshot",
+    "--remote-control-session-name-prefix",
 }
 AGY_VALUE_FLAGS = {
     "-m",
@@ -242,20 +255,24 @@ def _scrub_base_env(child_env: dict[str, str], *, child_marker: bool = True) -> 
     return result
 
 
-def _claude_has_positional(forwarded_head: list[str], tail: list[str]) -> bool:
-    if tail:
-        return True
+def _claude_split_arguments(forwarded_head: list[str]) -> tuple[list[str], list[str]]:
+    """Split the caller's Claude arguments into options (each value option with its one
+    value) and positionals, so the positionals can follow a ``--``."""
+    options: list[str] = []
+    positionals: list[str] = []
     i = 0
     while i < len(forwarded_head):
         tok = forwarded_head[i]
         if tok in CLAUDE_VALUE_FLAGS and "=" not in tok:
+            options.extend(forwarded_head[i : i + 2])
             i += 2
             continue
         if tok.startswith("-"):
-            i += 1
-            continue
-        return True
-    return False
+            options.append(tok)
+        else:
+            positionals.append(tok)
+        i += 1
+    return options, positionals
 
 
 def _stdin_fd() -> int | None:
@@ -416,7 +433,14 @@ def _codex_parsed(
             post_exec.extend([tok, forwarded_head[j + 1]])
             j += 2
             continue
-        if tok in {"--json", "--ephemeral", "--dangerously-bypass-approvals-and-sandbox"}:
+        if tok in {
+            "--json",
+            "--ephemeral",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--skip-git-repo-check",
+            "--ignore-user-config",
+            "--ignore-rules",
+        }:
             j += 1
             continue
         if not tok.startswith("-") or tok == "-":
@@ -627,11 +651,13 @@ def _validate_and_parse(provider: str, args: list[str]) -> dict | int:
         }
 
     # claude
-    has_positional = _claude_has_positional(forwarded_head, tail)
-    forwarded = list(forwarded_head)
-    if has_dd:
-        forwarded.append("--")
-        forwarded.extend(tail)
+    # Claude's --tools and --mcp-config take several values, so a positional prompt right
+    # after one is read as another value. The positionals therefore always follow one
+    # "--", after every option (the wrapper's own included).
+    options, positionals = _claude_split_arguments(forwarded_head)
+    positionals.extend(tail)
+    has_positional = bool(positionals)
+    forwarded = [*options, "--", *positionals] if positionals else options
     return {
         "help_or_version": False,
         "effort": effort,
@@ -696,8 +722,26 @@ def _format_refusal(provider: str, response: dict, requested_effort: str | None)
             f"firm: unsupported effort {requested_effort} for {provider}; "
             f"supported: {', '.join(supported)}"
         )
+    if reason == "authentication":
+        return (
+            f"firm: the provider refused the {provider} login; retrying will not help; "
+            "continue directly or try another configured CLI"
+        )
     if reason == "provider_failure":
-        return f"firm: {provider} credentials are currently unavailable"
+        return (
+            f"firm: {provider} credentials are currently unavailable; "
+            "try again later, continue directly or try another configured CLI"
+        )
+    if reason == "launcher_setup":
+        return (
+            f"firm: {provider} CLI could not be prepared in this sandbox; "
+            "continue directly or try another configured CLI"
+        )
+    if reason == "process_exit":
+        return (
+            f"firm: {provider} stopped before answering; "
+            "check the command's arguments, then retry or continue directly"
+        )
     return f"firm: {provider} CLI call is currently unavailable ({reason or 'unknown'})"
 
 
@@ -1025,6 +1069,9 @@ def _claude_command(
     child_env["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] = "1"
     child_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
     child_env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "0"
+    # No one can approve the shell deletes Claude Code refuses in bypass mode. Claude Code
+    # ignores this inside another Claude session, so it helps Codex and AGY callers only.
+    child_env["CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS"] = "1"
     instructions_file = run_dir / "instructions.md"
     _write_atomic(instructions_file, full_instructions.encode("utf-8"), 0o600)
     settings_json = json.dumps(
@@ -1408,14 +1455,23 @@ def _report_outcome(
     else:
         if effective_reason == "configuration":
             print(_format_refusal(provider, {"reason": "configuration"}, effort), file=sys.stderr)
-        elif effective_reason == "provider_failure":
+        elif effective_reason in {"authentication", "provider_failure"}:
             print(
-                _format_refusal(provider, {"reason": "provider_failure"}, effort), file=sys.stderr
+                _format_refusal(provider, {"reason": effective_reason}, effort), file=sys.stderr
             )
         elif effective_reason == "timeout" or reason == "timeout":
             print(f"firm: {provider} CLI call timed out after {timeout_seconds}s", file=sys.stderr)
         elif effective_reason == "cancelled" or reason == "cancelled":
             print(f"firm: {provider} CLI call was cancelled", file=sys.stderr)
+        elif effective_reason in {"launcher_setup", "process_exit"}:
+            print(_format_refusal(provider, {"reason": effective_reason}, effort), file=sys.stderr)
+        elif effective_reason and effective_reason not in _TRANSIENT_REFUSALS:
+            # The CLI ran and failed; the host stored the provider's short failure kind.
+            print(
+                f"firm: {provider} did not complete the call; "
+                "try again later, continue directly or try another configured CLI",
+                file=sys.stderr,
+            )
         elif status_code != 200:
             print(f"firm: failed to finalize {provider} CLI call", file=sys.stderr)
 
@@ -1534,7 +1590,6 @@ def _run_managed(
         # Local preparation failed (a replaced session link, a full disk, a missing
         # binary). The run is still settled below, as a local launcher failure.
         reason = "launcher_setup"
-        print(f"firm: {provider} CLI could not be prepared in this sandbox", file=sys.stderr)
         exit_code = 1
     finally:
         status_code, finish_body = _http_json(

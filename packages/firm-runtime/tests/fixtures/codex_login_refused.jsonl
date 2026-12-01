@@ -1,0 +1,3 @@
+{"type":"thread.started","thread_id":"01a22306-6056-77d1-b476-6322486ecfe5"}
+{"type":"turn.started"}
+{"type":"turn.failed","error":{"message":"workspace routing discovery unauthorized (401)"}}

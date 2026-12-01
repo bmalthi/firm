@@ -2,6 +2,7 @@
 
 import json
 from contextlib import contextmanager
+from pathlib import Path
 from uuid import uuid4
 
 import dispatcher_test_support
@@ -265,6 +266,33 @@ def test_cleared_auth_incident_lets_the_same_session_and_account_finish_the_work
             assert runtime.store.role(db, "founder")["attempt_count"] == 0
             rows = db.execute("SELECT resolved_by FROM execution_incidents").fetchall()
         assert [r["resolved_by"] for r in rows] == ["owner"]
+
+
+def test_codex_refused_login_text_opens_an_auth_incident_and_keeps_attempts(system):
+    from firm_runtime.codex_provider import parse_result
+
+    runtime, box, provider = system
+    with_account(runtime)
+    logs = (
+        Path(__file__).parent / "fixtures" / "codex_login_refused.jsonl"
+    ).read_bytes()
+    provider.parse_result = lambda *_: parse_result(logs, 1)
+    with host(system) as dispatcher:
+        dispatcher.start()
+        launch(dispatcher, runtime)
+        finish_run(dispatcher, box)
+        (incident,) = runtime.accounts.status()["incidents"]
+        assert incident["code"] == "unauthorized" and incident["dependency"] == "main"
+        (activation,) = activations(runtime)
+        assert activation["failure_category"] == "auth"
+        assert activation["failure"] == "provider: turn_failed unauthorized"
+        with runtime.store.read() as db:
+            assert runtime.store.role(db, "founder")["attempt_count"] == 0
+            notices = db.execute(
+                "SELECT COUNT(*) FROM messages WHERE regarding_kind='incident' AND regarding_id=?",
+                (incident["incident_id"],),
+            ).fetchone()[0]
+        assert notices >= 1
 
 
 def test_a_still_broken_account_pauses_again_with_a_new_incident(system):

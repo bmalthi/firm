@@ -1031,7 +1031,7 @@ def test_the_mac_proxy_needs_no_credentials_and_its_settings_are_not_recorded(bo
     assert (config["proxy_role"], config["proxy_port"]) == ("mac", vm.network.proxy_port)
     # Nothing about egress is cloned into the record, so no setting forces a re-clone.
     assert "allow_tcp" not in vm._state()
-    with pytest.raises(RuntimeError, match="no credentials"):
+    with pytest.raises(RuntimeError, match="no role label"):
         vm.network.proxy_url("analyst")
 
 

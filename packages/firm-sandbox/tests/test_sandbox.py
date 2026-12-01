@@ -851,7 +851,7 @@ def test_organizational_launch_carries_the_drive_and_a_plain_run_does_not(booted
     }
     assert login.user.startswith("firmfile-") and len(login.password) > 16
     assert prepared[0]["organization"] == "founder"
-    assert set(prepared[0]["secrets"]) == {"egress-proxy"}
+    assert prepared[0]["secrets"] == {}
     drop_forward(box, "files-mac")
     with pytest.raises(RuntimeError, match="files-mac"):
         box.start(RunSpec("other", ("true",), run_id="run-b", organization=Organization("other")))
@@ -871,19 +871,18 @@ def test_runtime_grants_and_secrets_use_the_control_channel(booted):
     operation, payload = requests(box)[-1]
     assert operation == "start"
     assert payload["organization"] == "team/analyst"
-    url = base64.b64encode(box.linux.network.proxy_url("analyst").encode()).decode()
-    assert payload["secrets"] == {"token": "cHJpdmF0ZS12YWx1ZQ==", "egress-proxy": url}
-    assert payload["secret_env"] == {
-        "TOKEN": "token", "HTTPS_PROXY": "egress-proxy", "HTTP_PROXY": "egress-proxy",
-        "https_proxy": "egress-proxy", "http_proxy": "egress-proxy",
-    }
+    url = box.linux.network.proxy_url("analyst")
+    assert payload["secrets"] == {"token": "cHJpdmF0ZS12YWx1ZQ=="}
+    assert payload["secret_env"] == {"TOKEN": "token"}
     assert payload["argv"] == ["true"]
-    assert payload["env"] == {"NO_PROXY": "localhost,127.0.0.1,::1",
-                              "no_proxy": "localhost,127.0.0.1,::1"}
+    assert payload["env"] == {
+        "HTTPS_PROXY": url, "HTTP_PROXY": url, "https_proxy": url, "http_proxy": url,
+        "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1",
+    }
     assert run.role_id == "analyst" and run.run_id == "run-runtime"
 
 
-def test_a_run_carries_its_roles_proxy_credential_but_never_the_key_or_the_url_in_events(
+def test_a_run_carries_its_roles_proxy_url_with_no_password(
     booted, tmp_path, monkeypatch
 ):
     from firm_sandbox.host_network import HostNetwork
@@ -895,27 +894,19 @@ def test_a_run_carries_its_roles_proxy_credential_but_never_the_key_or_the_url_i
         VMSettings(root, firm_locks=tmp_path / "locks", firm_id="firm", cpus=1, memory_gib=1),
         SimpleNamespace(env={}), socket_root=tmp_path / "runtime",
     )
-    # The real proxy's credentials; the simulated filter still carries the request.
     monkeypatch.setattr(box.linux.network, "proxy_url", network.proxy_url)
-    with pytest.raises(RuntimeError, match="proxy key missing"):
-        box.start(RunSpec("analyst", ("true",), run_id="run-none"))
-    network.create_key()
-    box.start(RunSpec("analyst", ("true",), run_id="run-a",
-                      env={"HTTPS_PROXY": "http://elsewhere.example:1"}))
+    box.start(RunSpec(
+        "e11", ("true",), run_id="run-a",
+        env={"HTTPS_PROXY": "http://elsewhere.example:1"},
+        secrets={"override": b"http://other.example:2"},
+        secret_env={"http_proxy": "override"},
+    ))
     _, payload = requests(box)[-1]
-    url = base64.b64decode(payload["secrets"]["egress-proxy"]).decode()
-    assert url == network.proxy_url("analyst") and url.startswith("http://analyst:")
-    # The run's own proxy setting gives way: the guest applies secret_env last.
-    assert payload["secret_env"]["HTTPS_PROXY"] == "egress-proxy"
-    key = (root / "proxy.key").read_bytes()
-    sent = json.dumps(payload)
-    for encoding in (key.hex(), base64.b64encode(key).decode()):
-        assert encoding not in sent
-    token = url.split(":")[2].split("@")[0]
-    assert token not in json.dumps(box.events())
-    with pytest.raises(ValueError, match="reserved"):
-        box.start(RunSpec("analyst", ("true",), run_id="run-b",
-                          secrets={"egress-proxy": b"mine"}))
+    expected = f"http://e11@{network.gateway}:{network.proxy_port}"
+    for key in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
+        assert payload["env"][key] == expected
+    assert "http_proxy" not in payload["secret_env"]
+    assert not (root / "proxy.key").exists()
 
 @pytest.mark.parametrize("clean_up", [False, True])
 def test_lost_start_reply_retries_the_same_run_identity(booted, clean_up):

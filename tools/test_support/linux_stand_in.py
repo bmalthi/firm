@@ -386,6 +386,9 @@ class BootedGuest(SimulatedGuest):
         self._calls = []
         self._spawned = threading.Condition()
         self._power = threading.RLock()
+        # Held over every change to a slice's cgroup files, as the kernel orders them.
+        # Re-entrant: stopping a slice ends its processes, which signal the slice.
+        self._slices = threading.RLock()
 
     # ---- the guest-control channel -----------------------------------------------------
 
@@ -449,36 +452,40 @@ class BootedGuest(SimulatedGuest):
         return subprocess.CompletedProcess(argv, code, output, output)
 
     def _stop_slice(self, uid):
-        with self._spawned:
-            processes = dict(self.role_processes)
-        survivors = False
-        for run_id, process in processes.items():
-            if process.uid != uid:
-                continue
-            if run_id in self.unkillable:
-                survivors = survivors or not process.exited
-            else:
-                process.exit(code=-9)
-        if not survivors:
-            shutil.rmtree(guest.slice_cgroup(uid), ignore_errors=True)
+        with self._slices:
+            with self._spawned:
+                processes = dict(self.role_processes)
+            survivors = False
+            for run_id, process in processes.items():
+                if process.uid != uid:
+                    continue
+                if run_id in self.unkillable:
+                    survivors = survivors or not process.exited
+                else:
+                    process.exit(code=-9)
+            if not survivors:
+                shutil.rmtree(guest.slice_cgroup(uid), ignore_errors=True)
 
-    @staticmethod
-    def _start_slice(uid):
+    def _start_slice(self, uid):
         cgroup = guest.slice_cgroup(uid)
-        cgroup.mkdir(parents=True, exist_ok=True)
-        for name, text in (
-            ("cgroup.events", "populated 1\nfrozen 0\n"), ("cpu.stat", "usage_usec 1000\n"),
-            ("memory.peak", "1048576\n"), ("memory.events", "oom_kill 0\n"),
-        ):
-            (cgroup / name).write_text(text)
+        with self._slices:
+            cgroup.mkdir(parents=True, exist_ok=True)
+            for name, text in (
+                ("cgroup.events", "populated 1\nfrozen 0\n"), ("cpu.stat", "usage_usec 1000\n"),
+                ("memory.peak", "1048576\n"), ("memory.events", "oom_kill 0\n"),
+            ):
+                (cgroup / name).write_text(text)
 
     def _process_exited(self, uid):
         """The kernel's populated signal falls once the slice's last process is gone."""
-        with self._spawned:
-            live = any(p.uid == uid and not p.exited for p in self.role_processes.values())
-        events = guest.slice_cgroup(uid) / "cgroup.events"
-        if not live and events.exists():
-            events.write_text("populated 0\nfrozen 0\n")
+        with self._slices:
+            with self._spawned:
+                live = any(
+                    p.uid == uid and not p.exited for p in self.role_processes.values()
+                )
+            events = guest.slice_cgroup(uid) / "cgroup.events"
+            if not live and events.exists():
+                events.write_text("populated 0\nfrozen 0\n")
 
     def spawn(self, argv, **options):
         argv = [str(item) for item in argv]
@@ -624,7 +631,7 @@ class SimulatedNetwork:
         return self.boundary(attached=attached) is Boundary.ENFORCED
 
     def proxy_url(self, role_id):
-        return f"http://{role_id}:token-{role_id}@{self.gateway}:{self.proxy_port}"
+        return f"http://{role_id}@{self.gateway}:{self.proxy_port}"
 
     def reload_hosts(self, timeout=1.0):
         if not self.live:

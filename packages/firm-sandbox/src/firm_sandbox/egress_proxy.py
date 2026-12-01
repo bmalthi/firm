@@ -19,8 +19,6 @@ import asyncio
 import base64
 import binascii
 import errno
-import hashlib
-import hmac
 import ipaddress
 import json
 import logging
@@ -139,11 +137,6 @@ def matches(host: str, entry: str) -> bool:
 
 def permitted(host: str, entries) -> bool:
     return any(matches(host, entry) for entry in entries)
-
-
-def token(key: bytes, identity: str) -> str:
-    """The proxy password of ``identity``: HMAC-SHA256 under the VM's proxy key."""
-    return hmac.new(key, identity.encode(), hashlib.sha256).hexdigest()
 
 
 def public_address(address: str, local_addresses=host_ipv4) -> bool:
@@ -459,20 +452,19 @@ def parse_target(method: str, target: str):
     return scheme, host, port, path
 
 
-def response(status: int, message: str, headers=()) -> bytes:
+def response(status: int, message: str) -> bytes:
     body = (message + "\n").encode()
     lines = [
         f"HTTP/1.1 {status} {HTTPStatus(status).phrase}",
         "Content-Type: text/plain; charset=utf-8",
         f"Content-Length: {len(body)}",
         "Connection: close",
-        *(f"{name}: {value}" for name, value in headers),
     ]
     return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body
 
 
-async def respond(writer, status: int, message: str, headers=()):
-    writer.write(response(status, message, headers))
+async def respond(writer, status: int, message: str):
+    writer.write(response(status, message))
     await writer.drain()
 
 
@@ -530,8 +522,8 @@ def _bounded_host(host: str) -> str:
     """``host`` as records keep it: a valid name whole, anything else cut to the longest a
     name can be (253) with every character outside visible ASCII masked.
 
-    A request names whatever host it likes, credentials or not; kept whole, a few long
-    ones would outgrow every reader of the summary.
+    A request names whatever host it likes; kept whole, a few long ones would outgrow every
+    reader of the summary.
     """
     return re.sub(r"[^\x21-\x7e]", "?", host[:253])
 
@@ -588,29 +580,29 @@ class Summary:
 
 
 class EgressProxy:
-    """The proxy of one VM. With ``key`` every request names its role with credentials
-    (the Linux VM); with ``role`` every request is that role's (the Mac).
+    """The proxy of one VM. With ``role`` every request is attributed to that role (the
+    Mac); without it each request's Basic ``Proxy-Authorization`` username labels its role
+    when it is a valid identifier, else ``unknown`` (the Linux VM).
 
-    ``mode`` ``observe`` allows every host and still logs and summarizes; port, address
-    and credential checks hold in both modes. ``baseline`` is the shipped list enforce
-    mode starts from: ``PROVIDER_BASELINE_HOSTS`` alone for a firm without the tooling
-    tranche. ``resolver``, ``acceptable`` and ``opener`` are the network seams tests
-    replace. ``reserve`` is the descriptors the rest of the process needs; the
-    connection cap is what the descriptor limit holds beside them, fixed at ``start``.
+    ``mode`` ``observe`` allows every host and still logs and summarizes; port and address
+    checks hold in both modes. ``baseline`` is the shipped list enforce mode starts from:
+    ``PROVIDER_BASELINE_HOSTS`` alone for a firm without the tooling tranche.
+    ``resolver``, ``acceptable`` and ``opener`` are the network seams tests replace.
+    ``reserve`` is the descriptors the rest of the process needs; the connection cap is
+    what the descriptor limit holds beside them, fixed at ``start``.
     """
 
     def __init__(
-        self, *, port, log: RequestLog, mode="observe", allow_hosts=(), key=None, role=None,
+        self, *, port, log: RequestLog, mode="observe", allow_hosts=(), role=None,
         hosts_path=None, address="127.0.0.1", resolver=resolve,
         acceptable=public_address, opener=asyncio.open_connection, idle=IDLE_TIMEOUT,
         baseline=BASELINE_HOSTS, reserve=0,
     ):
         if mode not in EGRESS_MODES:
             raise ValueError(f"Unknown egress mode: {mode}")
-        if (key is None) == (role is None):
-            raise ValueError("The proxy needs a key for role credentials, or one fixed role")
         self.address, self.port, self.mode = address, port, mode
-        self.key, self.role, self.log = key, role, log
+        self.role = None if role is None else identifier(role)
+        self.log = log
         self.configured = tuple(baseline) + tuple(allow_hosts)
         self.granted = ()
         self.resolver, self.acceptable, self.opener = resolver, acceptable, opener
@@ -842,29 +834,29 @@ class EgressProxy:
                     writer.transport.abort()
                     raise
 
-    def _identity(self, headers):
-        """The role named by valid credentials, or ``None``."""
+    def _identity(self, headers) -> str:
+        """The role this request is logged under: the fixed role, a valid Basic
+        username, or ``UNKNOWN``."""
         if self.role is not None:
             return self.role
         values = [value for name, value in headers if name.lower() == "proxy-authorization"]
         if len(values) != 1:
-            return None
+            return UNKNOWN
         scheme, _, encoded = values[0].partition(" ")
         if scheme.lower() != "basic":
-            return None
+            return UNKNOWN
         try:
-            user, separator, secret = (
+            user, separator, _ = (
                 base64.b64decode(encoded.strip(), validate=True).decode().partition(":")
             )
         except (binascii.Error, UnicodeDecodeError):
-            return None
+            return UNKNOWN
         if not separator:
-            return None
+            return UNKNOWN
         try:
-            identifier(user)
+            return identifier(user)
         except ValueError:
-            return None
-        return user if hmac.compare_digest(secret, token(self.key, user)) else None
+            return UNKNOWN
 
     def _finish(self, record):
         self.summary.transfer(record["role"], record["host"], record["bytes_up"],
@@ -876,9 +868,9 @@ class EgressProxy:
         self.summary.request(record["role"], record["host"], record["allowed"], record["listed"])
         self.log.write(record)
 
-    async def _deny(self, writer, record, status, reason, message, headers=()):
+    async def _deny(self, writer, record, status, reason, message):
         self._refuse(record, reason)
-        await respond(writer, status, message, headers)
+        await respond(writer, status, message)
 
     async def _exchange(self, reader, writer):
         try:
@@ -893,19 +885,12 @@ class EgressProxy:
             await respond(writer, 400, str(exc))
             return
         self.refresh()
+        role = self._identity(headers)
         record = {
-            "time": datetime.now(UTC).isoformat(), "role": UNKNOWN, "host": _bounded_host(host),
+            "time": datetime.now(UTC).isoformat(), "role": role, "host": _bounded_host(host),
             "port": port, "allowed": False, "listed": self.listed(host), "bytes_up": 0,
             "bytes_down": 0, "reason": None,
         }
-        role = self._identity(headers)
-        if role is None:
-            return await self._deny(
-                writer, record, 407, "credentials", "Proxy credentials are missing or wrong",
-                [("Proxy-Authenticate", 'Basic realm="firm"')],
-            )
-        record["role"] = role
-        record["listed"] = self.listed(host)
         if port != PORTS[scheme]:
             return await self._deny(
                 writer, record, 403, "port", f"Only {scheme} on port {PORTS[scheme]} is allowed"

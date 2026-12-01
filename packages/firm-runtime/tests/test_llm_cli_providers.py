@@ -63,6 +63,7 @@ seen.append({{
         "ANTHROPIC_API_KEY": os.environ.get("ANTHROPIC_API_KEY"),
     }},
     "instructions": instructions,
+    "rm_prompt_off": os.environ.get("CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS"),
     "projects_is_symlink": (cfg_dir / "projects").is_symlink(),
 }})
 rec_path.write_text(json.dumps(seen))
@@ -219,6 +220,8 @@ def test_claude_fresh_and_resumed_runs_scrub_the_env_and_keep_projects_private(t
         assert turn_file.read_text() == "turn-2"
 
     claude_calls = json.loads(record.read_text())
+    assert claude_calls[0]["rm_prompt_off"] == "1"
+    assert claude_calls[1]["rm_prompt_off"] == "1"
     assert claude_calls[0]["env_scrubbed"] == {
         "FIRM_LLM_CHILD": "1",
         "FIRM_ACTIVATION_TOKEN": None,

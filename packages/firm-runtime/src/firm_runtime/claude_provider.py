@@ -164,6 +164,9 @@ class ClaudeProvider:
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
                 # Keep Firm MCP tool responses synchronous in the calling turn.
                 "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": "0",
+                # Claude Code refuses some shell deletes even in bypass mode, and a headless run has
+                # nobody to approve them. The role's VM account is the boundary.
+                "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS": "1",
             },
             secrets={
                 "credential-mirror": Path(credential_mirror.__file__).read_bytes(),

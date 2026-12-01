@@ -815,12 +815,13 @@ def test_supervise_mounts_starts_services_runs_in_the_slice_settles_and_unmounts
 
 
 def test_the_rootless_daemon_pulls_through_the_runs_proxy_without_it_in_argv(sim, provisioned):
-    url = "http://r-e1:synthetic-token@192.168.5.2:23456"
+    url = "http://r-e1@192.168.5.2:23456"
     request = {
         "role_id": ROLE, "argv": ["/bin/true"],
-        "env": {"NO_PROXY": "localhost,127.0.0.1,::1", "UNRELATED": "1"},
-        "secrets": {"egress-proxy": base64.b64encode(url.encode()).decode()},
-        "secret_env": {"HTTPS_PROXY": "egress-proxy", "http_proxy": "egress-proxy"},
+        "env": {
+            "HTTPS_PROXY": url, "http_proxy": url,
+            "NO_PROXY": "localhost,127.0.0.1,::1", "UNRELATED": "1",
+        },
     }
     journal("run-1", request)
     guest.supervise("run-1")
@@ -838,7 +839,7 @@ def test_the_rootless_daemon_pulls_through_the_runs_proxy_without_it_in_argv(sim
 
 
 def test_containers_and_builds_get_the_proxy_from_the_roles_docker_settings(sim, provisioned):
-    url = "http://r-e1:synthetic-token@192.168.5.2:23456"
+    url = "http://r-e1@192.168.5.2:23456"
     home = Path(provisioned["home"])
     (home / ".docker").mkdir(mode=0o700)
     (home / ".docker" / "config.json").write_text(json.dumps({
@@ -847,9 +848,10 @@ def test_containers_and_builds_get_the_proxy_from_the_roles_docker_settings(sim,
     }))
     request = {
         "role_id": ROLE, "argv": ["/bin/true"],
-        "env": {"NO_PROXY": "localhost,127.0.0.1,::1"},
-        "secrets": {"egress-proxy": base64.b64encode(url.encode()).decode()},
-        "secret_env": {"HTTPS_PROXY": "egress-proxy", "HTTP_PROXY": "egress-proxy"},
+        "env": {
+            "HTTPS_PROXY": url, "HTTP_PROXY": url,
+            "NO_PROXY": "localhost,127.0.0.1,::1",
+        },
     }
     journal("run-1", request)
     guest.supervise("run-1")
@@ -867,7 +869,6 @@ def test_containers_and_builds_get_the_proxy_from_the_roles_docker_settings(sim,
     for path in (config_path, daemon_path):
         assert oct(path.stat().st_mode & 0o777) == "0o600"
     assert sorted(entry.name for entry in (home / ".docker").iterdir()) == ["config.json"]
-    assert all("synthetic-token" not in " ".join(argv) for argv in sim.commands)
     # A task's HOME is its own; DOCKER_CONFIG still leads its docker to the role's settings.
     assert sim.spawned[0][1]["env"]["DOCKER_CONFIG"] == f"{home}/.docker"
 

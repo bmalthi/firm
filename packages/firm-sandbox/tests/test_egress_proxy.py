@@ -1,4 +1,4 @@
-"""The egress proxy on loopback: allowlist, credentials, framing, SNI, revocation, records.
+"""The egress proxy on loopback: allowlist, role labels, framing, SNI, revocation, records.
 
 Names resolve through a fake resolver and every upstream connection lands on a loopback
 server: an echo server for tunnels, or an origin that answers with what it received for
@@ -31,13 +31,11 @@ from firm_sandbox.egress_proxy import (
     permitted,
     pipe,
     public_address,
-    token,
 )
 from firm_sandbox.errors import SandboxUnavailable
 from firm_sandbox.firm_paths import FirmDirectory
 from firm_sandbox.models import Config
 
-KEY = bytes(range(32))
 PUBLIC = "93.184.216.34"
 NAMES = {
     "api.anthropic.com": [PUBLIC],
@@ -146,7 +144,7 @@ def start(tmp_path, servers):
             return await asyncio.open_connection("127.0.0.1", servers[name])
 
         proxy = EgressProxy(**{
-            "port": 0, "log": RequestLog(tmp_path / "egress.jsonl"), "key": KEY,
+            "port": 0, "log": RequestLog(tmp_path / "egress.jsonl"),
             "resolver": resolver, "opener": opener,
             "acceptable": lambda address: public_address(address, local_addresses=set),
             "mode": "enforce",
@@ -162,8 +160,8 @@ def start(tmp_path, servers):
         proxy.stop()
 
 
-def credentials(role, secret=None):
-    value = f"{role}:{secret or token(KEY, role)}".encode()
+def credentials(role, secret=""):
+    value = f"{role}:{secret}".encode()
     return b"Proxy-Authorization: Basic " + base64.b64encode(value) + b"\r\n"
 
 
@@ -407,28 +405,91 @@ def test_a_grant_or_a_configured_suffix_takes_effect_without_a_restart(start):
     assert tunnel(proxy, "unlisted.example").startswith(b"HTTP/1.1 200")
 
 
+@pytest.mark.parametrize("header", [
+    credentials("e11"),
+    credentials("e11", "anything"),
+])
+def test_basic_username_labels_the_role_ignoring_any_password(start, tmp_path, header):
+    proxy = start()
+    answer = ask(proxy, b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n" + header,
+                 body=hello("api.anthropic.com"))
+    assert answer.startswith(b"HTTP/1.1 200 Connection established")
+    http_answer = ask(proxy, b"GET http://pypi.org/ HTTP/1.1\r\n" + header)
+    assert http_answer.startswith(b"HTTP/1.1 200 OK")
+    assert b"Proxy-Authorization" not in Origin.received[0]
+    entries = records(tmp_path, 2)
+    assert [row["role"] for row in entries] == ["e11", "e11"]
+    rows = {(row["role"], row["host"]): row for row in proxy.summary.snapshot()["entries"]}
+    assert rows["e11", "api.anthropic.com"]["requests"] == 1
+    assert rows["e11", "pypi.org"]["requests"] == 1
+
+
 @pytest.mark.parametrize("authorization", [
     b"",
-    credentials("analyst", "0" * 64),
-    credentials("analyst", token(KEY, "other")),
-    credentials("Analyst"),
-    credentials("_internal"),
     b"Proxy-Authorization: Bearer abc\r\n",
     b"Proxy-Authorization: Basic not-base64!\r\n",
-    credentials("analyst") + credentials("analyst"),
+    b"Proxy-Authorization: Basic " + base64.b64encode(b"\xff") + b"\r\n",
+    b"Proxy-Authorization: Basic " + base64.b64encode(b"e11") + b"\r\n",
+    credentials("Analyst"),
+    credentials("_internal"),
+    credentials(""),
+    credentials("e11") + credentials("e11"),
 ])
-def test_missing_or_wrong_credentials_get_407_and_are_logged_as_unknown(
+def test_untagged_and_malformed_headers_proceed_under_firm_rules_as_unknown(
     start, tmp_path, authorization
 ):
-    proxy = start()
-    answer = ask(proxy, b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n" + authorization)
-    assert answer.startswith(b"HTTP/1.1 407 Proxy Authentication Required")
-    assert b'Proxy-Authenticate: Basic realm="firm"' in answer
-    (record,) = records(tmp_path)
-    assert (record["role"], record["allowed"], record["reason"]) == (
-        "unknown", False, "credentials"
+    observe_proxy = start(mode="observe")
+    observed = ask(observe_proxy, b"CONNECT unlisted.example:443 HTTP/1.1\r\n" + authorization,
+                   body=hello("unlisted.example"))
+    assert observed.startswith(b"HTTP/1.1 200 Connection established")
+    assert b"Proxy-Authenticate" not in observed
+    (obs_record,) = records(tmp_path)
+    assert (obs_record["role"], obs_record["allowed"], obs_record["listed"],
+            obs_record["reason"]) == ("unknown", True, False, None)
+    (obs_row,) = observe_proxy.summary.snapshot()["entries"]
+    assert (obs_row["role"], obs_row["host"], obs_row["requests"], obs_row["denied"]) == (
+        "unknown", "unlisted.example", 1, 0,
     )
-    assert proxy.dialed == []
+
+    (tmp_path / "egress.jsonl").unlink()
+    enforce_proxy = start(mode="enforce")
+    allowed = ask(enforce_proxy, b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n" + authorization,
+                  body=hello("api.anthropic.com"))
+    assert allowed.startswith(b"HTTP/1.1 200 Connection established")
+    denied = ask(enforce_proxy, b"CONNECT unlisted.example:443 HTTP/1.1\r\n" + authorization)
+    assert denied.startswith(b"HTTP/1.1 403 Forbidden")
+    assert b"Proxy-Authenticate" not in denied
+    allowed_record, denied_record = records(tmp_path, 2)
+    assert (allowed_record["role"], allowed_record["allowed"]) == ("unknown", True)
+    assert (denied_record["role"], denied_record["allowed"], denied_record["reason"]) == (
+        "unknown", False, "not_allowed",
+    )
+
+
+def test_port_literal_private_and_cutoff_denials_apply_to_unknown_traffic(start, tmp_path):
+    proxy = start(allow_hosts=("private.example",))
+    for request_line, reason in (
+        (b"CONNECT api.anthropic.com:22 HTTP/1.1", "port"),
+        (b"CONNECT 93.184.216.34:443 HTTP/1.1", "literal_address"),
+        (b"CONNECT private.example:443 HTTP/1.1", "private_address"),
+    ):
+        answer = ask(proxy, request_line + b"\r\n")
+        assert answer.startswith(b"HTTP/1.1 403 Forbidden")
+        assert records(tmp_path)[-1]["role"] == "unknown"
+        assert records(tmp_path)[-1]["reason"] == reason
+        assert proxy.dialed == []
+
+    first = hello("api.anthropic.com")
+    with connect(proxy, "api.anthropic.com:443") as connection:
+        read_head(connection)
+        connection.sendall(first)
+        received = b""
+        while len(received) < len(first):
+            received += connection.recv(65536)
+        proxy.close_relays()
+        assert read_all(connection) == b""
+    last = records(tmp_path, 4)[-1]
+    assert (last["role"], last["allowed"], last["reason"]) == ("unknown", True, "egress_off")
 
 
 # ---- ports, addresses, framing ----------------------------------------------------------
@@ -765,7 +826,7 @@ def test_an_idle_tunnel_loses_a_revoked_grant_without_any_new_request(start, tmp
 def test_a_failed_read_is_retried_even_when_the_file_did_not_change(tmp_path):
     """The file's version is remembered only once read: a transient failure is retried."""
     path = tmp_path / "hosts.json"
-    proxy = EgressProxy(port=0, log=RequestLog(tmp_path / "egress.jsonl"), key=KEY,
+    proxy = EgressProxy(port=0, log=RequestLog(tmp_path / "egress.jsonl"),
                         hosts_path=path)
     path.write_text(json.dumps({"hosts": ["unlisted.example"]}))
     path.chmod(0)
@@ -955,23 +1016,26 @@ def test_observe_mode_allows_every_name_and_says_which_enforce_would_refuse(star
     assert rows["unlisted.example"]["denied"] == 0
 
 
-def test_the_mac_proxy_attributes_everything_to_the_mac_without_credentials(start, tmp_path):
-    proxy = start(key=None, role="mac")
-    ask(proxy, b"GET http://pypi.org/ HTTP/1.1\r\n" + credentials("analyst"))
+def test_the_mac_proxy_attributes_everything_to_the_mac_regardless_of_headers(start, tmp_path):
+    proxy = start(role="mac")
+    ask(proxy, b"GET http://pypi.org/ HTTP/1.1\r\n" + credentials("e11"))
     assert b"Proxy-Authorization" not in Origin.received[0]
+    assert ask(proxy, b"GET http://pypi.org/ HTTP/1.1\r\n"
+               b"Proxy-Authorization: Basic !!\r\n").startswith(b"HTTP/1.1 200")
     assert ask(proxy, b"CONNECT unlisted.example:443 HTTP/1.1\r\n").startswith(b"HTTP/1.1 403")
-    assert [(record["role"], record["allowed"]) for record in records(tmp_path, 2)] == [
-        ("mac", True), ("mac", False),
+    assert [(record["role"], record["allowed"]) for record in records(tmp_path, 3)] == [
+        ("mac", True), ("mac", True), ("mac", False),
     ]
 
 
-def test_the_proxy_needs_exactly_one_way_to_name_roles(tmp_path):
+def test_the_proxy_validates_its_mode_and_optional_fixed_role(tmp_path):
     log = RequestLog(tmp_path / "egress.jsonl")
-    for options in ({}, {"key": KEY, "role": "mac"}):
-        with pytest.raises(ValueError, match="key for role credentials"):
-            EgressProxy(port=0, log=log, **options)
+    assert EgressProxy(port=0, log=log).role is None
+    assert EgressProxy(port=0, log=log, role="mac").role == "mac"
+    with pytest.raises(ValueError):
+        EgressProxy(port=0, log=log, role="Not A Role")
     with pytest.raises(ValueError, match="mode"):
-        EgressProxy(port=0, log=log, key=KEY, mode="open")
+        EgressProxy(port=0, log=log, mode="open")
 
 
 def test_a_taken_port_fails_the_start(start):
@@ -1236,17 +1300,20 @@ def test_summary_is_bounded_and_counts_overflow():
     ) == (1, 1)
 
 
-def test_long_hosts_without_credentials_cannot_outgrow_the_summary(start, tmp_path):
+def test_long_untagged_hosts_cannot_outgrow_the_summary(start, tmp_path):
     proxy = start()
     for index in range(9):
         host = f"{index}{'a' * 60_000}.example"
         answer = ask(proxy, f"CONNECT {host}:443 HTTP/1.1\r\n".encode())
-        assert answer.startswith(b"HTTP/1.1 407")
+        assert answer.startswith(b"HTTP/1.1 400")
     entries = proxy.summary.snapshot()["entries"]
     assert len(entries) == 9 and all(len(row["host"]) == 253 for row in entries)
     # The control socket's readers stop at 512 KiB; one full table stays far below it.
     assert len(json.dumps(proxy.summary.snapshot())) < 16 * 1024
-    assert all(len(record["host"]) == 253 for record in records(tmp_path, 9))
+    assert all(
+        (record["role"], len(record["host"]), record["reason"]) == ("unknown", 253, "bad_host")
+        for record in records(tmp_path, 9)
+    )
 
 
 def test_a_recorded_host_is_cut_to_a_name_length_and_masked_to_visible_ascii():

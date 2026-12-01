@@ -22,7 +22,6 @@ from firm_sandbox.egress_proxy import (
     PROXY_DESCRIPTORS,
     EgressProxy,
     RequestLog,
-    token,
 )
 from firm_sandbox.errors import RequestRefused, SandboxError, SandboxUnavailable
 from firm_sandbox.host_network import (
@@ -37,7 +36,6 @@ from firm_sandbox.host_network import (
     _Link,
     _persist,
     ask,
-    create_proxy_key,
     forward,
     listener,
     locations,
@@ -343,12 +341,11 @@ def test_locations_are_bounded_and_instance_local(tmp_path):
     paths = locations(tmp_path, socket_root=tmp_path / "runtime")
     assert paths["config"] == paths["scratch"] / "network.json"
     assert paths["scratch"] == tmp_path / "scratch"
-    # Removing reconstructible scratch state must not re-enable egress, drop the owner's
-    # grants or change every role's proxy credential.
+    # Removing reconstructible scratch state must not re-enable egress or drop the owner's
+    # grants.
     assert paths["egress"] == tmp_path / "egress.json"
     assert paths["hosts"] == tmp_path / "hosts.json"
-    assert paths["key"] == tmp_path / "proxy.key"
-    for name in ("egress", "hosts", "key"):
+    for name in ("egress", "hosts"):
         assert not paths[name].is_relative_to(paths["scratch"])
     for name in ("requests", "summary", "traffic"):
         assert paths[name].parent == paths["scratch"]
@@ -422,31 +419,6 @@ def test_granted_hosts_are_validated_sorted_and_private(tmp_path):
         assert str(path) in str(error.value)
 
 
-def test_proxy_key_is_created_once_owner_only_and_never_changes(tmp_path):
-    path = tmp_path / "vm" / "proxy.key"
-    key = create_proxy_key(path)
-    assert len(key) == 32 and create_proxy_key(path) == key
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert [entry.name for entry in path.parent.iterdir()] == ["proxy.key"]
-    path.write_bytes(b"short")
-    with pytest.raises(SandboxUnavailable, match="Invalid proxy key"):
-        create_proxy_key(path)
-
-
-def test_a_concurrent_creators_proxy_key_wins(tmp_path, monkeypatch):
-    path = tmp_path / "vm" / "proxy.key"
-    theirs = b"k" * 32
-    create = host_network.create_if_absent
-
-    def racing(target, data):
-        target.write_bytes(theirs)  # Another start publishes its key first.
-        return create(target, data)
-
-    monkeypatch.setattr(host_network, "create_if_absent", racing)
-    assert create_proxy_key(path) == theirs
-    assert [entry.name for entry in path.parent.iterdir()] == ["proxy.key"]
-
-
 def settings(tmp_path, egress_mode="enforce", allow_hosts=()):
     return VMSettings(
         tmp_path, firm_locks=tmp_path / "locks", firm_id="firm", cpus=8, memory_gib=24,
@@ -454,18 +426,14 @@ def settings(tmp_path, egress_mode="enforce", allow_hosts=()):
     )
 
 
-def test_proxy_url_names_the_role_and_its_token_but_never_the_key(tmp_path):
+def test_proxy_url_names_the_role_without_a_password(tmp_path):
     network = HostNetwork(
         settings(tmp_path), FakeCommands(), socket_root=tmp_path / "runtime",
         subnet="192.168.94.0/24",
     )
-    network.create_key()
-    url = network.proxy_url("analyst")
-    key = (tmp_path / "proxy.key").read_bytes()
-    assert url == (
-        f"http://analyst:{token(key, 'analyst')}@192.168.94.2:{network.proxy_port}"
-    )
-    assert key.hex() not in url and base64.b64encode(key).decode() not in url
+    url = network.proxy_url("e11")
+    assert url == f"http://e11@192.168.94.2:{network.proxy_port}"
+    assert not (tmp_path / "proxy.key").exists()
     for invalid in ("Analyst", "_internal", "role:x", "", "unknown@x"):
         with pytest.raises(ValueError):
             network.proxy_url(invalid)
@@ -473,38 +441,10 @@ def test_proxy_url_names_the_role_and_its_token_but_never_the_key(tmp_path):
         settings(tmp_path / "mac"), FakeCommands(), socket_root=tmp_path / "runtime",
         proxy_role="mac",
     )
-    # Asking the Mac's proxy for credentials is a bug, never one of the sandbox's failures.
-    with pytest.raises(RuntimeError, match="no credentials") as asked:
-        mac.proxy_url("analyst")
+    # Asking the Mac's proxy for a role label URL is a bug, never one of the sandbox's failures.
+    with pytest.raises(RuntimeError, match="no role label") as asked:
+        mac.proxy_url("e11")
     assert not isinstance(asked.value, SandboxError)
-    mac.create_key()
-    assert not (tmp_path / "mac" / "proxy.key").exists()
-
-
-def test_a_run_never_mints_a_key_the_running_proxy_would_reject(tmp_path, monkeypatch):
-    network = HostNetwork(settings(tmp_path), FakeCommands(), socket_root=tmp_path / "runtime")
-    with pytest.raises(RuntimeError, match="proxy key missing; stop and start the VM"):
-        network.proxy_url("analyst")
-    assert not network.paths["key"].exists()
-    # Only a filter's start makes it, before launching the process that reads it.
-    launched = []
-
-    def popen(*args, **kwargs):
-        launched.append(network.paths["key"].exists())
-        raise OSError("stop here")
-
-    answer(monkeypatch, ConnectionRefusedError("no filter"))
-    monkeypatch.setattr("firm_sandbox.host_network.subprocess.Popen", popen)
-    network.paths["scratch"].mkdir()
-    with pytest.raises(OSError, match="stop here"):
-        network.start()
-    assert launched == [True]
-    assert network.proxy_url("analyst").startswith("http://analyst:")
-    # A key lost while the proxy runs is not replaced behind its back.
-    network.paths["key"].unlink()
-    with pytest.raises(RuntimeError, match="proxy key missing"):
-        network.proxy_url("analyst")
-    assert not network.paths["key"].exists()
 
 
 def test_network_configuration_carries_mode_exception_and_configured_hosts(tmp_path):
@@ -706,7 +646,8 @@ def test_start_stop_reload_and_the_listener_agree_on_what_the_control_path_holds
             assert network.reload_hosts() is None
             network.stop()
             assert process.waited
-            monkeypatch.setattr(network, "create_key", no_launch)
+            network.paths["log"].parent.mkdir(parents=True, exist_ok=True)
+            monkeypatch.setattr(host_network.subprocess, "Popen", lambda *a, **kw: no_launch())
             with pytest.raises(Launched):
                 network.start()
             with listener(path):
@@ -1106,13 +1047,13 @@ def test_the_network_process_runs_the_proxy_and_answers_its_control_commands(liv
     write_hosts(network.paths["hosts"], ["granted.example"])
     network.start()
     assert network.ready(attached=False)
-    assert stat.S_IMODE(network.paths["key"].stat().st_mode) == 0o600
-    key = network.paths["key"].read_bytes()
-    authorization = base64.b64encode(f"analyst:{token(key, 'analyst')}".encode())
+    assert not (network.settings.root / "proxy.key").exists()
+    authorization = base64.b64encode(b"analyst:")
     denied = proxied(network, b"CONNECT unlisted.example:443 HTTP/1.1\r\n"
                      b"Proxy-Authorization: Basic " + authorization + b"\r\n")
     assert denied.startswith(b"HTTP/1.1 403")
-    assert proxied(network, b"CONNECT pypi.org:443 HTTP/1.1\r\n").startswith(b"HTTP/1.1 407")
+    untagged = proxied(network, b"CONNECT unlisted.example:443 HTTP/1.1\r\n")
+    assert untagged.startswith(b"HTTP/1.1 403")
 
     write_hosts(network.paths["hosts"], ["granted.example", "unlisted.example"])
     assert network.reload_hosts()["granted_hosts"] == ["granted.example", "unlisted.example"]
@@ -1120,7 +1061,7 @@ def test_the_network_process_runs_the_proxy_and_answers_its_control_commands(liv
     assert summary["live"] is True
     rows = {(row["role"], row["host"]): row for row in summary["entries"]}
     assert rows["analyst", "unlisted.example"]["denied"] == 1
-    assert rows["unknown", "pypi.org"]["denied"] == 1
+    assert rows["unknown", "unlisted.example"]["denied"] == 1
 
     assert network.set_egress(False)["egress"] is False and network.saved_egress() is False
     traffic = network.traffic()
@@ -1133,7 +1074,9 @@ def test_the_network_process_runs_the_proxy_and_answers_its_control_commands(liv
         socket.create_connection(("127.0.0.1", network.proxy_port), timeout=1).close()
     assert network.egress_summary()["live"] is False
     lines = network.paths["requests"].read_text().splitlines()
-    assert [json.loads(line)["reason"] for line in lines] == ["not_allowed", "credentials"]
+    assert [(json.loads(line)["role"], json.loads(line)["reason"]) for line in lines] == [
+        ("analyst", "not_allowed"), ("unknown", "not_allowed"),
+    ]
 
 
 def descriptors_of(pid) -> dict[int, str]:
@@ -1233,8 +1176,7 @@ def test_a_filter_without_the_tooling_tranche_refuses_tooling_hosts(live):
     network.start()  # Ready only once the filter reports this policy.
     try:
         assert network.ready(attached=False) and not live.ready(attached=False)
-        key = network.paths["key"].read_bytes()
-        authorization = base64.b64encode(f"analyst:{token(key, 'analyst')}".encode())
+        authorization = base64.b64encode(b"analyst:")
         denied = proxied(network, b"CONNECT github.com:443 HTTP/1.1\r\n"
                          b"Proxy-Authorization: Basic " + authorization + b"\r\n")
         assert denied.startswith(b"HTTP/1.1 403")
