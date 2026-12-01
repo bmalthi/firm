@@ -13,12 +13,13 @@ Tests marked ``integration`` boot real VMs from the developer's real home and ta
 their settings from ``FIRM_*`` variables, so they keep the developer's environment and
 umask; what they leave changed is reported and put back all the same.
 
-This module lives in ``firm_sandbox`` so that both package suites and the repository's
-tools and station-helper suites share one importable definition; only tests import it.
+This module lives in ``tools.test_support`` so that both package suites and the
+repository's tools and station-helper suites share one definition that no installed
+package carries; the root pytest configuration puts the repository on their path.
 
 A suite's ``conftest.py`` imports the hooks and the fixtures::
 
-    from firm_sandbox.testing import (  # noqa: F401
+    from tools.test_support.isolation import (  # noqa: F401
         pytest_runtest_setup,
         pytest_runtest_teardown,
         temporary_home,

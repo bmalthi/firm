@@ -22,8 +22,8 @@ from firm_sandbox.file_server import (
     _free_port,
 )
 from firm_sandbox.guest_control import GuestRefused
-from firm_sandbox.linux_stand_in import local_runner
 from firm_sandbox.locking import lifecycle_locked, locked
+from tools.test_support.linux_stand_in import local_runner
 
 
 class Forward:

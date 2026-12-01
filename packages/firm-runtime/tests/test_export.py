@@ -1,7 +1,7 @@
 """Firm export and VM discarding: the export contract, its swap and its guards.
 
 Every command builds the real ``Sandbox`` over the shared Linux VM stand-in
-(``firm_sandbox.linux_stand_in``): the export is the guest controller's own tar stream of
+(``tools.test_support.linux_stand_in``): the export is the guest controller's own tar stream of
 the guest's shared trees and role homes, unpacked by the host's filter, and discarding
 removes the guest's disk. The firm booted once, with a role ``founder`` whose drive and
 home hold a little work, and is stopped when each test begins.
@@ -25,9 +25,9 @@ from firm_runtime.errors import FirmError
 from firm_sandbox import Config, RequestRefused, RunSpec, Sandbox, lima_paths
 from firm_sandbox import linux_vm_guest as controller
 from firm_sandbox.firm_paths import HOST_LOCK, FirmDirectory, config_file
-from firm_sandbox.linux_stand_in import SimulatedLinuxVM, booted_guest
 from firm_sandbox.locking import hold
 from firm_sandbox.sandbox import DISCARDED, TREE
+from tools.test_support.linux_stand_in import SimulatedLinuxVM, booted_guest
 
 
 @pytest.fixture

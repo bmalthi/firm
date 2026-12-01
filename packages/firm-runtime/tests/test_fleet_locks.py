@@ -22,13 +22,34 @@ def test_delete_refuses_while_an_execution_host_owns_the_firm(tmp_path, monkeypa
     firm.config.write_text('[firm]\nid = "demo"\n')
     runtime = SimpleNamespace(status=lambda: {"firm_id": "demo", "state": "stopped", "active": []})
     monkeypatch.setattr(fleet, "sandbox_status", lambda firm: ("stopped", None))
+    removed = []
+    # What the VMs keep outside the firm directory goes first, while the firm still exists.
+    monkeypatch.setattr(fleet, "Sandbox", lambda config: SimpleNamespace(
+        remove_runtimes=lambda: removed.append(firm.root.exists())))
     with fleet.runtime_owner_lock(firm) as acquired:
         assert acquired
         with pytest.raises(FirmError, match="execution host owns"):
             fleet.delete(firm, "demo", runtime)
-    assert firm.root.exists()
+    assert firm.root.exists() and removed == []
     assert fleet.delete(firm, "demo", runtime)["status"] == "deleted"
-    assert not firm.root.exists()
+    assert not firm.root.exists() and removed == [True]
+
+
+def test_delete_keeps_a_firm_whose_vm_runtime_the_sandbox_refuses_to_remove(
+    tmp_path, monkeypatch
+):
+    firm = FirmDirectory(tmp_path / "firm", create=True)
+    firm.config.write_text('[firm]\nid = "demo"\n')
+    runtime = SimpleNamespace(status=lambda: {"firm_id": "demo", "state": "stopped", "active": []})
+    monkeypatch.setattr(fleet, "sandbox_status", lambda firm: ("stopped", None))
+
+    def refuse():
+        raise SandboxUnavailable("Short VM runtime is owned by another firm")
+
+    monkeypatch.setattr(fleet, "Sandbox", lambda config: SimpleNamespace(remove_runtimes=refuse))
+    with pytest.raises(FirmError, match="owned by another firm"):
+        fleet.delete(firm, "demo", runtime)
+    assert firm.root.exists()
 
 
 def test_delete_holds_the_firm_lifecycle_lock_the_sandbox_takes(tmp_path, monkeypatch):
@@ -50,6 +71,8 @@ def test_delete_holds_the_firm_lifecycle_lock_the_sandbox_takes(tmp_path, monkey
         return "stopped", None
 
     monkeypatch.setattr(fleet, "sandbox_status", status)
+    monkeypatch.setattr(
+        fleet, "Sandbox", lambda config: SimpleNamespace(remove_runtimes=lambda: None))
     assert fleet.delete(directory, "demo", runtime)["status"] == "deleted"
     assert held == [True]
 

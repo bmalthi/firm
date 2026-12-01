@@ -302,6 +302,14 @@ class MacVM(GuestControl):
                     ) from exc
                 time.sleep(min(0.25, remaining))
 
+    def step_clock(self):
+        """Give the Mac the host's time, as each Linux launch gives the Linux VM its own.
+
+        Asked at every start and before each lease: the Mac reaches no time server and
+        its clock stops with the VM, so a clone begins at the hour its image was sealed.
+        """
+        return self._rpc("step-clock", host_time=time.time())
+
     def _validate_config(self):
         """Refuse to boot an instance whose definition breaks the VM's isolation contract."""
         content = (self.instance / "lima.yaml").read_bytes()

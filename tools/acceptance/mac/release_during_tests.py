@@ -86,9 +86,15 @@ tests = subprocess.Popen(
      "-parallel-testing-worker-count", "2", "test-without-building"],
     stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 
+# These are polled while the clones boot, which is when the Mac has no idle CPU and a
+# listing can take minutes: one that fails or runs out of time has found nothing yet, and
+# the loop below asks again until its own deadline.
 def clones():
-    listing = subprocess.run(["/usr/bin/xcrun", "simctl", "--set", "testing", "list",
-                              "devices", "-j"], capture_output=True, text=True, timeout=120)
+    try:
+        listing = subprocess.run(["/usr/bin/xcrun", "simctl", "--set", "testing", "list",
+                                  "devices", "-j"], capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return []
     if listing.returncode:
         return []
     return [{"udid": d["udid"], "name": d["name"], "state": d["state"]}
@@ -96,8 +102,11 @@ def clones():
 
 def runners():
     """Test runner processes of this account: the UI test runner app, or xctest."""
-    listing = subprocess.run(["/bin/ps", "-U", sys.argv[1], "-o", "pid=,comm="],
-                             capture_output=True, text=True, timeout=60)
+    try:
+        listing = subprocess.run(["/bin/ps", "-U", sys.argv[1], "-o", "pid=,comm="],
+                                 capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return []
     return [row.strip() for row in listing.stdout.splitlines()
             if any(word in row for word in ("-Runner", "XCTRunner", "xctest"))]
 

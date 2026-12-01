@@ -414,6 +414,21 @@ class LimaPaths:
             private_directory(self.durable_instance)
             remove_directory(self.durable_home, self.name)
 
+    def remove_runtime(self):
+        """Remove a stopped VM's short runtime directory, the one part of it outside the firm.
+
+        Deleting a firm removes its directory. This directory would outlive it until a
+        reboot clears /private/tmp, and a new firm made at the same path would find an
+        instance there that it never created and refuse to boot as an incomplete VM.
+        """
+        if not self.projected:
+            return
+        if self.has_live_processes():
+            raise SandboxUnavailable("Refusing to remove a running VM's runtime")
+        self.verify_runtime()
+        if self.runtime.exists():
+            remove_directory(self.runtime.parent, self.runtime.name)
+
 
 def lima_paths(root, *, instance):
     """Pure path computation shared by the Linux VM, the Mac VM, the SSH tunnels and the station."""

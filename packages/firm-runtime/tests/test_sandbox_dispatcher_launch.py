@@ -23,9 +23,9 @@ from firm_runtime.sandbox_dispatcher import SandboxDispatcher, _offered_catalog
 from firm_runtime.store import OWNER
 from firm_runtime.workspaces import grants_for, sandbox_role_id, sandbox_run_id
 from firm_sandbox import Config, Layout, Sandbox, SandboxUnavailable
-from firm_sandbox.linux_stand_in import SimulatedLinuxVM, simulated_sandbox
-from firm_sandbox.mac_stand_in import CAPTURE, SimulatedMacVM, simulated_firm
 from firm_sandbox.sandbox import TREE
+from tools.test_support.linux_stand_in import SimulatedLinuxVM, simulated_sandbox
+from tools.test_support.mac_stand_in import CAPTURE, SimulatedMacVM, simulated_firm
 
 # The shared fixture, bound here so pytest collects it for this module.
 system = dispatcher_test_support.system

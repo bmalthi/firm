@@ -18,7 +18,7 @@ from firm_runtime.requests import MAX_REASON
 from firm_runtime.store import OWNER
 from firm_sandbox import RequestRefused, SandboxUnavailable
 from firm_sandbox.errors import INVALID_PATH
-from firm_sandbox.linux_stand_in import local_runner
+from tools.test_support.linux_stand_in import local_runner
 
 
 def test_owner_inbox_filters_before_paging_and_dismissal_replays(tmp_path):

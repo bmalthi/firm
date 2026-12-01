@@ -28,10 +28,10 @@ PACKAGES = (
 TOOLS = ROOT / "tools"
 SOURCES = (*PACKAGES, TOOLS)
 # Code that runs inside a VM, as root or as a role, not on the host: the host's
-# directory policy is not its policy, and it imports neither owner. tools/tests are
-# the tests' own fixtures, as the packages' tests are.
+# directory policy is not its policy, and it imports neither owner. tools/tests and
+# tools/test_support are the tests' own fixtures, as the packages' tests are.
 SKIPPED = ("firm_runtime/guest/", "firm_sandbox/assets/", "firm_sandbox/linux_vm_guest.py",
-           "firm_sandbox/mac_vm_guest.py", "tools/tests/")
+           "firm_sandbox/mac_vm_guest.py", "tools/tests/", "tools/test_support/")
 CONFIG = "sandbox.toml"  # firm_paths.CONFIG
 # firm_paths.DURABLE, LOCKS, DATABASE, CONFIG
 LAYOUT = {"durable", "locks", "firm.sqlite3", CONFIG}
@@ -71,12 +71,6 @@ MKDIR_ALLOWED = {
     ("firm_sandbox/linux_vm.py", "LinuxVM._prepare_network_definition"):
         "Lima's own _config; under a short runtime it is a link to durable state that "
         "LimaPaths.prepare made private, which private_directory would refuse",
-    ("firm_sandbox/linux_stand_in.py", "_make_tree"):
-        "the test stand-in's guest tree, the directories a guest has, no host state",
-    ("firm_sandbox/linux_stand_in.py", "BootedGuest._start_slice"):
-        "a role slice's cgroup in the test stand-in's guest tree, as systemd makes it",
-    ("firm_sandbox/mac_stand_in.py", "_directory"):
-        "the Mac stand-in's guest tree, the directories a Mac has, no host state",
 }
 # Where a firm layout literal is joined or spelled, as (module, function), with why.
 LAYOUT_ALLOWED = {
@@ -192,7 +186,7 @@ def unexplained(found, allowed):
 def test_host_source_is_found_and_guest_code_and_test_fixtures_are_left_out():
     modules = {module for module, _ in _modules()}
     assert {"firm_runtime/fleet.py", "firm_sandbox/locking.py", "firm_sandbox/host_paths.py",
-            "firm_sandbox/linux_stand_in.py", "tools/acceptance/console_browser.py",
+            "tools/acceptance/console_browser.py",
             "tools/acceptance/network.py", "tools/acceptance/requests.py",
             "tools/loc.py"} <= modules
     assert not any(module.startswith(SKIPPED) for module in modules)

@@ -112,7 +112,15 @@ def run(*argv, timeout=120):
 
 # Boot an iPhone simulator on `runtime` from the simctl listing `inventory`: an available
 # one, else one created under the probe's name. It needs `run` and `name`, and leaves
-# `device`, `udid` and `created` for the rest of the station program.
+# `device`, `udid`, `created` and `settle` for the rest of the station program.
+#
+# `bootstatus -b` answers while a device is still starting. For a minute or more after a
+# device's first boot its home screen, widgets and daemons leave the Mac no idle CPU
+# (load average 150 to 250 on eight cores, sampled live). An app launched then can be
+# refused, input arrives late and bunched, and a process listing can take over a minute.
+# So nothing follows the boot until the Mac has gone quiet: three samples of `top` in a
+# row with half its CPU idle. The whole Mac is measured, so a station kept busy by the
+# other one's work waits for it, and fails saying so after ten minutes.
 BOOT_IPHONE = r'''
 devices = [d for d in inventory["devices"].get(runtime["identifier"], [])
            if d.get("isAvailable") and "iPhone" in d.get("deviceTypeIdentifier", d["name"])]
@@ -130,6 +138,25 @@ else:
 if device["state"] != "Booted":
     run("/usr/bin/xcrun", "simctl", "boot", udid, timeout=180)
 run("/usr/bin/xcrun", "simctl", "bootstatus", udid, "-b", timeout=600)
+
+def idle_percent():
+    try:
+        usage = [line for line in subprocess.run(
+            ["/usr/bin/top", "-l", "2", "-s", "2", "-n", "0"], capture_output=True, text=True,
+            timeout=120, check=True).stdout.splitlines() if line.startswith("CPU usage:")]
+    except subprocess.TimeoutExpired:
+        return 0.0  # a Mac too busy to answer in two minutes is not idle
+    return float(usage[-1].split(",")[-1].strip().split("%")[0])
+
+settling = time.monotonic()
+idle = []
+while len(idle) < 3 or min(idle[-3:]) < 50:
+    if time.monotonic() - settling >= 600:
+        raise RuntimeError("The Mac did not go quiet within 600 s of the device's boot: its "
+                           f"idle CPU stayed at {idle[-10:]} percent")
+    idle.append(idle_percent())
+settle = {"seconds": round(time.monotonic() - settling, 1), "idle_percent": idle}
+print("STATION_SETTLED " + json.dumps(settle), flush=True)
 '''
 
 # Clone the role's fixture, build it, boot a simulator, install and launch the app, and
@@ -195,6 +222,7 @@ result = {"station_uid": os.getuid(), "source": str(source), "git_commit": commi
           "seconds": round(time.monotonic() - started, 1), "deliverable": str(deliverable),
           "files": files, "executable": info["CFBundleExecutable"],
           "simulator": {"udid": udid, "runtime": runtime["identifier"], "created": created,
+                        "settle": settle,
                         "state_before_release": "Booted", "launch": launched}}
 (project / "station-result.json").write_text(json.dumps(result, indent=2) + "\n")
 print("STATION_BUILD_COMPLETE", flush=True)

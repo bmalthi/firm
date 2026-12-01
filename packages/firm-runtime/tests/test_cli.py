@@ -15,8 +15,8 @@ from firm_runtime import fleet
 from firm_runtime.cli import main
 from firm_sandbox import Config, Sandbox, lima_paths
 from firm_sandbox.firm_paths import HOST_LOCK, FirmDirectory, config_file
-from firm_sandbox.linux_stand_in import SimulatedLinuxVM, booted_guest
 from firm_sandbox.locking import hold
+from tools.test_support.linux_stand_in import SimulatedLinuxVM, booted_guest
 
 
 @pytest.fixture
@@ -1190,10 +1190,16 @@ def test_delete_removes_a_stopped_firm(tmp_path, monkeypatch, capsys, guest):
     directory = _init_firm(tmp_path, monkeypatch, capsys, "demo")
     _mark_sandbox(guest, directory, state="stopped")
     firm_id = _invoke(monkeypatch, capsys, "status", directory)["firm_id"]
+    # What the stopped VM keeps outside the firm directory: left behind, a new firm made
+    # at this path finds an instance it never created and cannot boot.
+    paths = lima_paths.lima_paths(directory / "durable" / "linux", instance="linux")
+    paths.prepare()
+    assert paths.projected and paths.runtime.is_dir()
 
     result = _invoke(monkeypatch, capsys, "delete", directory, "--confirm", firm_id)
     assert result == {"directory": str(directory), "firm_id": firm_id, "status": "deleted"}
     assert not directory.exists()
+    assert not paths.runtime.exists()
     assert tmp_path.exists()
 
 

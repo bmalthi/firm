@@ -106,18 +106,21 @@ Both environment paths are ignored by Git. The `.nosync` suffix is an
   keeping scenario-specific state visible in the test.
 - Use temporary directories and synthetic credentials. Tests must not inspect the
   operator's real firms or contact a live provider by default.
-- Every suite's `conftest.py` imports the process isolation in `firm_sandbox.testing`.
-  Each test starts from an allowlisted environment (`PATH`, `TMPDIR`, the locale and a
+- Test support lives in `tools/test_support/`, outside both packages, so no installed
+  package carries test code; the root pytest configuration puts the repository on every
+  suite's path.
+- Every suite's `conftest.py` imports the process isolation in
+  `tools.test_support.isolation`. Each test starts from an allowlisted environment (`PATH`, `TMPDIR`, the locale and a
   fresh `HOME`) at umask 022, so proxy, provider and Firm variables in the developer's
   shell never reach it. A test that leaves the umask, working directory or environment
   changed fails by name: change them through `monkeypatch` or the `umask` fixture.
   Integration tests keep the developer's environment.
 - One stand-in per real component. Every suite reaches the Linux VM through
-  `firm_sandbox.linux_stand_in`: the real guest controller over a simulated guest, the
+  `tools.test_support.linux_stand_in`: the real guest controller over a simulated guest, the
   real `LinuxVM` driver with only Lima, the packet filter and the host's SSH forwards
   simulated, and a real `Sandbox` over them, its file server included. Lima's power and
   the filter are kept per firm outside any driver, so a sandbox a later command opens
-  finds the VM as the last one left it. The Mac VM's is `firm_sandbox.mac_stand_in`: the
+  finds the VM as the last one left it. The Mac VM's is `tools.test_support.mac_stand_in`: the
   real Mac guest controller over a simulated Mac (its station accounts, their processes
   and desktops, each station's helper), the real `MacVM` and `MacStation` with only
   Lima, the packet filter and the host's SSH forwards simulated, and `simulated_firm`, a
@@ -137,6 +140,7 @@ Both environment paths are ignored by Git. The `.nosync` suffix is an
 | `images/` | Tracked Mac VM image recipes |
 | `images/.images/` | Built VM images (ignored by Git) |
 | `tools/acceptance/` | Live checks requiring disposable infrastructure |
+| `tools/test_support/` | Process isolation and VM stand-ins shared by every test suite |
 | `docs/` | Installation and operator instructions |
 | `design/` | Implemented contracts and explicit deferred proposals |
 

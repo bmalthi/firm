@@ -65,9 +65,12 @@ def report(**value):
     print(json.dumps({'probe': kind, **value}), flush=True)
 
 def wait_for_all():
+    # A station is held from the moment its lease begins and names its holder once the
+    # lease is granted: only then can the firm tell a contender who holds it.
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
-        if call('mac_status', {})[0].count('Held: True') == len(holders):
+        body = call('mac_status', {})[0]
+        if body.count('Held: True') == len(holders) and all(a in body for a in holders):
             return
         time.sleep(1)
     raise AssertionError('the firm never held all stations at once')

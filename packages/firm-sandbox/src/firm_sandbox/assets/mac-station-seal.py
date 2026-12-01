@@ -848,12 +848,13 @@ def main():
     os_build = subprocess.check_output(["/usr/bin/sw_vers", "-buildVersion"], text=True).strip()
     for station in stations:
         defaults = as_station(station, "/usr/bin/defaults")
-        # macOS 27 Setup Assistant no longer shows the privacy pane, so DidSeePrivacy
-        # stays 0 after a genuine first login; these panes are shown on 26 and 27. A key
-        # never written (defaults exits 1) is a first login not done either.
+        # Only what every genuine first login records. macOS 27 Setup Assistant no longer
+        # shows the privacy pane, and it does not always show the Apple Account pane: a
+        # station whose Setup Assistant ran to its end on 27.0 kept DidSeeCloudSetup 0. The
+        # appearance pane is the flow's last and is shown on 26 and 27. A key never
+        # written (defaults exits 1) is a first login not done either.
         for key, expected in (
             ("LastSeenBuddyBuildVersion", os_build),
-            ("DidSeeCloudSetup", "1"),
             ("DidSeeAppearanceSetup", "1"),
         ):
             completed = subprocess.run(

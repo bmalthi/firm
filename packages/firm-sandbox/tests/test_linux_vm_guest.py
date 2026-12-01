@@ -18,7 +18,7 @@ import pytest
 
 from firm_sandbox import Layout
 from firm_sandbox import linux_vm_guest as guest
-from firm_sandbox.linux_stand_in import SimulatedGuest, guest_tree
+from tools.test_support.linux_stand_in import SimulatedGuest, guest_tree
 
 ROLE = "r-e1"
 ACCOUNT = guest.role_account(ROLE)

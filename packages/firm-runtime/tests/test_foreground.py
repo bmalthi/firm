@@ -28,7 +28,7 @@ from firm_runtime.sandbox_dispatcher import HostStepFailed, SandboxDispatcher
 from firm_runtime.store import OWNER, Store
 from firm_sandbox import Config, Sandbox, SandboxUnavailable, lima_paths
 from firm_sandbox.firm_paths import HOST_LOCK, FirmDirectory, config_file
-from firm_sandbox.linux_stand_in import (
+from tools.test_support.linux_stand_in import (
     SimulatedLinuxVM,
     booted_guest,
     simulated_sandbox,

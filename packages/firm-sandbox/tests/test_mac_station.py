@@ -1,7 +1,7 @@
 """One Mac station's lease, release, recovery and relay, over the Mac stand-in.
 
 Every guest call reaches the real guest controller over a simulated Mac
-(``firm_sandbox.mac_stand_in``); what a lease leaves on a station is put there as a
+(``tools.test_support.mac_stand_in``); what a lease leaves on a station is put there as a
 lease would leave it, and the controller finds and cleans it.
 """
 
@@ -29,7 +29,6 @@ from firm_sandbox.errors import (
     SandboxUnavailable,
 )
 from firm_sandbox.file_server import Credentials
-from firm_sandbox.mac_stand_in import LOST, SimulatedMacVM, booted_mac, mac_image
 from firm_sandbox.mac_station import (
     DIRTY_MARKER,
     DIRTY_MARKER_CONTENT,
@@ -42,6 +41,7 @@ from firm_sandbox.mac_station import (
     station_locks,
 )
 from firm_sandbox.models import VMSettings
+from tools.test_support.mac_stand_in import LOST, SimulatedMacVM, booted_mac, mac_image
 
 LEASE = "0" * 31 + "1"
 OTHER = "0" * 31 + "2"
@@ -64,7 +64,7 @@ AWAKE = {
 # A guest call whose connection dropped before the controller served it.
 UNREACHABLE = f"Guest control connection failed: {LOST.decode()}"
 ACQUIRE = [
-    "station-account", "station-session-ensure", "station-keep-awake",
+    "station-account", "step-clock", "station-session-ensure", "station-keep-awake",
     "station-reclaim", "station-baseline", "sample", "station-mount", "station-key-install",
 ]
 RELEASE = [
@@ -462,9 +462,7 @@ def test_acquire_skips_a_station_whose_desktop_cannot_be_made(station, mac):
     with pytest.raises(RequestRefused, match="session is not ready: login_failed") as excinfo:
         acquire(station)
     assert excinfo.value.code == SESSION_NOT_READY
-    assert operations(station.vm) == [
-        "station-account", "station-session-ensure", "station-keep-awake",
-    ]
+    assert operations(station.vm) == ACQUIRE[:4]
     assert not (station.root / DIRTY_MARKER).exists()
     assert not (station.root / "leases").exists()
     lock_is_free(station)
@@ -610,7 +608,7 @@ def test_acquire_refuses_below_the_disk_floor_and_leaves_nothing(station, mac):
         "category": "caches", "count": 3, "bytes": 3000, "skipped": 0, "skipped_bytes": 0,
         "skipped_reasons": [],
     }
-    assert operations(station.vm) == ACQUIRE[:6]
+    assert operations(station.vm) == ACQUIRE[:7]
     # Nothing was granted, so there is nothing for a later release or recovery to verify.
     assert not (station.root / DIRTY_MARKER).exists()
     assert not (station.root / "leases").exists()
@@ -844,6 +842,29 @@ def test_new_work_in_final_read_retries_with_remaining_budget_and_no_simulators(
     remaining = result["sweeps"][0]["remaining_seconds"]
     assert sweeps[1]["seconds"] == pytest.approx(remaining - 40)
     assert mac.processes == {}
+
+
+def test_a_release_that_sweeps_twice_reports_what_both_reclaims_removed(
+    station, mac, monkeypatch
+):
+    """The second reclaim finds what the first left, which alone would read as nothing."""
+    acquire(station)
+    mac.litter(1, "Library/Developer/Xcode/DerivedData/App/build", b"x" * 5000)
+    preflight = station._preflight
+
+    def work_during_the_desktop_check(record):
+        if not mac.processes and not sent(station.vm, "station-verify"):
+            mac.work(1)
+        return preflight(record)
+
+    monkeypatch.setattr(station, "_preflight", work_during_the_desktop_check)
+    result = station.release(LEASE)
+    assert result["clean"] is True and len(result["sweeps"]) == 2
+    assert result["disk_reclaimed"] == 5000
+    assert category(result["reclaim"], "xcode") == {
+        "category": "xcode", "count": 2, "bytes": 5000, "skipped": 0, "skipped_bytes": 0,
+        "skipped_reasons": [],
+    }
 
 
 def test_missing_reclaim_ack_blocks_even_when_final_read_is_clean(station, mac):

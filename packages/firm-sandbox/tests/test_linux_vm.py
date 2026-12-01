@@ -284,7 +284,7 @@ def test_every_failed_step_of_a_forced_stop_is_named_in_one_outage(vm, monkeypat
 def test_the_sandbox_reports_a_defect_in_the_linux_power_off_as_itself(tmp_path, monkeypatch):
     """Through the real Sandbox: the VM's own forced stop no longer names a bug an outage
     before the sandbox sorts what its steps raised."""
-    from firm_sandbox.linux_stand_in import simulated_sandbox  # noqa: PLC0415
+    from tools.test_support.linux_stand_in import simulated_sandbox  # noqa: PLC0415
 
     with simulated_sandbox(tmp_path, monkeypatch) as (box, machine):
         vm = box.linux

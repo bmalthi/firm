@@ -347,6 +347,18 @@ func readSocket(
 }
 
 #if !TESTING
+/// The helper has no reason of its own to end: launchd keeps it for the whole of a
+/// station's session. macOS does ask it to quit, as System Settings does once Screen
+/// Recording is granted so that the grant can take effect. Quitting cleanly would tell
+/// launchd the job is done, which restarts it only after a failed exit, and the station
+/// would have no helper until its next login. So a quit ends it as a failure, and launchd
+/// starts it again with the grant.
+@MainActor final class QuitRestarts: NSObject, NSApplicationDelegate {
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    exit(1)
+  }
+}
+
 @main enum Main {
   @MainActor static func main() {
     do {
@@ -369,11 +381,13 @@ func readSocket(
       let config = try Configuration.load()
       let app = NSApplication.shared
       app.setActivationPolicy(.accessory)
+      let quit = QuitRestarts()
+      app.delegate = quit  // held weakly by the application, kept alive below
       let endpoint = try UnixSocketListener(path: args[1], station: config.stationUID)
       let helper = StationHelper(config: config, ledger: try LeaseLedger(socketPath: args[1]))
       let socket = SocketServer(endpoint: endpoint, control: config.controlUID, helper: helper)
       socket.run()
-      withExtendedLifetime(socket) { app.run() }
+      withExtendedLifetime((socket, quit)) { app.run() }
     } catch {
       let object: [String: Any] = [
         "ok": false, "error": ["code": "not_configured", "message": String(describing: error)],

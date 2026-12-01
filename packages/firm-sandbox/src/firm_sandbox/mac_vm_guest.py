@@ -21,6 +21,7 @@ import errno
 import fcntl
 import grp
 import json
+import math
 import os
 import plistlib
 import pwd
@@ -130,6 +131,9 @@ class Privileged:
 
     def volume(self, path):
         return os.statvfs(path)
+
+    def set_clock(self, seconds):
+        time.clock_settime(time.CLOCK_REALTIME, seconds)
 
 
 privileged = Privileged()
@@ -1657,6 +1661,13 @@ def judge_processes(entries, baseline, info, deadline, services, verdicts):
     for entry in entries:
         key = (entry["pid"], entry["started"])
         provenance = process_provenance(entry["pid"], deadline)
+        if provenance is not None and provenance["target"] not in explained:
+            # A service registered since the services were listed, as Spotlight registers
+            # a worker when a release deletes a build tree: judged as that listing judges
+            # one, so a process is not extra for having started a moment later.
+            explained.update(registration["target"] for registration in (
+                trusted_service_registrations([provenance["target"]], baseline["services"],
+                                              xcode, info, deadline)))
         if explained_process(entry["pid"], provenance, entry["command"], explained,
                              xcode, info, deadline):
             verdicts[key] = {
@@ -1751,24 +1762,54 @@ def reap_platform_install(installer, deadline):
             return
 
 
+# How many times a process report judges what a listing shows before it stops: the first
+# listing, then two more for what turned up while the one before was judged.
+PROCESS_ROUNDS = 3
+
+
 def process_report(baseline, info, deadline, services):
     # Capture the fallback before consulting launchd. Only ps and the baseline are
     # needed to identify station work; a failed provenance read cannot erase it.
     known = {(pid, start) for pid, start in baseline["processes"]}
 
-    entries = [{"pid": pid, "started": start, "command": command}
-               for pid, start, command in station_processes(info, deadline)
-               if (pid, start) not in known]
-    result = {"verified": True}
-    verdicts = {}
-    try:
+    def listed():
+        return {(pid, start): {"pid": pid, "started": start, "command": command}
+                for pid, start, command in station_processes(info, deadline)
+                if (pid, start) not in known}
+
+    def judge(entries):
+        seen.update(entries)
         if entries and services.get("verified") is True:
-            judge_processes(entries, baseline, info, deadline, services, verdicts)
+            judge_processes(list(entries.values()), baseline, info, deadline, services,
+                            verdicts)
+
+    result = {"verified": True}
+    seen, verdicts, running = {}, {}, None
+    fresh = listed()
+    try:
+        for _ in range(PROCESS_ROUNDS):
+            judge(fresh)
+            if all(key in verdicts for key in seen if running is None or key in running):
+                break
+            # Judging asks launchd about one process at a time, and a short-lived one can
+            # end before its turn: a Spotlight worker lives seconds, and launchd then has
+            # nothing to say of it, which reads exactly like work nothing explains. So the
+            # station is listed again. What ended is not extra; what the new listing shows
+            # for the first time, a child of something that ended among them, is judged in
+            # its turn. A listing that fails leaves everything unexplained standing.
+            running = listed()
+            fresh = {key: entry for key, entry in running.items() if key not in seen}
+            if not fresh:
+                break
+        else:
+            # Still turning up when the rounds ran out. These are judged as well, though
+            # no listing follows to say which of them have since ended.
+            judge(fresh)
     except EVIDENCE_FAILURES as exc:
         result.update(verified=False, error=str(exc))
-    result["tolerated"] = [verdicts[(e["pid"], e["started"])] for e in entries
-                           if (e["pid"], e["started"]) in verdicts]
-    result["extra"] = [e for e in entries if (e["pid"], e["started"]) not in verdicts]
+    result["tolerated"] = [verdicts[key] for key in seen if key in verdicts]
+    result["extra"] = [entry for key, entry in seen.items() if key not in verdicts
+                       and (running is None or key in running)]
     # A platform install the station started detached is lease work too, though it runs
     # as root; one another station or mac-image-apply started is left alone.
     installer = station_platform_install(info)
@@ -1926,9 +1967,10 @@ SWEEP_PASS_FLOOR = 1  # a pass with less time left than this would read nothing
 
 
 def share(deadline, parts):
-    """The deadline for one read or one cleanup: half this part's share of what is left."""
+    """The deadline for one read or one cleanup: half this part's share of what is left,
+    and never more than one budget."""
     left = max(0, deadline - time.monotonic()) / parts
-    return time.monotonic() + min(LEASE_SWEEP_TIMEOUT, left) / 2
+    return time.monotonic() + min(LEASE_SWEEP_TIMEOUT, left / 2)
 
 
 def station_sweep(baseline, info, seconds=None, *, simulators=True):
@@ -2743,6 +2785,26 @@ def sample():
     }
 
 
+CLOCK_TOLERANCE = 2.0  # Guest and host clocks further apart than this are stepped.
+
+
+def step_clock(host_time):
+    """Set the Mac's clock to the host's when the two differ by more than
+    ``CLOCK_TOLERANCE`` seconds.
+
+    Nothing else keeps this clock right: the Mac reaches no time server, and its clock
+    stops whenever the VM does, so a clone starts at the hour its image was sealed and
+    falls further behind while the host sleeps. A clock that far back refuses every TLS
+    certificate issued since as not yet valid.
+    """
+    if type(host_time) not in (int, float) or not math.isfinite(host_time) or host_time <= 0:
+        raise ValueError("Invalid host time")
+    stepped = abs(host_time - time.time()) > CLOCK_TOLERANCE
+    if stepped:
+        privileged.set_clock(host_time)
+    return {"stepped": stepped}
+
+
 def station_operation(operation, request):
     n = station_number(request["station"])
     if operation == "station-account":
@@ -2790,6 +2852,9 @@ def dispatch(request):
         # Read-only, and asked before every transport is used: it never waits for a lease step.
         count = json.loads(STATIONS.read_text())["stations"] if STATIONS.exists() else 0
         return {"firm_id": database().get("firm_id"), "boot": boot(), "stations": count}
+    if operation == "step-clock":
+        # Without the lock: the time is only as old as its transport.
+        return step_clock(request["host_time"])
     if operation == "settle-credentials":
         return settle_credentials()
     if operation == "rotate-control-password":

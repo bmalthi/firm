@@ -40,9 +40,9 @@ from firm_sandbox import (
 from firm_sandbox.errors import LEASE_NOT_HELD, NEEDS_RECOVERY, STATION_BUSY
 from firm_sandbox.file_server import FileServer
 from firm_sandbox.firm_paths import FirmDirectory
-from firm_sandbox.linux_stand_in import local_runner
 from firm_sandbox.models import host_entries
 from firm_sandbox.sandbox import NO_MAC, STOP_TIMEOUT
+from tools.test_support.linux_stand_in import local_runner
 
 # Sanitized AGY protocol streams, shipped with this package's sdist.
 AGY_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "agy"

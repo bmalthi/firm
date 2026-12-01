@@ -16,7 +16,7 @@ from firm_runtime.summaries import (
 from firm_runtime.workspaces import sandbox_role_id
 from firm_sandbox import Config, Layout, Organization
 from firm_sandbox.file_server import FileServer
-from firm_sandbox.linux_stand_in import local_runner
+from tools.test_support.linux_stand_in import local_runner
 
 
 @pytest.fixture

@@ -14,9 +14,10 @@ releasing the same lease again does the cleanup. The guest finishes or abandons 
 by itself; nothing here reaches into it. Not covered: the helper's relay, which is a
 different connection, and the closing disk sample, which like the log is evidence.
 
-An additional phase makes the station's LaunchAgents directory unreadable after
-acquisition. Its failed read must leave the station dirty while process cleanup still
-stops a background sleeper; restoring the directory permits owner recovery.
+An additional phase has the station take away its own access to its LaunchAgents
+directory after acquisition. The directory is the station's own, so release gives its
+owner access back, verifies it and releases clean, and process cleanup still stops a
+background sleeper.
 
 Requires an already running disposable firm with an enrolled, unlocked Mac, free and
 clean. Leaves the VMs running. Run from the repository root with `uv run`.
@@ -188,7 +189,11 @@ def lose(firm, probe, fault, station, contender, operation, step, dirties, prepa
 
 
 def unreadable_agents(firm, probe, station):
-    """Inject a real account permission failure; no controller replacement or test hook."""
+    """A station that takes away its own access to LaunchAgents is still verified.
+
+    The directory is the station's own, so release gives its owner access back and reads
+    it: locking it is no way to hide an agent, and no reason to leave the station dirty.
+    """
     acquired = probe.acquire("unreadable-agents")
     lease = acquired["lease"]
     directory = f"/Users/{lease['user']}/Library/LaunchAgents"
@@ -218,9 +223,9 @@ print(json.dumps(subprocess.check_output(['/bin/ps', '-axo', 'uid=,pid=,lstart=,
         probe.lease = None
         item["release"] = released
         work = released["checks"]["work_stopped"]
-        assert released["clean"] is False, released
-        assert work["launch_agents"]["verified"] is False, work
-        assert work["launch_agents"]["error"], work
+        assert released["clean"] is True, released
+        assert work["launch_agents"]["verified"] is True, work
+        assert work["launch_agents"]["ok"] is True, work
         assert work["processes"]["ok"] is True, work
         after = control_probe(firm, """import json, subprocess
 print(json.dumps(subprocess.check_output(['/bin/ps', '-axo', 'uid=,pid=,lstart=,comm='],
@@ -228,17 +233,11 @@ print(json.dumps(subprocess.check_output(['/bin/ps', '-axo', 'uid=,pid=,lstart=,
 """)
         live = {tuple(line.split(None, 7)[:7]) for line in after}
         assert all(tuple(row[:7]) not in live for row in sleepers), after
-        assert station_status(firm, station)["dirty"] is True
-        item["failed_recovery"] = firm.mac_station(station).recover(confirm_cleanup=True)
-        assert item["failed_recovery"]["clean"] is False, item
-        assert item["failed_recovery"]["checks"]["work_stopped"]["launch_agents"]["error"]
+        assert station_status(firm, station)["dirty"] is False
     finally:
         command = mac_sudo_command("/usr/bin/sudo", "-H", "-u", lease["user"],
                                    "/bin/chmod", format(before["mode"], "o"), directory)
         firm.mac._shell("/bin/zsh", "-c", command)
-    item["recovery"] = firm.mac_station(station).recover(confirm_cleanup=True)
-    assert item["recovery"]["clean"] is True, item
-    assert station_status(firm, station)["dirty"] is False
     return item
 
 

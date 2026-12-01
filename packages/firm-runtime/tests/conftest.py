@@ -4,10 +4,10 @@ import pytest
 
 from firm_runtime.prompt_resources import prompt, render
 
-# Every test runs in an isolated process state: see firm_sandbox.testing. The owner
+# Every test runs in an isolated process state: see tools.test_support.isolation. The owner
 # credentials directory (``accounts.CREDENTIALS_DIR``, also used by ``github_app``) is a
 # ``~`` path expanded at use, so saved logins and App keys land in the test's own HOME.
-from firm_sandbox.testing import (  # noqa: F401
+from tools.test_support.isolation import (  # noqa: F401
     pytest_runtest_setup,
     pytest_runtest_teardown,
     temporary_home,

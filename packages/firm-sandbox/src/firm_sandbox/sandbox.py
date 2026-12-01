@@ -51,8 +51,9 @@ from .host_network import (
 )
 from .host_paths import atomic_write_bytes
 from .identity import ensure_runtime_id, load_runtime_id
+from .lima_paths import lima_paths
 from .linux_vm import LinuxVM
-from .locking import lifecycle_locked, locked
+from .locking import LockBusy, lifecycle_locked, locked
 from .log_pagination import PAGE_BYTES, pages
 from .mac_station import (
     MacStation,
@@ -467,6 +468,7 @@ class Sandbox:
         A leased station is left as its holder is using it: restating a desktop under a
         live lease would disturb the work the lease exists for.
         """
+        self.mac.step_clock()
         self.mac.rpc("keep-awake")
         return {
             "stations": [
@@ -515,7 +517,18 @@ class Sandbox:
         }
 
     def state(self):
-        return self.infrastructure_status()["state"]
+        """The firm's VMs in a word: ``infrastructure_status``'s state, or ``changing``.
+
+        ``changing`` while another caller's start, stop or replacement holds the firm's
+        VMs: a VM part-way through one has no state worth reporting, and Lima may call
+        it broken for a moment. The reading is taken under the lifecycle lock, so none
+        begins during it.
+        """
+        try:
+            with lifecycle_locked(self.firm_locks, timeout=0):
+                return self.infrastructure_status()["state"]
+        except LockBusy:
+            return "changing"
 
     def data_status(self):
         """Where the shared trees live and how the owner mounts them."""
@@ -1297,6 +1310,18 @@ class Sandbox:
             self._discard_linux()
         self._events.write("firm.discarded")
         return {"discarded": True}
+
+    @failing_as_unavailable("The firm's VM runtime directories were not removed")
+    def remove_runtimes(self):
+        """Remove what the firm's stopped VMs keep outside the firm directory.
+
+        For the caller about to delete that directory, which holds the lifecycle lock
+        itself. A VM that is running, or a runtime that is another firm's, is refused.
+        Both VMs' places are looked at whatever the configuration says now: a Mac the
+        firm once had leaves its runtime behind as well.
+        """
+        for instance in ("linux", "mac"):
+            lima_paths(self.config.durable / instance, instance=instance).remove_runtime()
 
     def _discard_linux(self):
         # Role identities and the shared trees must not outlive the accounts they

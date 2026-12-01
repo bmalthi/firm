@@ -9,7 +9,7 @@ same controller. It imports only the standard library, so the guest needs nothin
 its Python and the decoder installed beside this file.
 
 Every privileged step (accounts, systemd, mounts, processes) goes through ``Privileged``.
-The test suites' stand-in for the Linux VM (``firm_sandbox.linux_stand_in``) replaces it
+The test suites' stand-in for the Linux VM (``tools.test_support.linux_stand_in``) replaces it
 with a recorder: those steps are recorded, not run, and every pure step (journal, ledger,
 fingerprint, subordinate ranges, unit files, cgroup check, the file server's trees) runs
 for real against a temporary tree; requests reach this file's own ``serve``. Nothing of

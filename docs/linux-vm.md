@@ -252,7 +252,9 @@ renewed or promoted; a renewed role starts its next period with an empty scratch
 
 ### Lifecycle and diagnostics
 
-Status reports `recovery_required` when Lima cannot establish a normal VM state. An
+While a start, a stop or a replacement holds the firm's VMs, `firm status` and
+`firm list` report the sandbox state `changing` rather than read a VM part-way through
+it. Status reports `recovery_required` when Lima cannot establish a normal VM state. An
 unknown `running` value is not evidence of shutdown. Force stop can act on a broken
 instance and verifies shutdown before releasing execution ownership; it preserves
 every guest disk.

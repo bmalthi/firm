@@ -53,13 +53,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import lima_paths
-from . import mac_vm_guest as guest
-from .commands import CommandError
-from .guest_control import lifecycle, save
-from .host_network import locations
-from .host_paths import atomic_write_bytes, private_directory
-from .linux_stand_in import (
+from firm_sandbox import lima_paths
+from firm_sandbox import mac_vm_guest as guest
+from firm_sandbox.commands import CommandError
+from firm_sandbox.guest_control import lifecycle, save
+from firm_sandbox.host_network import locations
+from firm_sandbox.host_paths import atomic_write_bytes, private_directory
+from firm_sandbox.mac_vm import BOOT_SCRIPT, MacVM
+from firm_sandbox.models import Config
+from firm_sandbox.sandbox import Sandbox
+from tools.test_support.linux_stand_in import (
     ControllerProcess,
     HostState,
     SilentProcess,
@@ -68,9 +71,6 @@ from .linux_stand_in import (
     booted_guest,
     simulated_tunnels,
 )
-from .mac_vm import BOOT_SCRIPT, MacVM
-from .models import Config
-from .sandbox import Sandbox
 
 GIB = 1 << 30
 # The guest's own directories and files, as (path in the tree, module attribute).
@@ -442,6 +442,7 @@ class SimulatedMac(guest.Privileged):
         self.enrolled = stations
         self.commands = []
         self.requests = []
+        self.clock_steps = []
         self.started = {}
         self.unreachable = set()
         self.lost = self.silent = False
@@ -611,6 +612,10 @@ class SimulatedMac(guest.Privileged):
     def confstr(self, name):
         # Asked only by a station worker, for its own account's directory.
         return str(self.temporary(self.worker.station))
+
+    def set_clock(self, seconds):
+        # The stand-in shares the test's own clock, which no test may step.
+        self.clock_steps.append(seconds)
 
     def volume(self, path):
         if self.disk is None:

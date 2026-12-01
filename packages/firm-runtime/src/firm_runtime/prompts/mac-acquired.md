@@ -35,6 +35,10 @@ everything you started on the Mac.
 Desktop tools use one pointer and show one still image at a time: they cannot hear
 or make two-finger gestures, and a tap sequence cannot be observed between taps.
 Tap-sequence offsets report when input was posted, not when the app received it.
+A simulator device keeps the Mac busy for up to a few minutes after its first boot:
+an app launch can be refused then, and input arrives late and bunched. Wait until
+`top` shows the Mac mostly idle before launching into a new device or sending a
+passage whose timing matters.
 Use SSH, UI tests or `simctl` when the work needs those capabilities.
 
 Use a screenshot's returned `drive_path` when citing its saved file in text, and

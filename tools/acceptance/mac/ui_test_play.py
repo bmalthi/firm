@@ -228,6 +228,7 @@ result = {"station_uid": os.getuid(), "source": str(source), "git_commit": commi
           "frames": [{"name": path.name, "bytes": path.stat().st_size, "path": str(path)}
                      for path in sorted(frames.iterdir()) if path.is_file()],
           "simulator": {"udid": udid, "runtime": runtime["identifier"], "created": created,
+                        "settle": settle,
                         "state_before_release": "Booted"}}
 (project / "station-result.json").write_text(json.dumps(result, indent=2) + "\n")
 print("STATION_PLAY_COMPLETE", flush=True)

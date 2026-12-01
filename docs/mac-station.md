@@ -258,9 +258,14 @@ pointer: a click or drag can hold a modifier, hold its press and pace its moveme
 these do not guarantee when the simulated app receives the input. The
 [Device Hub acceptance check](../tools/acceptance/mac/README.md) measures both ends
 with monotonic app receipt times and requires the app's touch cadence to match within
-150 ms. Device Hub can still deliver taps in bursts even when the helper posts near
-the requested cadence. The desktop tools cannot make a two-finger gesture or
-guarantee app receipt timing.
+150 ms. A simulated device keeps the Mac busy for up to a few minutes after its first
+boot (40 to 155 seconds when measured): its home screen, widgets and daemons start at
+once and leave the Mac no idle CPU. An app launched then can be refused, taps posted
+then arrive late and bunched, and the helper posting them is held up too, by up to
+seconds. The acceptance checks wait for the Mac to go quiet after every device boot,
+and a role should do the same before it launches into a new device or sends a passage
+whose timing matters. The desktop tools cannot make a two-finger gesture or guarantee
+app receipt timing.
 Run XCTest UI tests through the lease shell for app timing and multi-touch assertions.
 The host acceptance driver `ui_test_play.py` demonstrates this: its XCTest target drives
 a pinch, long press and velocity swipe through the simulator's touch pipeline, reads

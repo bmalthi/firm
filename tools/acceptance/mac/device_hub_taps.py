@@ -6,7 +6,11 @@ streams end to end:
 
 - an ordinary Linux role publishes the LeaseProbeApp fixture, as `xcode_build.py` does,
   and the leased Mac builds it, boots an iPhone simulator, installs it and relaunches it
-  in tap-timing mode, recording wall-clock and monotonic times for every touch-down;
+  in tap-timing mode, recording wall-clock and monotonic times for every touch-down,
+  and the touch's own timestamp beside the time its handler ran. The shared boot has
+  by then waited for the Mac to go quiet, because a simulated device's first boot
+  leaves it no idle CPU for a minute or more and input posted then arrives late and
+  bunched;
 - through the lease-bound relay the host launches Device Hub out of this Xcode, waits for
   the window showing the device, captures it, and posts a `tap_sequence` at its centre;
 - the station reads the app's own wall-clock and monotonic timestamps back out of its
@@ -80,8 +84,12 @@ recording = container / "Documents" / "firm-taps.json"
 recording.unlink(missing_ok=True)
 timing_launch = run("/usr/bin/xcrun", "simctl", "launch", udid, bundle_id,
                     "FIRM_TAP_TIMING", timeout=120)
+# The shared boot waited for the Mac to go quiet after the device's first boot. The
+# cadence depends on that: taps posted into that boot arrived late and bunched, and the
+# helper posting them was held up too, in about half the runs.
 ready = {"udid": udid, "bundle_id": bundle_id, "device_name": device.get("name", name),
          "container": str(container), "recording": str(recording), "launch": timing_launch,
+         "settle": settle,
          "device_hub": hubs[0] if hubs else None, "xcode_applications": applications,
          "expected_taps": expected, "cadence_ms": cadence}
 print("STATION_APP_READY " + json.dumps(ready), flush=True)
@@ -91,7 +99,7 @@ def recorded():
     try:
         result = json.loads(recording.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
-        return {"count": 0, "epoch_ms": [], "uptime_ms": []}
+        return {"count": 0, "epoch_ms": [], "uptime_ms": [], "touch_uptime_ms": []}
     if not isinstance(result, dict) or "uptime_ms" not in result:
         raise RuntimeError("tap fixture returned no monotonic uptime_ms evidence")
     return result
@@ -211,6 +219,9 @@ def compare(cadence, taps, offsets, received):
         raise ValueError("tap evidence must include uptime_ms")
     if not isinstance(epochs, list) or len(epochs) != len(uptimes):
         raise ValueError("tap evidence epoch_ms and uptime_ms must have equal lengths")
+    touched = received.get("touch_uptime_ms")
+    if not isinstance(touched, list) or len(touched) != len(uptimes):
+        raise ValueError("tap evidence must include one touch_uptime_ms for each uptime_ms")
     app_spacing = [later - earlier for earlier, later in zip(uptimes, uptimes[1:], strict=False)]
     helper_spacing = [
         later - earlier for earlier, later in zip(offsets, offsets[1:], strict=False)
@@ -228,6 +239,11 @@ def compare(cadence, taps, offsets, received):
         "tolerance_ms": SPACING_TOLERANCE_MS,
         "cadence_evaluable": cadence_evaluable,
     }
+    finding["touch_uptime_ms"] = touched
+    finding["touch_spacing_ms"] = [
+        later - earlier for earlier, later in zip(touched, touched[1:], strict=False)]
+    finding["handler_delay_ms"] = [
+        handled - touch for handled, touch in zip(uptimes, touched, strict=True)]
     finding["every_tap_arrived"] = every_tap_arrived
     finding["cadence_held"] = (
         not cadence_evaluable

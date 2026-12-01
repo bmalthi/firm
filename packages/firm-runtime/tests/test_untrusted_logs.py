@@ -730,7 +730,7 @@ def test_mutated_linux_run_results_are_read_as_their_shape_or_unavailable(tmp_pa
     of a run that ended, its usage), or as the guest not answering."""
     from firm_sandbox import Run, SandboxUnavailable
     from firm_sandbox import linux_vm_guest as guest
-    from firm_sandbox.linux_stand_in import simulated_sandbox
+    from tools.test_support.linux_stand_in import simulated_sandbox
 
     read = {"runs": 0, "status": 0}
     with simulated_sandbox(tmp_path, monkeypatch) as (box, _machine):

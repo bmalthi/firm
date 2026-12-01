@@ -42,16 +42,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import lima_paths, tunnel
-from . import linux_vm_guest as guest
-from .commands import CommandError
-from .errors import SandboxError, SandboxUnavailable
-from .guest_control import GuestControl, lifecycle, read_record, save
-from .host_network import Boundary, locations, read_egress, write_egress
-from .host_paths import private_directory
-from .linux_vm import LinuxVM
-from .models import Config
-from .sandbox import Sandbox
+from firm_sandbox import lima_paths, tunnel
+from firm_sandbox import linux_vm_guest as guest
+from firm_sandbox.commands import CommandError
+from firm_sandbox.errors import SandboxError, SandboxUnavailable
+from firm_sandbox.guest_control import GuestControl, lifecycle, read_record, save
+from firm_sandbox.host_network import Boundary, locations, read_egress, write_egress
+from firm_sandbox.host_paths import private_directory
+from firm_sandbox.linux_vm import LinuxVM
+from firm_sandbox.models import Config
+from firm_sandbox.sandbox import Sandbox
 
 # The guest controller's paths, as (directory in the tree, module attribute).
 TREE = (

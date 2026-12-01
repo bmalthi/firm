@@ -1,5 +1,5 @@
 """The developer's own process state does not reach the tests, and no test changes it
-for the next one: the contract of ``firm_sandbox.testing``, which every suite uses."""
+for the next one: the contract of ``tools.test_support.isolation``, which every suite uses."""
 
 import os
 import subprocess
@@ -123,9 +123,10 @@ def test_an_integration_test_keeps_the_developer_environment():
 
 def test_the_isolation_contract(tmp_path):
     (tmp_path / "pytest.ini").write_text(
-        "[pytest]\nmarkers =\n    integration: boots a real VM\n")
+        f"[pytest]\npythonpath = {TESTS.parents[2]}\n"
+        "markers =\n    integration: boots a real VM\n")
     (tmp_path / "conftest.py").write_text(
-        "from firm_sandbox.testing import (  # noqa: F401\n"
+        "from tools.test_support.isolation import (  # noqa: F401\n"
         "    pytest_runtest_setup, pytest_runtest_teardown, temporary_home)\n")
     (tmp_path / "test_probe.py").write_text(PROBE)
     environment = {**hostile(tmp_path / "elsewhere"),

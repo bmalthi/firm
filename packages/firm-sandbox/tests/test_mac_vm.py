@@ -39,11 +39,11 @@ from firm_sandbox.firm_paths import FirmDirectory, config_file
 from firm_sandbox.guest_control import GuestRefused, save
 from firm_sandbox.host_network import policy_id
 from firm_sandbox.host_paths import UnsafeDirectory
-from firm_sandbox.linux_stand_in import SimulatedLinuxVM, booted_guest, simulated_tunnels
-from firm_sandbox.mac_stand_in import booted_mac
 from firm_sandbox.mac_vm_guest import BUSY
 from firm_sandbox.models import VMSettings
 from firm_sandbox.release import image_identity
+from tools.test_support.linux_stand_in import SimulatedLinuxVM, booted_guest, simulated_tunnels
+from tools.test_support.mac_stand_in import booted_mac
 
 LIMACTL = "/opt/homebrew/bin/limactl"
 

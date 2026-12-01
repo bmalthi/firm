@@ -29,8 +29,8 @@ from firm_runtime.workspaces import sandbox_role_id
 from firm_sandbox import Config, Layout, Organization, Sandbox
 from firm_sandbox.file_server import FileServer
 from firm_sandbox.firm_paths import FirmDirectory
-from firm_sandbox.linux_stand_in import local_runner
 from tools.acceptance.verdict import Verdict
+from tools.test_support.linux_stand_in import local_runner
 
 
 class StoppedSandbox:

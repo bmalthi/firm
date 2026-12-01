@@ -29,8 +29,8 @@ from firm_sandbox import (
 from firm_sandbox import linux_vm_guest as guest_controller
 from firm_sandbox.errors import LEASE_NOT_HELD, STATION_BUSY
 from firm_sandbox.guest_control import RequestNotSent
-from firm_sandbox.linux_stand_in import simulated_sandbox
-from firm_sandbox.mac_stand_in import simulated_firm
+from tools.test_support.linux_stand_in import simulated_sandbox
+from tools.test_support.mac_stand_in import simulated_firm
 
 
 class _Fake:

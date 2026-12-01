@@ -276,12 +276,6 @@ PACKAGE_ALLOWED = {
         "tarfile parsing the guest's untrusted header bytes raises more than TarError (a "
         "malformed GNU sparse map raises ValueError): whatever it raises there, the stream "
         "is broken; what the caller's own stream raised passes unchanged",
-    ("firm_sandbox/linux_stand_in.py", "_serve"):
-        "stands in for the guest controller's process, which ends with whatever the "
-        "controller raised; the channel reports that as a real guest's non-zero exit",
-    ("firm_sandbox/mac_stand_in.py", "SimulatedMac.channel.answer"):
-        "stands in for the Mac guest controller's process, which ends with whatever the "
-        "controller raised; the channel reports that as a real guest's non-zero exit",
 }
 
 

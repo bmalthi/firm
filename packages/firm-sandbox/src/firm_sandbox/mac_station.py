@@ -328,6 +328,25 @@ def _reclaimed_bytes(reclaim):
     return sum(category.get("bytes", 0) for category in reclaim["categories"].values())
 
 
+def _with_earlier_pass(earlier, reclaim):
+    """A release's `station-reclaim` reply, counting in what its earlier pass removed.
+
+    A release that sweeps twice reclaims twice, and the second pass finds only what the
+    first left: alone, its reply says a release that emptied the scratch removed nothing.
+    What a pass skipped is what it left behind, so the later pass's skips stand alone.
+    """
+    if not all(isinstance(reply, dict) and isinstance(reply.get("categories"), dict)
+               for reply in (earlier, reclaim)):
+        return reclaim
+    return {**reclaim, "categories": {
+        name: {**counts, **{
+            key: counts.get(key, 0) + earlier["categories"].get(name, {}).get(key, 0)
+            for key in ("count", "bytes")
+        }}
+        for name, counts in reclaim["categories"].items()
+    }}
+
+
 def _reclaim_evidence(reclaim):
     """What a `station-reclaim` reply removed and what it left, for the owner to read.
 
@@ -502,6 +521,8 @@ class StationLease:
                 "or name an enrolled image",
                 code=NOT_ENROLLED,
             )
+        # The lease's work reads certificates and deadlines against this clock.
+        station.vm.step_clock()
         session = station._prepare_session()
         if session.get("ready") is not True:
             raise RequestRefused(
@@ -819,7 +840,7 @@ class MacStation:
         # One retry: work that appears while the drive and desktop are checked is worth
         # a second sweep, and a station that keeps producing it is the owner's to see.
         deadline = time.monotonic() + 75 + 360
-        retry, sweeps = {}, []
+        retry, sweeps, reclaim = {}, [], None
         sweep_acknowledged = True
         while True:
             sweep = step(
@@ -847,7 +868,10 @@ class MacStation:
             drive = step("drive", lambda: rpc("station-unmount"))
             # After the unmount, which the guest's own reclaim also requires: it refuses
             # while the drive is still mounted rather than touch it.
-            reclaim = step("reclaim", lambda: rpc("station-reclaim", timeout=RECLAIM_RPC_TIMEOUT))
+            reclaim = _with_earlier_pass(
+                reclaim,
+                step("reclaim", lambda: rpc("station-reclaim", timeout=RECLAIM_RPC_TIMEOUT)),
+            )
             desktop = step("desktop", lambda: self._preflight(record))
             # The same current-state assessment finishes ordinary release and reset. It
             # reads the drive after the reclaim, so a reclaim's refusal of a mounted drive

@@ -17,7 +17,7 @@ from firm_runtime.store import OWNER, Store, encoded
 from firm_runtime.workspaces import grants_for, provision_runtime_role
 from firm_sandbox import Config, Layout
 from firm_sandbox.file_server import FileServer
-from firm_sandbox.linux_stand_in import local_runner
+from tools.test_support.linux_stand_in import local_runner
 
 CONFIG = {
     "max_active": 4,

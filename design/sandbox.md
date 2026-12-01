@@ -40,6 +40,11 @@ the guest controller steps its clock when the difference exceeds two seconds. Th
 keeps provider credential-expiry calculations aligned after host sleep. It is a
 launch-time correction, not continuous synchronization during an existing run.
 
+The Mac VM is corrected the same way: every start, and each lease before its work
+begins, gives the Mac the host's time. A Mac's clock stops whenever its VM does, so
+without this a clone starts at the hour its image was sealed and refuses every TLS
+certificate issued since as not yet valid.
+
 ## Roles on the Linux VM
 
 Each hired role is provisioned on the Linux VM in two phases (recording the identity in the guest ledger before creating the user so interrupted provisioning is idempotent):

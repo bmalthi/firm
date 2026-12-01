@@ -235,21 +235,28 @@ the file.
 
 ### Console turns
 
-The steps alternate between the VM window and the host. Some macOS 27 builds name
-**Privacy & Security** **Device Control and Data Access**; its grants live there.
+The steps alternate between the VM window and the host. The privacy grants live in
+System Settings under **Device Control and Data Access**, which is what macOS 27 calls
+the page earlier releases named **Privacy & Security**. It is not the **Accessibility**
+page in the sidebar, which has no list of apps.
 
 For **each station**, in turn:
 
 1. **VM window:** the station is logged in automatically. Complete the macOS welcome
    screens; leave FileVault off. Its screen lock is already off.
 2. **On the first station's turn only, VM window:** grant `/Applications/Firm Station
-   Helper.app` **Accessibility** and **Screen Recording** under **Privacy & Security**;
-   under **General > Sharing > Remote Login**, enable Remote Login and, behind the (i),
+   Helper.app` **Accessibility** and **Screen Recording** under **Device Control and
+   Data Access**. The helper never asks for these itself, so it is in neither list
+   until you add it there and switch it on. macOS may quit the helper so the Screen
+   Recording grant can take effect; launchd starts it again within seconds, with the
+   grant. Under **General > Sharing > Remote Login**, enable Remote
+   Login and, behind the (i),
    **Allow full disk access for remote users** (the same grant as adding
    `sshd-keygen-wrapper` under **Full Disk Access**). Without it, the drive mounts but
    reads and writes over SSH fail with `Operation not permitted`. These are machine-wide
    and are asked once. Do not enable password logins; the installer's sshd block admits
-   the station group by key only.
+   the station group by key only. Then check with `firm-sandbox mac-status`: the station
+   must report `ready: true`.
 3. **Host, then VM window:** raise the **Files and Folders > Network Volumes** prompt.
    macOS shows it only the first time an app the helper spawned touches the drive, and
    only while that account owns the console; off console the access is refused without

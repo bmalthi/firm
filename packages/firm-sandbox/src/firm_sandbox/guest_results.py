@@ -270,6 +270,7 @@ MAC = {
     "settle-credentials": _mapping,
     "rotate-control-password": _mapping,
     "keep-awake": _mapping,
+    "step-clock": lambda result, payload: flag(result, "stepped") is not None,
     "station-account": lambda result, payload: flag(result, "present") is not None,
     "station-baseline": _mapping,
     "station-sweep": sweep,

@@ -39,14 +39,14 @@ from firm_sandbox.errors import (
 )
 from firm_sandbox.firm_paths import FirmDirectory, config_file
 from firm_sandbox.guest_control import RequestNotSent, read_record
-from firm_sandbox.linux_stand_in import (
+from firm_sandbox.tunnel import Tunnel
+from tools.test_support.linux_stand_in import (
     SimulatedLinuxVM,
     SimulatedTunnel,
     booted_guest,
     simulated_tunnels,
 )
-from firm_sandbox.mac_stand_in import LOST, SimulatedMacVM, booted_mac, mac_image
-from firm_sandbox.tunnel import Tunnel
+from tools.test_support.mac_stand_in import LOST, SimulatedMacVM, booted_mac, mac_image
 
 # A Mac guest call whose connection dropped before the controller served it.
 UNREACHABLE = f"Guest control connection failed: {LOST.decode()}"
@@ -1209,6 +1209,22 @@ def test_state_reports_partial_when_only_one_vm_is_up(box):
     assert box.infrastructure_status()["running"] is None
 
 
+def test_state_is_changing_while_another_callers_lifecycle_operation_holds_the_vms(box):
+    from firm_sandbox import locking
+
+    def mid_boot():
+        # Lima calls a VM part-way through its boot broken; a listing must not repeat it.
+        raise VMStateError("Broken")
+
+    box.linux._running = mid_boot
+    with locking.hold(box.firm_locks, locking.LIFECYCLE):
+        assert box.state() == "changing"
+    assert box.state() == "recovery_required"
+    # The operation's own reading is of the VMs it holds, never of itself changing them.
+    with locking.lifecycle_locked(box.firm_locks, exclusive=True):
+        assert box.state() == "recovery_required"
+
+
 @pytest.mark.parametrize("failure", [
     VMStateError("Broken"),
     # Lima's listing that does not finish in time is a VM that cannot say, too.
@@ -1806,6 +1822,23 @@ def test_discard_removes_both_guests_for_good_and_keeps_host_records(box, monkey
     assert box.linux.calls == ["remove", "remove"]
 
 
+def test_remove_runtimes_clears_both_vms_places_whatever_is_configured(box):
+    """What a firm's VMs keep outside its directory goes before the directory does. A Mac
+    the firm no longer configures left its runtime there as well."""
+    from firm_sandbox import lima_paths as paths_module
+
+    runtimes = []
+    for instance in ("linux", "mac"):
+        paths = paths_module.lima_paths(box.config.durable / instance, instance=instance)
+        paths.prepare()
+        assert paths.projected and paths.runtime.is_dir()
+        runtimes.append(paths.runtime)
+    box.mac = None
+    box.remove_runtimes()
+    assert not any(runtime.exists() for runtime in runtimes)
+    box.remove_runtimes()  # nothing left is not a failure
+
+
 # ---- the Mac lease facade ---------------------------------------------------------------
 
 GIB = 1 << 30
@@ -2359,6 +2392,22 @@ def test_up_reports_unready_account_and_restates_awake_for_every_account(two_sta
     assert {payload["station"] for operation, payload in box.mac.guest.requests
             if operation == "station-keep-awake"} == {1, 2}
     assert result["mac"]["stations"][0]["failure"] == "login_failed"
+
+
+def test_every_start_gives_the_mac_the_hosts_time_before_its_stations_log_in(two_stations):
+    box = two_stations
+    before = time.time()
+    box.up()
+    operations = [operation for operation, _ in box.mac.guest.requests]
+    assert operations.index("step-clock") < operations.index("station-session-ensure")
+    (sent,) = [payload["host_time"] for operation, payload in box.mac.guest.requests
+               if operation == "step-clock"]
+    assert before <= sent <= time.time()
+    # The stand-in's clock is this process's own, so nothing was stepped.
+    assert box.mac.guest.clock_steps == []
+    box.up()
+    assert operations.count("step-clock") == 1
+    assert [operation for operation, _ in box.mac.guest.requests].count("step-clock") == 2
 
 
 def test_acquire_passes_an_unready_session_without_creating_a_lease(leased_pair, monkeypatch):

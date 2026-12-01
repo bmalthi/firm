@@ -1,7 +1,7 @@
 """The execution check, run against a real Sandbox over the shared Linux VM stand-in.
 
 Everything the check asks of the firm is the sandbox's own code down to the guest
-controller (``firm_sandbox.linux_stand_in``): its runs start, are settled and stop in the
+controller (``tools.test_support.linux_stand_in``): its runs start, are settled and stop in the
 stand-in's guest, the replacement discards the guest and boots a new one, and the two
 refusals the check waits for are the sandbox's own: a launch once the VM's network
 boundary is gone, and a run of a discarded VM generation. Only what a VM itself
@@ -14,9 +14,9 @@ import json
 from types import SimpleNamespace
 
 from firm_sandbox.file_server import FileServer
-from firm_sandbox.linux_stand_in import simulated_sandbox
 from tools.acceptance import execution
 from tools.acceptance.verdict import Verdict
+from tools.test_support.linux_stand_in import simulated_sandbox
 
 
 class Commands:

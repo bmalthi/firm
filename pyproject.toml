@@ -9,6 +9,8 @@ dev = ["firm-runtime", "httpx", "pytest>=9,<10", "ruff>=0.16,<1"]
 
 [tool.pytest.ini_options]
 testpaths = ["packages/firm-runtime/tests", "packages/firm-sandbox/tests"]
+# Every suite imports its process isolation and VM stand-ins from `tools.test_support`.
+pythonpath = ["."]
 markers = [
     "integration: requires a dedicated VM and built image",
     "darwin: requires macOS filesystem or process facilities",

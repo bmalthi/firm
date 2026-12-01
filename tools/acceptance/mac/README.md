@@ -117,6 +117,19 @@ one SSH call bounded at 90 minutes, with its own bounds on each `xcodebuild` and
 `simctl` step inside; on a slow host the outer bound can fire first, and the cause is
 then at the end of `role.log` rather than in the result.
 
+Every check that boots a simulator device (`xcode_build.py`, `ui_test_play.py`,
+`device_hub_taps.py`) waits after the boot for the Mac to go quiet before it installs or
+launches anything. `simctl bootstatus -b` answers while the device is still starting: for
+40 to 155 seconds after a device's first boot, its home screen, widgets and daemons left
+the Mac no idle CPU (load average 150 to 250 on eight cores), an app launch was
+sometimes refused and input arrived late and bunched. The station samples `top` until
+three samples in a row show half the CPU idle, records them as `settle`, and fails
+saying so if that takes more than ten minutes. It measures the whole Mac, so two such
+checks side by side each wait for the other's boot as well as their own, and one beside
+a station that stays busy for ten minutes fails.
+`release_during_tests.py` is the exception: it must release while the clones are still
+booting, so its own polling treats a slow listing as nothing found yet.
+
 The Device Hub tap check measures whether the simulated app receives the helper's tap
 cadence. It has the same image requirement as the Xcode build check. It finds Device Hub
 inside the selected Xcode and fails naming the applications it found if there is none.
@@ -127,9 +140,14 @@ records each attempt's count and truncation reasons, and inspects the device sid
 from its `AXOutline` handle whenever the root tree has no pressable device entry and
 exposes an outline. It presses the device's entry,
 re-lists and validates the usable selected window, then targets the centre of the content
-area beyond the sidebar. `result.json` keeps the AX evidence, chosen and post-selection
-windows, device entry, sidebar width, captures, helper offsets, wall-clock timestamps
-and monotonic app timestamps. The pass condition requires every requested tap; a
+area beyond the sidebar. The cadence depends on the shared boot's wait for a quiet Mac,
+described below: taps posted into a device's first boot arrived late and bunched in
+about half the runs. `result.json` keeps the wait as `app.settle`, the AX evidence,
+chosen and post-selection windows, device entry, sidebar width,
+captures, helper offsets, wall-clock timestamps
+and monotonic app timestamps: for each tap, when the device registered the touch and
+when the app's handler ran, so a busy app is told apart from a late delivery. The pass
+condition requires every requested tap; a
 multi-tap run also requires monotonic app spacing within 150 ms of the requested
 cadence. Delivery can still bunch after the helper posts near the requested cadence,
 so receiving every tap and releasing cleanly are not enough for this check to pass.

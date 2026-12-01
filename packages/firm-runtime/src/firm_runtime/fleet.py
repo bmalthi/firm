@@ -82,6 +82,11 @@ def delete(firm: FirmDirectory, confirm: str, runtime: Runtime) -> dict:
                     "the firm's VMs must be stopped before deletion; "
                     f"sandbox state is {state}{detail}"
                 )
+            try:
+                # First, while the firm is still there to say whose they are.
+                Sandbox(Config.load(firm)).remove_runtimes()
+            except SandboxError as exc:
+                raise FirmError(str(exc)) from exc
             host_paths.remove_directory(firm.root.parent, firm.root.name)
     return {"directory": str(firm.root), "firm_id": firm_id, "status": "deleted"}
 

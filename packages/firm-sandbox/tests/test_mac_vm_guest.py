@@ -2538,6 +2538,23 @@ def test_password_command_closing_pty_does_not_escape_deadline():
     assert code == -9 and time.monotonic() - started < 2
 
 
+def test_step_clock_sets_the_macs_clock_only_when_it_is_past_the_tolerance(monkeypatch):
+    stepped = []
+    monkeypatch.setattr(guest.privileged, "set_clock", stepped.append, raising=False)
+    behind = time.time() + 60 * 24 * 3600  # a clone whose image was sealed two months ago
+    assert guest.dispatch({"operation": "step-clock", "host_time": behind}) == {"stepped": True}
+    assert stepped == [behind]
+    stepped.clear()
+    assert guest.dispatch({"operation": "step-clock", "host_time": time.time()}) == {
+        "stepped": False,
+    }
+    assert stepped == []
+    for invalid in ("1000", float("nan"), -1, True):
+        with pytest.raises(ValueError, match="Invalid host time"):
+            guest.dispatch({"operation": "step-clock", "host_time": invalid})
+    assert stepped == []
+
+
 def test_station_keep_awake_sets_the_stations_own_lock_and_screen_saver(station, monkeypatch):
     lock_changes = []
     monkeypatch.setattr(guest, "station_password", lambda info: "synthetic-secret")
@@ -2911,5 +2928,128 @@ def test_process_report_classifies_each_process_in_one_inventory(station, monkey
     monkeypatch.setattr(guest, "station_processes", listing)
     monkeypatch.setattr(guest, "process_provenance", lookup)
     report = guest.station_report(baseline, station.info)
-    assert len(listings) == 1 and lookups == [700, 701]
+    # One inventory is judged; the second listing only asks whether what nothing
+    # explained is still running.
+    assert len(listings) == 2 and lookups == [700, 701]
     assert [entry["pid"] for entry in report["processes"]["extra"]] == [700, 701]
+
+
+def test_a_process_that_ends_before_launchd_is_asked_about_it_is_not_extra(
+    station, monkeypatch
+):
+    """A Spotlight worker listed by ps and gone a moment later is not work left running."""
+    baseline = guest.station_baseline(station.info)
+    station.add(700, "/usr/libexec/short-lived")
+    station.add(701, "/bin/sleep")
+    provenance = guest.process_provenance
+
+    def ends_first(pid, deadline=None):
+        if pid == 700:
+            del station.processes[700]
+        return provenance(pid, deadline)
+
+    monkeypatch.setattr(guest, "process_provenance", ends_first)
+    report = guest.station_report(baseline, station.info)["processes"]
+    assert [entry["pid"] for entry in report["extra"]] == [701]
+    assert report["verified"] is True and report["ok"] is False
+    del station.processes[701]
+    assert guest.station_report(baseline, station.info)["processes"]["ok"] is True
+
+
+def test_a_child_left_by_a_process_that_ended_is_judged_and_reported(station, monkeypatch):
+    """The listing that shows a process gone is the one that first shows what it left."""
+    baseline = guest.station_baseline(station.info)
+    station.add(700, "/bin/sh")
+    provenance = guest.process_provenance
+    lookups = []
+
+    def forks_and_ends(pid, deadline=None):
+        lookups.append(pid)
+        if pid == 700:
+            del station.processes[700]
+            station.add(702, "/bin/sleep")
+        return provenance(pid, deadline)
+
+    monkeypatch.setattr(guest, "process_provenance", forks_and_ends)
+    report = guest.station_report(baseline, station.info)["processes"]
+    assert lookups == [700, 702]
+    assert [entry["pid"] for entry in report["extra"]] == [702]
+    assert report["verified"] is True and report["ok"] is False
+
+
+def test_processes_still_turning_up_when_the_rounds_run_out_are_extra(station, monkeypatch):
+    baseline = guest.station_baseline(station.info)
+    station.add(700, "/bin/sh")
+    provenance = guest.process_provenance
+    lookups = []
+
+    def respawns(pid, deadline=None):
+        lookups.append(pid)
+        del station.processes[pid]
+        station.add(pid + 10, "/bin/sh")
+        return provenance(pid, deadline)
+
+    monkeypatch.setattr(guest, "process_provenance", respawns)
+    report = guest.station_report(baseline, station.info)["processes"]
+    # Three rounds, and the last listing's newcomer is judged too with no listing after it.
+    assert guest.PROCESS_ROUNDS == 3 and lookups == [700, 710, 720, 730]
+    assert [entry["pid"] for entry in report["extra"]] == [730]
+    assert report["ok"] is False
+
+
+def test_a_burst_of_explained_workers_does_not_dirty_a_station(station, monkeypatch):
+    """One worker ends before its turn while new ones keep appearing, as Spotlight's do when
+    a release deletes a build tree. Each newcomer is judged, the report stops listing once
+    everything still running is explained, and nothing is called extra."""
+    target = f"gui/{os.getuid()}/com.apple.template"
+    station.services[target] = None
+    baseline = guest.station_baseline(station.info)
+    station.add(700, "/System/Library/template")  # ends before launchd is asked
+    provenance, processes = guest.process_provenance, guest.station_processes
+    listings = []
+
+    def worker(pid):
+        station.services[target] = pid
+        station.add(pid, "/System/Library/template")
+        station.provenance[pid] = (target, "/System/Library/LaunchAgents/template.plist")
+
+    def listing(*args):
+        listings.append(True)
+        if len(listings) == 2:
+            worker(710)  # turns up in the second listing
+        return processes(*args)
+
+    def lookup(pid, deadline=None):
+        if pid == 700:
+            del station.processes[700]
+        return provenance(pid, deadline)
+
+    monkeypatch.setattr(guest, "station_processes", listing)
+    monkeypatch.setattr(guest, "process_provenance", lookup)
+    report = guest.station_report(baseline, station.info)["processes"]
+    assert report["extra"] == [] and report["ok"] is True
+    assert [entry["pid"] for entry in report["tolerated"]] == [710]
+    assert len(listings) == 2  # the second listing's newcomer was explained: no third
+
+
+def test_a_service_registered_after_the_services_were_listed_explains_its_process(
+    station, monkeypatch
+):
+    """Spotlight registers a worker when a release deletes a build tree. One registered
+    between the report's service listing and its process listing is judged as that
+    listing judges a registration, not called extra for starting a moment later."""
+    target = f"user/{os.getuid()}/com.apple.mdworker.shared.0B000000-0100-0000-0000-000000000000"
+    baseline = guest.station_baseline(guest.station_info(1))
+    station.add(210, "/System/Library/mdworker_shared")
+    station.provenance[210] = (target, "/System/Library/LaunchAgents/mdworker.plist")
+    monkeypatch.setattr(guest, "service_details", lambda key, deadline=None: {
+        "domain": target.rsplit("/", 1)[0], "target": target,
+        "path": "/System/Library/LaunchAgents/mdworker.plist",
+        "program": "/System/Library/mdworker_shared",
+    } if key == target else None)
+    report = guest.station_report(baseline, guest.station_info(1))["processes"]
+    assert [entry["pid"] for entry in report["tolerated"]] == [210] and report["ok"] is True
+    # A definition a lease could have written explains nothing, registered when it may be.
+    monkeypatch.setattr(guest, "trusted_service_path", lambda value, xcode: False)
+    report = guest.station_report(baseline, guest.station_info(1))["processes"]
+    assert [entry["pid"] for entry in report["extra"]] == [210] and report["ok"] is False

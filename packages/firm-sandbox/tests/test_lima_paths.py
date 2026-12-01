@@ -438,6 +438,25 @@ def test_durable_instance_removal_requires_runtime_instance_removed(projection):
     assert not paths.durable_instance.exists()
 
 
+def test_a_stopped_vms_runtime_is_removed_and_its_firm_files_are_not(projection):
+    paths = projection
+    paths.prepare()
+    assert paths.instance.is_dir()
+    paths.remove_runtime()
+    assert not paths.runtime.exists()
+    assert (paths.durable_instance / "disk").read_text() == "durable disk fixture"
+    paths.remove_runtime()  # nothing left is not a failure
+
+
+def test_a_running_vms_runtime_is_not_removed(projection, monkeypatch):
+    paths = projection
+    paths.prepare()
+    monkeypatch.setattr(type(paths), "has_live_processes", lambda self: True)
+    with pytest.raises(RuntimeError, match="running VM's runtime"):
+        paths.remove_runtime()
+    assert paths.instance.is_dir()
+
+
 def test_short_roots_keep_existing_layout_without_creating_projection():
     paths = paths_module.lima_paths(Path("/tmp").resolve() / "vm-short", instance="linux")
     assert not paths.projected

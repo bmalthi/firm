@@ -15,7 +15,7 @@ from firm_runtime.workspaces import (
 from firm_sandbox import Config, Layout
 from firm_sandbox.file_server import FileServer
 from firm_sandbox.firm_paths import config_file
-from firm_sandbox.linux_stand_in import local_runner
+from tools.test_support.linux_stand_in import local_runner
 
 
 def file_server(root):
