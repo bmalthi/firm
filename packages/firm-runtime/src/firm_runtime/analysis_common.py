@@ -190,9 +190,13 @@ def role_labels(db, rows):
         return {}
     placeholders = ",".join("?" for _ in ids)
     return {
-        row["employee_id"]: {"address": row["address"], "identity": identity(dict(row))}
+        row["employee_id"]: {
+            "address": row["address"],
+            "identity": identity(dict(row)),
+            "employment": row["employment"],
+        }
         for row in db.execute(
-            "SELECT employee_id,address,public_profile FROM roles "
+            "SELECT employee_id,address,public_profile,employment FROM roles "
             f"WHERE employee_id IN ({placeholders})",
             tuple(ids),
         )

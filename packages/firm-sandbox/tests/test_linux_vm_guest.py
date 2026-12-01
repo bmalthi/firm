@@ -2039,6 +2039,9 @@ def test_dispose_prunes_scoped_docker_and_recreates_scratch(sim, provisioned, mo
     before = guest.database()
     scratch = Path(provisioned["home"]) / "scratch"
     (scratch / "discard").write_text("gone")
+    firm_dir = Path(provisioned["home"]) / ".firm" / "claude-sessions"
+    firm_dir.mkdir(parents=True)
+    (firm_dir / "session.jsonl").write_text("transcript")
     original = sim.run
     calls = []
 
@@ -2048,18 +2051,20 @@ def test_dispose_prunes_scoped_docker_and_recreates_scratch(sim, provisioned, mo
             if argv[-1].endswith("containers/json"):
                 return SimpleNamespace(stdout="[]")
             return SimpleNamespace(stdout=json.dumps({"ContainersDeleted": ["container"],
-                "ImagesDeleted": ["image"], "CachesDeleted": ["cache"], "SpaceReclaimed": 100}))
+                "ImagesDeleted": ["image"], "CachesDeleted": ["cache"],
+                "VolumesDeleted": ["volume"], "SpaceReclaimed": 100}))
         return original(argv, **options)
 
     monkeypatch.setattr(sim, "run", reply)
     result = guest.dispatch({"operation": "dispose", "role_id": ROLE})
     assert result["disposed"] == ROLE
-    assert [unquote(argv[-1]) for argv, _ in calls] == [
+    expected_calls = [
         "http://localhost/containers/json",
         "http://localhost/containers/prune",
         'http://localhost/images/prune?filters={"dangling":["true"]}',
         "http://localhost/build/prune?all=false",
     ]
+    assert [unquote(argv[-1]) for argv, _ in calls] == expected_calls
     for argv, options in calls:
         assert argv[:4] == [
             "/usr/bin/setpriv", f"--reuid={UID}", f"--regid={UID}", "--clear-groups"]
@@ -2068,6 +2073,77 @@ def test_dispose_prunes_scoped_docker_and_recreates_scratch(sim, provisioned, mo
     assert all(r["completed"] for r in result["reclaim"]["categories"].values())
     assert list(scratch.iterdir()) == [] and scratch.stat().st_mode & 0o777 == 0o700
     assert sim.owned[scratch.stat().st_ino] == (UID, UID)
+    assert (Path(provisioned["home"]) / "work").exists()
+    assert (Path(provisioned["home"]) / ".firm").exists()
+    assert guest.database() == before
+
+
+def test_purge_role_wipes_retired_home_and_all_docker_assets_with_independent_budgets(
+    sim, provisioned, monkeypatch
+):
+    with pytest.raises(guest.Refused, match="Retire a role before purging"):
+        guest.purge_role(ROLE)
+    with pytest.raises(guest.Refused, match="Retire a role before purging"):
+        guest.purge_role("unknown")
+
+    guest.retire_role(ROLE)
+    monkeypatch.setattr(guest, "runs", lambda: [{"role_id": ROLE, "running": True}])
+    with pytest.raises(guest.Refused, match="Stop and resolve.*purging"):
+        guest.purge_role(ROLE)
+    monkeypatch.setattr(guest, "runs", lambda: [])
+
+    home = Path(provisioned["home"])
+    scratch = home / "scratch"
+    (scratch / "discard").write_text("gone")
+    (home / "work" / "note.txt").write_text("private")
+    firm_dir = home / ".firm" / "claude-sessions"
+    firm_dir.mkdir(parents=True)
+    (firm_dir / "session.jsonl").write_text("transcript")
+    before = guest.database()
+    original = sim.run
+    calls = []
+
+    def reply(argv, **options):
+        if argv[0] == "/usr/bin/setpriv":
+            calls.append((argv, options))
+            if argv[-1].endswith("containers/json"):
+                return SimpleNamespace(stdout="[]")
+            return SimpleNamespace(stdout=json.dumps({
+                "ContainersDeleted": ["c"], "ImagesDeleted": ["i"],
+                "CachesDeleted": ["b"], "VolumesDeleted": ["v"], "SpaceReclaimed": 100,
+            }))
+        return original(argv, **options)
+
+    monkeypatch.setattr(sim, "run", reply)
+    now = [100.0]
+    monkeypatch.setattr(guest.time, "monotonic", lambda: now[0])
+    budgets = []
+    real_scratch_worker = guest.scratch_worker
+
+    def timed_worker(info, deadline, *, target="scratch", recreate=True):
+        budgets.append((target, deadline - now[0]))
+        report = real_scratch_worker(info, deadline, target=target, recreate=recreate)
+        now[0] += guest.DISPOSE_SCRATCH_TIMEOUT
+        return report
+
+    monkeypatch.setattr(guest, "scratch_worker", timed_worker)
+    result = guest.dispatch({"operation": "purge", "role_id": ROLE})
+    assert result["purged"] == ROLE
+    assert [unquote(argv[-1]) for argv, _ in calls] == [
+        "http://localhost/containers/json",
+        "http://localhost/containers/prune",
+        'http://localhost/images/prune?filters={"dangling":["false"]}',
+        "http://localhost/build/prune?all=true",
+        'http://localhost/volumes/prune?filters={"all":["true"]}',
+    ]
+    assert budgets == [
+        ("scratch", guest.DISPOSE_SCRATCH_TIMEOUT),
+        ("work", guest.DISPOSE_SCRATCH_TIMEOUT),
+        (".firm", guest.DISPOSE_SCRATCH_TIMEOUT),
+    ]
+    assert all(r["completed"] for r in result["reclaim"]["categories"].values())
+    assert list(scratch.iterdir()) == [] and not (home / "work").exists()
+    assert not (home / ".firm").exists()
     assert guest.database() == before
 
 
@@ -2306,17 +2382,19 @@ def test_storage_du_arguments_and_unknown_results(sim, provisioned, monkeypatch,
         return SimpleNamespace(returncode=0 if outcome == "ok" else 1,
                                stdout="" if outcome == "error" else "8192\tpath\n")
 
-    (Path(provisioned["home"]) / ".local/share/docker").mkdir(parents=True)
+    home = Path(provisioned["home"])
+    (home / ".local/share/docker").mkdir(parents=True)
+    (home / ".firm").mkdir(parents=True)
     monkeypatch.setattr(sim, "run", du)
     with guest.lock():  # storage reads do not take execution locks.
         result = guest.storage(ROLE)["roles"][ROLE]
-    assert len(calls) == 2
+    assert len(calls) == 4
     for argv, options in calls:
         # du measures the directory root opened without following links.
         (fd,) = options["pass_fds"]
         assert argv == ["du", "-s", "-x", "-B1", f"/proc/self/fd/{fd}/."]
         assert options["check"] is False and 0 < options["timeout"] <= 60
-    for category in ("scratch", "docker"):
+    for category in ("scratch", "docker", "work", "firm"):
         assert result[category]["bytes"] == (8192 if outcome in {"ok", "partial"} else None)
         assert result[category]["completed"] is (outcome == "ok")
         assert result[category]["timed_out"] is (outcome == "timeout")
@@ -2502,14 +2580,18 @@ def test_stateless_services_hide_other_accounts_processes(sim):
 
 
 def test_storage_never_measures_through_a_substituted_directory(sim, provisioned, monkeypatch):
-    scratch = Path(provisioned["home"]) / "scratch"
+    home = Path(provisioned["home"])
+    scratch = home / "scratch"
     shutil.rmtree(scratch)
     scratch.symlink_to(sim.tree / "etc")
+    shutil.rmtree(home / "work")
     calls = []
     monkeypatch.setattr(sim, "run", lambda argv, **options: calls.append(argv))
     result = guest.storage(ROLE)["roles"][ROLE]
     assert result["scratch"] == guest.storage_unknown("du_error")
-    assert calls == []  # Neither the link nor the missing Docker directory reached du.
+    assert result["work"] == {"bytes": 0, "completed": True, "timed_out": False, "skipped": {}}
+    assert result["firm"] == {"bytes": 0, "completed": True, "timed_out": False, "skipped": {}}
+    assert calls == []  # Neither the link nor missing directories reached du.
 
 
 def sessions(*entries):

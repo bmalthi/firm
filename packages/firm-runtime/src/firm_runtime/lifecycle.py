@@ -151,6 +151,8 @@ class Lifecycle:
             if actor_id in {OWNER, OPERATIONS}:
                 raise FirmError("only an active employee may hire a direct report")
             actor = self.store.require_actor(db, actor_id)
+            if self.appointments.terms(db, actor_id)["kind"] == "temporary":
+                raise FirmError("temporary employees cannot hire direct reports")
             config = self.store.config(db)
             address = f"{actor['address']}/{slug}"
             require_address(address)
@@ -377,6 +379,16 @@ class Lifecycle:
                             (activation_id,),
                         )
                     db.execute("DELETE FROM execution_requests WHERE employee_id=?", (target_id,))
+                    db.execute("DELETE FROM role_dependencies WHERE employee_id=?", (target_id,))
+                    db.execute(
+                        "DELETE FROM hire_levels WHERE employee_id=? AND state='pending'",
+                        (target_id,),
+                    )
+                    db.execute(
+                        "DELETE FROM role_guidance WHERE employee_id=? AND state='pending'",
+                        (target_id,),
+                    )
+                    db.execute("DELETE FROM github_grants WHERE address=?", (target["address"],))
                     cancel_for_role(db, target_id, self.store.clock())
                     self.messaging.retire(db, target_id)
                     withdraw_role(db, self.store.clock(), target_id)

@@ -384,3 +384,61 @@ def test_codex_compaction_invalidates_persisted_occupancy_until_remeasured(tmp_p
     events.append(measurement({"last_token_usage": {"total_tokens": 1000}}))
     assert record().current_context_tokens == 1000
     assert tools.peek()["context_pressure"]["level"] == "normal"
+
+
+def test_refresh_policies_skips_retired_roles(tmp_path):
+    runtime = make_runtime(tmp_path)
+    first = start(runtime)
+    worker = runtime.lifecycle.hire("founder", "worker", "Own work.", request_id="hire-w")[
+        "employee_id"
+    ]
+    worker_act = start(runtime)
+    assert worker_act.employee_id == worker
+    runtime.finish(worker_act.activation_id)
+    runtime.finish(first.activation_id)
+    runtime.lifecycle.fire("founder", worker, reason="Done", request_id="fire-w")
+
+    with runtime.store.transaction() as db:
+        config = runtime.store.config(db)
+        updated = json.loads(json.dumps(config))
+        updated["profiles"]["default"]["context_window"] = 25_000
+        changed = runtime.context.refresh_policies(db, updated)
+        windows = dict(
+            db.execute(
+                "SELECT r.employee_id,c.soft_context_window FROM context_sessions c "
+                "JOIN roles r USING(session_id)"
+            ).fetchall()
+        )
+    assert changed == 1
+    assert windows == {"founder": 25_000, worker: 10_000}
+
+
+def test_diagnostics_orders_active_roles_ahead_of_retired_roles(tmp_path):
+    runtime = make_runtime(tmp_path)
+    first = start(runtime)
+    worker = runtime.lifecycle.hire("founder", "worker", "Own work.", request_id="hire-w")[
+        "employee_id"
+    ]
+    worker_act = start(runtime)
+    runtime.finish(worker_act.activation_id)
+    runtime.finish(first.activation_id)
+    runtime.lifecycle.fire("founder", worker, reason="Done", request_id="fire-w")
+    active = runtime.lifecycle.hire("founder", "active", "More work.", request_id="hire-a")[
+        "employee_id"
+    ]
+    active_act = start(runtime)
+    runtime.finish(active_act.activation_id)
+    with runtime.store.transaction() as db:
+        db.execute(
+            "UPDATE context_sessions SET observed_at=999999 WHERE session_id=("
+            "SELECT session_id FROM roles WHERE employee_id=?)",
+            (worker,),
+        )
+        db.execute(
+            "UPDATE context_sessions SET observed_at=5000 WHERE session_id=("
+            "SELECT session_id FROM roles WHERE employee_id=?)",
+            (active,),
+        )
+    diag = runtime.context.diagnostics(OWNER, limit=2)
+    assert [row["employee_id"] for row in diag["sessions"]] == [active, "founder"]
+    assert diag["sessions_omitted"] == 1

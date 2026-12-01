@@ -500,7 +500,8 @@ def test_peek_last_author_is_the_latest_unread_sender(mailroom, subject):
     assert result["threads"][0]["last_author"]["employee_id"] == bob
     assert result["threads"][0]["message_id"] == latest["message_id"]
     text = render_tool_result("peek", result)
-    label = f"Last message: founder/bob ({bob})"
+    label = "Last message: founder/bob"
+    assert f"({bob})" not in text
     assert "      " + label + (": Latest body" if subject is None else "") in text.splitlines()
 
 
@@ -693,6 +694,157 @@ def test_retirement_only_bounces_unread_and_notifies_with_preview(mailroom, monk
         assert mail.retire(db, alice)["bounces"] == []
     assert states(store, alice)[read["message_id"]] == "read"
     assert states(store, alice)[unread["message_id"]] == "undeliverable"
+
+
+def test_retirement_coalesces_action_bounces_with_address_and_skips_fyi(mailroom):
+    store, mail, founder, (alice, bob, *_), _ = mailroom
+    m1 = mail.send(founder, [alice], [], "First action", request_id="a1")["message_id"]
+    m2 = mail.send(founder, [alice], [], "Second action", request_id="a2")["message_id"]
+    mail.send(bob, [], [alice], "FYI one", request_id="fyi-1")
+    mail.send(bob, [], [alice], "FYI two", request_id="fyi-2")
+    mail.send(alice, [], [bob], "Peer handover FYI", request_id="handover")
+
+    with store.transaction() as db:
+        retired = mail.retire(db, alice)
+        bounced = mail.retire(db, bob)
+
+    assert len(retired["bounces"]) == 1
+    assert retired["undeliverable"] == 4
+    assert bounced["bounces"] == []
+    with store.read() as db:
+        body = db.execute(
+            "SELECT body FROM messages WHERE message_id=?",
+            (retired["bounces"][0],),
+        ).fetchone()[0]
+        rows = db.execute(
+            "SELECT original_message_id FROM delivery_bounces "
+            "WHERE recipient_id=? AND bounce_message_id=? ORDER BY original_message_id",
+            (alice, retired["bounces"][0]),
+        ).fetchall()
+    assert "founder/alice" in body.splitlines()[0]
+    assert "founder/alice" in body
+    assert m1 in body and m2 in body
+    assert alice not in body
+    assert [row[0] for row in rows] == sorted([m1, m2])
+    assert mail.peek(bob)["threads"] == []
+
+
+def test_introduce_drops_retired_and_reply_skips_retired_unless_action_or_sole(mailroom):
+    store, mail, founder, (alice, bob, carol, dave), _ = mailroom
+    started = mail.send(
+        founder, [alice, bob], [], "Team thread", subject="Team thread", request_id="team"
+    )
+    started2 = mail.send(
+        founder, [alice, dave], [], "Live thread", subject="Live thread", request_id="live-thread"
+    )
+    with store.transaction() as db:
+        db.execute("UPDATE roles SET employment='retired' WHERE employee_id=?", (bob,))
+        db.execute(
+            "UPDATE message_deliveries SET disposition='dismissed' WHERE employee_id=?", (bob,)
+        )
+
+    introduced = mail.introduce(
+        alice, started["message_id"], [carol], [carol], False, "Bringing Carol", request_id="intro"
+    )
+    assert introduced["status"] == "sent"
+    assert introduced["failed"] == []
+    with store.read() as db:
+        audience = json.loads(
+            db.execute(
+                "SELECT audience_json FROM conversations WHERE conversation_id=?",
+                (introduced["conversation_id"],),
+            ).fetchone()[0]
+        )
+    participant_ids = {person["employee_id"] for person in audience}
+    assert bob not in participant_ids
+    assert participant_ids == {founder, alice, carol}
+
+    with store.transaction() as db:
+        db.execute("UPDATE roles SET employment='retired' WHERE employee_id=?", (dave,))
+        db.execute(
+            "UPDATE message_deliveries SET disposition='dismissed' WHERE employee_id=?", (dave,)
+        )
+
+    silent_reply = mail.reply(
+        founder, started2["message_id"], [], "Continuing", request_id="silent-reply"
+    )
+    assert silent_reply["status"] == "sent"
+    assert silent_reply["failed"] == []
+    assert any(
+        thread["message_id"] == silent_reply["message_id"]
+        for thread in mail.peek(alice)["threads"]
+    )
+
+    targeted_reply = mail.reply(
+        founder,
+        started2["message_id"],
+        ["founder/dave"],
+        "Need Dave specifically",
+        address_only=True,
+        request_id="targeted-reply",
+    )
+    assert [person["address"] for person in targeted_reply["failed"]] == ["founder/dave"]
+
+    with store.transaction() as db:
+        db.execute("UPDATE roles SET employment='retired' WHERE employee_id=?", (alice,))
+    sole_reply = mail.reply(
+        founder, started2["message_id"], [], "Nobody left", request_id="sole-reply"
+    )
+    assert [person["address"] for person in sole_reply["failed"]] == [
+        "founder/alice",
+        "founder/dave",
+    ]
+
+    rendered = render_tool_result(
+        "reply",
+        {
+            "status": "sent",
+            "conversation_id": "c-1",
+            "message_id": "m-1",
+            "queued": [{"employee_id": "new-bob", "address": "founder/bob", "identity": "Bob"}],
+            "failed": [
+                {
+                    "employee_id": bob,
+                    "address": "founder/bob",
+                    "identity": "Old Bob",
+                    "reason": "unknown or retired",
+                }
+            ],
+        },
+    )
+    assert bob not in rendered
+    assert "founder/bob" in rendered
+
+
+def test_owner_reply_default_asks_the_sole_remaining_participant_once_others_retired(mailroom):
+    store, mail, founder, (alice, bob, *_), _ = mailroom
+    sent = mail.send(alice, [OWNER, bob], [], "Team question", request_id="team")
+    with store.transaction() as db:
+        db.execute("UPDATE roles SET employment='retired' WHERE employee_id=?", (bob,))
+    with store.transaction() as db:
+        reply = mail.reply_as_owner(db, sent["message_id"], "Go ahead")
+    assert {r["employee_id"]: r["action_required"] for r in reply["queued"]} == {alice: True}
+
+
+def test_owner_reply_does_not_dismiss_when_all_recipients_retired(mailroom):
+    store, mail, founder, (alice, bob, *_), lifecycle = mailroom
+    sent = mail.send(alice, [OWNER], [], "from alice", request_id="s-alice")
+    sent_all = mail.send(
+        alice, [OWNER, bob], [], "team all", request_id="s-all"
+    )
+    with store.transaction() as db:
+        db.execute(
+            "UPDATE roles SET employment='retired' WHERE employee_id IN (?, ?)", (alice, bob)
+        )
+
+    sole = mail.reply(OWNER, sent["message_id"], [], "acknowledging", request_id="r-sole")
+    assert sole["queued"] == [] and sole["failed"]
+    assert states(store, OWNER)[sent["message_id"]] == "pending"
+
+    mixed = mail.reply(OWNER, sent_all["message_id"], [], "noted", request_id="r-mixed")
+    assert mixed["queued"] == [] and len(mixed["failed"]) == 2
+    assert states(store, OWNER)[sent_all["message_id"]] == "pending"
+    assert lifecycle is not None
 
 
 def test_validation_and_failed_recipients_remain_inline(mailroom):

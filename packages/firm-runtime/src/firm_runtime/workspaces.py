@@ -1,6 +1,7 @@
 """Resolve employee workspace authority without exposing storage identities."""
 
 import hashlib
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -110,6 +111,7 @@ def provision_runtime_role(
             raise FirmError(f"workspace provisioning failed: {exc}") from exc
         role_id = sandbox_role_id(employee_id)
         previous = files.role_at(grant.address)
+        old = None
         if previous is not None and previous != role_id:
             records = [dict(row) for row in db.execute("SELECT * FROM roles")]
             old = next(
@@ -149,9 +151,51 @@ def provision_runtime_role(
                         "workspace replacement is waiting for retired subtree roles to finish"
                     )
         try:
-            return files.provision(role_id, grant, replace_role_id=previous)
+            path = files.provision(role_id, grant, replace_role_id=previous)
         except SandboxError as exc:
             raise FirmError(f"workspace provisioning failed: {exc}") from exc
+        archived_root = (
+            f"org/.retired/{previous}"
+            if previous is not None and previous != role_id and old is not None
+            else None
+        )
+        if archived_root is None and grant.address:
+            # After a rolled-back hire attempt, the file server may hold either nothing or an
+            # uncommitted orphan while the committed retired role's files live in org/.retired/.
+            rows = db.execute("SELECT * FROM roles ORDER BY rowid").fetchall()
+            for row in reversed(rows):
+                if row["employment"] != "retired" or row["address"] != grant.address:
+                    continue
+                archived = files.workspace_path(sandbox_role_id(row["employee_id"]))
+                if archived and archived.startswith("org/.retired/") and archived.endswith("/work"):
+                    archived_root = archived.removesuffix("/work")
+                break
+        if archived_root is not None:
+            _rewrite_archived_attachments(db, f"org/{grant.address}", archived_root)
+        return path
+
+
+def _rewrite_archived_attachments(db, old_root: str, new_root: str) -> None:
+    """Repoint stored message attachment paths after ``old_root`` is archived."""
+    prefix = old_root + "/"
+    for row in db.execute(
+        "SELECT message_id,attachments_json FROM messages "
+        "WHERE attachments_json!='[]' AND INSTR(attachments_json, ?)>0",
+        (old_root,),
+    ).fetchall():
+        attachments = json.loads(row["attachments_json"])
+        changed = False
+        for item in attachments:
+            path = item.get("path")
+            if path == old_root or (isinstance(path, str) and path.startswith(prefix)):
+                item["path"] = new_root + path[len(old_root):]
+                changed = True
+        if changed:
+            db.execute(
+                "UPDATE messages SET attachments_json=? WHERE message_id=?",
+                (json.dumps(attachments, ensure_ascii=False, separators=(",", ":")),
+                 row["message_id"]),
+            )
 
 
 def ensure_runtime_role(store: Store, sandbox_root: str | Path, employee_id: str, *, files) -> str:

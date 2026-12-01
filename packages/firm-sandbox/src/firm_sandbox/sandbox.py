@@ -1033,6 +1033,24 @@ class Sandbox:
         self.linux.rpc("retire", role_id=role_id)
         self.file_server.retire_role(role_id)
 
+    @lifecycle()
+    def purge(self, role_id, *, home: bool = True, workspace: bool = True):
+        """Purge an already-retired role's drive workspace, Linux home/Docker state, or both."""
+        role_id = identifier(role_id)
+        if not home and not workspace:
+            raise ValueError("Select at least one of home or workspace to purge")
+        if any(
+            row["role_id"] == role_id and (row.get("running") or row.get("unresolved"))
+            for row in self.states()
+        ):
+            raise RequestRefused("Stop and resolve a role's runs before purging")
+        result = {"role_id": role_id}
+        if workspace:
+            result["workspace"] = self.file_server.purge_workspace(role_id)
+        if home:
+            result["home"] = self.linux.purge(role_id)
+        return result
+
     def _check_run(self, run):
         """Refuse a run of a discarded VM generation: its run ID may name another run.
 

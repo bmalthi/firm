@@ -173,8 +173,8 @@ inspect machine-wide disk state with `firm analyze PATH --section overview` or
 `--section resources`, or **System → Health**. For per-role attribution, use `firm-sandbox --config PATH storage [ROLE]`: without ROLE it includes every account, including
 retired roles. ROLE is the sandbox role ID, `r-` followed by the employee ID (`r-e3`);
 `storage` lists them as keys. Its JSON `roles` map reports `retired`, plus `du -s -x
--B1` allocated-byte estimates under `scratch` and `docker` (the rootless Docker data
-root, `~/.local/share/docker`). Each root is opened descriptor-by-descriptor
+-B1` allocated-byte estimates under `scratch`, `docker` (the rootless Docker data
+root, `~/.local/share/docker`), `work` and `.firm`. Each root is opened descriptor-by-descriptor
 (`_open_relative_dir(..., same_device=True)` with `O_NOFOLLOW`) without following symlinks
 or crossing filesystem boundaries before running `du -s -x -B1 /proc/self/fd/{fd}/.`;
 `du` does not follow symlinks inside the measured trees or cross filesystem boundaries,
@@ -201,9 +201,8 @@ running or woken meanwhile, pause it first with
 `firm stop-role DIRECTORY EMPLOYEE_ID --request-id ID` (the employee ID, such as `e3`, not
 the sandbox role ID), wait for its run to finish, and resume it with `firm resume-role`
 afterwards. It starts the role's user manager and rootless Docker daemon, stops running
-containers, then prunes stopped containers, dangling images and ordinary build cache, then
-stops and verifies
-the slice and recreates scratch empty (`0700`, role-owned). It returns `reclaim.categories`
+containers, then prunes stopped containers, dangling images and ordinary build cache, then stops and verifies
+the slice and recreates scratch empty (`0700`, role-owned). Tagged images, volumes, `work` and `.firm` stay. It returns `reclaim.categories`
 (`scratch`, `docker_containers`, `docker_image_deletion_records`, `docker_build_cache`), each with
 removed `count` and `bytes`, `skipped` reasons, `completed` and `timed_out`; image
 counts are untagging and layer records, not distinct images; if Docker is unavailable
@@ -241,7 +240,11 @@ stdout is removed from `firm-sandbox logs`).
 While the firm is running, the dispatcher disposes then retires idle fired roles,
 retrying failures after fifteen minutes.
 `firm-sandbox --config PATH retire ROLE` only retires the identity and preserves its files;
-it refuses running or unresolved runs. Summary roles retire without disposal.
+it refuses running or unresolved runs. Summary roles retire without disposal. `firm-sandbox
+--config PATH purge ROLE [--home | --workspace]` permanently deletes an already-retired or
+archived role's drive workspace tree (once its child workspaces have been purged) and,
+for retired guest accounts, clears `work`, `.firm`, tagged images, build cache and volumes
+while keeping UID tombstones intact.
 
 When a temporary employee's last allocated work period finishes (completed, or failed by a
 refusal or an unclassified failure, not by a runtime stop — inactivity timeout, owner stop

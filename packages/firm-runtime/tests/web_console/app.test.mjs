@@ -456,3 +456,60 @@ test("source ages tick every second and go stale when the snapshot stops updatin
   assert.match($("#sampled-at").textContent, /^Stale/);
   assert.equal($("#status-age").hidden, false);
 });
+
+test("selectRecipient rejects retired snapshot roles lacking activity and preserves pre-snapshot fallback", async (t) => {
+  const {window, server, $} = await boot(t, {
+    setup: (srv) => {
+      srv.extra = {
+        readiness: {sampled_at: 0, rows: [rows[1]]},
+        roles: [{...roles[0], employment: "retired"}, roles[1]],
+      };
+    },
+  });
+  $("#instruct-founder").click();
+  assert.equal($("#send-recipients").value, "e2");
+
+  server.extra = {
+    readiness: {sampled_at: 0, rows},
+    roles: [{...roles[0], employment: "active"}, roles[1]],
+  };
+  await window.clock.advance(3000);
+  $("#instruct-founder").click();
+  assert.equal($("#send-recipients").value, "e1");
+});
+
+test("a selected recipient the next snapshot no longer lists is dropped, not re-added by id", async (t) => {
+  const {window, server, $} = await boot(t);
+  $("#send-recipients").value = "e2";
+  server.extra = {readiness: {sampled_at: 0, rows: [rows[0]]}, roles: [roles[0]]};
+  await window.clock.advance(3000);
+  assert.deepEqual([...$("#send-recipients").options].map((option) => option.value), ["e1"]);
+  assert.equal($("#send-recipients").value, "e1");
+});
+
+test("reply UI reports retired-recipient failures accurately without claiming marked done", async (t) => {
+  const {server, $} = await boot(t, {
+    hash: "#inbox",
+    setup: (srv) => { srv.inbox = [message("m1")]; },
+  });
+  $("#messages [data-message-id=m1] .reply-button").click();
+  await settle();
+  server.post = () => json({ok: true, queued: [], failed: [{employee_id: "e2", reason: "retired"}]});
+  await send($, "Still here?");
+  assert.equal($("#send-status").textContent, "Not delivered: recipient retired.");
+  assert.equal($("#notice").hidden, false);
+  assert.ok($("#notice").classList.contains("error"));
+  assert.ok(!$("#send-status").textContent.includes("marked done"));
+
+  $("#messages [data-message-id=m1] .reply-button").click();
+  await settle();
+  server.post = () => json({
+    ok: true,
+    queued: [{employee_id: "e3"}],
+    failed: [{employee_id: "e2", reason: "retired"}],
+  });
+  await send($, "Forwarding");
+  assert.equal($("#send-status").textContent, "Sent; unavailable recipients were skipped.");
+  assert.equal($("#notice").hidden, false);
+  assert.ok(!$("#notice").classList.contains("error"));
+});

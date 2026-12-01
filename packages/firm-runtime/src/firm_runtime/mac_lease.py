@@ -576,8 +576,11 @@ class MacLease:
                     holder
                     for holder in self._holders(db)
                     if db.execute(
-                        "SELECT 1 FROM activations WHERE activation_id=? "
-                        "AND state IN ('admitted','running')",
+                        "SELECT 1 FROM activations a "
+                        "JOIN roles r USING(employee_id) "
+                        "LEFT JOIN sandbox_runs s ON s.activation_id=a.activation_id "
+                        "WHERE a.activation_id=? AND a.state IN ('admitted','running') "
+                        "AND r.employment='active' AND s.stop_cause IS NULL",
                         (holder["activation_id"],),
                     ).fetchone() is None
                 ]

@@ -1453,3 +1453,34 @@ def test_fresh_selection_reads_one_clock_for_holds_and_eligibility(tmp_path):
         finally:
             ticking[0] = False
     assert (selected["profile"], selected["account_id"]) == ("alternate", "c")
+
+
+def test_record_failure_for_retired_role_holds_shared_dependency_without_pin_or_notice(system):
+    runtime, _ = system
+    first = start(runtime)
+    worker = runtime.lifecycle.hire("founder", "worker", "Own work.", request_id="hire-w")[
+        "employee_id"
+    ]
+    worker_inv = runtime.admit()
+    runtime.mark_started(worker_inv.activation_id)
+    runtime.finish(worker_inv.activation_id)
+    runtime.finish(first.activation_id)
+
+    with runtime.store.transaction() as db:
+        db.execute("UPDATE roles SET employment='retired' WHERE employee_id=?", (worker,))
+        db.execute("DELETE FROM message_deliveries")
+        auth_incident = runtime.accounts.record_failure(db, worker_inv.session_id, "auth")
+        quota_incident = runtime.accounts.record_failure(
+            db, worker_inv.session_id, "quota", until=2000.0
+        )
+        pin = db.execute(
+            "SELECT 1 FROM role_dependencies WHERE employee_id=?", (worker,)
+        ).fetchone()
+        founder_notices = db.execute(
+            "SELECT COUNT(*) FROM message_deliveries d JOIN messages m USING(message_id) "
+            "WHERE d.employee_id='founder' AND m.regarding_id IN (?,?)",
+            (auth_incident, quota_incident),
+        ).fetchone()[0]
+    assert quota_incident in open_incidents(runtime)
+    assert pin is None
+    assert founder_notices == 0

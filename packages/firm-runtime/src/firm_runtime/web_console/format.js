@@ -150,11 +150,30 @@ export const pageTitle = (base, count) => count > 0 ? `(${count}) ${base}` : bas
 // Roles. A role known only by id or address is resolved from the snapshot's readiness
 // rows, then its roles; what is given fills in only what the lookup does not find. Only the
 // role's naming fields come back, so a change in its readiness never looks like a new role.
+// An exact employee id wins; an address reused after a retirement names the active holder.
 export function findRole(snapshot, role = {}) {
-  const match = (row) => (role.employee_id && row.employee_id === role.employee_id) || (role.address && row.address === role.address);
-  const found = snapshot?.readiness?.rows?.find(match) || snapshot?.roles?.find(match) || {};
+  const rows = snapshot?.readiness?.rows || [];
+  const roles = snapshot?.roles || [];
+  const byId = (r) => role.employee_id && r.employee_id === role.employee_id;
+  const byAddress = (r) => role.address && r.address === role.address;
+  const active = (match) => (r) => match(r) && !isRetiredRole(r);
+  const found = rows.find(byId) || roles.find(byId)
+    || rows.find(active(byAddress)) || roles.find(active(byAddress))
+    || rows.find(byAddress) || roles.find(byAddress) || {};
   const pick = (key) => found[key] || role[key] || undefined;
-  return Object.fromEntries(["employee_id", "address", "identity"].map((key) => [key, pick(key)]).filter(([, value]) => value));
+  // Only the stable fact of retirement is carried, not live activity, so a role's readiness
+  // changing never looks like a change to a record that names it.
+  const retired = isRetiredRole(found) || isRetiredRole(role) ? {employment: "retired"} : {};
+  return {...Object.fromEntries(["employee_id", "address", "identity"]
+    .map((key) => [key, pick(key)]).filter(([, value]) => value)), ...retired};
+}
+// A retired role keeps its path, marked, so a reused address is not mistaken for its new holder.
+// A name that was only its path is dropped, so the path is not shown twice.
+export function retiredTitle(role) {
+  if (!isRetiredRole(role) || !role.address) return role;
+  const identity = role.identity && role.identity !== role.address ? role.identity : undefined;
+  const {identity: _unused, ...rest} = role;
+  return {...rest, ...(identity ? {identity} : {}), address: `${role.address} [retired]`};
 }
 // A role mentioned in text is named by its address path.
 export const roleHandle = (role) => role?.address || "Unknown";
@@ -371,10 +390,17 @@ export function subscriptionQuotaDetail(quota, formatTime = time, formatAge = ag
   return "";
 }
 
+export function isRetiredRole(role) {
+  return Boolean(role && (role.activity === "retired" || role.employment === "retired"));
+}
+
 // Derive each reply's complete audience and independent action defaults.
 export function replyActionSelection(audience, selected = null) {
-  const recipients = [...new Map(audience.filter((person) => person.employee_id !== "owner")
-    .map((person) => [person.employee_id || person.reference, person])).values()];
+  const recipients = [...new Map(
+    audience
+      .filter((person) => person.employee_id !== "owner" && person.employment !== "retired")
+      .map((person) => [person.employee_id || person.reference, person])
+  ).values()];
   return {recipients, selected: selected ?? (recipients.length === 1
     ? [recipients[0].employee_id || recipients[0].reference] : [])};
 }

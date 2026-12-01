@@ -110,10 +110,10 @@ def test_hiring_with_an_unconfigured_profile_is_a_configuration_error(tmp_path):
 
 
 def test_template_values_are_substituted_once_and_user_text_stays_literal():
-    marker = "${employee_id} and {mandate} cost $$"
-    result = render("results", "hire_queued", address=marker, employee_id="e1")
+    marker = "${address} and {mandate} cost $$"
+    result = render("results", "hire_queued", address=marker)
     assert result.count(marker) == 1
-    assert "e1" in result
+    assert "e1" not in result
     assert render("tools", "hire", mandate_guidance=marker).count(marker) == 1
     rendered = render_tool_result("read", {
         "status": "read", "subject": "Literal", "message_id": "m1", "reader_id": "e1",

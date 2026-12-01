@@ -758,7 +758,7 @@ def test_mail_notice_orders_owner_operations_manager_then_oldest(system):
     ]
     assert render_tool_result("get_role", shown).endswith(
         "\n\nNew mail: 2 from Owner, 1 from Operations, 1 from founder, "
-        f"1 from founder/early ({peers[0]}), 1 from founder/late ({peers[1]})."
+        "1 from founder/early, 1 from founder/late."
     )
     assert pending(runtime, child) == before
 

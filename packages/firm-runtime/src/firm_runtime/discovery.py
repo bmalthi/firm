@@ -18,7 +18,7 @@ from firm_sandbox.strict_json import json_value
 from .errors import FirmError
 from .prompt_resources import render
 from .response_limits import CONTROL_RESERVE_BYTES, DETAIL_RESULT_BYTES, LIST_RESULT_BYTES
-from .store import OWNER, Store, encoded
+from .store import OPERATIONS, OWNER, Store, encoded
 from .workspaces import workspace_path
 
 MAX_DISCOVERY_BYTES = DETAIL_RESULT_BYTES - CONTROL_RESERVE_BYTES
@@ -189,8 +189,23 @@ class Discovery:
             (employee_id,),
         ).fetchone()
         if row is None:
-            return {"status": "missing", "revision": None, "author_id": None, "body": ""}
-        return {"status": "available", **dict(row)}
+            return {
+                "status": "missing",
+                "revision": None,
+                "author_id": None,
+                "author_address": None,
+                "body": "",
+            }
+        data = dict(row)
+        author_id = data["author_id"]
+        if author_id in {None, OWNER, OPERATIONS}:
+            author_address = author_id
+        else:
+            author = db.execute(
+                "SELECT address FROM roles WHERE employee_id=?", (author_id,)
+            ).fetchone()
+            author_address = author["address"] if author is not None else None
+        return {"status": "available", **data, "author_address": author_address}
 
     def _source_snapshot(self, role: dict, mandate: dict) -> str:
         return _digest(
@@ -238,11 +253,7 @@ class Discovery:
             if path is not None:
                 workspace = f"{references['drive']}/{path}"
                 report = target["address"].startswith(actor_address + "/")
-                access = (
-                    "read_write"
-                    if report and target["employment"] != "retired"
-                    else "read_only"
-                )
+                access = "read_write" if report else "read_only"
         result = {"path": workspace, "access": access}
         if not line:
             result["visibility"] = "reporting_line"
@@ -378,6 +389,7 @@ class Discovery:
             "mandate": {
                 "status": mandate["status"],
                 "author_id": mandate["author_id"],
+                "author_address": mandate["author_address"],
                 "revision": mandate["revision"],
                 "digest": _digest(mandate["body"])
                 if mandate["status"] == "available"

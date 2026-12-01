@@ -33,7 +33,7 @@ _OWNER_ACTIONABLE = (
 def readiness(db, now, employee_id=None, cutoff=None, *, can_select=None):
     facts = _load_facts(db, now, can_select)
     rows = []
-    for role in db.execute("SELECT rowid,* FROM roles"):
+    for role in db.execute("SELECT rowid,* FROM roles ORDER BY (employment='retired'), rowid"):
         eid = role["employee_id"]
         if employee_id and eid != employee_id or cutoff is not None and role["rowid"] > cutoff:
             continue
@@ -155,6 +155,36 @@ def _role_row(db, now, role, facts):
             evidence.append(fact)
 
     execution = facts.active.get(eid)
+    if role["employment"] == "retired":
+        add("retired")
+        if execution:
+            add(execution["state"], execution)
+            stable.append(execution["activation_id"])
+            add("exit_pending")
+        guide = facts.guidance_records.get(eid)
+        appointment = facts.terms.get(eid, {"kind": "durable"})
+        return {
+            "id": "role:" + eid,
+            "employee_id": eid,
+            "address": role["address"],
+            "identity": identity(dict(role)),
+            "level": level_of(role, config),
+            "guidance": guidance.view(db, role, config, guide),
+            "activity": "retired",
+            "primary_reason": reasons[0],
+            "reasons": reasons,
+            "evidence": evidence,
+            "pending_mail": None,
+            "account_options": [],
+            "appointment": appointment,
+            "stable_evidence": stable,
+            "next_check_at": None,
+            "sampled_at": now,
+            "actionable_by": None,
+            "evidence_limits": [
+                "Stored evidence only; no account selected or live host verified."
+            ],
+        }
     guide, appointment = _state_reasons(now, role, execution, facts, add, stable, deadlines)
     due = _wake_reasons(now, eid, execution, facts, add, stable, deadlines)
     if len(facts.active) >= config["max_active"] and not execution:

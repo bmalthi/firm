@@ -159,3 +159,47 @@ test("disk readings are fetched at most once a minute and mark low or stale disk
   assert.equal(resources(), 2);
   assert.match(disk().textContent, /stale reading/);
 });
+
+test("role names prefer exact employee_id and non-retired entries when an address was reused", async (t) => {
+  const {$, panel} = system(t);
+  await panel.update(snapshot({
+    roles: [{employee_id: "e2", address: "founder/eng", identity: "Active Eng"}],
+    readiness: {
+      rows: [
+        {employee_id: "e1", address: "founder/eng", identity: "Retired Eng", activity: "retired", reasons: ["retired"]},
+        {employee_id: "e2", address: "founder/eng", identity: "Active Eng", activity: "idle", reasons: []},
+      ],
+    },
+    github: {
+      repositories: [
+        {repository: "acme/old", employee_id: "e1", address: "founder/eng", created_at: 10, purpose: "Legacy"},
+        {repository: "acme/new", employee_id: "e2", address: "founder/eng", created_at: 20, purpose: "Current"},
+      ],
+      grants: [
+        {repository: "acme/new", address: "founder/eng", access: "write", source: "created", created_at: 20},
+      ],
+      revocations: [],
+    },
+  }), live());
+  const rows = [...$("#github-history").querySelectorAll("article")].map((node) => node.textContent);
+  assert.ok(rows.some((text) => text.includes("acme/old") && text.includes("Created by founder/eng [retired]")));
+  assert.ok(rows.some((text) => text.includes("acme/new") && /Created by founder\/eng(?! \[retired\])/.test(text)));
+  assert.ok(rows.some((text) => text.includes("founder/eng · write · created")));
+});
+
+test("a retired role's history record is titled by its marked path, distinct from its address's new holder", async (t) => {
+  const {$, panel} = system(t);
+  await panel.update(snapshot({
+    readiness: {rows: [
+      {employee_id: "e1", address: "founder/eng", identity: "founder/eng", activity: "retired", reasons: ["retired"]},
+      {employee_id: "e2", address: "founder/eng", identity: "founder/eng", activity: "idle", reasons: []},
+    ]},
+    failure_history: [
+      {activation_id: "a1", employee_id: "e1", address: "founder/eng", finished_at: 10, failure_category: "provider_error"},
+      {activation_id: "a2", employee_id: "e2", address: "founder/eng", finished_at: 20, failure_category: "provider_error"},
+    ],
+  }), live());
+  const title = (id) => $("#failure-history").querySelector(`[data-record-id=${id}] .role-name`).textContent;
+  assert.equal(title("a1"), "founder/eng [retired]");
+  assert.equal(title("a2"), "founder/eng");
+});

@@ -16,7 +16,7 @@ from .console_context import ConsoleContext, error_response
 from .errors import FirmError
 from .messaging import MAX_BODY_BYTES, MAX_PARTICIPANTS
 from .requests import normalize_denial_reason
-from .store import OWNER
+from .store import OPERATIONS, OWNER
 
 
 def regarding_value(db, message, now):
@@ -49,6 +49,38 @@ def regarding_value(db, message, now):
             "resolved_by": row["decided_by"] if row else None,
         }
     return {"kind": kind, "id": reference, "status": status, **resolution}
+
+
+def _employments(db, rows) -> dict[str, str]:
+    ids = {
+        person["employee_id"]
+        for row in rows
+        for person in json.loads(row["audience_json"])
+        if person.get("employee_id") and person["employee_id"] not in {OWNER, OPERATIONS}
+    }
+    if not ids:
+        return {}
+    placeholders = ",".join("?" for _ in ids)
+    return {
+        row["employee_id"]: row["employment"]
+        for row in db.execute(
+            f"SELECT employee_id,employment FROM roles WHERE employee_id IN ({placeholders})",
+            tuple(ids),
+        )
+    }
+
+
+def _reply_audience(audience_json: str, employments: dict[str, str]) -> list[dict]:
+    return [
+        {
+            **person,
+            "employment": employments.get(
+                person.get("employee_id"),
+                "active" if person.get("employee_id") in {OWNER, OPERATIONS} else "retired",
+            ),
+        }
+        for person in json.loads(audience_json)
+    ]
 
 
 def messages_value(
@@ -97,9 +129,10 @@ def messages_value(
         shown = rows[:limit]
         now = runtime.store.clock()
         envelopes = []
+        employments = _employments(db, shown)
         for row in shown:
             envelope = runtime.messaging.envelope(row)
-            envelope["reply_audience"] = json.loads(row["audience_json"])
+            envelope["reply_audience"] = _reply_audience(row["audience_json"], employments)
             envelope["regarding"] = regarding_value(db, row, now)
             if view is not None:
                 envelope["owner_delivery"] = {
@@ -134,6 +167,8 @@ def results_value(ctx: ConsoleContext, limit: int) -> dict:
             "LIMIT ?",
             (OWNER, limit + 1),
         ).fetchall()
+        shown = rows[:limit]
+        employments = _employments(db, shown)
         return {
             "results": [
                 {
@@ -143,7 +178,7 @@ def results_value(ctx: ConsoleContext, limit: int) -> dict:
                     "subject": row["subject"],
                     **({"preview": " ".join(row["body"].split())[:80]}
                        if row["subject"] is None else {}),
-                    "reply_audience": json.loads(row["audience_json"]),
+                    "reply_audience": _reply_audience(row["audience_json"], employments),
                     "author": {
                         "employee_id": row["author_id"],
                         "address": row["author_address"],
@@ -151,7 +186,7 @@ def results_value(ctx: ConsoleContext, limit: int) -> dict:
                     },
                     "created_at": row["created_at"],
                 }
-                for row in rows[:limit]
+                for row in shown
             ],
             "truncated": len(rows) > limit,
             "sampled_at": runtime.store.clock(),

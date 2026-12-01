@@ -27,16 +27,29 @@ class ContextSnapshot:
 
 
 def _model_facing(envelope: dict[str, Any]) -> dict[str, Any]:
-    """Present stored epoch seconds as dates a model reads correctly.
+    """Present stored epoch seconds as dates a model reads correctly, hiding internal IDs.
 
     Models misread raw epoch floats (1789604683.1 became the year 2789). Stored
     values and ordering stay epoch floats; only the rendered source changes, and
     it changes before any byte measurement.
     """
-    created = envelope.get("created_at")
+    result = dict(envelope)
+    created = result.get("created_at")
     if isinstance(created, (int, float)) and not isinstance(created, bool):
-        return {**envelope, "created_at": utc_iso(created)}
-    return envelope
+        result["created_at"] = utc_iso(created)
+    author = result.get("author")
+    if isinstance(author, dict):
+        result["author"] = {k: v for k, v in author.items() if k != "employee_id"}
+    for field in ("recipients", "participants"):
+        people = result.get(field)
+        if isinstance(people, list):
+            result[field] = [
+                {k: v for k, v in item.items() if k != "employee_id"}
+                if isinstance(item, dict)
+                else item
+                for item in people
+            ]
+    return result
 
 
 def _encoded_size(value: Any) -> int:

@@ -243,3 +243,30 @@ test("conversation details load stored messages on request and stay open across 
   await settle();
   assert.equal($("#analysis-content .analysis-detail").open, true);
 });
+
+test("retired entries in role_labels are tagged with [retired]", async () => {
+  const retiredLabels = {
+    e1: {identity: "Founder", address: "founder", employment: "active"},
+    e2: {identity: "Former Lead", address: "founder/lead", employment: "retired"},
+  };
+  const context = analysis({routes: {
+    overview: () => ({firm_state: "running", coverage: {journal_recording_from: 0}, role_labels: retiredLabels}),
+    timeline: () => pageOf([period("a1", {employee_id: "e2"})], {role_labels: retiredLabels}),
+  }});
+  const {$} = context;
+  await openPanel(context);
+  const options = $("#analysis-role").options.map((option) => option.textContent);
+  assert.deepEqual(options, ["All roles", "founder", "founder/lead [retired]"]);
+  assert.match(cells(bodyRows($)[0])[0], /Former Lead.*founder\/lead \[retired\]/);
+});
+
+test("a retired role whose name is its path shows the marked path once", async () => {
+  const labels = {e2: {identity: "founder/a", address: "founder/a", employment: "retired"}};
+  const context = analysis({routes: {
+    overview: () => ({firm_state: "running", coverage: {journal_recording_from: 0}, role_labels: labels}),
+    timeline: () => pageOf([period("a1", {employee_id: "e2"})], {role_labels: labels}),
+  }});
+  const {$} = context;
+  await openPanel(context);
+  assert.equal(cells(bodyRows($)[0])[0], "founder/a [retired]");
+});

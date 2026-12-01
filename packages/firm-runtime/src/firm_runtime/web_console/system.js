@@ -1,5 +1,5 @@
 // System owns these observations; analysis.js keeps its persistent diagnostic panel.
-import {age, bytes, measurements, number, machineName, incidentStatus, incidentTitle, decisionStatus, vmState, runtimeState, subscriptionQuotaDetail, findRole, codeLabel, incidentKindLabel, roleHandle} from "./format.js";
+import {age, bytes, measurements, number, machineName, incidentStatus, incidentTitle, decisionStatus, vmState, runtimeState, subscriptionQuotaDetail, findRole, retiredTitle, codeLabel, incidentKindLabel, roleHandle} from "./format.js";
 import {exactTime} from "./dom.js";
 
 export function createSystem({$, api, element, time, sourceText, info, stamp, roleTitle, syncChildren}) {
@@ -38,7 +38,8 @@ export function createSystem({$, api, element, time, sourceText, info, stamp, ro
     syncChildren(root, retained);
   }
 
-  const role = (employee_id, address) => findRole(snapshot, {employee_id, address});
+  // Every role System names, as a title or in text, carries the retired mark on its path.
+  const role = (employee_id, address) => retiredTitle(findRole(snapshot, {employee_id, address}));
   const handle = (employee_id, address) => roleHandle(role(employee_id, address));
   function observation(label, value, measured) {
     const row = element("tr");
@@ -133,7 +134,7 @@ export function createSystem({$, api, element, time, sourceText, info, stamp, ro
     const traffic = page.rows.map((role) => {
       const row = keyed(element("article", "history-row"), role.id);
       const title = element("strong");
-      title.append(roleTitle(findRole(snapshot, {...page.role_labels?.[role.employee_id], employee_id: role.employee_id})));
+      title.append(roleTitle(retiredTitle(findRole(snapshot, {...page.role_labels?.[role.employee_id], employee_id: role.employee_id}))));
       row.append(title,
         metaLine(`${number(role.requests)} requests · ${number(role.denied)} denied · ${bytes(role.bytes_up)} sent · ${bytes(role.bytes_down)} received`,
           `Role ${role.employee_id || "unknown"} · sandbox role ${role.sandbox_role || "unknown"}`, "Traffic details"));
@@ -209,7 +210,7 @@ export function createSystem({$, api, element, time, sourceText, info, stamp, ro
     })), "No failed or interrupted work periods recorded.");
     const github = snapshot.github;
     history("github-history", [
-      ...github.repositories.map((item) => ({key: `repo:${item.repository}`, title: item.repository, at: item.created_at, text: `Created by ${handle(null, item.address)} ${time(item.created_at)} · ${item.purpose}`})),
+      ...github.repositories.map((item) => ({key: `repo:${item.repository}`, title: item.repository, at: item.created_at, text: `Created by ${handle(item.employee_id, item.address)} ${time(item.created_at)} · ${item.purpose}`})),
       ...github.grants.map((item) => ({key: `grant:${item.repository}:${item.address}`, title: item.repository, at: item.created_at, text: `${handle(null, item.address)} · ${item.access} · ${item.source} ${time(item.created_at)}`})),
       ...github.revocations.map((item) => ({key: `revoke:${item.repository}:${item.address}`, title: item.repository, at: item.revoked_at, text: `Revoked by you for ${item.address ? handle(null, item.address) : "every role"} ${time(item.revoked_at)}`})),
     ], "No repositories created or access requested.");

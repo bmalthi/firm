@@ -166,7 +166,7 @@ def test_retirement_revokes_the_login_and_refuses_reuse(server):
         provision(server, "r-never")
 
 
-def test_retirement_leaves_its_work_read_only_to_its_reporting_line(server):
+def test_retirement_leaves_its_work_writable_to_ancestors(server):
     server.start()
     server.provision("r-eng", Organization("founder/eng"))
     server.provision("r-api", Organization("founder/eng/api"))
@@ -177,25 +177,22 @@ def test_retirement_leaves_its_work_read_only_to_its_reporting_line(server):
     steps = dict(server.log)
     (strip,) = [argv for argv in steps["retire"] if argv[0] == "setfacl"]
     assert strip[:4] == ["setfacl", "-R", "-x", f"u:{api},d:u:{api}"]
-    # Every entry that let anyone write the vacated work goes before the read-only grants.
+    # Every entry that let anyone write the vacated work goes before the vacated grants.
     assert steps["grants"][0] == ["setfacl", "-R", "-b", "/srv/firm/org/founder/eng/api/work"]
     assert [path.rsplit("/", 1)[1] for path in strip[4:]] == ["org", "shared"]
-    read_only = [
+    ancestor_write = [
         "setfacl",
         "-R",
         "-m",
-        f"u:{eng}:rx,d:u:{eng}:rx",
+        f"u:{eng}:rwx,d:u:{eng}:rwx",
         "/srv/firm/org/founder/eng/api/work",
     ]
-    assert read_only in steps["grants"]
+    assert ancestor_write in steps["grants"]
     assert not any(web in argv[-2] or api in argv[-2] for argv in steps["grants"])
     server.log.clear()
     server.start()
     grants = dict(server.log)["grants"]
-    assert read_only in grants
-    assert not any(
-        argv[-1] == "/srv/firm/org/founder/eng/api/work" and "rwx" in argv[-2] for argv in grants
-    )
+    assert ancestor_write in grants
     assert not any(api in " ".join(argv) for argv in grants)
 
 
@@ -268,15 +265,24 @@ def test_replacement_archives_the_subtree_for_the_reporting_line_only(server):
     ]
     archive, hire = server.log[2][1], server.log[5][1]
     assert archive[0] == ["setfacl", "-R", "-b", "/srv/firm/org/.retired/r-eng"]
-    for work in ("org/.retired/r-eng/work", "org/.retired/r-eng/api/work"):
+    for work, eng2_rights in (
+        ("org/.retired/r-eng/work", "rx"),
+        ("org/.retired/r-eng/api/work", "rwx"),
+    ):
         assert [
             "setfacl",
             "-R",
             "-m",
-            f"u:{founder}:rx,d:u:{founder}:rx",
+            f"u:{founder}:rwx,d:u:{founder}:rwx",
             f"/srv/firm/{work}",
         ] in archive
-        assert ["setfacl", "-R", "-m", f"u:{eng2}:rx,d:u:{eng2}:rx", f"/srv/firm/{work}"] in hire
+        assert [
+            "setfacl",
+            "-R",
+            "-m",
+            f"u:{eng2}:{eng2_rights},d:u:{eng2}:{eng2_rights}",
+            f"/srv/firm/{work}",
+        ] in hire
     assert ["setfacl", "-m", f"u:{founder}:x", "/srv/firm/org/.retired"] in archive
     assert not any(ops in " ".join(argv) for argv in archive + hire)
     assert server.workspace_path("r-eng") == "org/.retired/r-eng/work"
@@ -292,7 +298,21 @@ def test_replacement_archives_the_subtree_for_the_reporting_line_only(server):
     grants = dict(server.log)["grants"]
     archived = [argv for argv in grants if ".retired" in argv[-1]]
     assert archived and all(founder in argv[-2] or eng2 in argv[-2] for argv in archived)
-    assert all(argv[-2].endswith(("rx", ":x")) for argv in archived)
+    assert all(
+        argv[-2].endswith(":x")
+        or (argv[-2].startswith(f"u:{founder}:") and argv[-2].endswith("rwx"))
+        or (
+            argv[-2].startswith(f"u:{eng2}:")
+            and argv[-1].endswith("/r-eng/work")
+            and argv[-2].endswith("rx")
+        )
+        or (
+            argv[-2].startswith(f"u:{eng2}:")
+            and argv[-1].endswith("/api/work")
+            and argv[-2].endswith("rwx")
+        )
+        for argv in archived
+    )
     accounts = json.loads(server.record.read_text())["accounts"]
     for role in ("r-eng", "r-api"):
         assert not any(accounts[role]["account"] in " ".join(argv) for argv in grants)
@@ -656,7 +676,14 @@ def test_owner_browse_is_bounded_and_does_not_follow_guest_links(server, tmp_pat
 
     assert server.browse_roots() == [
         {"path": "shared", "label": "Shared deliverables", "address": None},
-        {"path": root, "label": "r-one", "address": "r-one"},
+        {
+            "path": root,
+            "label": "r-one",
+            "address": "r-one",
+            "role_id": "r-one",
+            "retired": False,
+            "archived": False,
+        },
     ]
     listing = server.browse_list(root)
     assert {entry["name"]: entry["type"] for entry in listing["entries"]} == {
@@ -974,3 +1001,105 @@ def test_stop_and_discard_wait_for_the_ledger_lock(server, operation):
         holder.join(2)
         worker.join(2)
     assert done.is_set()
+
+
+def test_browse_roots_labels_and_sorts_retired_and_archived_workspaces(server):
+    server.start()
+    provision_at(server, "r-founder", "founder")
+    provision_at(server, "r-eng", "founder/eng")
+    provision_at(server, "r-api", "founder/eng/api")
+    provision_at(server, "r-solo", "founder/solo")
+    server.retire_role("r-solo")
+    server.provision("r-eng2", Organization("founder/eng"), replace_role_id="r-eng")
+    server.retire_role("r-eng")
+    server.retire_role("r-api")
+
+    roots = server.browse_roots()
+    assert [(r["label"], r.get("role_id"), r.get("retired"), r.get("archived")) for r in roots] == [
+        ("Shared deliverables", None, None, None),
+        ("founder", "r-founder", False, False),
+        ("founder/eng", "r-eng2", False, False),
+        ("founder/eng (archived r-eng)", "r-eng", True, True),
+        ("founder/eng/api (archived r-api)", "r-api", True, True),
+        ("founder/solo (retired)", "r-solo", True, False),
+    ]
+
+
+def test_profiles_skips_retired_roles(server):
+    server.start()
+    provision_at(server, "r-active", "founder/active")
+    provision_at(server, "r-retired", "founder/old")
+    (server.tree / "org/founder/active/work/profile.md").write_text("# Active\n")
+    (server.tree / "org/founder/old/work/profile.md").write_text("# Old\n")
+    server.retire_role("r-retired")
+    assert set(server.profiles()) == {"r-active"}
+
+
+def test_purge_workspace_removes_retired_and_archived_trees_and_refuses_live_or_parents(server):
+    server.start()
+    provision_at(server, "r-founder", "founder")
+    provision_at(server, "r-eng", "founder/eng")
+    provision_at(server, "r-api", "founder/eng/api")
+    provision_at(server, "r-solo", "founder/branch/solo")
+    deep = server.tree / "org/founder/branch/solo/work"
+    for level in range(45):
+        deep = deep / f"d{level}"
+    deep.mkdir(parents=True)
+    (deep / "leaf.txt").write_text("deep")
+
+    with pytest.raises(RequestRefused, match="Retire a role"):
+        server.purge_workspace("r-founder")
+
+    server.retire_role("r-solo")
+    solo_uid = server._load()["accounts"]["r-solo"]["uid"]
+    receipt = server.purge_workspace("r-solo")
+    assert receipt == {
+        "role_id": "r-solo",
+        "purged": True,
+        "path": "org/founder/branch/solo/work",
+    }
+    assert not (server.tree / "org/founder/branch/solo").exists()
+    assert not (server.tree / "org/founder/branch").exists()
+    assert (server.tree / "org/founder").exists()
+    assert server.purge_workspace("r-solo") == {"role_id": "r-solo", "purged": False, "path": None}
+    ledger = server._load()
+    assert "r-solo" not in ledger["roles"]
+    assert "founder/branch/solo" not in ledger["addresses"]
+    assert ledger["accounts"]["r-solo"]["uid"] == solo_uid
+
+    server.provision("r-eng2", Organization("founder/eng"), replace_role_id="r-eng")
+    server.retire_role("r-eng")
+    server.retire_role("r-api")
+    with pytest.raises(RequestRefused, match="Purge child workspaces"):
+        server.purge_workspace("r-eng")
+
+    assert server.purge_workspace("r-api") == {
+        "role_id": "r-api",
+        "purged": True,
+        "path": "org/.retired/r-eng/api/work",
+    }
+    assert server.purge_workspace("r-eng") == {
+        "role_id": "r-eng",
+        "purged": True,
+        "path": "org/.retired/r-eng/work",
+    }
+    assert not (server.tree / "org/.retired/r-eng").exists()
+    assert (server.tree / "org/founder/eng/work").exists()
+
+
+def test_purge_workspace_refuses_non_empty_role_dir_and_preserves_ledger(server):
+    server.start()
+    provision_at(server, "r-founder", "founder")
+    provision_at(server, "r-extra", "founder/extra")
+    role_dir = server.tree / "org/founder/extra"
+    (role_dir / "keep.txt").write_text("stray file outside work")
+    server.retire_role("r-extra")
+
+    with pytest.raises(RequestRefused, match="Workspace directory is not empty"):
+        server.purge_workspace("r-extra")
+
+    assert not (role_dir / "work").exists()
+    assert (role_dir / "keep.txt").exists()
+    ledger = server._load()
+    assert "r-extra" in ledger["roles"]
+    assert ledger["addresses"]["founder/extra"] == "r-extra"

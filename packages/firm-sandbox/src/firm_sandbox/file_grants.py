@@ -4,10 +4,10 @@ Every role's Samba login belongs to ``firmfiles``, which traverses the root and 
 and writes ``shared``. A role's work at ``org/<address>/work`` belongs to its reporting
 line: the role and its ancestors write it, its descendants read it, nobody else reaches
 it. Work no current role holds, a retired role's or an archive under ``org/.retired``,
-is read-only to the current reporting line of its address. A role traverses the
-directories above each work directory it reaches and lists the address directories of
-its own subtree. Default entries make new files inherit the grant. Applying the
-operations repeatedly converges; only ``strip`` removes entries.
+is writable by strict ancestors of its address and read-only to its address and
+descendants. A role traverses the directories above each work directory it reaches and
+lists the address directories of its own subtree. Default entries make new files inherit
+the grant. Applying the operations repeatedly converges; only ``strip`` removes entries.
 """
 
 from __future__ import annotations
@@ -93,16 +93,18 @@ def role_grants(
             grants += _work(holder, other, own, "rwx", root)
     for other, directory in vacated:
         if in_line(address, other):
-            grants += _work(account, address, directory, "rx", root)
+            rights = "rwx" if other.startswith(address + "/") else "rx"
+            grants += _work(account, address, directory, rights, root)
     return list(dict.fromkeys(grants))
 
 
 def vacated_grants(
     address: str, directory: str, members: dict[str, str], root: str = TREE
 ) -> list[Grant]:
-    """Read-only access to work no current role holds, for its address's reporting line."""
+    """Access to work no current role holds: writable by strict ancestors, read-only below."""
     grants = []
     for other, holder in members.items():
         if in_line(address, other):
-            grants += _work(holder, other, directory, "rx", root)
+            rights = "rwx" if address.startswith(other + "/") else "rx"
+            grants += _work(holder, other, directory, rights, root)
     return list(dict.fromkeys(grants))

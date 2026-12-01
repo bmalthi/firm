@@ -1010,9 +1010,8 @@ def test_inflight_guidance_success_and_failure_guards(system, action, failure):
         ) == ("pending", 1, 0)
         assert not events(runtime, "guidance.chosen") and not events(runtime, "guidance.defaulted")
     elif action == "fire":
-        assert guide["state"] == "pending" and guide["attempts"] == 0
-        assert record(runtime, employee)["state"] == "pending"
-        assert record(runtime, employee)["attempts"] == 0
+        assert guide is None
+        assert record(runtime, employee) is None
         assert not events(runtime, "level.chosen") and not events(runtime, "level.defaulted")
         assert not events(runtime, "guidance.chosen") and not events(runtime, "guidance.defaulted")
         with runtime.store.read() as db:

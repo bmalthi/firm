@@ -751,3 +751,68 @@ def test_guidance_registration_and_replayed_requests_are_atomic(
     with store.read() as db:
         guide = guidance.record(db, employee)
         assert (guide["attempts"] if guide else 0) == (1 if staffing else 0)
+
+
+def test_temporary_role_cannot_hire_direct_reports(services):
+    _, _, lifecycle, _ = services
+    temp = lifecycle.hire(
+        FOUNDER_ID, "contractor", "Temporary audit.", "light", temporary_periods=1, request_id="tmp"
+    )["employee_id"]
+    with pytest.raises(FirmError, match="temporary employees cannot hire"):
+        lifecycle.hire(temp, "helper", "Should fail.", "light", request_id="sub")
+
+
+def test_fire_clears_github_grants_and_pending_level_guidance_dependency_rows(services):
+    store, _, lifecycle, _ = services
+    worker = lifecycle.hire(
+        FOUNDER_ID, "worker", "Own work.", "light", request_id="hire-worker"
+    )["employee_id"]
+    with store.transaction() as db:
+        db.execute(
+            "INSERT INTO execution_incidents(incident_id,scope,dependency,kind,created_at) "
+            "VALUES('inc-1','profile','light','auth',10.0)"
+        )
+        db.execute(
+            "INSERT INTO role_dependencies(employee_id,incident_id) VALUES(?,'inc-1')",
+            (worker,),
+        )
+        db.execute(
+            "INSERT INTO hire_levels(employee_id,state,updated_at) VALUES(?,'pending',10.0)",
+            (worker,),
+        )
+        db.execute(
+            "INSERT INTO role_guidance(employee_id,state,revision) VALUES(?,'pending',0)",
+            (worker,),
+        )
+        db.execute(
+            "INSERT INTO github_grants(repository,address,access,source,created_at) "
+            "VALUES('acme/repo','founder/worker','write','requested',10.0),"
+            "('acme/repo','founder','write','created',10.0)"
+        )
+        db.execute(
+            "INSERT INTO github_revocations(repository,address,revoked_at) "
+            "VALUES('acme/other','founder/worker',10.0)"
+        )
+
+    lifecycle.fire(FOUNDER_ID, worker, reason="Done.", request_id="fire-worker")
+
+    with store.read() as db:
+        assert db.execute(
+            "SELECT 1 FROM role_dependencies WHERE employee_id=?", (worker,)
+        ).fetchone() is None
+        assert db.execute(
+            "SELECT 1 FROM hire_levels WHERE employee_id=?", (worker,)
+        ).fetchone() is None
+        assert db.execute(
+            "SELECT 1 FROM role_guidance WHERE employee_id=?", (worker,)
+        ).fetchone() is None
+        grants = [
+            (r[0], r[1])
+            for r in db.execute("SELECT repository,address FROM github_grants ORDER BY address")
+        ]
+        revocations = [
+            (r[0], r[1])
+            for r in db.execute("SELECT repository,address FROM github_revocations")
+        ]
+    assert grants == [("acme/repo", "founder")]
+    assert revocations == [("acme/other", "founder/worker")]

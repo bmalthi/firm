@@ -6,6 +6,8 @@ from .prompt_resources import render
 
 # These are runtime bookkeeping, never instructions or employee work content.
 _INTERNAL = {
+    "employee_id",
+    "author_id",
     "activation_id",
     "session_id",
     "manager_id",
@@ -58,12 +60,9 @@ def person(value: dict | str) -> str:
     address = value.get("address") or value.get("employee_id", "")
     if address in {"runtime", "owner"}:
         return person(address)
-    employee = value.get("employee_id", "")
     label = str(address)
-    if employee and employee != address:
-        label += f" ({employee})"
     identity = value.get("identity")
-    if identity and identity not in {address, employee}:
+    if identity and identity != address:
         label = f"{identity} — {label}"
     if value.get("employment") == "retired":
         label += " [retired]"
@@ -348,14 +347,7 @@ def render_tool_result(name: str, result: dict) -> str:
         )
         lines.append(saved)
     elif name == "hire":
-        lines = [
-            render(
-                "results",
-                "hire_queued",
-                address=result["address"],
-                employee_id=result["employee_id"],
-            )
-        ]
+        lines = [render("results", "hire_queued", address=result["address"])]
         terms = result.get("appointment", {})
         if terms.get("kind") == "temporary":
             lines.append(
@@ -379,7 +371,6 @@ def render_tool_result(name: str, result: dict) -> str:
                 "results",
                 "mandate_updated",
                 address=result["address"],
-                employee_id=result["employee_id"],
                 revision=result["mandate"]["revision"],
             )
         ]
@@ -405,8 +396,21 @@ def render_tool_result(name: str, result: dict) -> str:
         for section, document in result.get("documents", {}).items():
             title = "Profile · self-description" if section == "profile" else section.capitalize()
             if section == "mandate":
+                author_id = document.get("author_id")
+                delegator = (
+                    document.get("author_address")
+                    or (
+                        "Owner"
+                        if author_id == "owner"
+                        else "Operations"
+                        if author_id == "runtime"
+                        else "founder"
+                        if author_id == "founder"
+                        else "former role"
+                    )
+                )
                 title += f" · revision {document.get('revision')} · delegated by " + person(
-                    document.get("author_id", "")
+                    delegator
                 )
             if document.get("status") != "available":
                 lines.append(f"{title}: {document.get('status', 'unavailable')}")

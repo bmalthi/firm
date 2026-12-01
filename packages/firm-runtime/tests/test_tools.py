@@ -272,5 +272,4 @@ def test_reused_address_in_thread_resolves_action_to_live_role(tmp_path):
     }
     assert statuses == {
         second["employee_id"]: ("queued", True),
-        first["employee_id"]: ("failed", None),
     }

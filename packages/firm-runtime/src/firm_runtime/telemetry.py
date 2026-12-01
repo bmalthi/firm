@@ -226,10 +226,14 @@ class ContextTelemetry:
         a direct-mode session has none and follows its role's profile in the config.
         """
         changed = 0
-        rows = list(db.execute("SELECT * FROM execution_bindings"))
+        rows = list(db.execute(
+            "SELECT b.* FROM execution_bindings b "
+            "JOIN roles r USING(employee_id) WHERE r.employment!='retired'"
+        ))
         direct = list(db.execute(
             "SELECT c.session_id,c.execution_profile,c.provider FROM context_sessions c "
-            "JOIN roles r ON r.session_id=c.session_id WHERE NOT EXISTS("
+            "JOIN roles r ON r.session_id=c.session_id "
+            "WHERE r.employment!='retired' AND NOT EXISTS("
             "SELECT 1 FROM execution_bindings b WHERE b.session_id=c.session_id)"
         ))
         for row in direct:
@@ -438,21 +442,31 @@ class ContextTelemetry:
             activation_count = db.execute(
                 "SELECT COUNT(*) FROM activation_usage" + condition, parameters
             ).fetchone()[0]
+            session_order = (
+                "COALESCE(c.observed_at,0) DESC,c.session_id"
+                if employee_id is not None
+                else "(r.employment='retired'),COALESCE(c.observed_at,0) DESC,c.session_id"
+            )
+            activation_order = (
+                "u.observed_at DESC,u.activation_id"
+                if employee_id is not None
+                else "(r.employment='retired'),u.observed_at DESC,u.activation_id"
+            )
             sessions = [
                 dict(row)
                 for row in db.execute(
-                    "SELECT * FROM context_sessions"
-                    + condition
-                    + " ORDER BY COALESCE(observed_at,0) DESC,session_id LIMIT ?",
+                    "SELECT c.* FROM context_sessions c JOIN roles r USING(employee_id)"
+                    + ("" if not condition else " WHERE c.employee_id=?")
+                    + f" ORDER BY {session_order} LIMIT ?",
                     (*parameters, limit),
                 )
             ]
             activations = [
                 dict(row)
                 for row in db.execute(
-                    "SELECT * FROM activation_usage"
-                    + condition
-                    + " ORDER BY observed_at DESC,activation_id LIMIT ?",
+                    "SELECT u.* FROM activation_usage u JOIN roles r USING(employee_id)"
+                    + ("" if not condition else " WHERE u.employee_id=?")
+                    + f" ORDER BY {activation_order} LIMIT ?",
                     (*parameters, limit),
                 )
             ]

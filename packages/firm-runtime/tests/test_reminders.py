@@ -196,3 +196,27 @@ def test_reminder_references_are_short_unique_and_keep_retry_identity(system):
     assert tools.set_reminder(1100, "Original ${note} {request_id}\n", "one") == one
     listed = tools.list_reminders()["reminders"]
     assert [r["reminder_id"] for r in listed] == [two["reminder_id"]]
+
+
+def test_exhausted_temporary_role_does_not_release_due_reminders(system):
+    runtime, first, now = system
+    temp = runtime.lifecycle.hire(
+        first.employee_id, "contractor", "Short task", temporary_periods=1, request_id="tmp"
+    )["employee_id"]
+    runtime.finish(first.activation_id)
+    temp_act = runtime.admit()
+    assert temp_act.employee_id == temp
+    runtime.mark_started(temp_act.activation_id)
+    runtime.tools(temp_act.token).set_reminder(1100, "Follow up", "due")
+    runtime.finish(temp_act.activation_id)
+
+    now[0] = 1200
+    with runtime.store.transaction() as db:
+        runtime.reminders.release_due(db)
+        reminder_state = db.execute("SELECT state FROM reminders").fetchone()[0]
+        sent_count = db.execute(
+            "SELECT COUNT(*) FROM messages WHERE body LIKE 'Scheduled self-reminder%'"
+        ).fetchone()[0]
+    assert reminder_state == "pending"
+    assert sent_count == 0
+    assert runtime.admit() is None

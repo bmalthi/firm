@@ -40,7 +40,7 @@ def envelope(value):
 
 
 def test_context_selects_newest_first_then_renders_chronologically():
-    people = [{"employee_id": "a"}, {"employee_id": "b"}]
+    people = [{"address": "founder/a"}, {"address": "founder/b"}]
     rows = [
         row("m4", 4, people, "latest"),
         row("m1", 1, people),
@@ -54,7 +54,7 @@ def test_context_selects_newest_first_then_renders_chronologically():
 
 
 def test_context_keeps_newest_oversized_envelope_as_bounded_excerpt():
-    people = [{"employee_id": "a"}, {"employee_id": "b"}]
+    people = [{"address": "founder/a"}, {"address": "founder/b"}]
     rows = [row("m1", 1, people, "x" * (MAX_CONTEXT_BYTES * 2))]
     snapshot = select_context(rows, "c1", envelope=envelope)
     assert snapshot.source_message_ids == ("m1",)
@@ -63,7 +63,7 @@ def test_context_keeps_newest_oversized_envelope_as_bounded_excerpt():
 
 
 def test_context_omits_oversized_older_envelope_without_truncating_it():
-    people = [{"employee_id": "a"}]
+    people = [{"address": "founder/a"}]
     rows = [
         row("new", 2, people, "newest"),
         row("old", 1, people, "x" * MAX_CONTEXT_BYTES),
@@ -75,7 +75,7 @@ def test_context_omits_oversized_older_envelope_without_truncating_it():
 
 
 def test_context_presents_times_as_iso_utc_and_measures_the_rendered_text():
-    people = [{"employee_id": "a"}]
+    people = [{"address": "founder/a"}]
 
     def timed(value):
         return {**envelope(value), "created_at": value["created_at"]}
@@ -920,3 +920,40 @@ def test_a_stop_racing_the_sandbox_launch_still_stops_and_retires_the_run():
     # Asked within the sandbox's own bound, which the guest's settlement budget fits in.
     assert sandbox.stops == [("run-race", STOP_TIMEOUT)]
     assert sandbox.retired == ["summary"]
+
+
+def test_context_snapshot_hides_employee_id_unconditionally():
+    snapshot = select_context(
+        [
+            {
+                "message_id": "m1",
+                "sequence": 1,
+                "conversation_id": "c1",
+                "author": {
+                    "employee_id": "e1",
+                    "address": "founder/alice",
+                    "identity": "Alice",
+                },
+                "recipients": [
+                    {
+                        "employee_id": "e2",
+                        "address": "founder/bob",
+                        "identity": "Bob",
+                        "action_required": True,
+                    }
+                ],
+                "participants": [
+                    {"employee_id": "e1", "identity": "Alice"},
+                    {"employee_id": "e2", "address": "founder/bob", "identity": "Bob"},
+                ],
+                "body": "Hello",
+                "created_at": 1700000000,
+            }
+        ],
+        "c1",
+        envelope=lambda item: item,
+    )
+    rendered = snapshot.prompt()
+    assert "founder/alice" in rendered and "founder/bob" in rendered
+    assert "employee_id" not in rendered
+    assert '"e1"' not in rendered and '"e2"' not in rendered

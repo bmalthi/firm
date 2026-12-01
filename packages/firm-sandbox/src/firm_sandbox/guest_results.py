@@ -167,6 +167,9 @@ FILE_REPLIES = {
     "profiles": lambda reply: all(
         _profile(profile) for role, profile in reply.items() if role != "commands"
     ),
+    "purge": lambda reply: (
+        flag(reply, "purged") is not None and flag(reply, "removed_directory") is not None
+    ),
 }
 
 
@@ -196,6 +199,7 @@ LINUX = {
     "logs": lambda result, payload: _base64(result, "data"),
     "storage": lambda result, payload: mapping(result, "roles") is not None,
     "dispose": _mapping,
+    "purge": _mapping,
     "retire": _mapping,
     "files": files,
     "write-credential": lambda result, payload: text(result, "path") is not None,
