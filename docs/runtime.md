@@ -3,7 +3,7 @@
 > **Quick Reference — Operating a Firm**
 > * **Configuration (`firm.toml` & `sandbox.toml`):** Put `mandate.md`, `firm.toml` (provider profiles, accounts, and optional `[staffing]` / `[github]`), and `sandbox.toml` (VM sizing and `[network]` policy) in the firm's directory.
 > * **Dedicated Credentials (`~/.config/firm-runtime/credentials/`):** Use a dedicated login per account (`firm start` wizard or `firm save-credentials`) so OAuth refresh-token rotation never signs out your everyday host CLI.
-> * **Console & CLI Parity:** Everything in the local Owner Console (`http://127.0.0.1:8766/`) has an equivalent JSON CLI command (`firm status`, `firm analyze`, `firm send`, `firm requests`, `firm network`, `firm stop`).
+> * **Console & CLI Parity:** Everything in the local Owner Console (`http://127.0.0.1:8766/`) has an equivalent JSON CLI command (`firm status`, `firm analyze`, `firm send`, `firm reply`, `firm done`, `firm requests`, `firm network`, `firm stop`); attaching files to owner mail is console-only.
 > * **CLI invocation:** Once installed via `uv tool install`, run commands directly as `firm <subcommand> ...`. Inside a source checkout of this repository, you can equivalently run `uv run firm ...`, which the examples below show.
 
 Install first — see [installation](installation.md), the [Linux VM guide](linux-vm.md),
@@ -1023,7 +1023,16 @@ Overview's **From the firm** lists the ten newest new messages, one line each, a
 how many more wait; a line opens that message in the Inbox, where **Reply** and
 **Mark done** are. Reading mail changes nothing. **Mark done** sets aside that pending delivery to you; it
 does not complete the role's work or decide a request. Sending a reply also marks the
-replied-to message done. **Ask or instruct** sends a new message to the selected role.
+replied-to message done; other messages in the conversation stay new. **Ask or instruct**
+sends a new message to the selected role. Runtime notices take no reply; mark them done.
+
+From the CLI, `firm analyze <dir> --section inbox` lists the mail waiting for you with
+each `message_id`. `firm reply <dir> <message_id> --body TEXT --request-id ID` answers in
+that message's thread and marks it done, as **Reply** does (replying to your own message
+marks nothing); `firm done <dir>
+<message_id>... --request-id ID` marks messages done without replying, as **Mark done**
+does (the result says `dismissed`), and changes nothing unless every one is still new.
+`firm send` sends a new message: it answers nothing and marks nothing done.
 Failed sends retain the draft and reuse the same in-memory `operation_id` when the
 unchanged message is resubmitted in that tab, so the server deduplicates interrupted
 sends without creating a second message. Runtime
@@ -1038,8 +1047,9 @@ have no scheduling effect. The choice belongs to that one message and is never i
 from the thread or an earlier message. Receipts label each recipient Action or FYI; a
 message that is read shows the reader's own designation and who else was asked to act;
 `peek` entries show Action when any unread message in the thread asks the reader to act. Owner notifications are unchanged. In group console replies, select who
-should act; none selected means all FYI. `firm send` supports repeatable `--action-to`
-or `--fyi`.
+should act; none selected means all FYI. `firm send` and `firm reply` support repeatable
+`--action-to` or `--fyi`; a `firm reply` without either asks a sole other participant to
+act and leaves a group thread all FYI.
 
 When the firm is running with no active work periods and no admissible ordinary work,
 an eligible role can receive an `idle_inbox_review` for previously unoffered pending mail.
@@ -1231,7 +1241,8 @@ Interpret the evidence by its scope:
 - The inbox section is your own waiting mail: every delivery to you still pending now, oldest
   first, with author, age and full body. It is sampled at `sampled_at`, so the window does not
   bound it and read or dismissed mail is not in it; a role filter selects mail from that
-  author. Reading it changes no disposition. `pending_requests` lists what roles are waiting
+  author. Reading it changes no disposition; `firm reply` or `firm done` takes a message out
+  of it. `pending_requests` lists what roles are waiting
   on you for, each with its kind, resource and cause, and `needs_owner_count` is mail plus
   requests.
 - The network section is current, like the inbox: the mode, whether egress is on, the

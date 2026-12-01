@@ -41,7 +41,7 @@ If `firm` is not on your shell's `PATH` after installation, run `uv tool update-
 
 ### Path (A): For Coding Agents (Recommended — Non-Interactive CLI Setup)
 
-> **Suggested Way to Run Firm:** Run your host coding agent on a medium-effort model (e.g. `opus` at `medium` effort, or `gpt-6.2-sol` at `medium` effort) and ask it to start the firm, poll `firm status` / `firm analyze --section inbox` every 5 minutes, summarize progress for you, and use `firm send` to message the Founder on your behalf—while you occasionally open the Owner Console (`http://127.0.0.1:8766/`) to preview deliverables.
+> **Suggested Way to Run Firm:** Run your host coding agent on a medium-effort model (e.g. `opus` at `medium` effort, or `gpt-6.2-sol` at `medium` effort) and ask it to start the firm, poll `firm status` / `firm analyze --section inbox` every 5 minutes, summarize progress for you, use `firm send` to message the Founder on your behalf, and answer or mark done the mail waiting for you with `firm reply` and `firm done`—while you occasionally open the Owner Console (`http://127.0.0.1:8766/`) to preview deliverables.
 
 Because bare `firm start` requires an interactive TTY (`sys.stdin.isatty()`), a coding agent (Claude Code, Codex, Cursor, etc.) setting up Firm on behalf of a user should use the explicit file-based and JSON-emitting CLI workflow below.
 
@@ -183,6 +183,12 @@ When `firm start "$FIRM_DIR"` returns JSON, give the user the `unlock_url` so th
   --subject "Additional context" \
   --body "Please make sure the deliverables are saved in shared/ and attached to your reply." \
   --request-id "owner-msg-1"
+
+# Answer a message from the inbox section in its thread; this also marks it done
+~/.local/bin/firm reply "$FIRM_DIR" m12 --body "Go with option B." --request-id "owner-reply-1"
+
+# Mark inbox messages done that need no answer
+~/.local/bin/firm done "$FIRM_DIR" m13 m14 --request-id "owner-done-1"
 
 # List and grant/deny pending agent requests (e.g. unlisted network hosts)
 ~/.local/bin/firm requests "$FIRM_DIR"

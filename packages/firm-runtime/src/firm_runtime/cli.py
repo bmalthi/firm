@@ -222,7 +222,11 @@ def _build_parser() -> argparse.ArgumentParser:
     stop = commands.add_parser("stop", help="Close admission; the foreground host applies shutdown")
     stop.add_argument("directory", type=Path)
     stop.add_argument("--force", action="store_true", help="Terminate active execution")
-    send = commands.add_parser("send", help="Send owner mail without starting execution")
+    send = commands.add_parser(
+        "send",
+        help="Send a new owner message without starting execution; it answers and marks done "
+        "nothing, so use reply to answer a message",
+    )
     send.add_argument("directory", type=Path)
     send.add_argument("recipients", nargs="+")
     send.add_argument("--body", required=True)
@@ -231,6 +235,30 @@ def _build_parser() -> argparse.ArgumentParser:
     actions.add_argument("--action-to", action="append", dest="action_recipients")
     actions.add_argument("--fyi", action="store_true")
     send.add_argument("--request-id", required=True)
+    reply = commands.add_parser(
+        "reply",
+        help="Reply in a message's thread; a message waiting for you is marked done. "
+        "Runtime notices take no reply: use done",
+    )
+    reply.add_argument("directory", type=Path)
+    reply.add_argument("message_id", help="From firm analyze --section inbox")
+    reply.add_argument("--body", required=True)
+    reply_actions = reply.add_mutually_exclusive_group()
+    reply_actions.add_argument(
+        "--action-to", action="append", dest="action_recipients",
+        help="A participant's address or employee ID, asked to act (repeatable). Without "
+        "it, a sole other participant is asked to act and a group thread is all FYI",
+    )
+    reply_actions.add_argument("--fyi", action="store_true", help="Ask nobody to act")
+    reply.add_argument("--request-id", required=True)
+    done = commands.add_parser(
+        "done",
+        help="Mark messages to you done (dismissed) without replying, as the console's "
+        "Mark done; every message must still be new, or nothing changes",
+    )
+    done.add_argument("directory", type=Path)
+    done.add_argument("message_ids", nargs="+", help="From firm analyze --section inbox")
+    done.add_argument("--request-id", required=True)
     configure = commands.add_parser(
         "configure", help="Apply execution settings; retained conversations keep their settings"
     )
@@ -513,6 +541,20 @@ def _cmd_send(args, runtime):
     )
 
 
+def _cmd_reply(args, runtime):
+    return runtime.owner.reply_mail(
+        OWNER,
+        args.message_id,
+        args.body,
+        action_recipients=[] if args.fyi else args.action_recipients,
+        request_id=args.request_id,
+    )
+
+
+def _cmd_done(args, runtime):
+    return runtime.messaging.dismiss_exact(OWNER, args.message_ids, request_id=args.request_id)
+
+
 def _cmd_stop(args, runtime):
     return runtime.stop(args.force)
 
@@ -629,6 +671,8 @@ _RUNTIME_COMMANDS = {
     "network": _cmd_network,
     "requests": _cmd_requests,
     "send": _cmd_send,
+    "reply": _cmd_reply,
+    "done": _cmd_done,
     "stop": _cmd_stop,
     "configure": _cmd_configure,
     "github": _cmd_github,
