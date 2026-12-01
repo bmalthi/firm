@@ -540,6 +540,26 @@ def test_an_interrupted_log_copy_still_powers_the_guest_off(vm, monkeypatch):
     assert calls[-1] == "stop" and stopped == ["filter-stop", "filter-stop"]
 
 
+def test_a_failing_power_off_after_a_first_boot_failure_keeps_where_its_logs_went(
+    vm, monkeypatch
+):
+    first_boot(vm, monkeypatch, verify_fails="Linux guest provisioning did not complete")
+    stops = []
+
+    def stop():
+        stops.append("filter-stop")
+        if len(stops) == 2:  # the first stop precedes the boot; the second one fails
+            raise RuntimeError("filter did not stop")
+
+    monkeypatch.setattr(vm.network, "stop", stop)
+    with pytest.raises(RuntimeError, match="filter did not stop") as failed:
+        vm.up()
+    assert failed.value.args == ("filter did not stop",)
+    note = "\n".join(failed.value.__notes__)
+    assert "provisioning did not complete" in note and str(vm.provision_log) in note
+    assert vm.provision_log.read_bytes() == b"E: Failed to fetch gcc-15\n"
+
+
 def test_a_provisioned_vm_that_fails_to_start_copies_no_first_boot_logs(vm, monkeypatch):
     calls = first_boot(vm, monkeypatch, ready=True,
                        verify_fails="Linux VM is missing required runtime")
@@ -1044,7 +1064,7 @@ def test_guest_error_reply_is_raised(ready, monkeypatch):
         ),
     )
     with pytest.raises(RuntimeError, match="Retired role IDs"):
-        ready._rpc("provision", role_id="analyst")
+        ready._rpc("dispose", role_id="analyst")
 
 
 GUEST_EXPORT = """
@@ -1143,6 +1163,131 @@ def test_export_stops_when_the_boundary_is_lost_mid_stream(ready, monkeypatch, t
     with pytest.raises(RuntimeError, match="lost during the export"):
         ready.export(tmp_path, root="/srv/firm", homes=True)
     assert launched[0].poll() is not None  # The guest's stream is not left running.
+
+
+def test_export_stops_before_the_host_volume_fills(ready, monkeypatch, tmp_path):
+    popen = guest_control.subprocess.Popen
+    launched, asked = [], []
+    script = GUEST_EXPORT.replace('data = b"work"', 'data = b"x" * (4 * 1024 * 1024)')
+
+    def guest(argv, **kwargs):
+        launched.append(popen([sys.executable, "-c", script], **kwargs))
+        return launched[-1]
+
+    def usage(path):
+        asked.append(path)
+        return shutil._ntuple_diskusage(100 * 1024**3, 0, linux_vm.EXPORT_FREE_SPACE_RESERVE - 1)
+
+    monkeypatch.setattr(linux_vm.subprocess, "Popen", guest)
+    monkeypatch.setattr(linux_vm, "EXPORT_BOUNDARY_INTERVAL", 0)
+    monkeypatch.setattr(linux_vm.shutil, "disk_usage", usage)
+    with pytest.raises(RuntimeError, match="less than 2 GiB is free on the volume holding"):
+        ready.export(tmp_path, root="/srv/firm", homes=True)
+    assert asked == [tmp_path]
+    assert launched[0].poll() is not None  # The guest's stream is not left running.
+
+
+def test_export_refuses_a_later_member_that_differs_only_in_case(ready, monkeypatch, tmp_path):
+    script = """
+import io, json, sys, tarfile
+json.load(sys.stdin)
+with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
+    for name, data in (("homes/r/work/Makefile", b"first"), ("homes/r/work/makefile", b"second"),
+                       ("homes/r/work/Caf\u00e9", b"composed"),
+                       ("homes/r/work/cafe\u0301", b"decomposed")):
+        member = tarfile.TarInfo(name)
+        member.size = len(data)
+        archive.addfile(member, io.BytesIO(data))
+"""
+    popen = guest_control.subprocess.Popen
+    monkeypatch.setattr(
+        linux_vm.subprocess, "Popen",
+        lambda argv, **kwargs: popen([sys.executable, "-c", script], **kwargs),
+    )
+    refused = ready.export(tmp_path, root="/srv/firm", homes=True)
+    assert refused == ["homes/r/work/makefile", "homes/r/work/cafe\u0301"]
+    work = tmp_path / "homes" / "r" / "work"
+    assert sorted(os.listdir(work)) == sorted(["Makefile", "Caf\u00e9"])
+    assert (work / "Makefile").read_bytes() == b"first"
+
+
+def test_export_keeps_directories_and_their_times(ready, monkeypatch, tmp_path):
+    script = """
+import io, json, sys, tarfile
+json.load(sys.stdin)
+with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
+    directory = tarfile.TarInfo("drive/org")
+    directory.type, directory.mode, directory.mtime = tarfile.DIRTYPE, 0o755, 1_000_000
+    archive.addfile(directory)
+    member = tarfile.TarInfo("drive/org/notes.md")
+    member.size = 4
+    archive.addfile(member, io.BytesIO(b"work"))
+"""
+    popen = guest_control.subprocess.Popen
+    monkeypatch.setattr(
+        linux_vm.subprocess, "Popen",
+        lambda argv, **kwargs: popen([sys.executable, "-c", script], **kwargs),
+    )
+    assert ready.export(tmp_path, root="/srv/firm", homes=True) == []
+    assert (tmp_path / "drive" / "org").stat().st_mtime == 1_000_000
+    assert (tmp_path / "drive" / "org" / "notes.md").read_text() == "work"
+
+
+@pytest.mark.parametrize("first", ["link", "file"])
+def test_export_refuses_what_lies_under_a_refused_case_collision(
+    ready, monkeypatch, tmp_path, first
+):
+    script = """
+import io, json, sys, tarfile
+json.load(sys.stdin)
+with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
+    first = tarfile.TarInfo("homes/a/work/Foo")
+    if FIRST == "link":
+        first.type, first.linkname = tarfile.SYMTYPE, "../../.."
+        archive.addfile(first)
+    else:
+        first.size = 1
+        archive.addfile(first, io.BytesIO(b"x"))
+    directory = tarfile.TarInfo("homes/a/work/foo")
+    directory.type, directory.mode = tarfile.DIRTYPE, 0o755
+    archive.addfile(directory)
+    planted = tarfile.TarInfo("homes/a/work/foo/events.jsonl")
+    planted.size = 7
+    archive.addfile(planted, io.BytesIO(b"planted"))
+""".replace("FIRST", repr(first))
+    popen = guest_control.subprocess.Popen
+    monkeypatch.setattr(
+        linux_vm.subprocess, "Popen",
+        lambda argv, **kwargs: popen([sys.executable, "-c", script], **kwargs),
+    )
+    refused = ready.export(tmp_path, root="/srv/firm", homes=True)
+    assert refused == ["homes/a/work/foo", "homes/a/work/foo/events.jsonl"]
+    assert not (tmp_path / "events.jsonl").exists()
+    assert os.listdir(tmp_path / "homes" / "a" / "work") == ["Foo"]
+
+
+def test_export_keeps_what_it_unpacked_before_a_later_case_collision(
+    ready, monkeypatch, tmp_path
+):
+    script = """
+import io, json, sys, tarfile
+json.load(sys.stdin)
+with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
+    for name in ("homes/a/work/Foo", "homes/a/work/Foo/sub"):
+        directory = tarfile.TarInfo(name)
+        directory.type, directory.mode, directory.mtime = tarfile.DIRTYPE, 0o755, 1_000_000
+        archive.addfile(directory)
+    later = tarfile.TarInfo("homes/a/work/foo")
+    later.size = 1
+    archive.addfile(later, io.BytesIO(b"x"))
+"""
+    popen = guest_control.subprocess.Popen
+    monkeypatch.setattr(
+        linux_vm.subprocess, "Popen",
+        lambda argv, **kwargs: popen([sys.executable, "-c", script], **kwargs),
+    )
+    assert ready.export(tmp_path, root="/srv/firm", homes=True) == ["homes/a/work/foo"]
+    assert (tmp_path / "homes" / "a" / "work" / "Foo" / "sub").stat().st_mtime == 1_000_000
 
 
 def test_export_bounds_the_guest_exit_and_tolerates_a_group_already_gone(

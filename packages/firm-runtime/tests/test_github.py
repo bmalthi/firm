@@ -390,7 +390,7 @@ def test_init_and_configure_record_the_app_or_refuse_before_saving(tmp_path, fak
     runtime, _ = firm(tmp_path, clock)
     with runtime.store.read() as db:
         assert dict(db.execute("SELECT * FROM github_app").fetchone())["bot_user_id"] == 777
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
     config["github"]["grants"].append(
         {"repo": "firmery/missing", "address": "founder", "access": "read"}
     )
@@ -398,7 +398,7 @@ def test_init_and_configure_record_the_app_or_refuse_before_saving(tmp_path, fak
     with pytest.raises(FirmError, match="cannot reach"):
         runtime.owner.configure(OWNER, config)
     with runtime.store.read() as db:
-        assert len(runtime.accounts.config(db)["github"]["grants"]) == 1
+        assert len(runtime.store.config(db)["github"]["grants"]) == 1
     del config["github"]
     runtime.owner.configure(OWNER, config)
     with runtime.store.read() as db:
@@ -476,7 +476,7 @@ def test_removing_a_grant_revokes_cached_tokens(tmp_path, fake, key, clock):
     runtime, founder = firm(tmp_path, clock)
     token = runtime.github.issue(founder.token, "firmery/firm-github-check")["token"]
     with runtime.store.read() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
     config["github"]["grants"][0]["access"] = "read"
     runtime.owner.configure(OWNER, config)
     runtime.github.settle()
@@ -500,7 +500,7 @@ def test_token_minted_during_authority_change_is_revoked_before_delivery(
                 runtime.finish(founder.activation_id)
             else:
                 with runtime.store.read() as db:
-                    config = runtime.accounts.config(db)
+                    config = runtime.store.config(db)
                 if change == "remove":
                     config["github"]["grants"] = []
                 else:
@@ -1126,7 +1126,7 @@ def test_a_configured_grant_outlives_a_revocation_of_requested_access(tmp_path, 
     create(runtime.tools(founder.token), "make", "app", "App")
     runtime.owner.revoke_github(OWNER, "firmery/test-app")
     with runtime.store.read() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
     config["github"]["grants"] = [
         {"repo": "firmery/test-app", "address": "founder", "access": "read"}
     ]
@@ -1145,8 +1145,19 @@ def test_a_firm_without_github_refuses_requests(tmp_path, clock):
     runtime.start()
     founder = runtime.admit()
     runtime.mark_started(founder.activation_id)
-    result = ask(runtime.tools(founder.token), "ask", "firmery/app")
+    tools = runtime.tools(founder.token)
+    result = ask(tools, "ask", "firmery/app")
     assert result["reason"] == "github_not_configured"
+    assert create(tools, "create", "app", "App")["reason"] == "github_not_configured"
+    # The name and purpose are checked before that refusal, which stores the payload.
+    with runtime.store.read() as db:
+        before = db.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
+    with pytest.raises(FirmError, match="at most 100 characters"):
+        create(tools, "long-name", "n" * 100, "App")
+    with pytest.raises(FirmError, match="purpose must contain"):
+        create(tools, "long-purpose", "app", "p" * (github.MAX_PURPOSE + 1))
+    with runtime.store.read() as db:
+        assert db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == before
 
 
 def test_token_route_serves_only_running_activations_and_never_caches(tmp_path, fake, key, clock):

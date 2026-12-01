@@ -47,6 +47,19 @@ class MarkedPrompts:
         return {run for run in runs if f" {run} " in haystack}
 
 
+@pytest.fixture(autouse=True)
+def temporary_home(tmp_path_factory, monkeypatch):
+    """Point HOME, and so ``Path.home()`` and ``~``, at a fresh directory for every test.
+
+    No runtime test may read or write the developer's real home. A test that needs a
+    particular home sets HOME itself afterwards, which overrides this one. Module-level
+    constants computed at import time keep the value they were built with.
+    """
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("HOME", str(home))
+    return home
+
+
 @pytest.fixture
 def marked_prompts() -> MarkedPrompts:
     return MarkedPrompts()

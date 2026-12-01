@@ -27,6 +27,7 @@ from firm_runtime.store import Store
 from firm_sandbox import Config, RunSpec, Sandbox
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import probe  # noqa: E402
 from provider_checks.acceptance_common import PROVIDERS, selected_profile  # noqa: E402
 
 PROGRAM = r"""
@@ -238,32 +239,14 @@ def sanitize_evidence(provider, runs, probe):
     }
 
 
-class ProbeProvider:
-    name = "probe"
-    model = "probe"
+class ProbeProvider(probe.ProbeProvider):
+    marker = "llm_cli"
+    failure = SimpleNamespace(kind="llm_cli_probe", category="unknown")
 
     def __init__(self, cli_provider: str, nonce: str, timeout: int):
         self.cli_provider = cli_provider
         self.nonce = nonce
         self.timeout = timeout
-
-    def validate_credentials(self):
-        return None
-
-    def build_summary_spec(self, request, layout):
-        raise NotImplementedError("probe only executes roles")
-
-    def parse_summary(self, logs, exit_code):
-        raise NotImplementedError("probe only executes roles")
-
-    def parse_usage(self, logs):
-        return None
-
-    def parse_tool_calls(self, logs):
-        return {}
-
-    def parse_subscription(self, logs):
-        return None
 
     def build_spec(self, request, *, layout):
         llm_url = request.mcp_url.removesuffix("/mcp") + "/llm"
@@ -290,35 +273,9 @@ class ProbeProvider:
             secret_env={"FIRM_ACTIVATION_TOKEN": "activation-token"},
         )
 
-    def parse_result(self, logs, exit_code):
-        complete = False
-        for line in logs.splitlines():
-            if not line.startswith(b"{"):
-                continue
-            try:
-                row = json.loads(line)
-            except (ValueError, UnicodeError):
-                continue
-            if isinstance(row, dict) and row.get("probe") == "llm_cli":
-                complete = True
-        return SimpleNamespace(
-            provider_session_id=None,
-            success=exit_code == 0 and complete,
-            error=None if complete else SimpleNamespace(kind="llm_cli_probe", category="unknown"),
-        )
-
 
 def _extract_probe_line(logs: bytes) -> dict | None:
-    for line in logs.splitlines():
-        if not line.startswith(b"{"):
-            continue
-        try:
-            row = json.loads(line)
-        except (ValueError, UnicodeError):
-            continue
-        if isinstance(row, dict) and row.get("probe") == "llm_cli":
-            return row
-    return None
+    return next(iter(probe.probe_rows(logs, "llm_cli")), None)
 
 
 def main():
@@ -332,13 +289,13 @@ def main():
 
     cli_provider = source["profiles"][args.profile]["provider"]
     os.umask(0o077)
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
     box = Sandbox(Config.load(args.root / "sandbox.toml"))
     if box.file_server.database_identity() is not None:
         raise SystemExit(
             f"{args.root} has already served a runtime database; this check needs a firm "
             "directory whose file server is unbound (a fresh disposable firm)"
         )
+    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
 
     runtime = Runtime(Store.scratch(args.evidence / "firm.sqlite3"))
     runtime.lifecycle.initialize(
@@ -368,11 +325,11 @@ def main():
     try:
         with server:
             box.configure_runtime(server.port)
-            probe = ProbeProvider(cli_provider, nonce, args.timeout)
+            provider = ProbeProvider(cli_provider, nonce, args.timeout)
             with SandboxDispatcher(
                 runtime,
                 box,
-                {cli_provider: probe},
+                {args.profile: provider},
                 mcp_url=f"http://127.0.0.1:{server.port}/mcp",
             ) as dispatcher:
                 dispatcher.start()
@@ -383,7 +340,7 @@ def main():
                         rows = [
                             dict(r)
                             for r in db.execute(
-                                "SELECT activation_id,state,failure_reason FROM activations"
+                                "SELECT activation_id,state FROM activations"
                             )
                         ]
                         runs = [
@@ -397,13 +354,26 @@ def main():
                         r["state"] in {"completed", "failed", "interrupted"} for r in rows
                     ):
                         raw = b"".join(bytes(b) for b in probe_logs.values())
-                        result = sanitize_evidence(cli_provider, runs, _extract_probe_line(raw))
+                        checked = sanitize_evidence(cli_provider, runs, _extract_probe_line(raw))
                         if any(r["state"] != "completed" for r in rows):
-                            result["passed"] = False
+                            checked["passed"] = False
                         break
                     time.sleep(0.25)
+                else:
+                    raise TimeoutError("The probe's work periods did not settle")
+                # The verdict counts only once the runtime has stopped its work.
+                result = {**checked, "passed": False}
+                probe.drain(runtime, dispatcher)
+                result["passed"] = checked["passed"]
+    except Exception as error:
+        result["passed"] = False
+        result["error"] = f"{type(error).__name__}: {error}"
+        raise
     finally:
-        (args.evidence / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+        try:
+            (args.evidence / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+        finally:
+            box.down(force=True)
     print(json.dumps(result, indent=2))
     if not result["passed"]:
         raise SystemExit(1)

@@ -127,6 +127,10 @@ def main():
         result["passed"] = True
         (args.evidence / "result.json").write_text(json.dumps(result, indent=2))
         print(json.dumps(result, indent=2), flush=True)
+    except BaseException as error:
+        failure = {**result, "passed": False, "error": f"{type(error).__name__}: {error}"}
+        (args.evidence / "result.json").write_text(json.dumps(failure, indent=2))
+        raise
     finally:
         if process is not None and process.poll() is None:
             process.kill()

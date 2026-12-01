@@ -276,15 +276,42 @@ def validate_accounts(config):
             raise FirmError(f"invalid alternate profiles for {name}")
 
 
+def usage(db, account_id, now):
+    """Live roles plus guest LLM CLIs, borrowing one slot per same-account caller.
+
+    After caller exit every unresolved CLI run holds a slot. A cross-account
+    CLI call never borrows the caller's slot on another account. Summary and
+    staffing retain their deliberate exemption from configured slots. Admission
+    and analysis readiness both count slots with this.
+    """
+    roles = db.execute(
+        "SELECT COUNT(*) FROM activations a JOIN execution_bindings b USING(session_id) "
+        "WHERE b.account_id=? AND a.state IN ('admitted','running')",
+        (account_id,),
+    ).fetchone()[0]
+    llm_runs = db.execute(
+        "SELECT COALESCE(SUM(n-borrowed),0) FROM ("
+        "SELECT COUNT(*) AS n, CASE WHEN a.state IN ('admitted','running') "
+        "AND b.account_id=t.account_id "
+        "AND COUNT(CASE WHEN t.reason IS NULL THEN 1 END)>0 "
+        "THEN 1 ELSE 0 END AS borrowed FROM summary_runs t "
+        "JOIN activations a ON a.activation_id=t.caller_activation_id "
+        "LEFT JOIN execution_bindings b ON b.session_id=a.session_id "
+        "WHERE t.kind='llm' AND t.state='running' AND t.account_id=? "
+        "AND (t.deadline IS NULL OR t.deadline>?) "
+        "AND (t.lease_until IS NULL OR t.lease_until>?) "
+        "GROUP BY t.caller_activation_id)",
+        (account_id, now, now),
+    ).fetchone()[0]
+    return roles + llm_runs
+
+
 class Accounts:
     def __init__(self, runtime):
         self.runtime, self.store = runtime, runtime.store
 
-    def config(self, db):
-        return json.loads(self.store.firm(db)["config_json"])
-
     def enabled(self, db):
-        return "accounts" in self.config(db)
+        return "accounts" in self.store.config(db)
 
     def binding(self, db, session_id):
         row = db.execute(
@@ -375,33 +402,7 @@ class Accounts:
         self._notify_block(db, role, incident)
 
     def _usage(self, db, account_id, *, now=None):
-        """Live roles plus guest LLM CLIs, borrowing one slot per same-account caller.
-
-        After caller exit every unresolved CLI run holds a slot. A cross-account
-        CLI call never borrows the caller's slot on another account. Summary and
-        staffing retain their deliberate exemption from configured slots.
-        """
-        roles = db.execute(
-            "SELECT COUNT(*) FROM activations a JOIN execution_bindings b USING(session_id) "
-            "WHERE b.account_id=? AND a.state IN ('admitted','running')",
-            (account_id,),
-        ).fetchone()[0]
-        now = self.store.clock() if now is None else now
-        llm_runs = db.execute(
-            "SELECT COALESCE(SUM(n-borrowed),0) FROM ("
-            "SELECT COUNT(*) AS n, CASE WHEN a.state IN ('admitted','running') "
-            "AND b.account_id=t.account_id "
-            "AND COUNT(CASE WHEN t.reason IS NULL THEN 1 END)>0 "
-            "THEN 1 ELSE 0 END AS borrowed FROM summary_runs t "
-            "JOIN activations a ON a.activation_id=t.caller_activation_id "
-            "LEFT JOIN execution_bindings b ON b.session_id=a.session_id "
-            "WHERE t.kind='llm' AND t.state='running' AND t.account_id=? "
-            "AND (t.deadline IS NULL OR t.deadline>?) "
-            "AND (t.lease_until IS NULL OR t.lease_until>?) "
-            "GROUP BY t.caller_activation_id)",
-            (account_id, now, now),
-        ).fetchone()[0]
-        return roles + llm_runs
+        return usage(db, account_id, self.store.clock() if now is None else now)
 
     def _conversations(self, db, account_id):
         """Roles whose current conversation is bound to the account, running or waiting."""
@@ -434,7 +435,7 @@ class Accounts:
             raise FirmError("summary run_id must be a non-empty string")
         if self.store.firm(db)["state"] in {"draining", "stopping"}:
             return None
-        config = self.config(db)
+        config = self.store.config(db)
         if "accounts" not in config:
             return {}
         if self.store.firm(db)["state"] != "running":
@@ -447,21 +448,15 @@ class Accounts:
         if profile is None or profile.get("provider") != binding["provider"]:
             return None
         provider = binding["provider"]
-        account_ids = [binding["account_id"]]
+        account_id = binding["account_id"]
         setting = config.get("summary", {}).get(
             provider, PROVIDER_DEFINITIONS[provider].summary.as_dict()
         )
-        candidates = []
-        for account_id in account_ids:
-            account = config["accounts"].get(account_id)
-            if account is None or account.get("provider") != provider:
-                continue
-            if not self._eligible(db, profile_name, account_id, account, capacity=False):
-                continue
-            candidates.append((self._isolated(db, account_id), account_id))
-        if not candidates:
+        account = config["accounts"].get(account_id)
+        if account is None or account.get("provider") != provider:
             return None
-        _, account_id = min(candidates)
+        if not self._eligible(db, profile_name, account_id, account, capacity=False):
+            return None
         return {
             "account_id": account_id,
             "profile": profile_name,
@@ -480,7 +475,7 @@ class Accounts:
             raise FirmError("staffing run_id must be a non-empty string")
         if self.store.firm(db)["state"] in {"draining", "stopping"}:
             return None
-        config = self.config(db)
+        config = self.store.config(db)
         staffing = config.get("staffing")
         if not staffing:
             return None
@@ -607,7 +602,7 @@ class Accounts:
 
     def _route(self, db, role, *, write):
         """The route admission would use, or None. Only ``write`` records holds and notices."""
-        config = self.config(db)
+        config = self.store.config(db)
         accounts, profiles = config["accounts"], config["profiles"]
         dependency = db.execute(
             "SELECT i.* FROM role_dependencies d JOIN execution_incidents i "
@@ -804,7 +799,7 @@ class Accounts:
         )
         recovery = incident_recovery(
             {"kind": kind, "code": code, "scope": scope, "dependency": dependency},
-            self.config(db).get("accounts", {}),
+            self.store.config(db).get("accounts", {}),
         )
         repair = recovery.get("guidance") or render("notices", "provider_repair_default")
         if "login_command" in recovery:
@@ -842,7 +837,7 @@ class Accounts:
             # that model. A role's effort override can select another one, and then no
             # shared dependency names what was refused.
             settings = json.loads(binding["settings_json"])
-            profile = self.config(db).get("profiles", {}).get(binding["profile"])
+            profile = self.store.config(db).get("profiles", {}).get(binding["profile"])
             ran = effective_model(
                 binding["provider"], settings.get("model"), settings.get("effort")
             )
@@ -856,9 +851,11 @@ class Accounts:
             "profile" if category == "config" or code == "model_quota_reached" else "account"
         )
         key = binding["profile"] if scope == "profile" else binding["account_id"]
-        incident_id = self.hold(
-            db, scope, key, category, until if category == "quota" else None, code=code
-        )
+        # A wait that is zero or already over would readmit the role at once, into the
+        # same refusal, with no attempt charged: that hold waits for the owner instead.
+        if category != "quota" or until is None or until <= self.store.clock():
+            until = None
+        incident_id = self.hold(db, scope, key, category, until, code=code)
         role = self.store.role(db, binding["employee_id"])
         if category in {"auth", "config"}:
             self._pin_role(db, role, incident_id)
@@ -919,7 +916,7 @@ class Accounts:
         if not isinstance(source, str) or not source.strip() or len(source) > 200:
             raise FirmError("quota observation needs a bounded source description")
         with self.store.transaction() as db:
-            if account_id not in self.config(db).get("accounts", {}):
+            if account_id not in self.store.config(db).get("accounts", {}):
                 raise FirmError("unknown account")
             db.execute(
                 "INSERT INTO account_observations VALUES(?,?,?,?,?) ON CONFLICT(account_id) "
@@ -934,7 +931,7 @@ class Accounts:
     def record_subscription(self, account_id, windows, *, status=None, warning=None):
         """Keep the newest streamed allowance and notify once per warning window."""
         with self.store.transaction() as db:
-            config = self.config(db)
+            config = self.store.config(db)
             account = config.get("accounts", {}).get(account_id)
             if account is None:
                 return
@@ -1014,7 +1011,7 @@ class Accounts:
         if actor_id != OWNER:
             raise FirmError("only the owner may pause shared execution dependencies")
         with self.store.transaction() as db:
-            config = self.config(db)
+            config = self.store.config(db)
             key = {"account": "accounts", "profile": "profiles"}.get(scope)
             if key is None or dependency not in config.get(key, {}):
                 raise FirmError("unknown execution dependency")
@@ -1047,7 +1044,7 @@ class Accounts:
 
     def status(self):
         with self.store.read() as db:
-            config = self.config(db)
+            config = self.store.config(db)
             accounts = []
             for name, account in config.get("accounts", {}).items():
                 observation = db.execute(

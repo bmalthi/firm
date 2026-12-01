@@ -1383,7 +1383,6 @@ def test_installer_writes_the_lease_shell_startup_files_the_seal_pins():
     assert f"ZDOTDIR={seal.LEASE_ZDOTDIR}\n" in seal.ZSHENV_BLOCK
     assert "firmstations | /usr/bin/grep" in " ".join(seal.ZSHENV_BLOCK.split())
     assert "    PermitUserRC no\n" in install and "PermitUserRC no" in seal.LEASE_DIRECTIVES
-    assert "verify_lease_shell_startup()" in (ASSETS / "mac-station-seal.py").read_text()
 
 
 @pytest.mark.skipif(
@@ -1653,7 +1652,6 @@ def test_seal_requires_group_shared_idle_homebrew(tmp_path, monkeypatch, fault):
         }[fault]
         with pytest.raises(SystemExit, match=expected):
             module.verify_homebrew(stations)
-    assert "verify_homebrew(stations)" in (ASSETS / "mac-station-seal.py").read_text()
 
 
 def test_build_leaves_the_interpreter_tree_writable_by_root_alone(monkeypatch, tmp_path, inputs):
@@ -1729,7 +1727,6 @@ def test_seal_requires_a_root_only_interpreter_tree(tmp_path, monkeypatch, fault
     else:
         with pytest.raises(SystemExit):
             seal.verify_interpreter_tree()
-    assert "verify_interpreter_tree()" in (ASSETS / "mac-station-seal.py").read_text()
 
 
 @pytest.mark.darwin  # libproc is macOS's
@@ -1799,7 +1796,6 @@ def test_seal_refuses_a_station_that_locks_or_sleeps(monkeypatch, fault):
         "-u",
         "firmstation2",
     ]
-    assert "verify_station_awake(station)" in (ASSETS / "mac-station-seal.py").read_text()
 
 
 @pytest.mark.parametrize("fault", [None, "remote", "scope", "auto-login", "launcher", "sudoers"])

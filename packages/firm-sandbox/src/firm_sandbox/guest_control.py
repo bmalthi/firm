@@ -15,7 +15,7 @@ from functools import wraps
 from pathlib import Path
 
 from .host_network import Boundary
-from .host_paths import UnsafePrivateFile, atomic_write_json, read_private_json
+from .host_paths import UnsafePrivateFile, atomic_write_json, private_directory, read_private_json
 from .locking import lifecycle_locked
 
 MAX_FILE = 8 * 1024 * 1024
@@ -55,15 +55,6 @@ def lifecycle(*, exclusive=False, timeout=None):
         return call
 
     return decorate
-
-
-def private_directory(path: Path):
-    if path.is_symlink():
-        raise ValueError("VM state directories must not be symlinks")
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = path.stat()
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise ValueError(f"VM state must be an owner-only directory: {path}")
 
 
 def read_record(path: Path):

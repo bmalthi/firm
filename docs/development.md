@@ -12,25 +12,26 @@ uv build --all-packages
 Run the same local checks with one command:
 
 ```sh
-uv run tools/check.py
+uv run --locked tools/check.py
 ```
 
 This runs Ruff, the package and developer-tools Python tests without integration
-tests, Node's console tests, all package builds, and a
-full ad-hoc signed station-helper build. Package builds go to a temporary directory
-that is removed afterwards, so the check never writes the repository's `dist/`;
-`tools/release_check.py` builds its own candidate archives. Local checks skip
-unavailable Node/Swift tools; `uv run tools/check.py --required` makes missing tools
-fail and is required for local release validation. Missing repository test files
+tests, Node's console tests, all package builds, and the station-helper tests.
+Package builds go to a temporary directory that is removed afterwards, so the check
+never writes the repository's `dist/`; `tools/release_check.py` builds its own
+candidate archives. Local checks skip unavailable Node/Swift tools;
+`uv run --locked tools/check.py --required` makes missing tools fail and is required
+for local release validation. Missing repository test files
 always fail. There is no GitHub CI; run this batch locally before preparing a release.
-The Swift portion runs every `test-*.sh` script in `station-helper/tests/` and the
-helper build when `xcrun --find swiftc` succeeds; the check fails if it finds no such
-scripts. Any `test_*.py` or `test-*.py` files there run under pytest. The helper build
-uses a temporary directory and does not use a configured signing identity or keychain.
+The Swift portion runs every `test-*.sh` script in `station-helper/tests/` when
+`xcrun --find swiftc` succeeds; the check fails if it finds no such scripts. Among
+them, `test-build.sh` makes a full ad-hoc signed helper build in a temporary directory
+without a configured signing identity or keychain. Any `test_*.py` or `test-*.py`
+files there run under pytest.
 Live acceptance checks are excluded.
 
-`uv run tools/check.py --browser` adds the console browser acceptance, the same as
-running `uv run --offline --with playwright python tools/acceptance/console_browser.py`.
+`uv run --locked tools/check.py --browser` adds the console browser acceptance, the same as
+running `uv run --locked --offline --with playwright python tools/acceptance/console_browser.py`.
 It is skipped (or fails with `--required`) when Playwright or its Chromium is not
 already cached, because the check runs offline.
 
@@ -82,7 +83,7 @@ existing `.venv` out of the repository for safekeeping, then run:
 ```sh
 UV_PROJECT_ENVIRONMENT=venv.nosync uv sync --locked --all-packages
 ln -s venv.nosync .venv
-uv run tools/check.py --required
+uv run --locked tools/check.py --required
 ```
 
 After this one-time setup, use the normal `uv sync` and `uv run` commands above.

@@ -36,7 +36,7 @@ Neither the hiring manager nor the new employee chooses or sees model names (`[s
 | **Model Class** | `low`, `medium`, `high` | **Codex:** `gpt-6.1-terra` / `gpt-6.2-sol` / `gpt-6.2-astra`<br>**Claude:** `sonnet` / `opus` / `fable`<br>**AGY:** `gemini-4-hydrogen` / `gemini-4-neon` / `gemini-4-neon` (`xhigh` → `gemini-4-carbon-high`) |
 | **Effort** | `low`, `medium`, `high`, `xhigh` | Passed to the provider CLI for reasoning depth. |
 
-* **Non-blocking registration:** `hire` registers the role immediately on the fallback level (`medium` class, `high` effort) with state `pending`. Admission skips roles while `pending`, and the dispatcher runs the chooser turn before admitting work. After 3 failed assessments (or an oversized >256 KiB prompt on the first try), the role defaults to `medium`/`high` and Operations notifies the owner.
+* **Non-blocking registration:** `hire` registers the role immediately on the fallback level (`medium` class, `high` effort) with state `pending`. Admission skips roles while `pending`, and the dispatcher runs the chooser turn before admitting work. When all isolated slots are occupied (`slot_busy`), the chooser retries every 5 seconds without charging an attempt and falls back after 10 minutes (`MAX_CHOOSER_PENDING_SECONDS = 600.0`) with reason `"slot_busy"`. Account reservation refusals (`"busy"`) and turn failures count toward the 3 attempts; after 3 failed assessments (or an oversized >256 KiB prompt on the first try), the role defaults to `medium`/`high` and Operations notifies the owner.
 * **Owner override:** The owner can override any role's model/effort at any time via `firm route`.
 
 ### Key Design Trade-offs: Hiring & Staffing
@@ -111,7 +111,7 @@ Runtime telemetry is never dumped into agent workspaces. Instead, roles maintain
 3. **`playbooks/`** (with `playbooks/index.md`) — Reusable procedures and lessons learned.
 
 ### Firing and Retirement
-Firing (`fire`) is direct-report only and refuses if the employee still has live descendants. It stops new admissions, cancels pending reminders, withdraws pending owner requests, and marks pending inbound mail undeliverable—while keeping all workspace files intact (downgraded to read-only `rx` for the reporting line).
+Firing (`fire`) is direct-report only and refuses if the employee still has live descendants. It stops new admissions, stops a work period already running (as the owner's stop-role does: the next dispatcher tick ends it as `interrupted`/`owner_stop`, frees its slot, and does not wake the role), cancels pending reminders, withdraws pending owner requests, and marks pending inbound mail undeliverable—while keeping all workspace files intact (downgraded to read-only `rx` for the reporting line).
 
 After sandbox reconciliation while the firm is running, the dispatcher disposes of scratch and scoped Docker state for idle fired roles, then retires their guest and file-server identities; a failure is retried after fifteen minutes. Drive workspaces, tagged images, volumes and the rest of the home remain.
 
@@ -176,7 +176,7 @@ Named `[profiles.<name>]` configure provider (`codex`, `claude`, or experimental
 
 `provider_definitions.py` owns immutable configured defaults, supported efforts, soft context windows, and service constraints. It imports no runtime implementations. `provider_registry.py` lazily selects the built-in constructor and stateless parsers; metadata consumers use definitions directly.
 
-The `ExecutionProvider` protocol separates role launches from tool-free summary/staffing turns. Every role adapter receives a `RoleLaunchRequest` with its invocation, sandbox identities, MCP URL, retained native session ID, and offered Firm tool catalog. Codex restricts Firm discovery with `enabled_tools`; Claude excludes the complement of the authoritative Firm catalog through `--disallowedTools`, preserving ordinary native tools and existing delegation restrictions. AGY 1.5.3 uses [`enabledTools`](https://antigravity.google/docs/mcp#mcp-configuration-properties) for exposure and eagerly registers each offered schema; empty catalogs are explicitly unsupported because native empty-allowlist behavior has not been verified. Each adapter rejects malformed or unknown tool names. Server authorization remains enforced independently of client discovery.
+The `ExecutionProvider` protocol separates role launches from tool-free summary/staffing turns. Every role adapter receives a `RoleLaunchRequest` with its invocation, sandbox identities, MCP URL, retained native session ID, and offered Firm tool catalog. Codex restricts Firm discovery with `enabled_tools`; Claude excludes the complement of the authoritative Firm catalog through `--disallowedTools`, preserving ordinary native tools and existing delegation restrictions. AGY CLI 1.5.11 uses [`enabledTools`](https://antigravity.google/docs/mcp#mcp-configuration-properties) for exposure and eagerly registers each offered schema; empty catalogs are explicitly unsupported because native empty-allowlist behavior has not been verified. Each adapter rejects malformed or unknown tool names. Server authorization remains enforced independently of client discovery.
 
 Native Firm MCP calls use the fixed 120-second transport timeout (`MCP_TIMEOUT_SECONDS` in `provider_support.py`). Codex writes `tool_timeout_sec`, AGY writes integer `timeoutSeconds`, and Claude writes per-server integer milliseconds in `timeout`, which also raises its HTTP idle timeout for a silent call. Claude role launches disable automatic MCP backgrounding so MCP tool results remain synchronous. Claude and Codex MCP startup settings are unchanged; AGY's native `timeoutSeconds` also controls connection and discovery.
 
@@ -193,7 +193,7 @@ Active roles parse results through their model-bound adapter instance, preservin
 
 ### Context Policy
 
-`context_window` is a soft runtime token allowance (default `500,000` for Claude, `256,000` for Codex):
+`context_window` is a soft runtime token allowance (default `500,000` for Claude and AGY, `256,000` for Codex):
 * **Advisory (60% of window):** Surfaces a gentle context-usage note on tool responses.
 * **Handoff Gate (`context_window - handoff_reserve`, default reserve `10,000` tokens):** Blocks `read` so no new message bodies enter context and returns the handoff checklist, while leaving `peek`, `reply`, `send`, `dismiss`, `clear`, file saving, and `handoff()` open so the role can finish cleanly without being killed mid-thought.
 
@@ -240,7 +240,7 @@ Roles discover who owns what using three read-only, deterministic tools:
 2. **`get_role(role, section="all" | "profile" | "mandate", cursor=...)`** — Returns exact role metadata, direct-report count, `profile.md`, current mandate, and workspace path (if in the caller's reporting line).
 3. **`org_tree(root=None, depth=2, max_nodes=50, cursor=...)`** — Breadcrumb chain and depth-first hierarchy (defaults to the firm's root when `root` is omitted).
 
-* **Signed stateless pagination:** Cursors are HMAC-signed digests of the underlying source text (`d1`, `d2` handles per activation). If a mandate or profile changes mid-browse, pagination restarts cleanly rather than serving a torn view.
+* **Snapshot-checked pagination:** Continuation handles (`d1`, `d2`, …) are stored per activation in SQLite (`discovery_continuations`) and point to base64url-encoded cursors carrying unsigned SHA-256 digests of the underlying view. If a mandate, profile, or org tree changes mid-browse, the tool refuses the stale handle and tells the caller to restart from page one rather than serving a torn view.
 * **Delta orientation:** Fresh sessions receive a bounded neighborhood snapshot (manager, direct reports, and top-level roles). On later wakes, the snapshot is re-sent only when the neighborhood changed.
 
 ---

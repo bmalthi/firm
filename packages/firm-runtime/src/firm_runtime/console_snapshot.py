@@ -35,7 +35,7 @@ def hydrate_owner_facts(ctx: ConsoleContext, value):
     ids = [role["employee_id"] for role in roles]
     placeholders = ",".join("?" for _ in ids)
     with ctx.read() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         rows = {
             row["employee_id"]: row
             for row in db.execute(
@@ -270,7 +270,7 @@ def snapshot_value(ctx: ConsoleContext) -> dict:
             "requests": pending_requests(db, runtime.store.clock()),
         }
         accounts = runtime.accounts.status()
-        configured_accounts = runtime.accounts.config(db).get("accounts", {})
+        configured_accounts = runtime.store.config(db).get("accounts", {})
         last_started = {
             row["account_id"]: row["last_started_at"]
             for row in db.execute(
@@ -364,7 +364,7 @@ def role_detail_value(
             "WHERE employee_id=? AND disposition='pending'",
             (employee_id,),
         ).fetchone()[0]
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         record = runtime.levels.record(db, employee_id)
         guidance_view = guidance.view(db, role, config)
     result["owner_facts"] = {
@@ -384,9 +384,6 @@ def routes(ctx: ConsoleContext) -> list[Route]:
     runtime = ctx.runtime
 
     async def session_info(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         def firm_id_value():
             with ctx.read() as db:
                 return runtime.store.firm(db)["firm_id"]
@@ -401,15 +398,9 @@ def routes(ctx: ConsoleContext) -> list[Route]:
         )
 
     async def snapshot(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         return JSONResponse(await ctx.run(snapshot_value, ctx))
 
     async def role_tree(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         try:
             depth = int(request.query_params.get("depth", "2"))
             limit = int(request.query_params.get("limit", "50"))
@@ -428,9 +419,6 @@ def routes(ctx: ConsoleContext) -> list[Route]:
         return JSONResponse(result)
 
     async def role_search(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         try:
             limit = int(request.query_params.get("limit", "20"))
             query = request.query_params.get("query", "")
@@ -447,9 +435,6 @@ def routes(ctx: ConsoleContext) -> list[Route]:
         return JSONResponse(result)
 
     async def role_detail(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         try:
             section = request.query_params.get("section", "profile")
             if section not in {"profile", "mandate"}:

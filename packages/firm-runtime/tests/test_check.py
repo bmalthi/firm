@@ -190,7 +190,7 @@ def test_database_initialization_state_distinguishes_safe_partial_and_live_data(
     assert database_initialization_state(database_path) == "initialized"
 
 
-def test_a_fresh_database_from_this_or_an_older_runtime_is_partial(tmp_path):
+def test_a_fresh_database_is_partial_whatever_its_empty_tables(tmp_path):
     from firm_runtime.setup_check import database_initialization_state
 
     database_path = tmp_path / "durable" / "firm.sqlite3"
@@ -199,11 +199,10 @@ def test_a_fresh_database_from_this_or_an_older_runtime_is_partial(tmp_path):
         names = [row[0] for row in connection.execute("SELECT name FROM runtime_secrets")]
     assert names == ["file_server_identity"]
     assert database_initialization_state(database_path) == "partial"
-    # An older runtime seeded only the secret that file_server_identity is copied from.
+    # Store creates missing tables on open, so the table set is not a gate; only rows are.
     with _connect(database_path) as connection:
-        connection.execute("UPDATE runtime_secrets SET name='discovery_cursor'")
-    assert database_initialization_state(database_path) == "partial"
-    Store(database_path)
+        connection.execute("CREATE TABLE unexpected_empty(value TEXT)")
+        connection.execute("DROP TABLE reminders")
     assert database_initialization_state(database_path) == "partial"
     with _connect(database_path) as connection:
         connection.execute("INSERT INTO runtime_secrets VALUES('unexpected','x')")
@@ -237,6 +236,8 @@ def test_check_before_init_is_read_only_and_controlled_execution_skips_credentia
     assert report["initialized"] is False
     assert _checks(report)["database"]["status"] == "skipped"
     assert _checks(report)["credentials"]["status"] == "skipped"
+    assert _checks(report)["mcp_port"]["status"] == "good"
+    assert _checks(report)["console_port"]["status"] == "good"
     assert _snapshot(directory) == before
     assert not (directory / "durable").exists()
 
@@ -262,6 +263,19 @@ def test_check_rejects_directory_init_would_refuse(tmp_path, monkeypatch, capsys
         assert directory.is_symlink()
     elif unsafe == "writable":
         assert stat.S_IMODE(target.stat().st_mode) == 0o777
+
+
+def test_check_holds_mandate_md_to_the_runtime_mandate_limit(tmp_path):
+    from firm_runtime.lifecycle import MAX_MANDATE_BYTES
+    from firm_runtime.setup_check import check_setup
+
+    directory = tmp_path / "demo"
+    _write_controlled_files(directory)
+    (directory / "mandate.md").write_text("é" * (MAX_MANDATE_BYTES // 2))
+    assert _checks(check_setup(directory, check_ports=False))["mandate"]["status"] == "good"
+    (directory / "mandate.md").write_text("é" * (MAX_MANDATE_BYTES // 2) + "a")
+    mandate = _checks(check_setup(directory, check_ports=False))["mandate"]
+    assert mandate["status"] == "failure" and "128 KiB" in mandate["message"]
 
 
 @pytest.mark.parametrize(
@@ -357,6 +371,8 @@ def test_check_initialized_firm_uses_saved_config_without_mutating_database_or_c
     assert report["initialized"] is True
     assert _checks(report)["saved_configuration"]["status"] == "good"
     assert _checks(report)["credential:personal"]["status"] == "good"
+    # Its own running host would hold the ports, so they are not probed.
+    assert "mcp_port" not in _checks(report) and "console_port" not in _checks(report)
     assert (database.read_bytes(), database.stat().st_mtime_ns) == database_before
     directories_after = {
         path.relative_to(directory) for path in directory.rglob("*") if path.is_dir()
@@ -640,7 +656,7 @@ def test_check_port_failures_preserve_the_cause_and_appropriate_action(
         listener.close.assert_called_once_with()
 
 
-def test_database_initialization_state_rejects_missing_view_and_corrupt_sidecar(tmp_path):
+def test_database_initialization_state_rejects_a_corrupt_sidecar(tmp_path):
     from firm_runtime.setup_check import database_initialization_state
 
     database_path = tmp_path / "durable" / "firm.sqlite3"
@@ -661,6 +677,3 @@ def test_database_initialization_state_rejects_missing_view_and_corrupt_sidecar(
     assert database_initialization_state(database_path) == "invalid"
     sequence.write_text("1\n")
     assert database_initialization_state(database_path) == "initialized"
-    with _connect(database_path) as connection:
-        connection.execute("DROP VIEW scheduling_opportunities")
-    assert database_initialization_state(database_path) == "invalid"

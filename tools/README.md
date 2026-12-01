@@ -4,7 +4,7 @@ Run from the repository root using the shared uv environment:
 
 ```sh
 uv sync --locked --all-packages
-uv run tools/check.py
+uv run --locked tools/check.py
 ```
 
 The check runner runs Ruff, package and tools tests, package builds into a
@@ -12,7 +12,7 @@ temporary directory (never the repository `dist/`), console JavaScript tests, an
 the Swift and Python tests it finds in `station-helper/tests/`. Missing Node/Swift
 tools are reported as skipped; use `--required` to require them. `--browser` adds
 the offline console browser acceptance
-(`uv run --offline --with playwright python tools/acceptance/console_browser.py`).
+(`uv run --locked --offline --with playwright python tools/acceptance/console_browser.py`).
 Other live acceptance is separate.
 
 | Task | Command or guide |

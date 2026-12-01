@@ -129,7 +129,7 @@ def test_xhigh_chooser_pick_routes_to_owner_selected_native_variant(tmp_path):
         record = runtime.levels.record(db, employee)
         assert record["state"] == "chosen" and record["effort"] == "xhigh"
         role = runtime.store.role(db, employee)
-        profile = runtime.accounts.config(db)["profiles"][role["execution_profile"]]
+        profile = runtime.store.config(db)["profiles"][role["execution_profile"]]
         assert profile["model"] == "gemini-4-hydrogen"
         assert native_model_id(profile["model"], role["effort"]) == "gemini-4-carbon-high"
 
@@ -141,7 +141,7 @@ def test_retained_account_and_model_survive_config_edits(tmp_path):
     assert invocation is not None
     providers = Providers(runtime)
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["profiles"]["main"]["model"] = "gemini-4-argon"
         db.execute("UPDATE firm SET config_json=?", (json.dumps(config),))
     adapter = providers.for_session(invocation.session_id)

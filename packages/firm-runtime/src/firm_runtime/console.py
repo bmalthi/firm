@@ -11,47 +11,23 @@ from starlette.responses import RedirectResponse, Response
 from starlette.routing import Route
 
 from .console_context import (
-    KEY_FILE,
     KEY_LIFETIME,
-    LOGGER,
-    MAX_DIAGNOSTIC_HISTORY,
-    MAX_MUTATION_BYTES,
-    SESSION_COOKIE,
     STATIC_ASSETS,
     STATIC_ROOT,
     ConsoleContext,
     _local_host,
+    console_cookie_name,
     console_key,
-    console_scope,
     error_response,
-    level_view,
     lifespan_factory,
     local_security_middleware,
 )
 from .console_control import routes as control_routes
-from .console_files import PREVIEW_LIMIT
 from .console_files import routes as files_routes
 from .console_mail import routes as mail_routes
 from .console_snapshot import routes as snapshot_routes
 from .quota_observer import QuotaObserver
 from .runtime import Runtime
-
-__all__ = [
-    "KEY_FILE",
-    "KEY_LIFETIME",
-    "LOGGER",
-    "MAX_DIAGNOSTIC_HISTORY",
-    "MAX_MUTATION_BYTES",
-    "PREVIEW_LIMIT",
-    "SESSION_COOKIE",
-    "STATIC_ASSETS",
-    "STATIC_ROOT",
-    "QuotaObserver",
-    "build_console_app",
-    "console_key",
-    "console_scope",
-    "level_view",
-]
 
 
 def build_console_app(
@@ -62,17 +38,17 @@ def build_console_app(
         raise ValueError("owner console allowed_host must be loopback")
     if sandbox is not None:
         runtime.messaging.files = sandbox.file_server
+        runtime.hosts.sandbox = sandbox
 
     assets = {
         name: (STATIC_ROOT / name).read_text(encoding="utf-8")
         for name in STATIC_ASSETS
     }
     key = console_key(runtime.store.path.parent)
-    cookie_suffix = allowed_host.replace("[", "").replace("]", "").replace(":", "_")
 
     def quota_accounts():
         with runtime.store.read() as db:
-            return runtime.accounts.config(db).get("accounts", {})
+            return runtime.store.config(db).get("accounts", {})
 
     ctx = ConsoleContext(
         runtime=runtime,
@@ -80,9 +56,10 @@ def build_console_app(
         sandbox=sandbox,
         control=control,
         key=key,
-        cookie_name=f"{SESSION_COOKIE}_{cookie_suffix}",
+        cookie_name=console_cookie_name(allowed_host),
         host_epoch=secrets.token_urlsafe(12),
         workers=anyio.CapacityLimiter(4),
+        files=anyio.CapacityLimiter(2),
         # Looked up on this module at build time, so tests can substitute an observer.
         quota_observer=QuotaObserver(quota_accounts),
         assets=assets,
@@ -104,16 +81,10 @@ def build_console_app(
         return response
 
     async def asset(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         name = request.url.path.lstrip("/") or "index.html"
         return Response(ctx.assets[name], media_type=STATIC_ASSETS[name])
 
     async def missing(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         return error_response(404, "not_found", "Console route does not exist.")
 
     app = Starlette(

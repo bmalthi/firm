@@ -429,6 +429,11 @@ def test_prepare_resumes_a_preparation_that_died_before_its_first_progress_recor
         "stations": 2, "recipe_sha256": "recipe-hash", "completed": [],
         "phase": "console", "target": "firmstation1",
     }
+    # The first call may have died before it rotated: the administrator's password is
+    # made typeable again before the first station's turn.
+    passwords = [call for call in vm.rpcs if call[0] in ("rotate-control-password",
+                                                         "station-password")]
+    assert passwords == [("rotate-control-password", True), ("station-password", 1, True)]
 
 
 def test_prepare_refuses_to_enroll_a_clone_of_an_enrolled_image_again(tmp_path, monkeypatch):

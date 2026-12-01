@@ -624,7 +624,7 @@ def test_snapshot_reads_readiness_without_an_analysis_reader_snapshot(tmp_path, 
 def test_snapshot_timing_with_50_roles_and_accumulated_history(tmp_path):
     runtime, founder, _, app = _system(tmp_path)
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["accounts"] = {
             "codex-main": {"provider": "codex", "max_active": 2, "auth_file": "/missing"}
         }

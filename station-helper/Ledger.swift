@@ -26,10 +26,6 @@ final class LeaseLedger {
   private(set) var state = State()
   private var unreadable = false
 
-  var apps: [ProcessIdentity] { state.apps }
-  var launching: String? { state.launching }
-  var launchingIdentity: ProcessIdentity? { state.launchingIdentity }
-
   init(socketPath: String) throws {
     url = URL(fileURLWithPath: socketPath).deletingLastPathComponent().appendingPathComponent(
       ".firm-station-helper-ledger.json")

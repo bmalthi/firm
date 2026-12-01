@@ -168,16 +168,6 @@ def test_file_server_identity_is_fresh_for_a_new_store_and_stable_on_reopen(tmp_
     assert secrets(Store.scratch(store.path)) == first
 
 
-def test_an_older_store_keeps_its_file_server_identity_on_upgrade(tmp_path):
-    store = Store.scratch(tmp_path / "firm.sqlite3")
-    with store.transaction() as db:
-        db.execute("DELETE FROM runtime_secrets")
-        db.execute("INSERT INTO runtime_secrets VALUES('discovery_cursor',?)", ("ab" * 32,))
-    legacy = secrets(store)["discovery_cursor"]
-    upgraded = secrets(Store.scratch(store.path))
-    assert upgraded == {"discovery_cursor": legacy, "file_server_identity": legacy}
-
-
 def test_write_scope_reserves_writer_before_first_mutation(tmp_path):
     store = Store.scratch(tmp_path / "firm.sqlite3")
     other = sqlite3.connect(store.path, timeout=0.01, isolation_level=None)

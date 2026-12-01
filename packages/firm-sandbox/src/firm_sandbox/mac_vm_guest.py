@@ -787,8 +787,9 @@ def owner_access(mode):
 def clear_station_tree(info, parent, names, deadline, counts, progress):
     """Iterative fd-relative removal, with no symlink or filesystem traversal.
 
-    Hard links are skipped: clearing flags would change the other name too, and
-    its bytes cannot be attributed to this cleanup. Skipped directory sizes are
+    A hard link's name is removed like any other, leaving the other name and its
+    bytes, which are therefore not counted. Only a ``uchg`` hard link is skipped:
+    clearing its flag would change the other name too. Skipped directory sizes are
     not recursive estimates. Concurrent replacements are reported, not retried.
 
     Descriptors stay bounded however deep a lease nests directories: a directory
@@ -856,7 +857,11 @@ def clear_station_tree(info, parent, names, deadline, counts, progress):
                 if flags & stat.SF_IMMUTABLE:
                     cleanup_skip(counts, "schg", entry)
                     continue
-                if not stat.S_ISDIR(entry.st_mode) and entry.st_nlink > 1:
+                if (
+                    not stat.S_ISDIR(entry.st_mode)
+                    and entry.st_nlink > 1
+                    and flags & stat.UF_IMMUTABLE
+                ):
                     cleanup_skip(counts, "hard_link", entry)
                     continue
                 is_directory = stat.S_ISDIR(entry.st_mode)
@@ -914,7 +919,8 @@ def clear_station_tree(info, parent, names, deadline, counts, progress):
                             continue
                         os.unlink(name, dir_fd=fd)
                         counts["count"] += 1
-                        counts["bytes"] += entry.st_size
+                        if entry.st_nlink == 1:  # Another name keeps a hard link's bytes.
+                            counts["bytes"] += entry.st_size
                 finally:
                     if opened is not None:
                         os.close(opened)
@@ -1948,13 +1954,20 @@ def station_key_remove(info):
 
 
 def worker_directories(info, deadline, publish):
-    """Make the drive's mount point and scratch, unless either is a mount already."""
+    """Make the drive's mount point and scratch, unless either is a mount already.
+
+    A link or file a lease left at either name is removed without following it, so
+    one role cannot fail every later mount on the station.
+    """
     with station_directory(info) as home:
         for path in (info["drive"], info["scratch"]):
+            name = Path(path).name
             try:
-                entry = os.stat(Path(path).name, dir_fd=home, follow_symlinks=False)
+                entry = os.stat(name, dir_fd=home, follow_symlinks=False)
                 if entry.st_dev != os.fstat(home).st_dev:
                     return False
+                if not stat.S_ISDIR(entry.st_mode):
+                    os.unlink(name, dir_fd=home)
             except FileNotFoundError:
                 pass
             managed_directory(path, uid=info["uid"], gid=info["gid"])

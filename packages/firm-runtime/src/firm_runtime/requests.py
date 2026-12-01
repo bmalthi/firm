@@ -18,6 +18,8 @@ from .prompt_resources import render
 from .store import OWNER, encoded
 
 MAX_PURPOSE = 300
+MAX_KIND = 64
+MAX_RESOURCE = 1024
 # The owner's note is quoted in a notice body bounded in bytes; 1000 characters are at
 # most 4000 UTF-8 bytes, so this limit bounds both.
 MAX_REASON = 1000
@@ -162,6 +164,12 @@ class OwnerRequests:
     def request_access(self, actor, request_id, kind, resource, purpose):
         """A role asks for access to something that exists: granted, refused or one request."""
         employee_id = actor["employee_id"]
+        # Checked first: a refusal is recorded with the whole payload. Anything else
+        # malformed is the kind's to refuse.
+        if isinstance(kind, str) and len(kind) > MAX_KIND:
+            raise FirmError(f"kind must be at most {MAX_KIND} characters")
+        if isinstance(resource, str) and len(resource) > MAX_RESOURCE:
+            raise FirmError(f"resource must be at most {MAX_RESOURCE} characters")
         if not isinstance(purpose, str) or not purpose.strip() or len(purpose) > MAX_PURPOSE:
             raise FirmError(f"purpose must contain 1–{MAX_PURPOSE} characters")
         payload = {"kind": kind, "resource": resource, "purpose": purpose}

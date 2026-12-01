@@ -47,3 +47,16 @@ def test_a_directory_of_another_user_is_refused(tmp_path, monkeypatch):
     monkeypatch.setattr(firm_paths.os, "getuid", lambda: tmp_path.stat().st_uid + 1)
     with pytest.raises(ValueError, match="owner-controlled"):
         validate_firm_directories(tmp_path)
+
+
+def test_a_private_directory_refuses_any_group_or_other_bit(tmp_path):
+    from firm_sandbox.firm_paths import require_owner_directory
+
+    path = tmp_path / "state"
+    assert require_owner_directory(path, "State", missing_ok=True, private=True) is False
+    path.mkdir(mode=0o700)
+    assert require_owner_directory(path, "State", private=True) is True
+    path.chmod(0o750)
+    assert require_owner_directory(path, "State") is True
+    with pytest.raises(ValueError, match="State must be a real, private, owner-only directory"):
+        require_owner_directory(path, "State", private=True)

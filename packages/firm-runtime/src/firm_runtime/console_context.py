@@ -21,8 +21,11 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from firm_sandbox.host_paths import create_if_absent
+
 from .errors import FirmError
 from .levels import level_of
+from .messaging import MAX_BODY_BYTES
 from .quota_observer import QuotaObserver
 from .runtime import Runtime
 
@@ -44,7 +47,47 @@ STATIC_ASSETS = {
     ),
 }
 MAX_DIAGNOSTIC_HISTORY = 50
-MAX_MUTATION_BYTES = 20_000
+# A body within the message limit can grow up to six times when JSON-escaped (a control
+# character becomes \u00XX); the rest is room for the envelope.
+MAX_MUTATION_BYTES = 8 * MAX_BODY_BYTES
+
+
+def read_owner_only_text(path: Path, limit: int) -> str | None:
+    """Read a small owner-only regular file through one descriptor, or None.
+
+    The checks run on the opened descriptor, so a file swapped between a check and the read
+    cannot be substituted; links are refused rather than followed. Unlike the sandbox's
+    ``read_private_text``, any group or other permission bit refuses the file (``0o077``).
+    """
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) & 0o077
+            ):
+                return None
+            return stream.read(limit).decode("utf-8")
+    except (OSError, UnicodeError):
+        return None
+
+
+def read_console_key(durable: Path) -> str | None:
+    """The firm's existing console key, or None when it is absent, malformed or not private."""
+    text = read_owner_only_text(durable / KEY_FILE, 128)
+    key = text.strip() if text is not None else ""
+    return key if re.fullmatch(r"[A-Za-z0-9_-]{43}", key) else None
+
+
+def console_cookie_name(allowed_host: str) -> str:
+    """The session cookie's name for a console served at ``allowed_host``."""
+    suffix = allowed_host.replace("[", "").replace("]", "").replace(":", "_")
+    return f"{SESSION_COOKIE}_{suffix}"
 
 
 def console_key(durable: Path) -> str:
@@ -57,30 +100,13 @@ def console_key(durable: Path) -> str:
     """
     path = durable / KEY_FILE
     key = secrets.token_urlsafe(32)
-    try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        try:
-            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(descriptor, "r", encoding="ascii") as handle:
-                info = os.fstat(handle.fileno())
-                if (
-                    not stat.S_ISREG(info.st_mode)
-                    or info.st_uid != os.getuid()
-                    or stat.S_IMODE(info.st_mode) & 0o077
-                ):
-                    raise ValueError("key is not an owner-only regular file")
-                key = handle.read(128).strip()
-                if re.fullmatch(r"[A-Za-z0-9_-]{43}", key) is None:
-                    raise ValueError("invalid key")
-        except (OSError, ValueError):
-            raise FirmError(f"console key is invalid or not private: {path}") from None
+    # Created 0600 and linked into place whole, so a crash never leaves an empty key.
+    if create_if_absent(path, key.encode("ascii")):
         return key
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(key)
-        handle.flush()
-        os.fsync(handle.fileno())
-    return key
+    existing = read_console_key(durable)
+    if existing is None:
+        raise FirmError(f"console key is invalid or not private: {path}")
+    return existing
 
 
 def console_scope(store_path: Path, firm_id: str) -> str:
@@ -123,12 +149,20 @@ class ConsoleContext:
     cookie_name: str
     host_epoch: str
     workers: anyio.CapacityLimiter
+    # Guest-bound file calls can each wait minutes on the guest or the lifecycle lock; their
+    # own pool keeps them from starving the snapshot, control and session routes.
+    files: anyio.CapacityLimiter
     quota_observer: QuotaObserver
     assets: dict[str, str]
 
     async def run(self, function, *args, **kwargs):
         return await anyio.to_thread.run_sync(
             partial(function, *args, **kwargs), limiter=self.workers
+        )
+
+    async def run_files(self, function, *args, **kwargs):
+        return await anyio.to_thread.run_sync(
+            partial(function, *args, **kwargs), limiter=self.files
         )
 
     def read(self):
@@ -140,13 +174,6 @@ class ConsoleContext:
             isinstance(supplied, str)
             and supplied.isascii()
             and secrets.compare_digest(supplied, self.key)
-        )
-
-    def require_session(self, request: Request) -> Response | None:
-        if self.authenticated(request):
-            return None
-        return error_response(
-            401, "authentication_required", "Open the owner-console unlock URL once."
         )
 
     async def parse_mutation(self, request: Request) -> dict | Response:
@@ -178,7 +205,7 @@ class ConsoleContext:
 
 
 def local_security_middleware(ctx: ConsoleContext) -> Middleware:
-    """Host, origin and fetch-site checks plus the console's security headers."""
+    """Host, origin, fetch-site and session checks plus the console's security headers."""
     allowed_host = ctx.allowed_host
 
     async def local_security(request: Request, call_next):
@@ -188,9 +215,7 @@ def local_security_middleware(ctx: ConsoleContext) -> Middleware:
         if host != allowed_host:
             response: Response = error_response(421, "invalid_host", "Host is not allowed.")
         elif request.method == "POST" and (
-            origin != f"http://{allowed_host}"
-            or fetch_site != "same-origin"
-            or request.headers.get("x-firm-console") != "same-origin"
+            origin != f"http://{allowed_host}" or fetch_site != "same-origin"
         ):
             response = error_response(
                 403, "cross_origin_refused", "Same-origin console request required."
@@ -199,6 +224,11 @@ def local_security_middleware(ctx: ConsoleContext) -> Middleware:
             origin is not None and origin != f"http://{allowed_host}"
         ) or fetch_site == "cross-site":
             response = error_response(403, "cross_origin_refused", "Cross-origin request refused.")
+        elif not request.url.path.startswith("/unlock/") and not ctx.authenticated(request):
+            # Every route but the unlock link needs the session, so no handler can forget it.
+            response = error_response(
+                401, "authentication_required", "Open the owner-console unlock URL once."
+            )
         else:
             try:
                 response = await call_next(request)

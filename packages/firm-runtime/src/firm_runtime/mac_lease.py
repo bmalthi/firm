@@ -157,6 +157,7 @@ def public_result(value):
         "errors",
         "unparsed",
         "cleanup_error",
+        "status_errors",
     }
     if isinstance(value, dict):
         return {key: public_result(item) for key, item in value.items() if key not in private}
@@ -649,9 +650,12 @@ class MacLease:
             ).fetchall():
                 if row["station"] not in clean:
                     continue
+                # A live holder's failed release left released_at empty; the recovered
+                # row must not keep counting as its holder.
                 db.execute(
-                    "UPDATE mac_leases SET outcome='recovered' WHERE lease_id=?",
-                    (row["lease_id"],),
+                    "UPDATE mac_leases SET outcome='recovered',"
+                    "released_at=COALESCE(released_at,?) WHERE lease_id=?",
+                    (self.runtime.store.clock(), row["lease_id"]),
                 )
                 self._event(db, "recovered", row["employee_id"], row["activation_id"],
                             row["lease_id"], row["station"])

@@ -13,7 +13,7 @@ import pytest
 from runtime_test_support import local_runner
 
 import firm_runtime.sandbox_dispatcher as sandbox_dispatcher
-from firm_runtime import foreground
+from firm_runtime import foreground, guest_support
 from firm_runtime.errors import FirmError
 from firm_runtime.foreground import (
     HostControl,
@@ -795,7 +795,7 @@ def test_console_reconnect_probe_rejects_a_stale_or_different_http_service(tmp_p
     import json
     import urllib.error
 
-    from firm_runtime.console import console_scope
+    from firm_runtime.console_context import console_cookie_name, console_scope
 
     durable = tmp_path / "durable"
     durable.mkdir()
@@ -817,7 +817,7 @@ def test_console_reconnect_probe_rejects_a_stale_or_different_http_service(tmp_p
 
     _patch_opener(monkeypatch, stale)
     assert foreground._console_alive(record, durable) is False
-    assert seen["cookie"] == f"firm_owner_console_127.0.0.1_8766={'B' * 43}"
+    assert seen["cookie"] == f"{console_cookie_name('127.0.0.1:8766')}={'B' * 43}"
 
     class Response:
         status = 200
@@ -848,7 +848,7 @@ def _patch_opener(monkeypatch, open_request):
     """Replace the redirect-refusing console opener with a canned response."""
 
     def build_opener(*handlers):
-        assert foreground._NoRedirect in handlers
+        assert guest_support.NoRedirect in handlers
         return SimpleNamespace(open=open_request)
 
     monkeypatch.setattr(foreground.urllib.request, "build_opener", build_opener)
@@ -857,7 +857,7 @@ def _patch_opener(monkeypatch, open_request):
 def test_console_probe_does_not_follow_a_redirect_with_the_owner_cookie(tmp_path):
     import http.server
 
-    from firm_runtime.console import console_scope
+    from firm_runtime.console_context import console_scope
 
     durable = tmp_path / "durable"
     durable.mkdir()
@@ -903,6 +903,8 @@ def test_console_probe_does_not_follow_a_redirect_with_the_owner_cookie(tmp_path
 
 
 def test_private_reads_refuse_links_shared_modes_and_malformed_keys(tmp_path):
+    from firm_runtime.console_context import read_console_key
+
     durable = tmp_path / "durable"
     durable.mkdir()
     record = durable / foreground.HOST_RECORD
@@ -922,15 +924,15 @@ def test_private_reads_refuse_links_shared_modes_and_malformed_keys(tmp_path):
     key_file = durable / "console-key"
     key_file.write_text("short", encoding="ascii")
     key_file.chmod(0o600)
-    assert foreground._read_console_key(durable) is None
+    assert read_console_key(durable) is None
     key_file.write_text("E" * 43 + "\n", encoding="ascii")
-    assert foreground._read_console_key(durable) == "E" * 43
+    assert read_console_key(durable) == "E" * 43
     key_file.chmod(0o640)
-    assert foreground._read_console_key(durable) is None
+    assert read_console_key(durable) is None
 
 
 def test_cloned_firm_record_cannot_reconnect_to_the_source_console(tmp_path, monkeypatch):
-    from firm_runtime.console import console_scope
+    from firm_runtime.console_context import console_scope
 
     source = tmp_path / "source-firm"
     clone = tmp_path / "cloned-firm"

@@ -8,11 +8,14 @@ import socket
 import stat
 import sys
 import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
+from firm_sandbox import host_network
 from firm_sandbox.egress_proxy import token
 from firm_sandbox.host_network import (
     Boundary,
@@ -350,6 +353,20 @@ def test_proxy_key_is_created_once_owner_only_and_never_changes(tmp_path):
         create_proxy_key(path)
 
 
+def test_a_concurrent_creators_proxy_key_wins(tmp_path, monkeypatch):
+    path = tmp_path / "vm" / "proxy.key"
+    theirs = b"k" * 32
+    create = host_network.create_if_absent
+
+    def racing(target, data):
+        target.write_bytes(theirs)  # Another start publishes its key first.
+        return create(target, data)
+
+    monkeypatch.setattr(host_network, "create_if_absent", racing)
+    assert create_proxy_key(path) == theirs
+    assert [entry.name for entry in path.parent.iterdir()] == ["proxy.key"]
+
+
 def settings(tmp_path, egress_mode="enforce", allow_hosts=()):
     return VMSettings(
         tmp_path, firm_locks=tmp_path / "locks", firm_id="firm", cpus=8, memory_gib=24,
@@ -528,6 +545,173 @@ def test_a_control_reply_is_bounded_by_its_whole_timeout(tmp_path):
         shutil.rmtree(root)
 
 
+class Exited:
+    """A filter process this object started, already exited."""
+
+    def __init__(self):
+        self.waited = False
+
+    def wait(self, timeout=None):
+        self.waited = True
+        return 0
+
+
+def no_wait(monkeypatch):
+    """``stop()``'s five-second wait for the control socket to go, without the seconds."""
+    monkeypatch.setattr(
+        "firm_sandbox.host_network.time",
+        SimpleNamespace(monotonic=time.monotonic, sleep=lambda seconds: None),
+    )
+
+
+@pytest.mark.parametrize("absent", [FileNotFoundError(), ConnectionRefusedError()])
+def test_stop_reaps_and_returns_when_no_filter_listens(tmp_path, monkeypatch, absent):
+    network = HostNetwork(settings(tmp_path), FakeCommands(), socket_root=tmp_path / "runtime")
+    network._filter = process = Exited()
+    answer(monkeypatch, absent)
+    network.stop()
+    assert process.waited and network._filter is None
+
+
+@pytest.mark.parametrize("silence", [
+    TimeoutError("busy"), ValueError("empty reply"), OSError(errno.EMFILE, "Too many open files"),
+])
+def test_stop_never_takes_an_unanswering_filter_for_a_stopped_one(monkeypatch, silence):
+    root = Path("/tmp").resolve() / f"hn-{uuid4().hex[:8]}"  # short enough for a socket path
+    root.mkdir(mode=0o700)
+    try:
+        network = HostNetwork(settings(root), FakeCommands(), socket_root=root)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as still_there:
+            still_there.bind(str(network.paths["control"]))  # The filter's socket is there.
+            network._filter = process = Exited()
+            answer(monkeypatch, silence)
+            no_wait(monkeypatch)
+            with pytest.raises(RuntimeError, match="did not stop"):
+                network.stop()
+            assert not process.waited and network._filter is process
+        # A filter that answers and then removes its socket has stopped.
+        answer(monkeypatch, {"stopping": True})
+        network.paths["control"].unlink()
+        network.stop()
+        assert process.waited
+    finally:
+        shutil.rmtree(root)
+
+
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_a_non_socket_at_the_control_path_means_no_filter_runs(tmp_path, monkeypatch, kind):
+    network = HostNetwork(settings(tmp_path), FakeCommands(), socket_root=tmp_path / "runtime")
+    control = network.paths["control"]
+    control.parent.mkdir(parents=True)
+    if kind == "file":
+        control.touch()
+    else:
+        control.mkdir()
+    network._filter = process = Exited()
+    answer(monkeypatch, OSError(errno.ENOTSOCK, "Socket operation on non-socket"))
+    no_wait(monkeypatch)
+    network.stop()
+    assert process.waited and network._filter is None
+    monkeypatch.setattr(network, "create_key", no_launch)
+    with pytest.raises(Launched):
+        network.start()
+
+
+def test_stop_and_start_refuse_a_runtime_that_may_be_another_firms(tmp_path, monkeypatch):
+    def refuse():
+        raise RuntimeError("runtime belongs to another firm")
+
+    network = HostNetwork(
+        settings(tmp_path), FakeCommands(), socket_root=tmp_path / "runtime", verify=refuse,
+    )
+    answer(monkeypatch, FileNotFoundError())
+    for operation in (network.stop, network.start):
+        with pytest.raises(RuntimeError, match="another firm"):
+            operation()
+
+
+class Launched(Exception):
+    """``start()`` went on to launch a filter."""
+
+
+def no_launch():
+    raise Launched
+
+
+@pytest.mark.parametrize("reply", [
+    TimeoutError("busy"), ValueError("empty reply"), OSError(errno.EMFILE, "Too many open files"),
+    {"policy": "another policy"}, {},
+])
+def test_start_never_takes_a_busy_or_different_filter_for_an_absent_one(
+    tmp_path, monkeypatch, reply
+):
+    network = HostNetwork(settings(tmp_path), FakeCommands(), socket_root=tmp_path / "runtime")
+    monkeypatch.setattr(network, "create_key", no_launch)
+    answer(monkeypatch, reply)
+    with pytest.raises(RuntimeError, match="Stop the VM before changing its host network policy"):
+        network.start()
+    for absent in (FileNotFoundError(), ConnectionRefusedError()):
+        answer(monkeypatch, absent)
+        with pytest.raises(Launched):
+            network.start()
+
+
+def test_a_filter_that_accepts_and_never_answers_is_neither_stopped_nor_replaced(monkeypatch):
+    """The real silence 06-3 describes: a filter alive on its socket but not answering."""
+    root = Path("/tmp").resolve() / f"hn-{uuid4().hex[:8]}"
+    root.mkdir(mode=0o700)
+    try:
+        network = HostNetwork(settings(root), FakeCommands(), socket_root=root)
+        assert network.paths["control"] == root / "net.sock"
+        monkeypatch.setattr(network, "create_key", no_launch)
+        no_wait(monkeypatch)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as silent:
+            silent.bind(str(network.paths["control"]))
+            silent.listen()
+            network._filter = process = Exited()
+            with pytest.raises(RuntimeError, match="did not stop"):
+                network.stop()
+            assert not process.waited
+            with pytest.raises(RuntimeError, match="Stop the VM before changing"):
+                network.start()
+    finally:
+        shutil.rmtree(root)
+
+
+@pytest.mark.parametrize(("soft", "hard", "raised"), [
+    (256, 2**63 - 1, 4096),  # launchd's default under an unlimited hard limit
+    (256, 1024, 1024),  # never above the hard limit
+    (1048576, 2**63 - 1, None),  # never lowered
+])
+def test_the_filter_raises_its_descriptor_limit_before_anything_else(
+    tmp_path, monkeypatch, soft, hard, raised
+):
+    import resource
+
+    calls = []
+    monkeypatch.setattr(resource, "getrlimit", lambda kind: (soft, hard))
+    monkeypatch.setattr(resource, "setrlimit", lambda kind, limits: calls.append((kind, limits)))
+    configuration = tmp_path / "network.json"
+    configuration.write_text("not json")
+    with pytest.raises(ValueError):
+        serve(configuration)
+    assert calls == ([] if raised is None else [(resource.RLIMIT_NOFILE, (raised, hard))])
+
+
+def test_a_descriptor_limit_that_cannot_be_raised_does_not_stop_the_filter(tmp_path, monkeypatch):
+    import resource
+
+    def refuse(kind, limits):
+        raise ValueError("not allowed")
+
+    monkeypatch.setattr(resource, "getrlimit", lambda kind: (256, 1 << 20))
+    monkeypatch.setattr(resource, "setrlimit", refuse)
+    configuration = tmp_path / "network.json"
+    configuration.write_text("not json")
+    with pytest.raises(json.JSONDecodeError):  # It went on to read its settings.
+        serve(configuration)
+
+
 def test_egress_control_and_summary_read_the_live_filter_then_its_saved_record(
     tmp_path, monkeypatch
 ):
@@ -689,10 +873,17 @@ def hand_over(path, descriptor=None):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(5)
         connection.connect(str(path))
-        if descriptor is None:
-            connection.sendall(b"\0")
-        else:
-            send_descriptor(connection, descriptor)
+        try:
+            if descriptor is None:
+                connection.sendall(b"\0")
+            else:
+                send_descriptor(connection, descriptor)
+        except OSError as exc:
+            # The filter refuses a second NIC before it reads the handshake, and may hang
+            # up before this send: done with this connection either way.
+            if exc.errno not in (errno.ENOTCONN, errno.EPIPE, errno.ECONNRESET):
+                raise
+            return
         try:
             connection.recv(1)  # The filter is done with this connection.
         except ConnectionResetError:

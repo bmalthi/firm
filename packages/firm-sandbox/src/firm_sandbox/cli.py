@@ -66,16 +66,15 @@ def _network(sandbox, mode):
     return sandbox.set_network_enabled(mode == "on")
 
 
-def _load_config(path: Path, *, validate: bool = True) -> Config:
+def _load_config(path: Path) -> Config:
     """``sandbox.toml`` at ``path``, its firm directory checked before anything is read.
 
     Both the directory as named and the one it resolves to: the firm's own records live
     beside the resolved file, and a linked directory must not hide where they go.
     """
     path = path.expanduser()
-    if validate:
-        for directory in dict.fromkeys((path.absolute().parent, path.resolve().parent)):
-            validate_firm_directories(directory)
+    for directory in dict.fromkeys((path.absolute().parent, path.resolve().parent)):
+        validate_firm_directories(directory)
     return Config.load(path)
 
 
@@ -427,10 +426,7 @@ def _run_command(args):
     command = _COMMANDS.get(args.action)
     if command is not None:
         return command(args)
-    # A stop never waits on a directory check; everything else is refused first.
-    sandbox = Sandbox(
-        _load_config(args.config, validate=args.action not in {"down", "force-down"})
-    )
+    sandbox = Sandbox(_load_config(args.config))
     if args.action in MAC_ACTIONS and sandbox.mac is None:
         raise RuntimeError(NO_MAC)
     return _SANDBOX_COMMANDS[args.action](sandbox, args)

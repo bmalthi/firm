@@ -439,9 +439,6 @@ def _validate_and_parse(provider: str, args: list[str]) -> dict | int:
 
         # Extract --effort
         if arg == "--effort":
-            if i + 1 >= len(head):
-                print("firm: missing value for --effort", file=sys.stderr)
-                return 2
             effort = head[i + 1]
             i += 2
             continue
@@ -459,9 +456,6 @@ def _validate_and_parse(provider: str, args: list[str]) -> dict | int:
         # Extract --system-prompt / --system-prompt-file for claude / agy
         if provider in {"claude", "agy"}:
             if arg == "--system-prompt":
-                if i + 1 >= len(head):
-                    print("firm: missing value for --system-prompt", file=sys.stderr)
-                    return 2
                 system_prompt = head[i + 1]
                 i += 2
                 continue
@@ -934,20 +928,9 @@ def _stage_credentials(provider: str, creds: dict, run_dir: Path, env: dict[str,
     return auth
 
 
-_AGY_ALIASES = {
-    "hydrogen": "gemini-4-hydrogen",
-    "neon": "gemini-4-neon",
-    "carbon": "gemini-4-carbon",
-    "argon": "gemini-4-argon",
-    "low": "gemini-4-hydrogen",
-    "medium": "gemini-4-neon",
-    "high": "gemini-4-neon",
-}
-
-
 def _agy_native_model(model: str, effort: str) -> str:
-    base = _AGY_ALIASES.get(model, model)
-    return "gemini-4-carbon-high" if effort == "xhigh" else f"{base}-{effort}"
+    # The granted model is already resolved by the host; only xhigh changes it.
+    return "gemini-4-carbon-high" if effort == "xhigh" else f"{model}-{effort}"
 
 
 def _agy_agent_tools(tools_enabled: bool, tools_value: str | None) -> list[str]:
@@ -959,6 +942,10 @@ def _agy_agent_tools(tools_enabled: bool, tools_value: str | None) -> list[str]:
         if valid:
             return valid
     return list(AGY_NATIVE_TOOLS)
+
+
+class _CredentialsUnavailable(Exception):
+    """The run's provider credentials could not be made ready."""
 
 
 def _load_pdeathsig():
@@ -981,9 +968,8 @@ def _run_managed(
     parsed: dict,
     grant: dict,
     config: dict,
-    activation_token: str,
     real_exe: str,
-    stdin_bytes: bytes,
+    agy_prompt: str,
 ) -> int:
     run_id = grant["run_id"]
     run_token = grant["run_token"]
@@ -1063,12 +1049,7 @@ def _run_managed(
             with contextlib.redirect_stdout(io.StringIO()):
                 mirror.__enter__()
         except mirror_mod["MirrorUnavailable"]:
-            reason = "provider_failure"
-            print(
-                _format_refusal(provider, {"reason": "provider_failure"}, effort),
-                file=sys.stderr,
-            )
-            return 75
+            raise _CredentialsUnavailable from None
 
         try:
             child_stdin: bytes | None = None
@@ -1216,12 +1197,7 @@ def _run_managed(
                         timeout_seconds, guest_support.agy_print_timeout(auth_path)
                     )
                 except (ValueError, OSError):
-                    reason = "provider_failure"
-                    print(
-                        _format_refusal(provider, {"reason": "provider_failure"}, effort),
-                        file=sys.stderr,
-                    )
-                    return 75
+                    raise _CredentialsUnavailable from None
                 tool_free = not parsed["tools_enabled"]
                 agent_name = "firm-tool_free" if tool_free else "firm-llm"
                 agent_tools = _agy_agent_tools(not tool_free, parsed["tools_value"])
@@ -1252,22 +1228,8 @@ def _run_managed(
                     "FIRM_LLM_CHILD": "1",
                 }
 
-                prompt_parts = list(parsed["positionals"])
-                stdin_text = (
-                    stdin_bytes.decode("utf-8", errors="replace").strip() if stdin_bytes else ""
-                )
-                if not prompt_parts and stdin_text:
-                    prompt_text = stdin_text
-                elif prompt_parts and stdin_text:
-                    prompt_text = "\n\n".join(prompt_parts) + "\n\n" + stdin_text
-                else:
-                    prompt_text = "\n\n".join(prompt_parts)
-                if not prompt_text:
-                    reason = "launcher_setup"
-                    print("firm: missing instruction for agy", file=sys.stderr)
-                    return 2
                 child_stdin = (
-                    json.dumps({"event": "user", "message": {"content": prompt_text}}) + "\n"
+                    json.dumps({"event": "user", "message": {"content": agy_prompt}}) + "\n"
                 ).encode("utf-8")
                 popen_stdin = subprocess.PIPE
                 if parsed["resume_id"]:
@@ -1408,7 +1370,7 @@ def _run_managed(
                         continue
                     try:
                         event = json.loads(line)
-                    except json.JSONDecodeError:
+                    except (ValueError, RecursionError):
                         continue
                     if isinstance(event, dict):
                         _project_event(provider, event, telemetry, state)
@@ -1439,6 +1401,10 @@ def _run_managed(
                 reason = stop_reason["value"]
         finally:
             mirror.__exit__()
+    except _CredentialsUnavailable:
+        # The refusal is printed by the report step below, after the run is settled.
+        reason = "provider_failure"
+        exit_code = 75
     except (OSError, ValueError):
         # Local preparation failed (a replaced session link, a full disk, a missing
         # binary). The run is still settled below, as a local launcher failure.
@@ -1464,21 +1430,23 @@ def _run_managed(
     finish_status = finish_body.get("status")
     session_id = finish_body.get("session_id")
     controls_notice = finish_body.get("controls_notice") or ""
+    # A settled or unreachable host returns no reason; fall back to the local one.
+    effective_reason = finish_body.get("reason") or reason
 
     if finish_status == "completed" and isinstance(answer, str):
         if answer:
             sys.stdout.write(answer if answer.endswith("\n") else answer + "\n")
             sys.stdout.flush()
     else:
-        if finish_body.get("reason") == "configuration":
+        if effective_reason == "configuration":
             print(_format_refusal(provider, {"reason": "configuration"}, effort), file=sys.stderr)
-        elif finish_body.get("reason") == "provider_failure":
+        elif effective_reason == "provider_failure":
             print(
                 _format_refusal(provider, {"reason": "provider_failure"}, effort), file=sys.stderr
             )
-        elif finish_body.get("reason") == "timeout" or reason == "timeout":
+        elif effective_reason == "timeout" or reason == "timeout":
             print(f"firm: {provider} CLI call timed out after {timeout_seconds}s", file=sys.stderr)
-        elif finish_body.get("reason") == "cancelled" or reason == "cancelled":
+        elif effective_reason == "cancelled" or reason == "cancelled":
             print(f"firm: {provider} CLI call was cancelled", file=sys.stderr)
         elif status_code != 200:
             print(f"firm: failed to finalize {provider} CLI call", file=sys.stderr)
@@ -1490,7 +1458,7 @@ def _run_managed(
 
     if finish_status == "completed":
         return 0
-    if finish_body.get("reason") in _TRANSIENT_REFUSALS or reason in {"timeout", "cancelled"}:
+    if effective_reason in _TRANSIENT_REFUSALS or reason in {"timeout", "cancelled"}:
         return 75
     return exit_code if exit_code else 1
 
@@ -1552,13 +1520,21 @@ def main(argv: list[str] | None = None) -> int:
             print(f"firm: unknown agy session {parsed['resume_id']}", file=sys.stderr)
             return 2
 
+    agy_prompt = ""
     if provider == "agy":
-        stdin_bytes = _read_agy_stdin(bool(parsed["positionals"]))
-        if not parsed["positionals"] and not stdin_bytes.strip():
+        # Positionals are sent as given (`agy -p " "` is a prompt); stdin is stripped.
+        prompt_parts = list(parsed["positionals"])
+        stdin_bytes = _read_agy_stdin(bool(prompt_parts))
+        stdin_text = stdin_bytes.decode("utf-8", errors="replace").strip() if stdin_bytes else ""
+        if not prompt_parts and stdin_text:
+            agy_prompt = stdin_text
+        elif prompt_parts and stdin_text:
+            agy_prompt = "\n\n".join(prompt_parts) + "\n\n" + stdin_text
+        else:
+            agy_prompt = "\n\n".join(prompt_parts)
+        if not agy_prompt:
             print("firm: missing instruction for agy", file=sys.stderr)
             return 2
-    else:
-        stdin_bytes = b""
     token_path = Path(config["credentials_dir"]) / "activation-token"
     try:
         token_details = token_path.lstat()
@@ -1587,7 +1563,7 @@ def main(argv: list[str] | None = None) -> int:
         print(_format_refusal(provider, response, parsed["effort"]), file=sys.stderr)
         return 75 if reason in _TRANSIENT_REFUSALS or status >= 500 else 2
 
-    return _run_managed(provider, parsed, response, config, activation_token, real_exe, stdin_bytes)
+    return _run_managed(provider, parsed, response, config, real_exe, agy_prompt)
 
 
 if __name__ == "__main__":

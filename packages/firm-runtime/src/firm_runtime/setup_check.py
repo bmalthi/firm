@@ -18,22 +18,18 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from firm_sandbox import Config, linux_base
-from firm_sandbox.firm_paths import validate_firm_directories
+from firm_sandbox.firm_paths import require_owner_directory, validate_firm_directories
 from firm_sandbox.host_paths import read_text_file
 
 from .claude_auth import setup_token_warning
 from .errors import FirmError
-from .lifecycle import validate_config
+from .lifecycle import MAX_MANDATE_BYTES, validate_config
 from .provider_contract import ProviderSetupError
 from .providers import validate_account_credentials
 from .store import read_employee_sequence
 
 MIN_LIMA_VERSION = (2, 2, 0)
 HOST_MEMORY_RESERVE_GIB = 4
-_TABLE_DECLARATION = re.compile(
-    r"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_][A-Za-z_0-9]*)",
-    re.IGNORECASE,
-)
 
 
 def _result(name: str, status: str, message: str, *, action: str | None = None) -> dict:
@@ -46,15 +42,8 @@ def _result(name: str, status: str, message: str, *, action: str | None = None) 
 def _check_directory(path: Path) -> dict:
     """Apply init's leaf ownership and permissions policy without changing the path."""
     try:
-        details = path.lstat()
-    except OSError:
-        details = None
-    if (
-        details is None
-        or not stat.S_ISDIR(details.st_mode)
-        or details.st_uid != os.getuid()
-        or details.st_mode & 0o022
-    ):
+        require_owner_directory(path, "Firm directory")
+    except (OSError, ValueError):
         return _result(
             "directory",
             "failure",
@@ -115,20 +104,13 @@ def _read_database(path: Path) -> tuple[dict | None, dict]:
         )
 
 
-def _runtime_table_names() -> set[str]:
-    """Read the schema declarations without constructing a Store or opening writes."""
-    from .store import schema_modules
-
-    return {
-        name for module in schema_modules() for name in _TABLE_DECLARATION.findall(module.SCHEMA)
-    }
-
-
 def database_initialization_state(path: Path) -> str:
     """Read-only classification for first-init recovery and initialized firms.
 
     A partial state is safe to resume only when no firm or user data was committed.
-    Store creates one discovery cursor before lifecycle.initialize writes the firm.
+    Store seeds the file server identity before lifecycle.initialize writes the firm.
+    The table set is not compared with this revision's: Store creates what is missing on
+    open, and any unknown table that holds rows makes a partial state invalid below.
     """
     try:
         validate_firm_directories(Path(path).parent.parent)
@@ -155,20 +137,11 @@ def database_initialization_state(path: Path) -> str:
                 )
             ]
             quick_check = database.execute("PRAGMA quick_check").fetchone()
-            expected_tables = _runtime_table_names()
-            if quick_check != ("ok",) or not set(tables) <= expected_tables:
+            if quick_check != ("ok",):
                 return "invalid"
             if "firm" in tables:
                 initialized = database.execute("SELECT COUNT(*) FROM firm").fetchone()[0]
                 if initialized:
-                    if not expected_tables <= set(tables):
-                        return "invalid"
-                    view = database.execute(
-                        "SELECT 1 FROM sqlite_master "
-                        "WHERE type='view' AND name='scheduling_opportunities'"
-                    ).fetchone()
-                    if view is None:
-                        return "invalid"
                     saved, _check = _read_database(path)
                     if saved is None:
                         return "invalid"
@@ -193,9 +166,7 @@ def database_initialization_state(path: Path) -> str:
                         ]
                     except sqlite3.Error:
                         return "invalid"
-                    # A new store seeds file_server_identity; one an older runtime made
-                    # holds discovery_cursor, which a newer one copies, keeping both.
-                    if set(keys) <= {"discovery_cursor", "file_server_identity"}:
+                    if set(keys) <= {"file_server_identity"}:
                         continue
                 if table == "employee_sequence":
                     try:
@@ -558,9 +529,13 @@ def check_setup(
     *,
     mcp_port: int = 8765,
     console_port: int = 8766,
-    check_ports: bool = True,
+    check_ports: bool | None = None,
 ) -> dict:
-    """Return a safe local setup report without constructing Store, Runtime, or Sandbox."""
+    """Return a safe local setup report without constructing Store, Runtime, or Sandbox.
+
+    By default the ports are probed only before `init`: an initialized firm's own host
+    holds them while it runs, so a bind failure would not be a setup fault.
+    """
     directory = directory.absolute()
     checks = [_check_directory(directory)]
     from .guidance import catalog
@@ -600,8 +575,12 @@ def check_setup(
             _result(
                 "database",
                 "failure",
-                "durable/firm.sqlite3 or its durable parent is not a safe owner-controlled path.",
-                action=("Use a real owner-controlled durable directory and regular firm database."),
+                "durable/firm.sqlite3 is not a Firm database that can be opened or resumed, "
+                "or it or its durable parent is not a safe owner-controlled path.",
+                action=(
+                    "Keep the durable directory and database owner-controlled, and restore the "
+                    "database from a matching Firm export or use a new directory."
+                ),
             )
         )
 
@@ -609,14 +588,15 @@ def check_setup(
     mandate_path = directory / "mandate.md"
     try:
         mandate = read_text_file(mandate_path)
-        if not mandate.strip():
+        if not mandate.strip() or len(mandate.encode()) > MAX_MANDATE_BYTES:
             raise ValueError
     except (OSError, UnicodeError, ValueError):
         checks.append(
             _result(
                 "mandate",
                 "failure",
-                "mandate.md must be a readable, non-empty UTF-8 regular file up to 1 MiB.",
+                "mandate.md must be a readable, non-empty UTF-8 regular file up to "
+                f"{MAX_MANDATE_BYTES // 1024} KiB.",
                 action="Write a bounded regular mandate.md file in the firm directory.",
             )
         )
@@ -782,6 +762,8 @@ def check_setup(
         )
 
     checks.extend(_check_credentials(active_config))
+    if check_ports is None:
+        check_ports = not initialized
     if check_ports:
         checks.extend(_check_ports((("mcp_port", mcp_port), ("console_port", console_port))))
     failures = sum(check["status"] == "failure" for check in checks)

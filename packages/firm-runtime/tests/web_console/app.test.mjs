@@ -321,7 +321,6 @@ test("firm controls ask for confirmation only when the firm's state allows them"
   await settle();
   const [force] = posts(window, "/api/control/force-stop");
   assert.equal(force.body.confirmed, true);
-  assert.equal(force.headers["X-Firm-Console"], "same-origin");
 });
 
 test("lifecycle operations are keyed to the host process, so a new host epoch is a new operation", async (t) => {

@@ -344,7 +344,6 @@ def test_analysis_routes_auth_errors_and_no_mutations(system):
                     headers={
                         "Origin": f"http://{host}",
                         "Sec-Fetch-Site": "same-origin",
-                        "X-Firm-Console": "same-origin",
                     },
                 ).status_code
                 == 405

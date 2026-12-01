@@ -18,6 +18,7 @@ from runtime_test_support import (
     make_runtime,
 )
 
+from firm_runtime import claude_provider
 from firm_runtime.errors import FirmError
 from firm_runtime.provider_contract import (
     ProviderSetupError,
@@ -316,7 +317,8 @@ def test_startup_reconciles_retired_runs_before_replacement_and_skips_inactive_r
             for invocation in invocations:
                 activation = reopened._activation(db, invocation.activation_id)
                 assert activation["state"] == "interrupted"
-                assert activation["failure_category"] == "host_restart"
+                expected = "owner_stop" if invocation.employee_id == old else "host_restart"
+                assert activation["failure_category"] == expected
         archived = box.file_server.workspace_path(sandbox_role_id(old))
         assert archived.startswith("org/.retired/")
         assert (box.file_server.tree / archived / "work.txt").read_text() == "preserved work"
@@ -465,7 +467,7 @@ def test_launch_handoff_shutdown_and_real_session_resume(system):
 def test_role_launch_request_carries_catalog_and_llm_capabilities(system):
     runtime, box, provider = system
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["llm"]["max_concurrent"] = 4
         db.execute("UPDATE firm SET config_json=?", (json.dumps(config),))
     with host(system) as dispatcher:
@@ -545,6 +547,37 @@ def test_unresolved_slice_keeps_admission_until_cleanup_retries_successfully(sys
         with runtime.store.read() as db:
             assert json.loads(db.execute("SELECT usage_json FROM sandbox_run_settlements")
                               .fetchone()[0]) == box.usage
+        monkeypatch.setattr(box, "_status", original_status)
+        dispatcher.reconcile()
+        assert runtime.status()["active"] == []
+
+
+def test_a_run_whose_cleanup_is_unresolved_does_not_starve_the_runs_after_it(
+    system, monkeypatch
+):
+    runtime, box, _ = system
+    with host(system) as dispatcher:
+        dispatcher.start()
+        stuck = launch(dispatcher, runtime)
+        runtime.lifecycle.hire("founder", "engineering", "Build", "codex", request_id="eng")
+        healthy = launch(dispatcher, runtime)
+        stuck_run, healthy_run = (
+            sandbox_run_id(stuck.activation_id), sandbox_run_id(healthy.activation_id)
+        )
+        # The stuck run is registered first, so reconciliation polls it first.
+        assert [row["run_id"] for row in dispatcher._records()] == [stuck_run, healthy_run]
+        box.complete(stuck_run)
+        box.complete(healthy_run)
+        original_status = box._status
+        monkeypatch.setattr(box, "_status", lambda state: {
+            **original_status(state), "unresolved": state[0].run_id == stuck_run,
+        })
+        monkeypatch.setattr(box, "stop", lambda run: box.status(run))
+        with pytest.raises(FirmError, match="cleanup"):
+            dispatcher.reconcile()
+        with runtime.store.read() as db:
+            assert runtime._activation(db, healthy.activation_id)["state"] == "completed"
+            assert runtime._activation(db, stuck.activation_id)["state"] == "running"
         monkeypatch.setattr(box, "_status", original_status)
         dispatcher.reconcile()
         assert runtime.status()["active"] == []
@@ -881,6 +914,29 @@ def test_streamed_allowance_is_recorded_once_per_event_for_the_bound_account(sys
             ("acct", [{"window": "five_hour"}]),
             ("acct", [{"window": "five_hour"}]),
         ]
+        dispatcher.stop(force=True)
+        dispatcher.tick()
+
+
+def test_an_allowance_the_store_refuses_does_not_fail_the_tick(system, monkeypatch):
+    runtime, box, provider = system
+    provider.parse_subscription = lambda logs: (
+        SubscriptionObservation("line:0", ({"window": "five_hour"},)) if logs else None
+    )
+    bound = {"account_id": "acct", "profile": "codex", "provider": None, "settings_json": "{}"}
+    monkeypatch.setattr(runtime.accounts, "binding", lambda db, session: bound)
+
+    def refuse(*args, **kwargs):
+        "\ud800".encode()
+
+    monkeypatch.setattr(runtime.accounts, "record_subscription", refuse)
+    with host(system) as dispatcher:
+        dispatcher.start()
+        invocation = launch(dispatcher, runtime)
+        box.complete(next(iter(box.invocations)))
+        dispatcher.tick()
+        with runtime.store.read() as db:
+            assert runtime._activation(db, invocation.activation_id)["state"] == "completed"
         dispatcher.stop(force=True)
         dispatcher.tick()
 
@@ -1352,7 +1408,7 @@ def test_provider_setup_failure_closes_admission_without_spending_attempt(system
 
 def with_account(runtime):
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["accounts"] = {
             "main": {"provider": "codex", "max_active": 1, "auth_file": "/missing/main"}
         }
@@ -1711,7 +1767,7 @@ def test_launch_adds_github_helper_and_identity_only_with_github(system, monkeyp
             },
         )
         with runtime.store.read() as db:
-            config = runtime.accounts.config(db)
+            config = runtime.store.config(db)
         runtime.owner.configure(
             OWNER,
             {**config, "github": {"organization": "firmery"}},
@@ -2940,5 +2996,211 @@ def test_failed_launch_calls_are_logged_and_reconciled_once_per_tick(system, cap
         assert calls == [1]
         assert caplog.text.count("Sandbox launch call for") == 2
         assert len(runtime.status()["active"]) == 2
+        dispatcher.stop(force=True)
+        dispatcher.tick()
+
+
+class _ClaudeParsing(FakeProvider):
+    """The fake's launch side with the real Claude parsers, which read role-written logs."""
+
+    def parse_usage(self, logs):
+        return claude_provider.parse_usage(logs)
+
+    def parse_tool_calls(self, logs):
+        return claude_provider.parse_tool_calls(logs)
+
+    def parse_subscription(self, logs):
+        return claude_provider.parse_subscription(logs)
+
+    def parse_result(self, logs, exit_code):
+        return claude_provider.parse_result(logs, exit_code)
+
+
+class _UnreadablePoison(FakeProvider):
+    """Every parser raises on a log that contains the poison marker."""
+
+    def __init__(self, error):
+        super().__init__()
+        self.error = error
+
+    def _check(self, logs):
+        if b"poison" in logs:
+            raise self.error
+
+    def parse_usage(self, logs):
+        self._check(logs)
+        return super().parse_usage(logs)
+
+    def parse_tool_calls(self, logs):
+        self._check(logs)
+        return super().parse_tool_calls(logs)
+
+    def parse_subscription(self, logs):
+        self._check(logs)
+        return super().parse_subscription(logs)
+
+    def parse_result(self, logs, exit_code):
+        self._check(logs)
+        return super().parse_result(logs, exit_code)
+
+
+def _claude_success_log():
+    session = str(uuid4())
+    return ("\n".join(json.dumps(event) for event in (
+        {"type": "system", "subtype": "init", "session_id": session},
+        {"type": "result", "subtype": "success", "is_error": False, "session_id": session,
+         "result": "ok"},
+    )) + "\n").encode()
+
+
+HOSTILE_ROLE_LINES = {
+    "deep_nesting": (
+        '{"type":"assistant","message":{"content":[{"type":"tool_use","input":'
+        + "[" * 20000 + "]" * 20000 + "}]}}\n"
+    ).encode(),
+    "long_integer": ('{"type":"assistant","n":' + "9" * 5000 + "}\n").encode(),
+    "overflowing_retry": (
+        '{"type":"error","code":"x","retry_after":1' + "0" * 400 + "}\n"
+    ).encode(),
+    "numeric_session": b'{"type":"system","session_id":5}\n',
+    "oversized_counter": (
+        json.dumps({"type": "assistant", "message": {
+            "id": "m1", "model": "claude-x", "usage": {"input_tokens": 10**20},
+        }}) + "\n"
+    ).encode(),
+}
+
+
+def _three_role_host(tmp_path, provider):
+    runtime = make_runtime(
+        tmp_path,
+        {"max_active": 3, "staffing": False, "founder_profile": "codex",
+         "profiles": {"codex": {}}},
+        mandate="Do useful work",
+        store=Store.scratch(tmp_path / "runtime" / "firm.sqlite3"),
+    )
+    box = FakeSandbox(tmp_path / "sandbox")
+    dispatcher = SandboxDispatcher(
+        runtime, box, {"codex": provider}, mcp_url="http://127.0.0.1:9000/mcp"
+    )
+    return runtime, box, dispatcher
+
+
+def _activation_states(runtime):
+    with runtime.store.read() as db:
+        return {
+            row["employee_id"]: (row["state"], row["failure"])
+            for row in db.execute("SELECT employee_id,state,failure FROM activations")
+        }
+
+
+def _one_poisoned_run(runtime, box, dispatcher, poisoned_log, healthy_log):
+    """Two running roles, the founder's log poisoned and the other's turn complete."""
+    first = launch(dispatcher, runtime)
+    second_id = runtime.lifecycle.hire(
+        "founder", "engineering", "Build", "codex", request_id="eng"
+    )["employee_id"]
+    second = launch(dispatcher, runtime)
+    assert second.employee_id == second_id
+    box.invocations[sandbox_run_id(first.activation_id)][2] = poisoned_log
+    box.invocations[sandbox_run_id(second.activation_id)][1:] = [False, healthy_log, 0]
+    third_id = runtime.lifecycle.hire(
+        "founder", "ops", "Operate", "codex", request_id="ops"
+    )["employee_id"]
+    return first, second, third_id
+
+
+@pytest.mark.parametrize("line", HOSTILE_ROLE_LINES.values(), ids=HOSTILE_ROLE_LINES)
+def test_a_hostile_line_in_one_role_log_cannot_stop_the_tick(tmp_path, line):
+    runtime, box, dispatcher = _three_role_host(tmp_path, _ClaudeParsing())
+    with dispatcher:
+        dispatcher.start()
+        first, second, third_id = _one_poisoned_run(
+            runtime, box, dispatcher, line, _claude_success_log()
+        )
+        for _ in range(2):
+            dispatcher.tick()
+        states = _activation_states(runtime)
+        assert states[second.employee_id][0] == "completed"
+        assert states[first.employee_id][0] == "running"
+        assert states[third_id][0] in {"admitted", "running"}
+        # The poisoned run exits with nothing but its hostile line: it fails alone.
+        box.invocations[sandbox_run_id(first.activation_id)][1:] = [False, line, 0]
+        dispatcher.tick()
+        state, failure = _activation_states(runtime)[first.employee_id]
+        assert state == "failed" and failure.startswith("provider: ")
+        dispatcher.stop(force=True)
+        dispatcher.tick()
+
+
+@pytest.mark.parametrize("error", [
+    RecursionError("maximum recursion depth exceeded"),
+    ValueError("Exceeds the limit (4300 digits) for integer string conversion"),
+    OverflowError("int too large to convert to float"),
+    AttributeError("'int' object has no attribute 'replace'"),
+    KeyError("missing"),
+], ids=lambda error: type(error).__name__)
+def test_a_parser_that_raises_fails_only_the_run_whose_log_it_read(tmp_path, error):
+    runtime, box, dispatcher = _three_role_host(tmp_path, _UnreadablePoison(error))
+    with dispatcher:
+        dispatcher.start()
+        healthy = json.dumps({"success": True, "session": "native-session"}).encode()
+        first, second, third_id = _one_poisoned_run(
+            runtime, box, dispatcher, b"poison", healthy
+        )
+        dispatcher.tick()
+        states = _activation_states(runtime)
+        assert states[second.employee_id][0] == "completed"
+        assert states[third_id][0] in {"admitted", "running"}
+        assert states[first.employee_id][0] == "running"
+        box.invocations[sandbox_run_id(first.activation_id)][1:] = [False, b"poison", 0]
+        dispatcher.tick()
+        state, failure = _activation_states(runtime)[first.employee_id]
+        assert (state, failure) == ("failed", "provider: invalid_output")
+        dispatcher.stop(force=True)
+        dispatcher.tick()
+
+
+def test_a_stuck_run_still_lets_orphans_settle_and_journals_prune(tmp_path, monkeypatch):
+    runtime, box, dispatcher = _three_role_host(tmp_path, FakeProvider())
+    with dispatcher:
+        dispatcher.start()
+        launch(dispatcher, runtime)
+        runtime.lifecycle.hire("founder", "engineering", "Build", "codex", request_id="eng")
+        orphan = runtime.admit()  # admitted, but the crash came before its launch record
+        pruned = []
+
+        def stuck(row, run, info):
+            raise FirmError("cleanup is not confirmed yet")
+
+        monkeypatch.setattr(dispatcher, "_poll_run", stuck)
+        monkeypatch.setattr(dispatcher, "_prune_run_journals", pruned.append)
+        with pytest.raises(FirmError, match="not confirmed"):
+            dispatcher.tick()
+        assert _activation_states(runtime)[orphan.employee_id][0] == "interrupted"
+        assert len(pruned) == 1
+        monkeypatch.undo()
+        dispatcher.stop(force=True)
+        dispatcher.tick()
+
+
+@pytest.mark.parametrize("attribute", ["record_usage", "record_tool_calls"])
+def test_a_firm_error_from_recording_telemetry_still_fails_the_tick(
+    system, monkeypatch, attribute
+):
+    runtime, box, provider = system
+    provider.parse_usage = lambda logs: ProviderUsage(input_tokens=1, source="test")
+    with host(system) as dispatcher:
+        dispatcher.start()
+        launch(dispatcher, runtime)
+
+        def refuse(*args, **kwargs):
+            raise FirmError("activation is not this firm's")
+
+        monkeypatch.setattr(runtime, attribute, refuse)
+        box.complete(next(iter(box.invocations)))
+        with pytest.raises(FirmError, match="not this firm's"):
+            dispatcher.tick()
+        monkeypatch.undo()
         dispatcher.stop(force=True)
         dispatcher.tick()

@@ -13,8 +13,8 @@ from runtime_test_support import start_and_admit as start
 from runtime_test_support import store_dump as dump
 
 from firm_runtime import analysis_history, cli
-from firm_runtime.analysis import AnalysisReader, disk_state
-from firm_runtime.analysis_history import RESOURCE_INTERVAL
+from firm_runtime.analysis import AnalysisReader
+from firm_runtime.disk_policy import RESOURCE_INTERVAL, disk_state
 from firm_runtime.store import OWNER
 
 
@@ -584,7 +584,7 @@ def test_readiness_guidance_fields_and_scope_source(system):
     runtime.owner.set_guidance(OWNER, "founder", "specialist-adviser", ["legal"], "set")
     assert read(reader, "readiness")["rows"][0]["guidance"]["source"] == "owner"
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["staffing"] = {"classes": {}}
         db.execute("UPDATE firm SET config_json=?", (json.dumps(config),))
         db.execute("UPDATE roles SET manager_id='other'")
@@ -614,7 +614,7 @@ def test_readiness_guidance_pending_matches_birth_wait(
         else runtime.lifecycle.hire("founder", "worker", "Work", request_id="hire")["employee_id"]
     )
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         if staffing:
             config["staffing"] = {"classes": {}}
         db.execute("UPDATE firm SET config_json=?", (json.dumps(config),))
@@ -692,7 +692,7 @@ def test_readiness_counts_non_borrowed_running_llm_calls_in_account_occupancy(sy
 def test_readiness_occupancy_matches_the_accounts_slot_count(
     system, calls, caller_finished, expected
 ):
-    """Readiness repeats Accounts._usage's borrowed-slot query; the two must agree."""
+    """Readiness reports the borrowed-slot count admission uses (accounts.usage)."""
     runtime, now, _ = system
     caller = start(runtime)
     with runtime.store.transaction() as db:

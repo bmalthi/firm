@@ -77,11 +77,6 @@ def _prepare_home(runtime_session_id: str) -> None:
     (codex_home / "generated_images").symlink_to(generated_images, target_is_directory=True)
 
 
-def _usage_event(record: object) -> dict | None:
-    """Project Codex usage and model identity; never emit transcript content."""
-    return guest_support.codex_usage_event(record)
-
-
 def _emit(line: str) -> None:
     with _stdout_lock:
         sys.stdout.write(line if line.endswith("\n") else line + "\n")
@@ -102,14 +97,12 @@ def _relay(stream) -> None:
 
 
 def _run(command: list[str], sessions: Path) -> int:
-    if os.environ.get("FIRM_CREDENTIALS_URL"):
-        mirror = runpy.run_path(str(_auth_source().parent / "credential-mirror"))
-        try:
-            with mirror["CredentialMirror"](sessions.parent / "auth.json"):
-                return _run_process(command, sessions)
-        except mirror["MirrorUnavailable"]:
-            return 72
-    return _run_process(command, sessions)
+    mirror = runpy.run_path(str(_auth_source().parent / "credential-mirror"))
+    try:
+        with mirror["CredentialMirror"](sessions.parent / "auth.json"):
+            return _run_process(command, sessions)
+    except mirror["MirrorUnavailable"]:
+        return 72
 
 
 def _run_process(command: list[str], sessions: Path) -> int:
@@ -194,7 +187,6 @@ def main() -> int:
     except (KeyError, OSError, ValueError, json.JSONDecodeError):
         guest_support.emit_launch_failed("launcher_setup")
         return 71
-    return 71
 
 
 if __name__ == "__main__":

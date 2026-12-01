@@ -93,7 +93,7 @@ def test_usage_resolved_models_follow_execution_evidence_and_window(system):
     runtime, now, reader = system
     # Use a captured Claude alias, with real parser output flowing into storage.
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["accounts"]["a"]["provider"] = "claude"
         config["profiles"]["main"].update(provider="claude", model="opus")
         db.execute("UPDATE firm SET config_json=?", (json.dumps(config),))
@@ -239,9 +239,6 @@ def test_summary_usage_captures_caller_configured_and_reported_model(system):
 
         def stop(self, handle):
             return True
-
-        def active_run_ids(self):
-            return set()
 
     runtime.summary_service.provider = Runner()
     snapshot = ContextSnapshot("c1", (), ("m1",), (), 100, 1)
@@ -546,13 +543,14 @@ def test_real_guidance_operations_record_readable_timeline_events(system):
     with runtime.store.transaction() as db:
         guidance.register(db, "founder")
         request = guidance.record(db, "founder")
-    guidance.apply(
-        runtime, "founder", request, {"scope": None, "functions": ["legal"]}, "Legal mandate"
-    )
+        guidance.apply(
+            runtime, "founder", request, {"scope": None, "functions": ["legal"]}, "Legal mandate",
+            db=db,
+        )
     with runtime.store.transaction() as db:
         guidance.register(db, "founder")
         request = guidance.record(db, "founder")
-    guidance.failed(runtime, "founder", request, "Cannot select", retry=False)
+        guidance.failed(runtime, "founder", request, "Cannot select", retry=False, db=db)
     with runtime.store.transaction() as db:
         db.execute("UPDATE roles SET functional_guidance='[\"removed\"]'")
     runtime.start()

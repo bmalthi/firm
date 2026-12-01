@@ -10,21 +10,20 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import threading
 from collections.abc import Callable
 from typing import Any
 
 from . import analysis_history, guidance
 from .errors import FirmError
-from .guidance import MAX_ATTEMPTS as MAX_ATTEMPTS
-from .guidance import MAX_CHOICE_REASON_CHARS as MAX_CHOICE_REASON_CHARS
-from .guidance import RETRY_DELAY_SECONDS as RETRY_DELAY_SECONDS
-from .guidance import TRUNCATION_MARKER as TRUNCATION_MARKER
-from .guidance import clip_text as _clip
+from .guidance import MAX_ATTEMPTS, MAX_CHOICE_REASON_CHARS, RETRY_DELAY_SECONDS, clip_text
 from .prompt_resources import render
 from .provider_definitions import PROVIDER_DEFINITIONS
 from .store import OWNER, encoded
 from .summaries import SummaryInputTooLarge, check_prompt_size
+
+LOGGER = logging.getLogger(__name__)
 
 CLASSES = ("low", "medium", "high")
 EFFORTS = ("low", "medium", "high", "xhigh")
@@ -211,10 +210,10 @@ def build_prompt(db, store, role: dict, config: dict, *, level=True, guides=True
         body = _mandate_body(db, person["employee_id"])
         item = {"address": person["address"], "level": level_of(person, config)}
         if excerpt:
-            item["mandate_excerpt"] = _clip(body, MAX_EXCERPT_CHARS)
+            item["mandate_excerpt"] = clip_text(body, MAX_EXCERPT_CHARS)
             item["mandate_excerpt_truncated"] = len(body) > MAX_EXCERPT_CHARS
         else:
-            item["mandate"] = _clip(body, MAX_CONTEXT_CHARS)
+            item["mandate"] = clip_text(body, MAX_CONTEXT_CHARS)
             item["mandate_truncated"] = len(body) > MAX_CONTEXT_CHARS
         return item
 
@@ -306,7 +305,7 @@ def parse_level(value: dict) -> tuple[str, str, str]:
     reason = value.get("reason", "")
     if not isinstance(reason, str):
         raise ValueError("chooser reason must be a string")
-    return model_class, effort, _clip(reason.strip(), MAX_CHOICE_REASON_CHARS)
+    return model_class, effort, clip_text(reason.strip(), MAX_CHOICE_REASON_CHARS)
 
 
 def register(db, employee_id: str, now: float) -> None:
@@ -406,7 +405,7 @@ class Levels:
         with self.store.transaction() as db:
             if self.store.firm(db)["state"] != "running":
                 return []
-            staffing = self.runtime.accounts.config(db).get("staffing") is not False
+            staffing = self.runtime.store.config(db).get("staffing") is not False
             if not staffing:
                 now = self.store.clock()
                 model_class, effort = FALLBACK_LEVEL
@@ -489,7 +488,10 @@ class Levels:
                 started = []
                 for employee_id in due:
                     thread = threading.Thread(
-                        target=self._assess, args=(employee_id,), daemon=True, name="firm-level"
+                        target=self._assess_in_background,
+                        args=(employee_id,),
+                        daemon=True,
+                        name="firm-level",
                     )
                     self._inflight.add(employee_id)
                     self._threads.add(thread)
@@ -510,6 +512,21 @@ class Levels:
                 self._inflight.difference_update(due)
         return due
 
+    def _assess_in_background(self, employee_id: str) -> None:
+        """Back off an unexpected failure instead of calling the chooser again next tick.
+
+        ``_assess`` handles the failures it expects. Anything else (a SQLite error in the
+        settling transaction) rolls back with nothing charged, so without this wait every
+        tick would start a fresh, account-reserving chooser turn.
+        """
+        try:
+            self._assess(employee_id)
+        except Exception:
+            LOGGER.exception("hiring level assessment failed for %s", employee_id)
+            # Set after _assess returns: its own cleanup clears the wait.
+            with self._lock:
+                self._busy_until[employee_id] = self.store.clock() + RETRY_DELAY_SECONDS
+
     def _assess(self, employee_id: str) -> None:
         level_request = guide_request = None
         waiting = False
@@ -519,7 +536,7 @@ class Levels:
                     if self.store.firm(db)["state"] != "running":
                         return
                     role = self.store.role(db, employee_id)
-                    config = self.runtime.accounts.config(db)
+                    config = self.runtime.store.config(db)
                     if role["employment"] != "active":
                         return
                     now = self.store.clock()
@@ -573,13 +590,13 @@ class Levels:
                     reason = value.get("reason", "")
                     if not isinstance(reason, str):
                         raise ValueError("chooser reason must be a string")
-                    parsed_guide = (selection, _clip(reason.strip(), MAX_CHOICE_REASON_CHARS))
+                    parsed_guide = (selection, clip_text(reason.strip(), MAX_CHOICE_REASON_CHARS))
                 except (FirmError, ValueError) as exc:
                     guide_error = str(exc)
             with self.store.transaction() as db:
                 if self.store.firm(db)["state"] != "running":
                     return
-                staffing = self.runtime.accounts.config(db).get("staffing") is not False
+                staffing = self.runtime.store.config(db).get("staffing") is not False
                 if level_request is not None and level_error is None:
                     try:
                         self._apply(employee_id, *parsed_level, request=level_request, db=db)
@@ -593,7 +610,6 @@ class Levels:
                             guide_request,
                             "staffing disabled",
                             retry=False,
-                            notice=False,
                             db=db,
                         )
                         guide_error = None
@@ -654,9 +670,7 @@ class Levels:
         if self.store.firm(db)["state"] != "running":
             return
         level = (
-            self._failed(
-                employee_id, reason, retry=retry, request=level_request, notice=False, db=db
-            )
+            self._failed(employee_id, reason, retry=retry, request=level_request, db=db)
             if level_request is not None
             else None
         )
@@ -667,7 +681,6 @@ class Levels:
                 guide_request,
                 guide_reason or reason,
                 retry=retry,
-                notice=False,
                 db=db,
             )
             if guide_request is not None
@@ -713,10 +726,7 @@ class Levels:
             text = outcome["text"]
         return _extract_json_object(text)
 
-    def _apply(self, employee_id, model_class, effort, reason, *, request, db=None) -> None:
-        if db is None:
-            with self.store.transaction() as tx:
-                return self._apply(employee_id, model_class, effort, reason, request=request, db=tx)
+    def _apply(self, employee_id, model_class, effort, reason, *, request, db) -> None:
         now = self.store.clock()
         record = self.record(db, employee_id)
         if (
@@ -727,7 +737,7 @@ class Levels:
         ):
             return
         # The owner may have edited the configuration while the chooser ran.
-        config = self.runtime.accounts.config(db)
+        config = self.runtime.store.config(db)
         profile = (config.get("staffing") or {}).get("classes", {}).get(model_class)
         if profile is None or profile not in config.get("profiles", {}):
             raise FirmError(
@@ -750,18 +760,11 @@ class Levels:
             model_class=model_class,
             effort=effort,
             profile=profile,
-            reason=_clip(reason, 500),
+            reason=clip_text(reason, 500),
             attempts=record["attempts"] + 1,
         )
 
-    def _failed(
-        self, employee_id: str, reason: str, *, request, retry=True, notice=True, db=None
-    ) -> dict | None:
-        if db is None:
-            with self.store.transaction() as tx:
-                return self._failed(
-                    employee_id, reason, request=request, retry=retry, notice=notice, db=tx
-                )
+    def _failed(self, employee_id: str, reason: str, *, request, retry=True, db) -> dict | None:
         now = self.store.clock()
         record = self.record(db, employee_id)
         if (
@@ -794,20 +797,12 @@ class Levels:
             model_class=model_class,
             effort=effort,
             profile=role["execution_profile"],
-            reason=_clip(reason, 500),
+            reason=clip_text(reason, 500),
             attempts=attempts,
         )
-        result = {
+        return {
             "model_class": model_class,
             "effort": effort,
             "reason": reason,
             "attempts": attempts,
         }
-        if notice:
-            self.runtime.messaging.notice(
-                db,
-                [OWNER],
-                render("notices", "level_default", address=role["address"], **result),
-                subject=render("notices", "level_default_subject"),
-            )
-        return result

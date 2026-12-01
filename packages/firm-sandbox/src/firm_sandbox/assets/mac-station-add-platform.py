@@ -194,9 +194,10 @@ def supervise(command, *, deadline=DEADLINE, started=lambda pgid: None):
     for signum in STOP_SIGNALS:
         signal.signal(signum, lambda received, _frame: stops.append(received))
     child = subprocess.Popen(command, env=ENVIRONMENT, start_new_session=True)
-    started(child.pid)
     expires = time.monotonic() + deadline
     try:
+        # Inside the try: if recording the group fails, the download is still killed.
+        started(child.pid)
         while child.poll() is None and not stops and time.monotonic() < expires:
             time.sleep(0.2)
     finally:

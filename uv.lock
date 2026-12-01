@@ -17,6 +17,7 @@ members = [
 [manifest.dependency-groups]
 dev = [
     { name = "firm-runtime", editable = "packages/firm-runtime" },
+    { name = "httpx" },
     { name = "pytest", specifier = ">=9,<10" },
     { name = "ruff", specifier = ">=0.16,<1" },
 ]

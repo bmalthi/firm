@@ -20,10 +20,13 @@ from .provider_contract import (
     RoleLaunchRequest,
     SubscriptionObservation,
     category_for_code,
+    json_line,
+    log_text,
     retry_after_seconds,
     safe_code,
     summary_error,
     token_count,
+    token_sum,
     tool_name,
 )
 from .provider_definitions import PROVIDER_DEFINITIONS, resolve_model
@@ -79,30 +82,15 @@ def native_model_id(model, effort):
     return "gemini-4-carbon-high" if effort == "xhigh" else f"{resolved}-{effort}"
 
 
-def _unique(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate key")
-        result[key] = value
-    return result
-
-
-def _nonfinite(value):
-    raise ValueError("nonfinite JSON")
-
-
 def _events(logs):
-    raw = logs.decode(errors="replace") if isinstance(logs, bytes) else logs
-    if not isinstance(raw, str):
-        raise TypeError("logs must be bytes or str")
+    raw = log_text(logs)
     lines = raw.split("\n")
     events = []
     for index, line in enumerate(lines):
         if not line.strip():
             continue
         try:
-            event = json.loads(line, object_pairs_hook=_unique, parse_constant=_nonfinite)
+            event = json_line(line)
         except (ValueError, RecursionError):
             # Polling may end halfway through a line. It cannot complete a turn.
             if index == len(lines) - 1 and not raw.endswith("\n"):
@@ -127,7 +115,7 @@ def _stream(logs):
             expected = candidate
             continue
         if event.get("type") == "firm.launch_failed":
-            if event.get("kind") in {"activation_gate", "launcher_setup"}:
+            if event.get("kind") in ("activation_gate", "launcher_setup"):
                 launch = event
             continue
         if event.get("type") == "error":
@@ -135,7 +123,7 @@ def _stream(logs):
             continue
         kind = event.get("event")
         payload = event.get(kind) if isinstance(kind, str) else None
-        if kind not in {"init", "step_update", "result"}:
+        if kind not in ("init", "step_update", "result"):
             continue
         if not isinstance(payload, dict):
             valid = False
@@ -170,11 +158,16 @@ def _stream(logs):
 
 
 def _error(kind, exit_code, code=None, *, retry_after=None):
+    if code in {"print_timeout", "token_headroom", "event_too_large", "output_unavailable"}:
+        category = "transient"
+    elif kind in {"activation_gate", "launcher_setup"}:
+        # Firm's own launch codes never name a provider fault; a role can print one.
+        category = "unknown"
+    else:
+        category = category_for_code(code)
     return ProviderError(
         kind=kind,
-        category=("transient" if code in {
-            "print_timeout", "token_headroom", "event_too_large", "output_unavailable",
-        } else category_for_code(code)),
+        category=category,
         message="AGY did not complete a valid successful turn",
         exit_code=exit_code,
         code=code,
@@ -236,22 +229,12 @@ def _agy_usage(mapping: object) -> tuple[int | None, int | None, int | None, int
         return None, None, None, None
     uncached = token_count(mapping, "input_tokens")
     cached = token_count(mapping, "cache_read_tokens")
-    inputs = (
-        None
-        if uncached is None and cached is None
-        else (uncached or 0) + (cached or 0)
-    )
     return (
-        inputs,
+        token_sum(uncached, cached),
         cached,
         token_count(mapping, "output_tokens"),
         token_count(mapping, "thinking_tokens"),
     )
-
-
-def _sum_optional(values: list[int | None]) -> int | None:
-    present = [value for value in values if value is not None]
-    return sum(present) if present else None
 
 
 def parse_usage(logs):
@@ -283,18 +266,19 @@ def parse_usage(logs):
     ordered = [steps[index] for index in sorted(steps)]
     for inputs, _, output, _ in ordered:
         if inputs is not None and output is not None:
-            current = inputs + output
-            high_water = current if high_water is None else max(high_water, current)
+            current = token_sum(inputs, output)
+            if current is not None:
+                high_water = current if high_water is None else max(high_water, current)
     session_inputs, session_cached, session_output, session_reasoning = _agy_usage(usage)
     # Native totals include earlier activations. Thinking is a subset of output,
     # not an extra output charge. No new persisted baseline is needed.
     return ProviderUsage(
         current_context_tokens=current,
         high_water_context_tokens=high_water,
-        input_tokens=_sum_optional([step[0] for step in ordered]),
-        cached_input_tokens=_sum_optional([step[1] for step in ordered]),
-        output_tokens=_sum_optional([step[2] for step in ordered]),
-        reasoning_output_tokens=_sum_optional([step[3] for step in ordered]),
+        input_tokens=token_sum(*[step[0] for step in ordered]),
+        cached_input_tokens=token_sum(*[step[1] for step in ordered]),
+        output_tokens=token_sum(*[step[2] for step in ordered]),
+        reasoning_output_tokens=token_sum(*[step[3] for step in ordered]),
         session_input_tokens=session_inputs,
         session_output_tokens=session_output,
         session_cached_input_tokens=session_cached,

@@ -5,7 +5,7 @@ members = ["packages/firm-runtime", "packages/firm-sandbox"]
 firm-runtime = { workspace = true }
 
 [dependency-groups]
-dev = ["firm-runtime", "pytest>=9,<10", "ruff>=0.16,<1"]
+dev = ["firm-runtime", "httpx", "pytest>=9,<10", "ruff>=0.16,<1"]
 
 [tool.pytest.ini_options]
 testpaths = ["packages/firm-runtime/tests", "packages/firm-sandbox/tests"]

@@ -9,7 +9,6 @@ import re
 import secrets
 import stat
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
@@ -25,9 +24,12 @@ from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
+from firm_sandbox.host_paths import atomic_write_bytes
+
 from . import analysis_history
 from .accounts import CREDENTIALS_DIR
 from .errors import AuthError, FirmError
+from .guest_support import open_without_redirects
 from .prompt_resources import render
 from .requests import AskOwner, GrantNow, Unrecorded, record_github
 from .store import OWNER
@@ -203,21 +205,14 @@ def read_key(path):
         os.close(descriptor)
 
 
-def _write_private(path, raw):
-    """Atomically write mode 0600 in a 0700 directory."""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=".firm-key-", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(raw)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, path)
-    finally:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
+def _require_name_and_purpose(firm_id, name, purpose):
+    if not isinstance(name, str) or not name or not CREATED_NAME.fullmatch(f"{firm_id}-{name}"):
+        raise FirmError(
+            "name must use lower-case letters, digits, '-', '_' and '.', and the "
+            f"repository name {firm_id}-<name> at most 100 characters"
+        )
+    if not isinstance(purpose, str) or not purpose.strip() or len(purpose) > MAX_PURPOSE:
+        raise FirmError(f"purpose must contain 1–{MAX_PURPOSE} characters")
 
 
 def save_app(organization, app_id, slug, pem):
@@ -231,8 +226,9 @@ def save_app(organization, app_id, slug, pem):
     except (ValueError, TypeError, UnsupportedAlgorithm):
         raise FirmError("GitHub returned an App key that is not an RSA key in PEM format") from None
     key, description = app_files(organization)
-    _write_private(key, raw)
-    _write_private(description, json.dumps({"app_id": app_id, "slug": slug}).encode())
+    key.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    atomic_write_bytes(key, raw)
+    atomic_write_bytes(description, json.dumps({"app_id": app_id, "slug": slug}).encode())
 
 
 def _app_jwt(organization, now):
@@ -246,11 +242,6 @@ def _app_jwt(organization, now):
         return jwt.encode(payload, key, algorithm="RS256")
     except (ValueError, TypeError, jwt.PyJWTError, UnsupportedAlgorithm):
         raise GitHubUnavailable("GitHub App private key is not a usable RSA key") from None
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 def _call(method, path, bearer=None, body=None):
@@ -271,7 +262,7 @@ def _call(method, path, bearer=None, body=None):
     # Paths name only public identifiers once a manifest code is redacted.
     shown = "/app-manifests/<code>/conversions" if path.startswith("/app-manifests/") else path
     try:
-        with urllib.request.build_opener(_NoRedirect).open(request, timeout=15) as response:
+        with open_without_redirects(request, timeout=15) as response:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
         if len(raw) > MAX_RESPONSE_BYTES:
             raise ValueError
@@ -544,7 +535,7 @@ class GitHubAccess:
         self.tokens = {}
 
     def _state(self, db):
-        github = json.loads(self.store.firm(db)["config_json"]).get("github")
+        github = self.store.config(db).get("github")
         app = db.execute("SELECT * FROM github_app").fetchone()
         return (github, dict(app)) if github and app else (None, None)
 
@@ -661,6 +652,8 @@ class GitHubAccess:
                 live(db, activation_id, employee_id)
                 github, app = self._state(db)
                 firm_id = self.store.firm(db)["firm_id"]
+            # Checked before any refusal, which is recorded with the whole payload.
+            _require_name_and_purpose(firm_id, name, purpose)
             try:
                 if github is None:
                     raise GitHubRefused("github_not_configured")
@@ -708,13 +701,6 @@ class GitHubAccess:
         """Check policy, then make the repository while ``actor`` (activation, employee)
         is still live."""
         full = f"{firm_id}-{name}"
-        if not isinstance(name, str) or not name or not CREATED_NAME.fullmatch(full):
-            raise FirmError(
-                "name must use lower-case letters, digits, '-', '_' and '.', and the "
-                f"repository name {firm_id}-<name> at most 100 characters"
-            )
-        if not isinstance(purpose, str) or not purpose.strip() or len(purpose) > MAX_PURPOSE:
-            raise FirmError(f"purpose must contain 1–{MAX_PURPOSE} characters")
         if not github["auto_create"]:
             raise GitHubRefused("github_auto_create_off")
         organization = github["organization"]

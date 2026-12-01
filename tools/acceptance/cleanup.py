@@ -7,6 +7,7 @@ retirement, then restarts the VM to inspect the retained state.
 
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,9 @@ from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import Store
 from firm_runtime.workspaces import sandbox_role_id
 from firm_sandbox import Config, Organization, RunSpec, Sandbox
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import probe  # noqa: E402
 
 PROGRAM = r"""
 import json, os, subprocess, urllib.request
@@ -64,30 +68,10 @@ printf '\nCLEANUP_VERIFY_PASS\n'
 """
 
 
-class ProbeProvider:
-    name = "probe"
-    model = "probe"
-
-    def validate_credentials(self):
-        return None
-
-    def build_summary_spec(self, request, layout):
-        raise NotImplementedError("probe only executes roles")
-
-    def parse_summary(self, logs, exit_code):
-        raise NotImplementedError("probe only executes roles")
-
-    def parse_usage(self, logs):
-        return None
-
-    def parse_tool_calls(self, logs):
-        return {}
-
-    def parse_subscription(self, logs):
-        return None
+class ProbeProvider(probe.ProbeProvider):
+    failure = SimpleNamespace(kind="cleanup_probe", category="unknown")
 
     def build_spec(self, request, *, layout):
-        self.request = request
         invocation = request.invocation
         role_id, run_id, mcp_url = request.role_id, request.run_id, request.mcp_url
         return RunSpec(
@@ -100,17 +84,6 @@ class ProbeProvider:
             secret_env={"FIRM_ACTIVATION_TOKEN": "activation-token"},
         )
 
-    def parse_result(self, logs, exit_code):
-        complete = any(
-            isinstance(row, dict) and row.get("probe") == "complete"
-            for line in logs.splitlines() if line.startswith(b"{")
-            for row in [json.loads(line)]
-        )
-        return SimpleNamespace(
-            provider_session_id=None, success=exit_code == 0 and complete,
-            error=None if complete else SimpleNamespace(kind="cleanup_probe", category="unknown"),
-        )
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -118,13 +91,13 @@ def main():
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--keep-running", action="store_true")
     args = parser.parse_args()
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
     box = Sandbox(Config.load(args.root / "sandbox.toml"))
     if box.file_server.database_identity() is not None:
         raise SystemExit(
             f"{args.root} has already served a runtime database; "
             "this check needs a fresh disposable firm with an unbound file server"
         )
+    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
     runtime = Runtime(Store.scratch(args.evidence / "firm.sqlite3"))
     founder = runtime.lifecycle.initialize(
         "vm-cleanup", "Validate runtime-driven scratch and Docker cleanup.",
@@ -183,12 +156,7 @@ def main():
                     time.sleep(0.2)
                 else:
                     raise TimeoutError("Cleanup did not finish: " + ", ".join(pending))
-                dispatcher.stop()
-                while runtime.status()["state"] != "stopped":
-                    dispatcher.tick()
-                    if time.monotonic() > deadline + 30:
-                        raise TimeoutError("Runtime drain did not finish")
-                    time.sleep(0.2)
+                probe.drain(runtime, dispatcher)
             # Keep the local server open while restoring the sandbox's configured tunnel.
             box.up()
             record["verification"] = {}

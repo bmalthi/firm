@@ -89,7 +89,6 @@ export function createApp(env = globalThis) {
         headers: {
           "Accept": "application/json",
           "Content-Type": "application/json",
-          "X-Firm-Console": "same-origin",
         },
         body: JSON.stringify({...body, operation_id}),
       });

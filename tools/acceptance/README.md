@@ -4,9 +4,9 @@ These manual checks exercise the packaged Linux VM, the Mac lease, the file
 server and the runtime. Run them from the repository root as
 `uv run tools/acceptance/...`, using the shared workspace environment and its
 Firm packages. Use dedicated test firms and new evidence directories; these tools
-create roles, interrupt processes and stop VMs. The dispatcher, cleanup, provider and
-summary checks require a firm never bound to another runtime database; provider
-`--resume` reuses its original firm and evidence.
+create roles, interrupt processes and stop VMs. The dispatcher, cleanup, LLM CLI,
+requests and summary checks refuse a firm already bound to another runtime database;
+provider `--resume` reuses its original firm and evidence.
 
 These scripts describe checks to run, not evidence that a release has passed them.
 
@@ -56,7 +56,7 @@ directory and require a sandbox that has not been bound to a different database.
 | `execution.py` | Concurrent Linux roles, isolation, stop, retention and replacement | `--root FIRM_DIR --evidence DIR --replace` |
 | `dispatcher.py` | Guest MCP, hiring, shared files and workspace permissions | `--root FIRM_DIR --evidence DIR [--keep-running]` |
 | `cleanup.py` | Role disposal, scratch cleanup and identity retirement | `--root FIRM_DIR --evidence DIR [--keep-running]` |
-| `provider.py` | Configured provider execution, credentials, tools and resume | `--root FIRM_DIR --evidence DIR --provider-config PROVIDERS_TOML --profile PROFILE [--provider codex\|claude\|agy] [--resume]` |
+| `provider.py` | Configured provider execution, credentials, tools and resume | `--root FIRM_DIR --evidence DIR --provider-config PROVIDERS_TOML --profile PROFILE [--provider codex\|claude\|agy] [--resume] [--catalog-only]` |
 | `summary.py` | Isolated summarization and hiring assessment | `--root FIRM_DIR --evidence DIR --provider-config PROVIDERS_TOML --profile PROFILE [--provider codex\|claude\|agy]` |
 | `stateless.py` | Reusable tool-free account isolation, cleanup, cancellation and restart without inference | `--root FIRM_DIR --evidence DIR` |
 | `llm_cli.py` | Host-brokered guest LLM CLI execution, resume, concurrency and cleanup | `--root FIRM_DIR --evidence DIR --provider codex\|claude\|agy --provider-config PROVIDERS_TOML --profile PROFILE [--timeout 120]` |

@@ -16,7 +16,7 @@ from pathlib import Path
 
 # Everything Firm keeps in /private/tmp sits under this one directory: the short Lima
 # runtimes and the Mac image build workspaces, both there only because Darwin's socket
-# paths must be short. /private/tmp is world-writable and _owned_directory below checks
+# paths must be short. /private/tmp is world-writable and private_directory below checks
 # only the leaf it is given, so each user validates this directory before creating
 # anything inside it.
 TEMP_PARENT = Path("/private/tmp") / f"firm-{os.getuid()}"
@@ -132,6 +132,32 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
+def create_if_absent(path: Path, data: bytes) -> bool:
+    """Create ``path`` as an owner-only file holding ``data`` unless it already exists.
+
+    The data is written and synced in a ``0600`` file beside ``path`` and then linked
+    into place, so ``path`` appears whole or not at all and a concurrent creator's file
+    is never replaced. Returns ``False`` when ``path`` already existed.
+    """
+    path = Path(path)
+    descriptor, temporary = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".new"
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+
+
 def atomic_write_text(path: Path, text: str) -> None:
     atomic_write_bytes(path, text.encode("utf-8"))
 
@@ -140,11 +166,15 @@ def atomic_write_json(path: Path, value, *, indent: int | None = None) -> None:
     atomic_write_text(path, json.dumps(value, indent=indent))
 
 
-def _owned_directory(path: Path, *, private: bool = False) -> None:
+def private_directory(path: Path) -> None:
+    """Make ``path`` if missing, then require a real owner-only directory there.
+
+    Only the leaf is checked, and it is checked unfollowed: a link at ``path`` is refused
+    rather than followed. Raises ``RuntimeError`` for anything else.
+    """
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = path.lstat()
-    forbidden = 0o077 if private else 0o022
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & forbidden:
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise RuntimeError(f"Unsafe host state directory: {path}")
 
 

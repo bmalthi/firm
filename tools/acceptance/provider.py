@@ -27,6 +27,7 @@ from firm_runtime.workspaces import sandbox_role_id
 from firm_sandbox import Config, Organization, RunSpec, Sandbox
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import probe  # noqa: E402
 from provider_checks.acceptance_common import (  # noqa: E402
     PROVIDERS,
     agy_output_evidence,
@@ -293,6 +294,7 @@ def main():
             allowed_origins=[f"http://127.0.0.1:{port}"],
         )
     )
+    result = {"passed": False, "provider": profile["provider"], "model": profile["model"]}
     try:
         with server:
             box.configure_runtime(server.port)
@@ -327,7 +329,7 @@ def main():
                     assert box.wait(check, timeout=120)["exit_code"] == 0, box.logs(check)
                     content = box.logs(check)
                     assert content == b"VM_PROVIDER_OK\n", "Public provider artifact did not match"
-                result = {
+                checked = {
                     "passed": True,
                     "provider": profile["provider"],
                     "model": profile["model"],
@@ -342,28 +344,28 @@ def main():
                         (current["session_id"],),
                     ).fetchone()
                 if args.resume and profile["provider"] == "agy":
-                    result["resume"] = {
+                    checked["resume"] = {
                         "runtime_session_retained": current["session_id"] == expected_session,
                         "native_session_retained": bool(native) and
                         native["native_session_id"] == expected_native,
                         "state_recalled": bool(launches) and all(
                             outputs.get(key, ({},))[0].get("recall_matches") for key in launches),
                     }
-                    result["passed"] = all(result["resume"].values())
+                    checked["passed"] = all(checked["resume"].values())
                 if profile["provider"] == "agy":
-                    result["launches"] = launches
-                    result["server_tools"] = server_tools
-                    result["server_catalog"] = server_catalog
-                    result["outputs"] = {key: value[0] for key, value in outputs.items()
-                                         if key in launches}
+                    checked["launches"] = launches
+                    checked["server_tools"] = server_tools
+                    checked["server_catalog"] = server_catalog
+                    checked["outputs"] = {key: value[0] for key, value in outputs.items()
+                                          if key in launches}
                     catalog_seen = any(
                         item["activation_id"] == rows[0]["activation_id"]
                         and item["tool_count"] > 0 for item in server_catalog
                     )
-                    result["passed"] = result["passed"] and catalog_seen and bool(launches)
+                    checked["passed"] = checked["passed"] and catalog_seen and bool(launches)
                     if not args.catalog_only:
-                        result["passed"] = result["passed"] and bool(server_tools)
-                    result["passed"] = result["passed"] and all(
+                        checked["passed"] = checked["passed"] and bool(server_tools)
+                    checked["passed"] = checked["passed"] and all(
                         launch["passed"] and key in outputs and outputs[key][0]["success"]
                         and outputs[key][0]["model_matches"]
                         and (not outputs[key][0]["tool_steps"] if args.catalog_only
@@ -371,25 +373,29 @@ def main():
                         and bool(native) and outputs[key][1] == native["native_session_id"]
                         for key, launch in launches.items()
                     )
-                (args.evidence / "result.json").write_text(json.dumps(result, indent=2))
-                dispatcher.stop()
-                while runtime.status()["state"] != "stopped":
-                    dispatcher.tick()
-                    if time.monotonic() > deadline + 30:
-                        raise TimeoutError("Runtime drain did not settle")
-                    time.sleep(0.2)
-        print(json.dumps(result))
-        if not result["passed"]:
-            raise SystemExit(1)
+                # The verdict counts only once the runtime has stopped its work.
+                result = {**checked, "passed": False}
+                probe.drain(runtime, dispatcher)
+                result["passed"] = checked["passed"]
+    except BaseException as error:
+        result["passed"] = False
+        result["error"] = f"{type(error).__name__}: {error}"
+        raise
     finally:
         mcp_http.FastMCP = original_server
         try:
-            # Request graceful shutdown if dispatcher drain has not already
-            # powered off the VM. Resume relies on durable guest state.
-            box.down(force=profile["provider"] != "agy")
-        except Exception:
-            box.down(force=True)
-            raise
+            (args.evidence / "result.json").write_text(json.dumps(result, indent=2))
+        finally:
+            try:
+                # Request graceful shutdown if dispatcher drain has not already
+                # powered off the VM. Resume relies on durable guest state.
+                box.down(force=profile["provider"] != "agy")
+            except Exception:
+                box.down(force=True)
+                raise
+    print(json.dumps(result))
+    if not result["passed"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

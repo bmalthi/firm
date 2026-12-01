@@ -141,7 +141,7 @@ else:
     print(path.read_text())
 assert not any(name == "firm_runtime" or name.startswith("firm_runtime.") for name in sys.modules)
 '''
-    result = subprocess.run([sys.executable, "-I", "-c", script, str(guest)],
+    result = subprocess.run([sys.executable, "-I", "-S", "-c", script, str(guest)],
                             input=json.dumps(snapshot), text=True, capture_output=True,
                             cwd=guest, check=True, timeout=10)
     assert json.loads(result.stdout) == snapshot["data"]

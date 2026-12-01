@@ -173,7 +173,7 @@ def incidents_value(ctx: ConsoleContext, recent):
                         {key: role[key] for key in ("employee_id", "address", "identity")}
                     )
         result = {}
-        configured = runtime.accounts.config(db).get("accounts", {})
+        configured = runtime.store.config(db).get("accounts", {})
         for name, predicate, order, parameters in (
             (
                 "open",
@@ -219,9 +219,6 @@ def routes(ctx: ConsoleContext) -> list[Route]:
     runtime = ctx.runtime
 
     async def messages(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         try:
             scope = request.query_params.get("scope", "all")
             if scope not in {"all", "between_roles"}:
@@ -232,9 +229,6 @@ def routes(ctx: ConsoleContext) -> list[Route]:
         return JSONResponse(await ctx.run(messages_value, ctx, before, limit, None, scope))
 
     async def inbox(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         try:
             view = request.query_params.get("view", "new")
             if view not in {"new", "all", "done"}:
@@ -245,9 +239,6 @@ def routes(ctx: ConsoleContext) -> list[Route]:
         return JSONResponse(await ctx.run(messages_value, ctx, before, limit, view))
 
     async def results(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         try:
             limit = int(request.query_params.get("limit", "50"))
             if not 1 <= limit <= 200:
@@ -257,9 +248,6 @@ def routes(ctx: ConsoleContext) -> list[Route]:
         return JSONResponse(await ctx.run(results_value, ctx, limit))
 
     async def incidents(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         try:
             recent = int(request.query_params.get("recent", "50"))
             if not 0 <= recent <= 100:
@@ -269,15 +257,9 @@ def routes(ctx: ConsoleContext) -> list[Route]:
         return JSONResponse(await ctx.run(incidents_value, ctx, recent))
 
     async def request_list(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         return JSONResponse(await ctx.run(runtime.requests.listing, OWNER, recent=50))
 
     async def dismiss_messages(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         value = await ctx.parse_mutation(request)
         if isinstance(value, Response):
             return value
@@ -291,9 +273,6 @@ def routes(ctx: ConsoleContext) -> list[Route]:
         return JSONResponse(result)
 
     async def clear_incident(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         value = await ctx.parse_mutation(request)
         if isinstance(value, Response):
             return value
@@ -307,9 +286,6 @@ def routes(ctx: ConsoleContext) -> list[Route]:
         return JSONResponse(result)
 
     async def send_message(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         value = await ctx.parse_mutation(request)
         if isinstance(value, Response):
             return value
@@ -344,9 +320,6 @@ def routes(ctx: ConsoleContext) -> list[Route]:
         return JSONResponse(result)
 
     async def reply_message(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         value = await ctx.parse_mutation(request)
         if isinstance(value, Response):
             return value
@@ -375,9 +348,6 @@ def routes(ctx: ConsoleContext) -> list[Route]:
         return JSONResponse(result)
 
     async def decide_request(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         value = await ctx.parse_mutation(request)
         if isinstance(value, Response):
             return value
@@ -409,8 +379,6 @@ def routes(ctx: ConsoleContext) -> list[Route]:
             return error_response(
                 409, "already_decided", f"Request is already {current['status']}."
             )
-        if action == "grant" and ctx.sandbox is not None:
-            runtime.hosts.sandbox = ctx.sandbox
         try:
             if action == "grant":
                 result = await ctx.run(runtime.requests.grant, OWNER, request_id)

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict
@@ -94,7 +95,12 @@ ErrorKind = Literal[
 SetupCategory = Literal["auth", "config", "transient"]
 
 MAX_RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60
+# Far above any real session, and far enough below SQLite's signed 64-bit INTEGER that
+# summing a session's activations cannot overflow it either.
+MAX_TOKEN_COUNT = 2**50
 SAFE_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+# A provider's own model identifier: visible ASCII only, bounded like a short setting.
+MODEL_NAME = re.compile(r"[!-~]{1,128}\Z")
 
 
 @dataclass(frozen=True)
@@ -247,16 +253,16 @@ class ProviderUsage:
             "native_compactions",
         ):
             value = getattr(self, name)
-            if value is not None and (type(value) is not int or value < 0):
-                raise ValueError(f"{name} must be a non-negative integer or unknown")
+            if value is not None and (
+                type(value) is not int or not 0 <= value <= MAX_TOKEN_COUNT
+            ):
+                raise ValueError(f"{name} must be a bounded non-negative integer or unknown")
             if name == "provider_context_window" and value == 0:
                 raise ValueError("provider_context_window must be positive or unknown")
         if not isinstance(self.source, str) or not SAFE_CODE.fullmatch(self.source):
             raise ValueError("usage source must be a bounded safe token")
-        if self.resolved_model is not None and (
-            not isinstance(self.resolved_model, str) or not self.resolved_model.strip()
-        ):
-            raise ValueError("resolved_model must be a non-empty string or unknown")
+        if self.resolved_model is not None and model_name(self.resolved_model) is None:
+            raise ValueError("resolved_model must be a bounded model name or unknown")
 
 
 class ProviderSetupError(ValueError):
@@ -304,12 +310,74 @@ def tool_name(value: object) -> str:
     return safe_code(value) or "other"
 
 
+def model_name(value: object) -> str | None:
+    """A provider-reported model identifier, or None when it is not a bounded one."""
+    if isinstance(value, str) and MODEL_NAME.fullmatch(value):
+        return value
+    return None
+
+
 def token_count(mapping: Mapping[str, object] | None, key: str) -> int | None:
-    """Accept only explicit, non-negative integral provider counters."""
+    """Accept only explicit, non-negative, bounded integral provider counters."""
     if not isinstance(mapping, Mapping):
         return None
     value = mapping.get(key)
-    return value if type(value) is int and value >= 0 else None
+    return value if type(value) is int and 0 <= value <= MAX_TOKEN_COUNT else None
+
+
+def token_sum(*values: int | None) -> int | None:
+    """Sum known counters; unknown when none is known or the total leaves the bound."""
+    present = [value for value in values if value is not None]
+    if not present:
+        return None
+    total = sum(present)
+    return total if total <= MAX_TOKEN_COUNT else None
+
+
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def _nonfinite(value: str) -> object:
+    raise ValueError("nonfinite JSON")
+
+
+def json_line(line: str) -> object:
+    """Decode one NDJSON line; duplicate keys and NaN/Infinity raise ``ValueError``."""
+    return json.loads(line, object_pairs_hook=_unique_keys, parse_constant=_nonfinite)
+
+
+def log_text(logs: bytes | str) -> str:
+    raw = logs.decode(errors="replace") if isinstance(logs, bytes) else logs
+    if not isinstance(raw, str):
+        raise TypeError("logs must be bytes or str")
+    return raw
+
+
+def iter_events(raw: str) -> Iterator[tuple[int, dict]]:
+    """Yield ``(line_index, event)`` for each JSON object line of an NDJSON stream.
+
+    Lines are split on ``\\n`` only: ``str.splitlines`` also breaks on U+2028, U+2029
+    and U+0085, which providers emit raw inside JSON strings. The index counts every
+    raw line, blank or not, so identifiers derived from it stay stable.
+    """
+    for index, line in enumerate(raw.split("\n")):
+        if not line.strip():
+            continue
+        try:
+            event = json_line(line)
+        except (ValueError, RecursionError):
+            # ValueError also covers integer literals past the interpreter's digit
+            # limit; RecursionError, nesting deeper than the decoder can follow.
+            # Either way only this line is unread.
+            continue
+        if isinstance(event, dict):
+            yield index, event
 
 
 def category_for_code(code: str | None) -> FailureCategory:
@@ -417,7 +485,10 @@ def _bounded_number(value: object) -> float | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        number = float(value)
+        try:
+            number = float(value)
+        except OverflowError:
+            return None
     elif isinstance(value, str) and 0 < len(value.strip()) <= 30:
         try:
             number = float(value)

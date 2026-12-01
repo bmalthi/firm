@@ -154,7 +154,7 @@ def test_acquire_takes_baseline_marker_drive_and_key_and_returns_the_endpoint(st
         "station-key-install",
     ]
     assert station.vm.calls[6][1]["drive"]["password"] == "secret"
-    assert station.vm.calls[6][1]["timeout"] == 165
+    assert station.vm.calls[6][1]["timeout"] == 320
     assert station.vm.calls[7][1]["public_key"] == KEY
     assert all(
         payload["station"] == 1

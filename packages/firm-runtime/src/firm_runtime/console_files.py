@@ -62,9 +62,6 @@ def routes(ctx: ConsoleContext) -> list[Route]:
     allowed_host = ctx.allowed_host
 
     async def file_roots(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         if sandbox is None:
             return JSONResponse({"available": False, "roots": []})
         try:
@@ -73,20 +70,17 @@ def routes(ctx: ConsoleContext) -> list[Route]:
                 sandbox.file_server.require_ready()
                 return {"available": True, "roots": sandbox.file_server.browse_roots()}
 
-            result = await ctx.run(read_roots)
+            result = await ctx.run_files(read_roots)
         except (OSError, RuntimeError, ValueError) as exc:
             return JSONResponse({"available": False, "roots": [], "reason": str(exc)})
         return JSONResponse(result)
 
     async def file_list(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         if sandbox is None:
             return error_response(503, "files_unavailable", "File browser is unavailable.")
         path = request.query_params.get("path", "")
         try:
-            result = await ctx.run(sandbox.file_server.browse_list, path)
+            result = await ctx.run_files(sandbox.file_server.browse_list, path)
         except ValueError as exc:
             return error_response(400, "invalid_path", str(exc))
         except (OSError, RuntimeError) as exc:
@@ -94,14 +88,11 @@ def routes(ctx: ConsoleContext) -> list[Route]:
         return JSONResponse(result)
 
     async def file_read(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         if sandbox is None:
             return error_response(503, "files_unavailable", "File browser is unavailable.")
         path, name = request.query_params.get("path", ""), request.query_params.get("name", "")
         try:
-            result = await ctx.run(sandbox.file_server.browse_read, path, name)
+            result = await ctx.run_files(sandbox.file_server.browse_read, path, name)
         except ValueError as exc:
             return error_response(400, "invalid_path", str(exc))
         except (OSError, RuntimeError) as exc:
@@ -119,15 +110,10 @@ def routes(ctx: ConsoleContext) -> list[Route]:
             media_type="application/octet-stream",
             headers={
                 "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}",
-                "Content-Length": str(len(data)),
-                "X-Firm-File-Name": filename,
             },
         )
 
     async def file_preview(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         if sandbox is None:
             return error_response(503, "files_unavailable", "File browser is unavailable.")
         path, name = request.query_params.get("path", ""), request.query_params.get("name", "")
@@ -138,9 +124,9 @@ def routes(ctx: ConsoleContext) -> list[Route]:
             )
         try:
             if request.method == "HEAD":
-                status = await ctx.run(_preview_status, sandbox, path, name)
+                status = await ctx.run_files(_preview_status, sandbox, path, name)
             else:
-                result = await ctx.run(
+                result = await ctx.run_files(
                     sandbox.file_server.browse_read,
                     path,
                     name,

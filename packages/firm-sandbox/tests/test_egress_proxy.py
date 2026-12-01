@@ -993,6 +993,75 @@ def test_a_connection_past_the_limit_is_answered_503_and_never_read(
     assert [record["host"] for record in records(tmp_path)] == ["api.anthropic.com"]
 
 
+def test_a_client_that_stops_reading_stays_counted_until_its_close_is_bounded(
+    start, tmp_path
+):
+    proxy = start(idle=0.5)
+    with connect(proxy, "pypi.org:443", credentials("analyst")) as connection:
+        assert read_head(connection).startswith(b"HTTP/1.1 200")
+        connection.settimeout(0.5)
+        try:
+            # The echo answers everything; this client reads none of it, so every buffer
+            # between here and the echo server fills and the relay goes quiet.
+            connection.sendall(hello("pypi.org") + bytes(16 * 1024 * 1024))
+        except TimeoutError:
+            pass
+        (record,) = records(tmp_path)  # The exchange ended at the idle bound...
+        assert record["reason"] == "idle"
+        # ...but its socket did not: answer bytes wait for a client that may yet read.
+        assert proxy.connections == 1
+        started = time.monotonic()
+        until(lambda: proxy.connections == 0)
+        assert time.monotonic() - started < 2
+        connection.settimeout(5)
+        read_all(connection)  # The proxy's end is gone: the stream ends.
+
+
+@pytest.mark.parametrize("where", ["exchange", "close"])
+def test_a_cancelled_connection_aborts_its_socket_and_frees_its_slot(tmp_path, where):
+    proxy = EgressProxy(port=0, role="analyst", log=RequestLog(tmp_path / "log"))
+    events, waiting = [], None
+
+    class Transport:
+        def abort(self):
+            events.append("abort")
+
+    class Writer:
+        transport = Transport()
+
+        def close(self):
+            events.append("close")
+
+        async def wait_closed(self):
+            events.append("wait")
+            waiting.set()
+            await asyncio.Event().wait()  # A client that never reads.
+
+    async def exchange(reader, writer):
+        events.append(("exchange", proxy.connections))
+        if where == "exchange":
+            waiting.set()
+            await asyncio.Event().wait()
+
+    proxy._exchange = exchange
+
+    async def main():
+        nonlocal waiting
+        waiting = asyncio.Event()
+        task = asyncio.create_task(proxy._serve(None, Writer()))
+        await asyncio.wait_for(waiting.wait(), 5)
+        assert proxy.connections == 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(main())
+    assert proxy.connections == 0
+    # Cancelled mid-exchange, the socket goes at once: a stop never waits on a client.
+    expected = ["close", "abort"] if where == "exchange" else ["close", "wait", "abort"]
+    assert events == [("exchange", 1), *expected]
+
+
 def test_a_request_head_that_never_ends_is_dropped_unrecorded(start, tmp_path, monkeypatch):
     monkeypatch.setattr("firm_sandbox.egress_proxy.HEAD_TIMEOUT", 0.2)
     proxy = start()

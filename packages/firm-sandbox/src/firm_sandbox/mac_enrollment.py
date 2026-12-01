@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from .commands import mac_sudo_command
 from .guest_control import lifecycle, save
+from .host_paths import atomic_write_text
 from .mac_station import ASSETS, DIRTY_MARKER, awake_settled, station_locks
 from .mac_vm import CONTROL_USER, ENROLLMENT_CREDENTIALS, PYTHON
 
@@ -271,17 +272,7 @@ print(json.dumps(reply))
     if station is not None:
         text += (f"\nStation username: firmstation{station}\n"
                  f"Station password: {reply['station']}\n")
-    with tempfile.NamedTemporaryFile(
-        mode="w", dir=vm.root, prefix=".enrollment-", delete=False
-    ) as stream:
-        temporary = Path(stream.name)
-        try:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-            temporary.replace(destination)
-        finally:
-            temporary.unlink(missing_ok=True)
+    atomic_write_text(destination, text)
     return {"credentials_file": str(destination), "administrator": CONTROL_USER}
 
 
@@ -428,6 +419,9 @@ def prepare(vm, app: Path, recipe):
                     "enrolled. Prepare a firm cloned from the base image instead."
                 )
             install_helper(vm, app, mode="enroll")
+            # The first call may have died before it rotated: the owner still needs an
+            # administrator password they can type. A second rotation is harmless.
+            vm._rpc("rotate-control-password", typeable=True, timeout=210)
             progress = {
                 "stations": recipe.stations,
                 "recipe_sha256": recipe.sha256,

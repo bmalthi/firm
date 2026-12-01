@@ -105,7 +105,7 @@ EVENT_FIELDS = frozenset(
     "expires_at error repository source messages senders lease_id station phase free_bytes "
     "total_bytes reclaimed_bytes reclaim completed timed_out refused categories category "
     "count bytes skipped skipped_bytes skipped_reasons simulators step returncode said "
-    "request_id resource purpose scope functions removed state revision".split()
+    "request_id resource purpose scope functions removed state revision immediate".split()
 )
 
 
@@ -115,6 +115,15 @@ def public_event(value):
     if isinstance(value, list):
         return [public_event(v) for v in value]
     return value
+
+
+def _unknown_fields(value):
+    if isinstance(value, dict):
+        own = {key for key in value if key not in EVENT_FIELDS}
+        return own.union(*(_unknown_fields(item) for item in value.values()))
+    if isinstance(value, list):
+        return set().union(*(_unknown_fields(item) for item in value))
+    return set()
 
 
 def best_effort(function):
@@ -158,7 +167,10 @@ def _record(
 ):
     if event_kind not in EVENT_KINDS:
         raise ValueError("unknown analysis event kind")
-    body = json.dumps(public_event(payload), separators=(",", ":"), sort_keys=True, allow_nan=False)
+    unknown = _unknown_fields(payload)
+    if unknown:
+        raise ValueError(f"unknown analysis event fields: {', '.join(sorted(unknown))}")
+    body = json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False)
     if len(body.encode()) > 4096:
         raise ValueError("analysis event exceeds 4 KiB")
     path = db.execute("PRAGMA database_list").fetchone()[2]
@@ -424,38 +436,42 @@ class AnalysisObserver:
                 db.execute("SELECT firm_id FROM firm").fetchone()
                 now = self.store.clock()
                 rows = readiness(db, now)
+            changed = []
+            for row in rows:
+                if row["activity"] == "retired":
+                    continue
+                key = json.dumps(
+                    [
+                        row["activity"],
+                        row["reasons"],
+                        row["next_check_at"],
+                        row["stable_evidence"],
+                    ],
+                    sort_keys=True,
+                )
+                if self.previous.get(row["employee_id"]) != key:
+                    changed.append((row, key))
+            # Nothing to write: skip the write transaction and its lock.
+            if not changed and not self.failed:
+                return
             with self.store.transaction() as db:
                 if self.failed:
                     record(db, now, "analysis.gap", epoch=self.epoch)
-                updates = {}
-                for row in rows:
-                    if row["activity"] == "retired":
-                        continue
-                    key = json.dumps(
-                        [
-                            row["activity"],
-                            row["reasons"],
-                            row["next_check_at"],
-                            row["stable_evidence"],
-                        ],
-                        sort_keys=True,
+                for row, _ in changed:
+                    saved = record(
+                        db,
+                        now,
+                        "readiness.observed",
+                        row["employee_id"],
+                        epoch=self.epoch,
+                        activity=row["activity"],
+                        reasons=row["reasons"],
+                        next_check_at=row["next_check_at"],
+                        evidence=row["stable_evidence"],
                     )
-                    if self.previous.get(row["employee_id"]) != key:
-                        saved = record(
-                            db,
-                            now,
-                            "readiness.observed",
-                            row["employee_id"],
-                            epoch=self.epoch,
-                            activity=row["activity"],
-                            reasons=row["reasons"],
-                            next_check_at=row["next_check_at"],
-                            evidence=row["stable_evidence"],
-                        )
-                        if saved is None:
-                            raise RuntimeError("readiness observation was not recorded")
-                        updates[row["employee_id"]] = key
-            self.previous.update(updates)
+                    if saved is None:
+                        raise RuntimeError("readiness observation was not recorded")
+            self.previous.update({row["employee_id"]: key for row, key in changed})
             self.failed = False
         except Exception:
             self.failed = True

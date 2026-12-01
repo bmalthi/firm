@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS activations (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_execution ON activations(employee_id)
     WHERE state IN ('admitted','running');
+CREATE INDEX IF NOT EXISTS activations_by_role_start ON activations(employee_id, started_at);
 CREATE TABLE IF NOT EXISTS discovery_continuations (
     number INTEGER PRIMARY KEY AUTOINCREMENT,
     activation_id TEXT NOT NULL REFERENCES activations(activation_id),
@@ -339,14 +340,7 @@ class Store:
             db.execute("PRAGMA journal_mode=WAL")
             for module in schema_modules():
                 db.executescript(module.SCHEMA)
-            # The file server binds its ledgers to this value. Firms made before it had
-            # its own name used the old discovery_cursor secret, so that value carries
-            # over; only a new database draws a fresh one.
-            db.execute(
-                "INSERT OR IGNORE INTO runtime_secrets(name,value) "
-                "SELECT 'file_server_identity',value FROM runtime_secrets "
-                "WHERE name='discovery_cursor'"
-            )
+            # The file server binds its ledgers to this value; only a new database draws it.
             db.execute(
                 "INSERT OR IGNORE INTO runtime_secrets VALUES('file_server_identity',?)",
                 (secrets.token_hex(32),),
@@ -474,6 +468,14 @@ class Store:
         if row is None:
             raise FirmError("firm is not initialized")
         return dict(row)
+
+    @staticmethod
+    def config(db: sqlite3.Connection) -> dict:
+        """The firm's decoded configuration; works on a live or a snapshot connection."""
+        row = db.execute("SELECT config_json FROM firm WHERE singleton=1").fetchone()
+        if row is None:
+            raise FirmError("firm is not initialized")
+        return json.loads(row[0])
 
     def role(self, db: sqlite3.Connection, employee_id: str) -> dict:
         row = db.execute("SELECT * FROM roles WHERE employee_id=?", (employee_id,)).fetchone()

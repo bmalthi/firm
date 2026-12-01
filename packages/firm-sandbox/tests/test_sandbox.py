@@ -1443,6 +1443,34 @@ def test_mac_acquire_releases_the_lease_when_the_key_cannot_reach_the_role(lease
     }
 
 
+@pytest.mark.parametrize("failing", ["station-mount", "station-key-install", "mac.acquired"])
+def test_an_acquire_that_fails_after_the_station_record_ends_with_a_clean_station(
+    leased, monkeypatch, failing
+):
+    box = leased
+    write = box._events.write
+    if failing == "mac.acquired":
+
+        def events(kind, **fields):
+            if kind == failing:
+                raise OSError("events.jsonl is not writable")
+            return write(kind, **fields)
+
+        monkeypatch.setattr(box._events, "write", events)
+    else:
+        box.mac.failures[failing] = f"{failing} failed"
+    with pytest.raises((RuntimeError, OSError)):
+        box.mac_acquire("r-e1", "activation-1")
+    station = box.mac_status()["stations"][0]
+    assert station["held"] is False and station["dirty"] is False
+    assert box._lease_stations == {}
+    if failing != "mac.acquired":
+        assert "start" not in [kind for kind, _ in FakeTunnel.log]
+    monkeypatch.setattr(box._events, "write", write)
+    box.mac.failures.clear()
+    assert box.mac_acquire("r-e1", "activation-1")["station"] == 1
+
+
 def test_mac_status_on_a_stopped_mac_reports_stopped_desktops_without_probing(
     leased, monkeypatch, capsys
 ):
@@ -1748,14 +1776,37 @@ def test_up_keeps_the_whole_machine_lock_when_a_boot_or_an_install_would_write(
         patch.setattr(box.mac, "boot_script_installed", lambda: False)
         with pytest.raises(OSError, match="already leased"):
             box.up()
-    box.mac.running = False
-    with pytest.raises(OSError, match="already leased"):
-        box.up()
-    box.mac.running = True
     box.linux.running = False
     with pytest.raises(OSError, match="already leased"):
         box.up()
     assert (box.linux.calls, box.mac.calls) == before
+
+
+def test_up_after_a_force_stop_under_a_lease_drops_the_stale_station_lock(leased_pair):
+    from firm_sandbox.mac_station import station_lock
+
+    box = leased_pair
+    first = box.mac_acquire("r-e1", "activation-1")
+    second = box.mac_acquire("r-e2", "activation-2")
+    box.force_down()
+    assert box.mac.running is False and box.mac_station(1).status()["held"] is True
+    # A lease another process holds is still refused: only this process's own goes.
+    box.mac_station(2).abandon()
+    other = station_lock(box.firm_locks, 2)
+    try:
+        with pytest.raises(OSError, match="already leased"):
+            box.up()
+    finally:
+        os.close(other)
+    box.up()
+    assert box.mac.running is True
+    rows = box.mac_status()["stations"]
+    assert [(row["held"], row["dirty"]) for row in rows] == [(False, True), (False, True)]
+    # The first tick releases each lease from its record, as a new host would.
+    for lease in (first, second):
+        assert box.mac_release(lease["lease_id"])["clean"] is True
+    assert not any(row["dirty"] for row in box.mac_status()["stations"])
+    assert box.mac_acquire("r-e3", "activation-3")["station"] == 1
 
 
 def test_one_file_forward_and_one_machine_for_all_accounts(two_stations):

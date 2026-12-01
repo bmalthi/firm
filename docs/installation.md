@@ -70,13 +70,13 @@ uv tool install --force --python 3.12 \
 #### Step 3 — Ensure a dedicated provider login exists
 
 Firm stores Codex and Claude credentials in `~/.config/firm-runtime/credentials/<account>.json` (`0600`).
-* **Recommended (isolated browser login for Codex or Claude):** Check if `~/.config/firm-runtime/credentials/codex-personal.json` (or `claude-personal.json`) exists. If not, run the isolated sign-in helper, which opens the user's browser in a temporary profile so Firm gets its own refresh token without signing out the user's everyday host CLI:
+* **Recommended (isolated browser login for Codex or Claude):** Check if `~/.config/firm-runtime/credentials/codex-personal.json` (or `claude-personal.json`) exists. If not, run the isolated sign-in command, which opens the user's browser in a temporary profile so Firm gets its own refresh token without signing out the user's everyday host CLI:
   ```sh
   # For Codex:
-  uv run --directory ~/firm-src python -c 'from firm_runtime.onboarding import login_provider; print(login_provider("codex", "codex-personal"))'
+  ~/.local/bin/firm login codex-personal --provider codex
 
   # For Claude:
-  uv run --directory ~/firm-src python -c 'from firm_runtime.onboarding import login_provider; print(login_provider("claude", "claude-personal"))'
+  ~/.local/bin/firm login claude-personal --provider claude
   ```
 * **AGY (experimental subscription):** Install the native CLI on the host, then create a dedicated login as described in [Experimental AGY integration](#experimental-agy-integration):
   ```sh
@@ -248,7 +248,7 @@ login and file-backed credentials. Claude uses `setup-token`; Firm captures the
 token without printing it and saves it in its owner-only credential store. If setup
 is interrupted, rerun `firm start` and choose the incomplete firm to resume.
 
-The first Codex founder defaults to `gpt-6.1-terra`; Claude defaults to Sonnet. Generated
+The first Codex founder defaults to `gpt-6.1-terra`; Claude defaults to Sonnet; AGY defaults to `gemini-4-neon`. Generated
 firms enable automatic staffing: hires can use the provider's low, medium or high model
 tier rather than the founder's model. The founder is guided to delegate distinct areas
 of work. Guidance selection also consumes subscription quota at initialization, hire
@@ -396,8 +396,8 @@ Both `useG1Credits: false` in CLI settings and `userSettings.useAiCredits: false
 in native config disable credit overages. Refresh credentials stay on the host;
 guests receive an access-only projection with a blank refresh token and no email
 or unknown fields. Repeating login retries sign-in in the same profile; login
-does not prove model entitlement. Quota/context telemetry are unavailable.
-`gemini` is not a provider alias.
+does not prove model entitlement. Subscription quota telemetry is unavailable, while
+context occupancy is tracked from stream step updates. `gemini` is not a provider alias.
 
 Long turns yield after roughly 45–55 minutes and resume the same conversation
 with fresh credentials. AGY reads its token once; replacing it mid-turn cannot

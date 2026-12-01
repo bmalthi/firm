@@ -37,7 +37,7 @@ def decision(runtime, employee_id="founder"):
 def selection(runtime, employee_id="founder"):
     with runtime.store.read() as db:
         return guidance.effective(
-            db, runtime.store.role(db, employee_id), runtime.accounts.config(db)
+            db, runtime.store.role(db, employee_id), runtime.store.config(db)
         )
 
 
@@ -135,7 +135,7 @@ def test_combined_default_notice_names_both_distinct_reasons(system):
         request = guidance.record(db, employee)
         guide = guidance.failed(
             runtime, employee, request, "guidance reply has an unknown scope",
-            retry=False, notice=False, db=db,
+            retry=False, db=db,
         )
         assert isinstance(guide, guidance.DefaultedGuidance)
         level = {
@@ -158,7 +158,7 @@ def test_org_chart_keeps_paused_and_exhausted_reports_then_restores_chooser_scop
     assert selection(runtime) == {"scope": "firm-leader", "functions": []}
     lead = hire(runtime, slug="lead")
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["staffing"] = {"classes": {"medium": "main"}}
         db.execute("UPDATE firm SET config_json=?", (encoded(config),))
         db.execute("UPDATE roles SET scope_guidance='specialist-adviser' WHERE employee_id=?",
@@ -186,7 +186,7 @@ def test_staffing_switch_changes_effective_selection_without_writes(system):
             (employee,),
         )
         db.execute("INSERT INTO role_guidance(employee_id,state) VALUES(?,'chosen')", (employee,))
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["staffing"] = {"classes": {}}
         db.execute("UPDATE firm SET config_json=?", (encoded(config),))
     original = (role(runtime, employee), decision(runtime, employee))
@@ -216,7 +216,7 @@ def test_removed_guides_reconcile_once_keep_owner_or_request_current_revision(
     runtime, _ = system
     employee = hire(runtime)
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["staffing"] = {"classes": {}}
         db.execute("UPDATE firm SET config_json=?", (encoded(config),))
         db.execute(
@@ -353,7 +353,7 @@ def test_automatic_clears_owner_selection_while_staffing_is_off(system):
     assert current["scope_guidance"] is None
     assert json.loads(current["functional_guidance"]) == []
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["staffing"] = {"classes": {}}
         db.execute("UPDATE firm SET config_json=?", (encoded(config),))
     assert selection(runtime, employee) == {"scope": None, "functions": []}
@@ -364,7 +364,7 @@ def test_automatic_delivery_accepts_only_chooser_scopes_from_storage(system, sco
     runtime, _ = system
     employee = hire(runtime)
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["staffing"] = {"classes": {}}
         db.execute("UPDATE firm SET config_json=?", (encoded(config),))
         db.execute("UPDATE roles SET scope_guidance=? WHERE employee_id=?", (scope, employee))

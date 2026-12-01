@@ -19,7 +19,7 @@ On supported macOS with uv, Node, Xcode tools and Lima:
 
 ```sh
 uv sync --locked --all-packages
-uv run tools/check.py --required
+uv run --locked tools/check.py --required
 uv run tools/release_check.py
 ```
 

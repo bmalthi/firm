@@ -18,6 +18,7 @@ from .analysis_common import (
 from .disk_policy import disk_state
 from .hosts import granted_hosts
 from .requests import pending_requests
+from .store import Store
 from .workspaces import sandbox_role_id
 
 
@@ -369,7 +370,7 @@ def resources(db, now, start, end, employee_id, cutoffs):
     for _, value in sorted(endpoints):
         concurrent += value
         bound = max(bound, concurrent)
-    config = json.loads(db.execute("SELECT config_json FROM firm").fetchone()[0])
+    config = Store.config(db)
     if employee_id is None:
         for row in db.execute(
             "SELECT q.run_id,q.started_at,q.finished_at,r.role_id,r.usage_json "

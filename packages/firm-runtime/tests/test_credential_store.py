@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from firm_runtime import credential_files, oauth_auth
+from firm_runtime import credential_files, guest_support, oauth_auth
 from firm_runtime.credential_store import CredentialStore, guest_credentials
 from firm_runtime.oauth_auth import refresh_credentials
 from firm_runtime.provider_contract import ProviderSetupError
@@ -366,7 +366,7 @@ def test_lock_symlink_is_rejected(tmp_path):
 
 def test_refresh_transport_refuses_redirects():
     assert (
-        oauth_auth._NoRedirect().redirect_request(
+        guest_support.NoRedirect().redirect_request(
             None, None, 302, "", {}, "https://other.test"
         )
         is None

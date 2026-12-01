@@ -13,7 +13,8 @@ import socket
 import stat
 from pathlib import Path
 
-from .guest_control import private_directory, read_record, save
+from .guest_control import read_record, save
+from .host_paths import private_directory
 from .locking import locked
 
 

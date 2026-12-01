@@ -13,7 +13,7 @@ from .credential_store import DEFAULT_MARGIN, CredentialStore
 from .errors import FirmError, InvalidLlmTokenError
 from .execution_activity import record_activity
 from .prompt_resources import prompt
-from .provider_contract import ProviderSetupError
+from .provider_contract import ProviderError, ProviderResult, ProviderSetupError
 from .provider_definitions import (
     PROVIDER_DEFINITIONS,
     PROVIDER_NAMES,
@@ -152,7 +152,7 @@ class LlmService:
             if self.store.firm(db)["state"] != "running":
                 return {"status": "unavailable", "reason": "firm_stopping"}
 
-            config = self.runtime.accounts.config(db)
+            config = self.runtime.store.config(db)
             settings = llm_settings(config.get("llm", {}))
             if not settings["enabled"]:
                 return {"status": "unavailable", "reason": "llm_disabled"}
@@ -459,8 +459,29 @@ class LlmService:
         # any logs it likes. It settles this one run and nothing shared: no account hold,
         # no subscription reading and no owner notice is derived from it.
         parser = provider_implementation(row["provider"])
-        parsed = parser.parse_result(logs, exit_code)
-        observed = parser.parse_usage(logs)
+        try:
+            parsed = parser.parse_result(logs, exit_code)
+        except FirmError:
+            raise
+        except Exception:
+            parsed = ProviderResult(
+                None,
+                False,
+                None,
+                ProviderError(
+                    kind="invalid_output",
+                    category="unknown",
+                    message="the LLM CLI logs could not be parsed",
+                    exit_code=exit_code,
+                    code="invalid_output",
+                ),
+            )
+        try:
+            observed = parser.parse_usage(logs)
+        except FirmError:
+            raise
+        except Exception:
+            observed = None
 
         counters = dict(observed.__dict__) if observed else {}
         if not resumed:

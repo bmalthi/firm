@@ -18,7 +18,7 @@ Instructions for coding agents (Codex, Claude Code, Cursor, etc.) working in `bm
 * Use `uv` for all Python work (`uv sync --locked --all-packages`); never install into system or user Python.
 * Run the local verification suite before finishing changes:
   ```sh
-  uv run tools/check.py
+  uv run --locked tools/check.py
   ```
   Or run targeted checks:
   * Lint: `uv run ruff check .`

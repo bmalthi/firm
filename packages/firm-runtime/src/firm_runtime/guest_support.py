@@ -291,15 +291,22 @@ def _codex_image_generation(payload: dict) -> dict:
     return event
 
 
+def safe_limit_id(value: object) -> str | None:
+    """Return a bounded ASCII Codex rate-limit identifier, or None if malformed."""
+    if isinstance(value, str) and 0 < len(value) <= 64 and all(
+        (char.isascii() and char.isalnum()) or char in "._-" for char in value
+    ):
+        return value
+    return None
+
+
 def codex_rate_limits(value: object) -> dict | None:
     """Copy only Codex's numeric rollout allowance windows into bounded telemetry."""
     if not isinstance(value, dict):
         return None
     result: dict[str, object] = {}
-    limit_id = value.get("limit_id")
-    if isinstance(limit_id, str) and 0 < len(limit_id) <= 64 and all(
-        (char.isascii() and char.isalnum()) or char in "._-" for char in limit_id
-    ):
+    limit_id = safe_limit_id(value.get("limit_id"))
+    if limit_id is not None:
         result["limit_id"] = limit_id
     for name in ("primary", "secondary"):
         source = value.get(name)
@@ -412,7 +419,7 @@ def codex_scan_rollouts(root: Path, offsets: dict[Path, int], emit) -> None:
         for line in complete.splitlines():
             try:
                 event = codex_usage_event(json.loads(line))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (ValueError, RecursionError):
                 continue
             if event is not None:
                 emit(json.dumps(event, separators=(",", ":")))

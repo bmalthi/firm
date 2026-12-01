@@ -13,7 +13,7 @@ from firm_sandbox import Layout, RunSpec
 
 from . import codex_auth, codex_launch, credential_mirror, guest_support
 from .credential_store import access_credentials
-from .guest_support import safe_call_id
+from .guest_support import safe_call_id, safe_limit_id
 from .provider_contract import (
     ErrorKind,
     ProviderError,
@@ -24,6 +24,9 @@ from .provider_contract import (
     SubscriptionObservation,
     SubscriptionWindow,
     category_for_code,
+    iter_events,
+    log_text,
+    model_name,
     reset_at,
     retry_after_seconds,
     safe_code,
@@ -44,8 +47,8 @@ from .provider_support import (
 from .summaries import SummaryLaunch, SummaryOutput, summary_role_id
 
 # Completed items that are work the role asked for, rather than its own prose or reasoning.
-TOOL_ITEMS = frozenset(
-    {"command_execution", "file_change", "image_generation", "mcp_tool_call", "web_search"}
+TOOL_ITEMS = (
+    "command_execution", "file_change", "image_generation", "mcp_tool_call", "web_search"
 )
 
 
@@ -60,7 +63,6 @@ class CodexProvider:
         model: str,
         effort: str,
         auth_file: Path,
-        executable: str | None = None,
     ) -> None:
         try:
             self.model = resolve_model("codex", text_setting(model, "model"))
@@ -81,24 +83,9 @@ class CodexProvider:
         if not isinstance(auth_file, Path):
             raise TypeError("auth_file must be a Path")
         self.auth_file = auth_file
-        if executable is None:
-            self.executable = None
-            return
-        try:
-            self.executable = text_setting(executable, "executable")
-        except ValueError as exc:
-            raise ProviderSetupError(
-                category="config", code="invalid_executable", message=str(exc)
-            ) from None
-        if not self.executable.startswith("/"):
-            raise ProviderSetupError(
-                category="config",
-                code="invalid_executable",
-                message="executable must be an absolute sandbox path",
-            )
 
     def _executable(self, layout: Layout) -> str:
-        return self.executable or f"{layout.tools}/codex"
+        return f"{layout.tools}/codex"
 
     def validate_credentials(self):
         codex_auth.validate_credentials(self.auth_file)
@@ -145,6 +132,18 @@ class CodexProvider:
             "features.multi_agent=false",
             "-c",
             "agents.enabled=false",
+            # Host memories, plugins, skills and hooks would reach the role from outside
+            # its granted context, as they are kept out of summary turns.
+            "-c",
+            "features.memories=false",
+            "-c",
+            "features.plugins=false",
+            "-c",
+            "features.skill_search=false",
+            "-c",
+            "features.skip_host_skill_discovery=true",
+            "-c",
+            "features.hooks=false",
             "-c",
             f"model_reasoning_effort={json.dumps(self.effort)}",
             "-c",
@@ -353,9 +352,12 @@ def _error(
         "process_exit": "Codex exited before completing the turn",
         "invalid_output": "Codex did not produce a valid completed turn",
     }
-    # A launcher setup failure is local to one role's sandbox (a replaced session link,
-    # a full disk): it never names a shared configuration fault, so it holds nothing.
-    category = "unknown" if kind == "launcher_setup" else category_for_code(code)
+    # Firm's own launch failures (a closed activation gate, a replaced session link, a
+    # full disk) never name a shared provider fault, and a role can print one, so they
+    # hold nothing.
+    category = (
+        "unknown" if kind in {"activation_gate", "launcher_setup"} else category_for_code(code)
+    )
     return ProviderError(
         kind=kind,
         category=category,
@@ -409,7 +411,7 @@ def _image_generation_event(event: dict) -> tuple[bool, str | None]:
         payload_type == "image_generation_call"
         or (
             payload_type == "function_call"
-            and payload.get("name") in {"image_gen", "image_gen.generation"}
+            and payload.get("name") in ("image_gen", "image_gen.generation")
         )
     )
     is_end_img = event_type == "event_msg" and payload_type == "image_generation_end"
@@ -426,18 +428,9 @@ def parse_tool_calls(logs: bytes | str) -> dict[str, int]:
     ``command_execution``; only MCP calls carry the ``mcp__server__tool`` name a Claude
     period would show. Items are deduplicated by their own identifier where one is given.
     """
-    raw = logs.decode(errors="replace") if isinstance(logs, bytes) else logs
-    if not isinstance(raw, str):
-        raise TypeError("logs must be bytes or str")
     tally: Counter[str] = Counter()
     seen: set[str] = set()
-    for line in raw.splitlines():
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
+    for _, event in iter_events(log_text(logs)):
         is_image_gen, call_id = _image_generation_event(event)
         if is_image_gen:
             if call_id is not None:
@@ -466,9 +459,7 @@ def parse_tool_calls(logs: bytes | str) -> dict[str, int]:
 
 def parse_usage(logs: bytes | str) -> ProviderUsage | None:
     """Separate current-context facts from activation and session cumulative usage."""
-    raw = logs.decode(errors="replace") if isinstance(logs, bytes) else logs
-    if not isinstance(raw, str):
-        raise TypeError("logs must be bytes or str")
+    raw = log_text(logs)
     current = window = None
     high_water = None
     session = {
@@ -485,18 +476,11 @@ def parse_usage(logs: bytes | str) -> ProviderUsage | None:
     rollout_observed = False
     observed = False
     resolved_model = None
-    for line in raw.splitlines():
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
+    for _, event in iter_events(raw):
         if event.get("type") == "firm.telemetry" and event.get("provider") == "codex":
             if "model" in event or "native_compaction" in event or "usage" in event:
                 rollout_observed = True
-            model = event.get("model")
-            if isinstance(model, str) and model.strip():
+            if model := model_name(event.get("model")):
                 resolved_model = model
                 observed = True
             if event.get("native_compaction") is True:
@@ -505,16 +489,16 @@ def parse_usage(logs: bytes | str) -> ProviderUsage | None:
                 observed = True
         elif event.get("type") == "turn_context":
             payload = event.get("payload")
-            model = payload.get("model") if isinstance(payload, dict) else None
-            if isinstance(model, str) and model.strip():
+            model = model_name(payload.get("model")) if isinstance(payload, dict) else None
+            if model:
                 resolved_model = model
                 rollout_observed = observed = True
         elif event.get("type") == "event_msg":
             payload = event.get("payload")
-            if isinstance(payload, dict) and payload.get("type") in {
+            if isinstance(payload, dict) and payload.get("type") in (
                 "token_count",
                 "context_compacted",
-            }:
+            ):
                 rollout_observed = True
                 if payload.get("type") == "context_compacted":
                     compactions += 1
@@ -569,16 +553,9 @@ def parse_usage(logs: bytes | str) -> ProviderUsage | None:
 
 def parse_subscription(logs: bytes | str) -> SubscriptionObservation | None:
     """Read Codex's optional rollout rate_limits attached to token_count events."""
-    raw = logs.decode(errors="replace") if isinstance(logs, bytes) else logs
-    if not isinstance(raw, str):
-        raise TypeError("logs must be bytes or str")
     latest = None
-    for index, line in enumerate(raw.splitlines()):
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict) or event.get("type") != "firm.telemetry":
+    for index, event in iter_events(log_text(logs)):
+        if event.get("type") != "firm.telemetry":
             continue
         if event.get("provider") != "codex":
             continue
@@ -614,7 +591,7 @@ def parse_subscription(logs: bytes | str) -> SubscriptionObservation | None:
             windows.append(
                 {
                     "window": f"{bucket}_{slot}",
-                    "limit_id": limit_id if isinstance(limit_id, str) else None,
+                    "limit_id": safe_limit_id(limit_id),
                     "used_percent": used,
                     "resets_at": reset,
                 }
@@ -625,12 +602,7 @@ def parse_subscription(logs: bytes | str) -> SubscriptionObservation | None:
 
 def parse_result(logs: bytes | str, exit_code: int) -> ProviderResult:
     """Extract safe terminal evidence without copying arbitrary provider text."""
-    if isinstance(logs, bytes):
-        raw = logs.decode(errors="replace")
-    elif isinstance(logs, str):
-        raw = logs
-    else:
-        raise TypeError("logs must be bytes or str")
+    raw = log_text(logs)
     if isinstance(exit_code, bool) or not isinstance(exit_code, int):
         raise TypeError("exit_code must be an integer")
 
@@ -643,17 +615,11 @@ def parse_result(logs: bytes | str, exit_code: int) -> ProviderResult:
     failed_event = None
     native_failure = None
     launcher_failure = None
-    for line in raw.splitlines():
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
+    for _, event in iter_events(raw):
         event_type = event.get("type")
         if event_type == "firm.launch_failed":
             kind = event.get("kind")
-            if kind in {"activation_gate", "launcher_setup"}:
+            if kind in ("activation_gate", "launcher_setup"):
                 launcher_failure = (kind, _event_code(event))
         elif event_type == "thread.started":
             candidate = event.get("thread_id") or event.get("session_id")

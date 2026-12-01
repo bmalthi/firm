@@ -16,49 +16,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import analysis_activity, analysis_common, analysis_infra, analysis_mail, analysis_readiness
-from .analysis_common import (
-    ACTIVATION_FIELDS,
-    COUNTER_FIELDS,
-    COUNTERS,
-    AnalysisNotFound,
-    AnalysisQueryError,
-    _batches,
-    counter_delta,
-    duration,
-    latency,
-    measured,
-    model_resolution,
-    percentile,
-    present,
-    tool_group,
-    wake_reasons,
-)
-from .analysis_history import public_event, recording_failed
-from .disk_policy import disk_state
+from .analysis_common import AnalysisNotFound, AnalysisQueryError
+from .analysis_history import recording_failed
 from .errors import FirmError
-
-__all__ = [
-    "ACTIVATION_FIELDS",
-    "COUNTERS",
-    "COUNTER_FIELDS",
-    "SECTIONS",
-    "TABLES",
-    "AnalysisNotFound",
-    "AnalysisQueryError",
-    "AnalysisReader",
-    "_batches",
-    "counter_delta",
-    "disk_state",
-    "duration",
-    "latency",
-    "measured",
-    "model_resolution",
-    "percentile",
-    "present",
-    "public_event",
-    "tool_group",
-    "wake_reasons",
-]
 
 SECTIONS = (
     "overview",
@@ -110,8 +70,7 @@ class AnalysisReader:
             yield db, self.clock()
         except sqlite3.Error as exc:
             raise FirmError(
-                "Cannot read firm analysis; check that firm.sqlite3 exists, is "
-                "readable, and contains an initialized firm: " + str(exc)
+                f"Cannot read the firm analysis database {self.path.name}: {exc}"
             ) from exc
         finally:
             if db is not None:
@@ -208,10 +167,16 @@ class AnalysisReader:
             }
             context = (db, now, start, end, employee_id, cutoffs)
             sections = SECTIONS if section is None else (section,)
+            # The overview and readiness sections share one readiness pass.
+            roles = (
+                self.readiness(db, now, employee_id, cutoffs["roles"])
+                if "overview" in sections and "readiness" in sections
+                else None
+            )
             result = dict(meta)
             for name in sections:
                 if name == "overview":
-                    data = self.overview(*context)
+                    data = self.overview(*context, readiness=roles)
                 elif name == "timeline":
                     data = self.timeline(*context)
                 elif name == "usage":
@@ -227,6 +192,8 @@ class AnalysisReader:
                 elif name == "network":
                     data = self.network(db, now)
                     result["coverage"]["limits"].extend(data.pop("coverage_limits"))
+                elif roles is not None:
+                    data = {"rows": roles}
                 else:
                     data = {"rows": self.readiness(db, now, employee_id, cutoffs["roles"])}
                 rows = sorted(data.pop("rows", []), key=lambda r: r["id"])
@@ -338,8 +305,9 @@ class AnalysisReader:
     def network(self, db, now):
         return analysis_infra.network(db, now, self.network_status)
 
-    def overview(self, db, now, start, end, employee_id, cutoffs):
-        readiness = self.readiness(db, now, employee_id, cutoffs["roles"])
+    def overview(self, db, now, start, end, employee_id, cutoffs, *, readiness=None):
+        if readiness is None:
+            readiness = self.readiness(db, now, employee_id, cutoffs["roles"])
         activations = self.activations(db, start, end, employee_id, cutoffs)
         disks = self.disk_states(db, now)
         return {

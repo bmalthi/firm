@@ -106,7 +106,7 @@ def provision_runtime_role(
         grant = organization_for(store, employee_id)
         try:
             files.bind_identity(database_identity(db))
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, RuntimeError) as exc:
             raise FirmError(f"workspace provisioning failed: {exc}") from exc
         role_id = sandbox_role_id(employee_id)
         previous = files.role_at(grant.address)

@@ -9,6 +9,7 @@ guest reach; if either fails, both stop.
 from __future__ import annotations
 
 import array
+import contextlib
 import enum
 import errno
 import hashlib
@@ -18,9 +19,9 @@ import os
 import select
 import signal
 import socket
+import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -33,6 +34,7 @@ from .egress_proxy import (
     read_hosts,
     token,
 )
+from .host_paths import atomic_write_json, atomic_write_text, create_if_absent
 from .models import EGRESS_MODES, host_entries, identifier
 from .network_observation import Traffic
 from .packet_policy import MAX_FRAME, PacketPolicy
@@ -101,15 +103,7 @@ def policy_id(gateway: str, port: int, mode: str, *, tooling_hosts: bool = True)
 
 def _write_json(path: Path, value) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=f".{path.stem}-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w") as stream:
-            json.dump(value, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(name, path)
-    finally:
-        Path(name).unlink(missing_ok=True)
+    atomic_write_json(path, value)
 
 
 def read_egress(path: Path, default=True) -> bool:
@@ -155,18 +149,7 @@ def create_proxy_key(path: Path) -> bytes:
     """
     if not path.exists():
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd, name = tempfile.mkstemp(prefix=".proxy-key-", dir=path.parent)
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(os.urandom(32))
-                stream.flush()
-                os.fsync(stream.fileno())
-            try:
-                os.link(name, path)  # Create-if-absent: a concurrent creator's key wins.
-            except FileExistsError:
-                pass
-        finally:
-            Path(name).unlink(missing_ok=True)
+        create_if_absent(path, os.urandom(32))  # A concurrent creator's key wins.
     return read_proxy_key(path)
 
 
@@ -329,14 +312,7 @@ class HostNetwork:
                 or pid == os.getpid()):
             raise RuntimeError("Cannot identify the live host network process for Lima")
         target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        fd, name = tempfile.mkstemp(prefix=".usernet-pid-", dir=target.parent)
-        temporary = Path(name)
-        try:
-            with os.fdopen(fd, "w") as stream:
-                stream.write(str(pid) + "\n")
-            temporary.replace(target)
-        finally:
-            temporary.unlink(missing_ok=True)
+        atomic_write_text(target, str(pid) + "\n")
         return pid
 
     def traffic(self) -> dict:
@@ -399,7 +375,17 @@ class HostNetwork:
     def start(self) -> None:
         if self.ready(attached=False):
             return
-        if self._query(b"status"):
+        # Only a missing socket, something other than a socket in its place, or a refused
+        # connection means no filter runs. A filter that answers, or that is too busy to,
+        # holds the port and the sockets a new one needs.
+        try:
+            self._ask(b"status")
+        except (FileNotFoundError, ConnectionRefusedError):
+            pass
+        except (OSError, ValueError) as exc:
+            if not _not_a_socket(self.paths["control"]):
+                raise RuntimeError("Stop the VM before changing its host network policy") from exc
+        else:
             raise RuntimeError("Stop the VM before changing its host network policy")
         self.create_key()
         self.paths["pid"].parent.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -438,9 +424,17 @@ class HostNetwork:
         )
 
     def stop(self) -> None:
-        if self._query(b"stop") is None:
-            self._reap()
+        try:
+            self._ask(b"stop")
+        except (FileNotFoundError, ConnectionRefusedError):
+            self._reap()  # No socket, or nothing listening on it: no filter runs.
             return
+        except (OSError, ValueError):
+            if _not_a_socket(self.paths["control"]):
+                self._reap()  # A file or directory where the socket belongs: no filter.
+                return
+            # Silence is not absence: a busy filter may have the stop queued, and one that
+            # still runs must not be taken for gone. The wait below decides.
         for _ in range(100):
             if not self.paths["control"].exists():
                 self._reap()
@@ -535,6 +529,14 @@ def forward(
                         ) from exc
 
 
+def _not_a_socket(path: Path) -> bool:
+    """Whether something other than a socket sits at ``path``, so no filter listens there."""
+    try:
+        return not stat.S_ISSOCK(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
 def listener(path: Path) -> socket.socket:
     path.unlink(missing_ok=True)
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -559,18 +561,8 @@ def _persist(path: Path, snapshot) -> None:
 
     Observation failure must not break enforcement or shutdown.
     """
-    try:
-        fd, name = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
-    except OSError:
-        return
-    try:
-        with os.fdopen(fd, "w") as stream:
-            json.dump(snapshot, stream)
-        os.replace(name, path)
-    except OSError:
-        pass
-    finally:
-        Path(name).unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        atomic_write_json(path, snapshot)
 
 
 class _Link:
@@ -685,6 +677,18 @@ def _attach_nic(connection, *, link, upstream: Path, port, subnet, stop, traffic
 
 
 def serve(configuration: Path) -> None:
+    import resource
+
+    # The limit is inherited (launchd's default is 256), and each of the proxy's
+    # MAX_CONNECTIONS may hold up to five descriptors while it dials. Out of descriptors,
+    # the control socket's accept fails and every command, egress off included, is lost.
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        wanted = max(soft, min(hard, 4096))
+        if wanted != soft:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+    except (OSError, ValueError):
+        pass  # Best effort: the filter still runs at the limit it was given.
     if os.getuid() == 0:
         raise ValueError("Run the sandbox as an ordinary host user")
     settings = json.loads(configuration.read_text())

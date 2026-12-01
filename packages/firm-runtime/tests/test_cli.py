@@ -421,6 +421,48 @@ def test_guided_start_creates_starter_firm_and_starts_it(tmp_path, monkeypatch, 
     assert '"pid"' not in output and '"firm_id"' not in output
 
 
+def test_guided_start_folds_a_capitalized_directory_name_into_the_firm_id(
+    tmp_path, monkeypatch, capsys
+):
+    import builtins
+
+    import firm_runtime.cli as cli
+    from firm_runtime import accounts
+    from firm_runtime.store import Store
+
+    class FakeTTY(io.StringIO):
+        def isatty(self):
+            return True
+
+    answers = iter(["1", "1"])
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers))
+    monkeypatch.setattr(sys, "stdin", FakeTTY())
+    data_dir = tmp_path / "firms"
+    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "credentials")
+    monkeypatch.setattr(cli, "choose_directory", lambda root, task: root / "Weekly-Planner")
+    monkeypatch.setattr(
+        cli, "login_provider", lambda provider, account, **kwargs: data_dir / "credential.json"
+    )
+    monkeypatch.setattr(
+        "firm_runtime.setup_check.check_setup", lambda *args, **kwargs: {"ok": True, "checks": []}
+    )
+    launched = []
+    monkeypatch.setattr(
+        "firm_runtime.foreground.launch_local_host",
+        lambda directory, **kwargs: launched.append(directory) or {
+            "url": "http://127.0.0.1:8766/",
+            "unlock_url": "http://127.0.0.1:8766/unlock/test-key",
+            "reused": False,
+        },
+    )
+    cli.main(["start", "--data-dir", str(data_dir)])
+    firm = data_dir / "Weekly-Planner"
+    assert launched == [firm]
+    assert 'id = "weekly-planner"' in (firm / "sandbox.toml").read_text()
+    with Store(firm / "durable" / "firm.sqlite3").read() as db:
+        assert db.execute("SELECT firm_id FROM firm").fetchone()[0] == "weekly-planner"
+
+
 def test_guided_start_refuses_symlinked_data_root_without_chmodding_target(tmp_path, monkeypatch):
     import io
     import sys
@@ -473,7 +515,9 @@ def test_guided_resume_checks_credentials_without_rejecting_live_console_ports(
     checked = []
     monkeypatch.setattr(
         "firm_runtime.setup_check.check_setup",
-        lambda *args, **kwargs: checked.append(kwargs["check_ports"]) or {"ok": True, "checks": []},
+        lambda *args, **kwargs: (
+            checked.append(kwargs.get("check_ports")) or {"ok": True, "checks": []}
+        ),
     )
     launched = []
     monkeypatch.setattr(
@@ -485,7 +529,8 @@ def test_guided_resume_checks_credentials_without_rejecting_live_console_ports(
 
     cli.main(["start", "--data-dir", str(root)])
 
-    assert checked == [False, False]
+    # check_setup itself skips the port probe for an initialized firm.
+    assert checked == [None, None]
     assert launched == [firm]
 
 
@@ -740,9 +785,7 @@ def test_provider_for_directory_follows_staffing_when_founder_profile_is_omitted
         'effort = "medium"\naccounts = ["codex-personal"]\n'
         '[accounts.codex-personal]\nprovider = "codex"\nmax_active = 1\n'
     )
-    provider, profile, account_id = _provider_for_directory(tmp_path)
-    assert (provider, account_id) == ("codex", "codex-personal")
-    assert profile["provider"] == "codex"
+    assert _provider_for_directory(tmp_path) == "codex"
 
 
 def test_guided_resume_sign_in_failure_leaves_the_incident_and_does_not_start(
@@ -985,10 +1028,12 @@ def test_status_reports_sandbox_state_when_configured(tmp_path, monkeypatch, cap
 def test_status_reports_host_startup_error_until_cleared(tmp_path, monkeypatch, capsys, flags):
     from starlette.testclient import TestClient
 
-    from firm_runtime import foreground
-    from firm_runtime.console import build_console_app, console_scope
+    from firm_runtime import foreground, guest_support
+    from firm_runtime.console import build_console_app
+    from firm_runtime.console_context import console_scope
     from firm_runtime.runtime import Runtime
     from firm_runtime.store import Store
+    from firm_sandbox.host_paths import atomic_write_json
 
     directory = _init_firm(tmp_path, monkeypatch, capsys, "demo")
     monkeypatch.setattr(fleet, "Sandbox", FakeSandbox)
@@ -1003,7 +1048,7 @@ def test_status_reports_host_startup_error_until_cleared(tmp_path, monkeypatch, 
         "firm_id": "demo",
         "console_scope": console_scope(runtime.store.path, "demo"),
     }
-    foreground._write_host_record(directory / "durable" / foreground.HOST_RECORD, record)
+    atomic_write_json(directory / "durable" / foreground.HOST_RECORD, record)
     with TestClient(app, base_url="http://127.0.0.1:8766") as client:
 
         class Response(io.BytesIO):
@@ -1015,7 +1060,7 @@ def test_status_reports_host_startup_error_until_cleared(tmp_path, monkeypatch, 
             return Response(response.content)
 
         def opener(*handlers):
-            assert foreground._NoRedirect in handlers
+            assert guest_support.NoRedirect in handlers
             return SimpleNamespace(open=console_read)
 
         monkeypatch.setattr(foreground.urllib.request, "build_opener", opener)
@@ -1135,7 +1180,6 @@ def test_list_reports_directory_state_size_and_newest_event(tmp_path, monkeypatc
     beta = _init_firm(tmp_path, monkeypatch, capsys, "beta")
 
     _mark_sandbox(alpha, state="stopped")
-    (alpha / "durable" / "firm.json").write_text("{}")
     (alpha / "durable" / "blob").write_bytes(b"x" * 4096)
     (alpha / "durable" / "events.jsonl").write_text(
         '{"time": "2020-01-01T00:00:00+00:00", "kind": "firm.stopped"}\n'
@@ -1143,13 +1187,15 @@ def test_list_reports_directory_state_size_and_newest_event(tmp_path, monkeypatc
     )
 
     _mark_sandbox(beta, state="running")
-    (beta / "durable" / "firm.json").write_text("{}")
 
-    # An immediate subdirectory without an identity file, and a dotted one, are both skipped.
-    (tmp_path / "not-a-firm").mkdir()
+    # An immediate subdirectory without a firm database, and a dotted one, are both skipped,
+    # even when the former carries a sandbox identity file.
+    not_a_firm = tmp_path / "not-a-firm"
+    (not_a_firm / "durable").mkdir(parents=True)
+    (not_a_firm / "durable" / "firm.json").write_text("{}")
     hidden = tmp_path / ".hidden"
     (hidden / "durable").mkdir(parents=True)
-    (hidden / "durable" / "firm.json").write_text("{}")
+    (hidden / "durable" / "firm.sqlite3").write_bytes(b"")
 
     entries = _invoke(monkeypatch, capsys, "list", tmp_path)
 
@@ -1173,7 +1219,6 @@ def test_list_durable_size_ignores_symlinks(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(fleet, "Sandbox", FakeSandbox)
     directory = _init_firm(tmp_path, monkeypatch, capsys, "alpha")
     _mark_sandbox(directory, state="stopped")
-    (directory / "durable" / "firm.json").write_text("{}")
 
     def alpha_size():
         entries = _invoke(monkeypatch, capsys, "list", tmp_path)
@@ -1350,7 +1395,7 @@ def test_guidance_cli_automatic_uses_current_revision_in_both_staffing_modes(
     runtime = Runtime(Store(directory / "durable/firm.sqlite3"))
     if staffing:
         with runtime.store.read() as db:
-            config = runtime.accounts.config(db)
+            config = runtime.store.config(db)
         config["profiles"]["controlled"] = {"provider": "codex", "model": "test", "effort": "low"}
         config["staffing"] = {"profile": "controlled", "classes": {
             "low": "controlled", "medium": "controlled", "high": "controlled"
@@ -1381,3 +1426,53 @@ def test_guidance_cli_refuses_invalid_selection(tmp_path, monkeypatch, capsys, f
         main()
     assert error.value.code == 2
     assert capsys.readouterr().err
+
+
+def test_init_rejects_a_bad_firm_id_before_creating_the_database(tmp_path, monkeypatch, capsys):
+    from firm_runtime import github
+
+    registrations = []
+    monkeypatch.setattr(github, "ensure_app", lambda *args: registrations.append(args))
+    mandate = tmp_path / "mandate.md"
+    mandate.write_text("Build a useful firm.")
+    config = tmp_path / "firm.toml"
+    config.write_text(
+        'max_active = 2\nstaffing = false\nfounder_profile = "controlled"\n'
+        '[profiles.controlled]\n[github]\norganization = "firmery"\n'
+    )
+    directory = tmp_path / "bad-id"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["firm", "init", str(directory), "--firm-id", "Bad ID", "--mandate", str(mandate),
+         "--config", str(config)],
+    )
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert "invalid firm_id: 'Bad ID'" in capsys.readouterr().err
+    assert not (directory / "durable" / "firm.sqlite3").exists()
+    assert registrations == []
+
+
+def test_commands_explain_a_missing_or_unreadable_database(tmp_path, monkeypatch, capsys):
+    missing = tmp_path / "missing"
+    missing.mkdir()
+    monkeypatch.setattr(sys, "argv", ["firm", "status", str(missing)])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    err = capsys.readouterr().err
+    assert str(missing / "durable" / "firm.sqlite3") in err
+    assert f"`firm init {missing}`" in err
+
+    corrupt = _init_firm(tmp_path, monkeypatch, capsys, "corrupt")
+    database = corrupt / "durable" / "firm.sqlite3"
+    for leftover in database.parent.glob("firm.sqlite3-*"):
+        leftover.unlink()
+    database.write_bytes(b"not a database" * 512)
+    monkeypatch.setattr(sys, "argv", ["firm", "status", str(corrupt)])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert capsys.readouterr().err.startswith("firm: ")

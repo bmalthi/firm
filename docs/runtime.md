@@ -12,7 +12,7 @@ and, for an optional Mac station, the [Mac station guide](mac-station.md). The
 
 ## Contents
 
-- [Firm configuration](#firm-configuration) ([Hiring levels](#hiring-levels))
+- [Firm configuration](#firm-configuration) ([Role guidance](#role-guidance), [Hiring levels](#hiring-levels))
 - [Provider credentials](#provider-credentials) ([Claude](#claude), [Codex](#codex), [Renewal](#renewal), [Correspondence summaries](#correspondence-summaries), [LLM CLIs](#llm-clis))
 - [GitHub](#github) ([Organization settings](#organization-settings), [Configuration](#configuration), [Registering the App](#registering-the-app), [Repositories on request](#repositories-on-request), [What roles get](#what-roles-get), [Revoking access](#revoking-access))
 - [Owner requests](#owner-requests) ([Network hosts](#network-hosts))
@@ -24,6 +24,7 @@ and, for an optional Mac station, the [Mac station guide](mac-station.md). The
 - [Analysis](#analysis) ([Sizing a firm from its resource history](#sizing-a-firm-from-its-resource-history))
 - [Firm inventory, export and deletion](#firm-inventory-export-and-deletion) ([Moving a stopped firm](#moving-a-stopped-firm))
 - [Inspecting a firm without providers](#inspecting-a-firm-without-providers)
+- [Experimental AGY configuration](#experimental-agy-configuration)
 
 ## Firm configuration
 
@@ -244,7 +245,7 @@ class entries are ordered low, medium, high. Quota and context depend on provide
 | [Web search](installation.md#4-default-firewall-web-search-and-network-egress) | Provider-side `web_search` | Provider-side `WebSearch` | Provider-side `search_web` for roles and CLIs |
 | Image generation | Native `image_gen` (`gpt-image-2`) for roles and CLIs | None natively; use `codex` / `agy` CLI when configured | Native `generate_image` for roles and CLIs |
 | [Page fetch](linux-vm.md#network-access-and-cutoff) | Shell `curl` through firewall | `WebFetch` through firewall | Shell `curl` through firewall; native page fetch denied |
-| [Quota](#accounts-quota-and-recovery) / [context](#context-pressure) | Quota polling/stream; context from rollout | Quota stream (OAuth JSON also polling); context from stream | Unavailable |
+| [Quota](#accounts-quota-and-recovery) / [context](#context-pressure) | Quota polling/stream; context from rollout | Quota stream (OAuth JSON also polling); context from stream | Quota unavailable; context from stream |
 | [Provider network hosts](linux-vm.md#network-access-and-cutoff) | `*.openai.com`, `chatgpt.com`, `*.chatgpt.com` | `*.anthropic.com`, `*.claude.com` | `www.googleapis.com`, `daily-cloudcode-pa.googleapis.com` |
 | Status | Supported | Supported | Experimental subscription provider |
 
@@ -358,8 +359,11 @@ temporary files and IPC, a read-only guest filesystem except its own home and ru
 and a complete wipe before reuse. Unconfirmed process exit or cleanup keeps that slot
 unavailable until reconciliation confirms cleanup; other slots remain usable.
 
-An unavailable summary or hiring-level assessment records a short reason in
-`summary_runs.reason`, such as `busy`, `timeout`, `output_limit` or `empty_summary`.
+An unavailable summary or hiring-level assessment returns a short reason. Pre-reservation
+refusals (`busy`, `slot_busy`, `input_limit`, and unconfigured `provider_unavailable`)
+return before inserting a `summary_runs` row, whereas runs that reserved a slot record
+their terminal reason in `summary_runs.reason`, such as `timeout`, `output_limit`,
+`empty_summary` or `host_restart`.
 `output_limit` means a chooser answer exceeded 16 KiB or the provider stream exceeded 256 KiB.
 Thread summaries are limited to 16 KiB of text. A longer summary is cut to fit and
 ends with the line `[THIS SUMMARY WAS CUT OFF at 16 KiB; the rest was not delivered.]`.
@@ -657,12 +661,15 @@ Requests are the `request.opened`, `request.granted`, `request.denied` and
 
 ### Network hosts
 
-A firm's VMs reach only named hosts: a built-in baseline, `[network] allow_hosts` in
-`sandbox.toml`, and what you grant while the firm runs. How the proxy and filter work,
-and `firm network status|on|off`, are in the
-[Linux VM guide](linux-vm.md#network-access-and-cutoff). A role that finds a host refused
-asks for it with `request_access`, kind `network_host`, naming the host and what it is
-for; a host already allowed answers `granted` at once.
+With `[network] egress = "enforce"` in `sandbox.toml`, a firm's VMs reach only named
+hosts: a built-in baseline (which `tooling_hosts = false` narrows to provider APIs),
+`[network] allow_hosts`, and what you grant while the firm runs. Under the default
+`egress = "observe"`, all public HTTP/HTTPS hosts are allowed (while private, loopback,
+and LAN ranges stay blocked) and `network_host` requests return `granted` at once. How
+the proxy and filter work, and `firm network status|on|off`, are in the
+[Linux VM guide](linux-vm.md#network-access-and-cutoff). Under `"enforce"`, a role that
+finds a host refused asks for it with `request_access`, kind `network_host`, naming the
+host and what it is for; a host already allowed answers `granted` at once.
 
 ```sh
 uv run firm network firms/2026-09-09_demo allow api.example.com
@@ -695,9 +702,11 @@ uv run firm start firms/2026-09-09_demo --sandbox-config firms/2026-09-09_demo/s
 `firm check DIRECTORY` is safe to run before `init` or against an existing firm. It reads
 `mandate.md`, `firm.toml`, `sandbox.toml`, and an existing database through a query-only SQLite
 connection. It checks that the file identities agree, `limactl` is on `PATH`, locally configured
-provider credentials are private, readable, and well formed, and loopback ports 8765 and 8766 are
-free. `--mcp-port` and `--console-port` check the values intended for `start`. The bind probes are
-temporary, so another process can still claim a port after the command exits.
+provider credentials are private, readable, and well formed, and, before `init`, that loopback
+ports 8765 and 8766 are free. `--mcp-port` and `--console-port` check the values intended for
+`start`. The bind probes are temporary, so another process can still claim a port after the command
+exits. An initialized firm's ports are not probed, because its own running host holds them; a port
+conflict on restart is reported by `start`.
 Opening a WAL database may create SQLite's normal `-wal` or `-shm` bookkeeping files; the
 query-only connection does not alter logical firm state.
 
@@ -950,7 +959,9 @@ current cause.
 Reading mail changes nothing. **Mark done** sets aside that pending delivery to you; it
 does not complete the role's work or decide a request. Sending a reply also marks the
 replied-to message done. **Ask or instruct** sends a new message to the selected role.
-Failed sends retain the draft and check recorded operations before retrying. Runtime
+Failed sends retain the draft and reuse the same in-memory `operation_id` when the
+unchanged message is resubmitted in that tab, so the server deduplicates interrupted
+sends without creating a second message. Runtime
 notices have no Reply action: notices about the same incident are grouped together, and
 request notices appear with the decision they refer to. Their status follows the current
 incident or request record; the message text stays unchanged.
@@ -1105,8 +1116,9 @@ Interpret the evidence by its scope:
   summaries in the aggregate rows. Session rows also identify the captured `model` alias and
   `execution_profile`. These identities cover executions admitted in the selected window,
   just like the token totals. Each execution records its last non-empty reported model:
-  Claude's assistant `message.model` or result `model`, and Codex's rollout
-  `turn_context.payload.model` forwarded by the launcher. This is provider-reported identity,
+  Claude's assistant `message.model` or result `model`, Codex's rollout
+  `turn_context.payload.model` forwarded by the launcher, and AGY's `init.model`. This is
+  provider-reported identity,
   not per-request token attribution or a promise about the next run. No alias is expanded or
   guessed. `null` in `resolved_models` means unknown; `missing_resolved_model_identity` counts
   executions without a report, including runs without usage. `missing_model_identity` still
@@ -1130,8 +1142,10 @@ Interpret the evidence by its scope:
   provider whose shape changed — as much as it means a period that called nothing, and the
   `usage` section's `tool` breakdown reports how many periods were tallied out of how many were
   eligible. Names are provider-shaped: Claude reports `Bash` and `Edit`, Codex reports
-  `command_execution` and `file_change`, and both report runtime tools as `mcp__firm__…`, which is
-  how the `by_group` split separates runtime work from building in the guest. `operations` is
+  `command_execution` and `file_change`, AGY reports its native tool names (normalizing
+  `mcp_firm_…` to `mcp__firm__…`), and all three report runtime tools as `mcp__firm__…`,
+  which is how the `by_group` split separates runtime work from building in the guest.
+  `operations` is
   exact rather than parsed, but covers only mutating runtime operations that carry a request ID:
   peeks, discovery, desktop calls and everything inside the guest are not in it.
 - Messages count once; each recipient delivery counts separately. A role filter selects messages
@@ -1257,7 +1271,7 @@ uv run firm delete firms/2026-09-09_demo --confirm 2026-09-09_demo
 ```
 
 `firm list` reports state and durable size for each immediate subdirectory with a
-`durable/firm.json` identity file.
+`durable/firm.sqlite3` firm database, so an initialized firm appears before its first start.
 
 `firm export` saves what is worth keeping from a run in `firms/<id>/export/`: the runtime
 database as `firm.sqlite3`, `events.jsonl`, the captured `inputs/`, the Mac lease records and
@@ -1351,7 +1365,7 @@ max_active = 1
 
 Firm stores model and effort separately. Low selects `gemini-4-hydrogen` (medium effort),
 medium selects `gemini-4-neon` (medium effort), and high selects `gemini-4-neon` (high
-effort); the family aliases `hydrogen`, `neon`, `carbon` map to their base IDs, while class
+effort); the family aliases `hydrogen`, `neon`, `carbon`, `argon` map to their base IDs, while class
 aliases `low`, `medium`, `high` map to `gemini-4-hydrogen`, `gemini-4-neon`,
 `gemini-4-neon`. The founder's high/high override selects Neon high. Chooser defaults to
 Hydrogen low, summary defaults to Hydrogen medium, and `[llm.agy]` defaults to Neon
@@ -1417,10 +1431,12 @@ profile whose effort selects another model (`xhigh` always selects Carbon), and 
 opened by such a role, which keeps the ordinary retries because no profile stands for the
 model it ran. Summaries and staffing assessments refused this way only fail that turn. See [expiry recovery and clock requirements](installation.md#experimental-agy-integration).
 
-Usage is cumulative per conversation: input, output, cache-read and thinking map
-to session counters, with thinking included in output. Activation deltas, context
-occupancy/window, compactions and quota are unknown. Fresh summary, chooser and guest CLI
-sessions also report session totals as run totals, without double counting.
+Terminal `result.usage` supplies cumulative per-conversation session counters (input,
+output, cache-read, and thinking, with thinking included in output), while
+`agent_response` `step_update` events supply per-activation token totals and live/peak
+context occupancy against the soft `context_window` default of `500,000`. Native context
+window, compactions, and subscription quota remain unknown. Fresh summary, chooser and
+guest CLI sessions also report session totals as run totals, without double counting.
 Summary/chooser `output_tokens` use the raw reported total; reasoning is also
 reported separately. Summary turns time out after 30 seconds and chooser turns after
 120 seconds; both use configured effort, brevity instructions, a 256 KiB stream cap and 16 KiB answer-text cap. Overlong

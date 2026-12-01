@@ -20,7 +20,6 @@ from .guest_control import (
     MAX_FILE,
     ControlConnectionError,
     lifecycle,
-    private_directory,
     read_record,
     save,
 )
@@ -32,7 +31,7 @@ from .host_network import (
     write_egress,
     write_hosts,
 )
-from .host_paths import atomic_write_bytes
+from .host_paths import atomic_write_bytes, private_directory
 from .identity import ensure_runtime_id, load_runtime_id
 from .linux_vm import LinuxVM
 from .locking import lifecycle_locked, locked
@@ -192,10 +191,14 @@ class Sandbox:
         if station not in self._mac_stations:
             from .mac_station import MacStation
 
-            self._mac_stations[station] = MacStation(
-                self.mac,
+            # Two first uses racing keep one object, and with it one held lease.
+            return self._mac_stations.setdefault(
                 station,
-                revoke=lambda lease_id: self._close_lease_tunnel(lease_id, station),
+                MacStation(
+                    self.mac,
+                    station,
+                    revoke=lambda lease_id: self._close_lease_tunnel(lease_id, station),
+                ),
             )
         return self._mac_stations[station]
 
@@ -239,6 +242,12 @@ class Sandbox:
 
     @lifecycle(exclusive=True)
     def up(self):
+        if self.mac is not None and self._mac_stopped():
+            # A force stop under a lease powers the Mac off but leaves this process
+            # holding the station's lock, which would refuse this start as leased. The
+            # lease's record stays and is released from it, as a new host would.
+            for station in list(self._mac_stations.values()):
+                station.abandon()
         with self._station_locks(skip_busy=self._restates_sessions_only()) as leased:
             self._require_retained()
             with self._launch_condition:
@@ -797,6 +806,12 @@ class Sandbox:
                     disk_refusals.append(exc.evidence())
                     self._events.write("mac.refused", role_id=role_id, **exc.evidence())
                     continue
+                except BaseException:
+                    # A mount or key install that fails after the station wrote its record
+                    # and marker would leave the station dirty with nobody holding the
+                    # lease. A failure before the record leaves none: the release is gone.
+                    self.mac_station(station).release(lease_id)
+                    raise
                 try:
                     self._lease_tunnel(lease_id, station).start()
                     written = self.linux._rpc(
@@ -805,15 +820,15 @@ class Sandbox:
                         name=f"mac-{lease_id}",
                         data=base64.b64encode(private_key).decode(),
                     )
+                    self._events.write(
+                        "mac.acquired", lease_id=lease_id, role_id=role_id, station=station
+                    )
+                    self._lease_stations[lease_id] = station
                 except BaseException:
-                    # The lease is unusable without its endpoint and key; a failed release
-                    # keeps the marker.
+                    # The lease is unusable without its endpoint and key, and unrecorded
+                    # without its event; a failed release keeps the marker.
                     self.mac_station(station).release(lease_id)
                     raise
-                self._lease_stations[lease_id] = station
-                self._events.write(
-                    "mac.acquired", lease_id=lease_id, role_id=role_id, station=station
-                )
                 return {
                     **asdict(lease), "key_path": written["path"], "disk": disk,
                     "disk_reclaimed": disk_reclaimed, "disk_refusals": disk_refusals,

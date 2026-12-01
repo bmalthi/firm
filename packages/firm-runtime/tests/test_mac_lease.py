@@ -692,6 +692,22 @@ def test_failed_release_of_an_ended_activation_awaits_owner_recovery(one_mac):
     assert runtime.tools(founder.token).mac_acquire()["status"] == "granted"
 
 
+def test_recovering_a_live_holders_failed_release_frees_the_mac_for_it(one_mac):
+    runtime, founder, macs = one_mac
+    tools = runtime.tools(founder.token)
+    assert tools.mac_acquire()["status"] == "granted"
+    macs.release_result = {"clean": False, "checks": {**CLEAN, "drive_detached": {"ok": False}}}
+    tools.mac_release()
+    row = leases(runtime)[0]
+    assert row["outcome"] == "release_failed" and row["released_at"] is None
+    macs.recover(1)
+    runtime.mac.refresh()
+    row = leases(runtime)[0]
+    assert row["outcome"] == "recovered" and row["released_at"] is not None
+    macs.release_result = {"clean": True, "checks": CLEAN}
+    assert tools.mac_acquire()["status"] == "granted"
+
+
 def test_recovering_one_station_leaves_the_others_failed_release_alone(environment):
     runtime, founder, macs = environment
     first, second = hire_and_start(runtime, "first"), hire_and_start(runtime, "second")
@@ -1445,10 +1461,12 @@ def test_unverified_release_leaves_diagnostics_to_the_owner(environment, caplog,
         "ok": False, "verified": False, "error": "private read error",
     }}}
     macs.release_result = {"clean": False, "checks": checks,
-                           "errors": [f"sweep.{part}: private read error"]}
+                           "errors": [f"sweep.{part}: private read error"],
+                           "verify": {"status_errors": {"sessions": "private status error"}}}
     released = tools.mac_release()
     assert released["reason"] == "mac_release_unverified"
     assert "waiting for the owner" in released["message"]
     assert "private read error" not in str(released)
+    assert "private status error" not in str(released)
     assert "private read error" in caplog.text
     assert tools.mac_acquire()["reason"] == "mac_release_unverified"

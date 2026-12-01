@@ -2,12 +2,13 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from runtime_test_support import make_runtime
+from runtime_test_support import FakeProvider, FakeSandbox, make_runtime
 
 from firm_runtime.errors import AuthError, FirmError
 from firm_runtime.lifecycle import FOUNDER_ID
 from firm_runtime.role_output import person, render_tool_result
 from firm_runtime.runtime import Runtime
+from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.simulation import ControlledExecutor, SimulationDispatcher
 from firm_runtime.store import OWNER, Store, encoded
 
@@ -276,6 +277,25 @@ def test_completed_execution_rejects_failure_classification_without_side_effects
         assert activation["state"] == "running"
         assert db.execute("SELECT COUNT(*) FROM execution_incidents").fetchone()[0] == 0
         assert runtime.store.role(db, founder)["hold_reason"] is None
+
+
+def test_unstarted_completion_is_refused_unless_a_missing_catalog_downgrades_it(system):
+    runtime, founder, _ = system
+    runtime.start()
+    invocation = runtime.admit()
+    runtime.mark_launch_attempted(invocation.activation_id)
+
+    with pytest.raises(FirmError, match="unstarted execution cannot complete"):
+        runtime.finish(invocation.activation_id, "completed")
+    with runtime.store.read() as db:
+        assert runtime._activation(db, invocation.activation_id)["state"] == "admitted"
+
+    runtime.finish(invocation.activation_id, "completed", require_mcp_catalog=True)
+    with runtime.store.read() as db:
+        activation = runtime._activation(db, invocation.activation_id)
+    assert activation["state"] == "failed"
+    assert activation["failure_category"] == "transient"
+    assert activation["failure"] == "provider: mcp_connection_unavailable"
 
 
 def test_context_revisions_and_no_stale_handoff_after_crash(system):
@@ -872,7 +892,7 @@ def test_guidance_initial_wait_is_only_for_unborn_roles_with_staffing_and_select
     runtime, founder, _ = system
     if staffing:
         with runtime.store.transaction() as db:
-            config = runtime.accounts.config(db)
+            config = runtime.store.config(db)
             config["staffing"] = {"classes": {"medium": "default"}}
             db.execute("UPDATE firm SET config_json=?", (json.dumps(config),))
             guidance.register(db, founder)
@@ -1608,7 +1628,7 @@ def test_interrupted_or_failed_activation_preserves_wake_priority(system):
 def test_prestart_interrupted_idle_review_does_not_escalate_when_firm_busy(system):
     runtime, founder, _ = system
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["max_active"] = 2
         db.execute("UPDATE firm SET config_json=?", (encoded(config),))
     peer = runtime.lifecycle.hire(
@@ -1702,3 +1722,58 @@ def test_acknowledging_opportunities_takes_exactly_this_roles_due_ones_once(syst
         acknowledge_opportunities(db, founder, now[0])
         acknowledge_opportunities(db, quiet, now[0])
     assert queue() == settled
+
+
+def test_firing_a_running_report_stops_its_run_frees_the_slot_and_allows_a_rehire(tmp_path):
+    runtime = make_runtime(
+        tmp_path,
+        {"max_active": 2, "staffing": False, "founder_profile": "codex", "profiles": {"codex": {}}},
+        store=Store.scratch(tmp_path / "runtime" / "firm.sqlite3"),
+    )
+    box = FakeSandbox(tmp_path / "sandbox")
+
+    def launch(dispatcher):
+        (invocation,) = dispatcher.tick()
+        for future in dispatcher._launches.values():
+            future.result(timeout=2)
+        runtime.begin_execution(invocation.token)
+        dispatcher.tick()
+        return invocation
+
+    mcp_url = "http://127.0.0.1:9000/mcp"
+    with SandboxDispatcher(runtime, box, {"codex": FakeProvider()}, mcp_url=mcp_url) as dispatcher:
+        dispatcher.start()
+        founder = launch(dispatcher)
+        tools = runtime.tools(founder.token)
+        hired = tools.hire("analyst", "Do work", "hire")
+        report = launch(dispatcher)
+        assert report.employee_id == hired["employee_id"]
+
+        tools.fire(report.employee_id, "No longer needed", "fire")
+        with runtime.store.read() as db:
+            assert runtime._activation(db, report.activation_id)["token_hash"] is None
+        with pytest.raises(AuthError):
+            runtime.tools(report.token).peek()
+        assert dispatcher.tick() == []
+
+        with runtime.store.read() as db:
+            activation = runtime._activation(db, report.activation_id)
+            assert db.execute(
+                "SELECT stop_cause FROM sandbox_runs WHERE activation_id=?",
+                (report.activation_id,),
+            ).fetchone()[0] == "owner_stop"
+            assert not db.execute(
+                "SELECT 1 FROM scheduling_opportunities WHERE employee_id=?",
+                (report.employee_id,),
+            ).fetchone()
+        assert (activation["state"], activation["failure_category"]) == (
+            "interrupted",
+            "owner_stop",
+        )
+        assert [row["employee_id"] for row in runtime.status()["active"]] == [FOUNDER_ID]
+
+        rehired = tools.hire("analyst", "Do the work again", "rehire")
+        assert rehired["address"] == hired["address"]
+        assert rehired["employee_id"] != report.employee_id
+        dispatcher.stop(force=True)
+        dispatcher.tick()

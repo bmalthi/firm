@@ -18,7 +18,8 @@ HOMEBREW = "/opt/homebrew"
 STATE = "/var/db/firm-station"
 SESSION_PROJECT = "/usr/local/firm/session"
 DEADLINE = None
-# This script runs standalone in a fresh guest, so it repeats the controller's form.
+# A second copy of the controller's kcpassword encoding. The controller is already
+# installed when this runs (prompted() loads it), so the copy is not a necessity.
 KCPASSWORD_KEY = bytes.fromhex("7d895223d2bcddeaa3b91f")
 
 

@@ -8,7 +8,7 @@ import pytest
 from firm_runtime import guidance
 from firm_runtime.accounts import LLM_DEFAULTS
 from firm_runtime.errors import FirmError
-from firm_runtime.lifecycle import FOUNDER_ID, Lifecycle
+from firm_runtime.lifecycle import FOUNDER_ID, MAX_MANDATE_BYTES, Lifecycle
 from firm_runtime.messaging import Messaging
 from firm_runtime.store import CONTROL_PRIORITY, OPERATIONS, OWNER, Store
 
@@ -58,8 +58,7 @@ class RecordingMessaging:
 def services(tmp_path):
     store = Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: 100.0)
     messaging = RecordingMessaging(store)
-    ids = iter(["employee-a", "employee-b", "employee-c", "employee-d"])
-    lifecycle = Lifecycle(store, messaging, id_factory=lambda: next(ids))
+    lifecycle = Lifecycle(store, messaging)
     initialized = lifecycle.initialize("test-firm", "Build useful things.", CONFIG)
     return store, messaging, lifecycle, initialized
 
@@ -175,7 +174,7 @@ def test_hire_is_durable_idempotent_and_binds_exact_identity(services):
 
     assert hired == retried
     assert hired["status"] == "pending"
-    assert hired["employee_id"] == "employee-a"
+    assert hired["employee_id"] == "e1"
     assert hired["address"] == "founder/engineering"
     assert hired["manager_id"] == FOUNDER_ID
     assert hired["mandate"]["revision"] == 0
@@ -184,7 +183,7 @@ def test_hire_is_durable_idempotent_and_binds_exact_identity(services):
     assert scalar(store, "SELECT COUNT(DISTINCT recovery_episode) FROM roles") == 2
     assert (
         scalar(
-            store, "SELECT COUNT(*) FROM scheduling_opportunities WHERE employee_id='employee-a'"
+            store, "SELECT COUNT(*) FROM scheduling_opportunities WHERE employee_id='e1'"
         )
         == 1
     )
@@ -207,10 +206,10 @@ def test_role_identity_follows_the_discovery_public_name(services):
     lifecycle.hire(FOUNDER_ID, "engineering", "Own engineering.", "heavy", request_id="hire")
     with store.transaction() as db:
         db.execute(
-            "UPDATE roles SET public_profile=? WHERE employee_id='employee-a'",
+            "UPDATE roles SET public_profile=? WHERE employee_id='e1'",
             ("# Engineering lead\n\nPublic name: **Ada Lovelace**\n",),
         )
-    assert lifecycle.get_role(FOUNDER_ID, "employee-a")["identity"] == "Ada Lovelace"
+    assert lifecycle.get_role(FOUNDER_ID, "e1")["identity"] == "Ada Lovelace"
 
 
 def test_lifecycle_mutation_joins_the_facade_authorization_transaction(services):
@@ -345,7 +344,7 @@ def test_owner_revision_rolls_back_when_notice_fails(services):
     )
 
 
-def test_fire_refuses_live_descendants_retires_mail_and_preserves_execution(services):
+def test_fire_refuses_live_descendants_retires_mail_and_marks_running_work_stopped(services):
     store, messaging, lifecycle, _ = services
     manager = lifecycle.hire(
         FOUNDER_ID, "engineering", "Lead engineering.", "heavy", request_id="manager"
@@ -413,7 +412,7 @@ def test_fire_refuses_live_descendants_retires_mail_and_preserves_execution(serv
     assert "session_id" not in historical
 
 
-def test_fire_cancels_pending_reminders_and_drains_running_work(services):
+def test_fire_cancels_pending_reminders_and_stops_running_work(services):
     store, _, lifecycle, _ = services
     report = lifecycle.hire(FOUNDER_ID, "api", "Own the API.", "light", request_id="report")
     employee_id = report["employee_id"]
@@ -439,9 +438,13 @@ def test_fire_cancels_pending_reminders_and_drains_running_work(services):
         ).fetchone()[0]
     assert states == {"r1": "cancelled", "r2": "released", "r3": "cancelled"}
     assert resolved == 100.0
+    # The dispatcher ends the run; firing revokes its token at once.
     assert scalar(
         store, "SELECT state FROM activations WHERE activation_id='running-report'"
     ) == "running"
+    assert scalar(
+        store, "SELECT token_hash FROM activations WHERE activation_id='running-report'"
+    ) is None
 
 
 def test_public_role_read_requires_active_actor_and_hides_runtime_configuration(services):
@@ -478,6 +481,21 @@ def test_mandates_are_not_limited_by_the_paged_discovery_response(tmp_path):
     assert scalar(store, "SELECT COUNT(*) FROM mandates") == 2
 
 
+def test_mandates_are_capped_in_utf8_bytes(services):
+    store, _, lifecycle, _ = services
+    at_limit = "é" * (MAX_MANDATE_BYTES // 2)
+    hired = lifecycle.hire(FOUNDER_ID, "research", at_limit, "light", request_id="at-limit")
+    assert hired["mandate"]["revision"] == 0
+    with pytest.raises(FirmError, match="at most 128 KiB"):
+        lifecycle.hire(FOUNDER_ID, "over", at_limit + "a", "light", request_id="over")
+    with pytest.raises(FirmError, match="at most 128 KiB"):
+        lifecycle.revise_mandate(
+            FOUNDER_ID, hired["employee_id"], 0, at_limit + "a", request_id="revise-over"
+        )
+    assert scalar(store, "SELECT COUNT(*) FROM roles") == 2
+    assert scalar(store, "SELECT COUNT(*) FROM mandates") == 2
+
+
 def test_config_round_trip_uses_canonical_json(services):
     store, _, _, initialized = services
     with store.read() as db:
@@ -488,7 +506,7 @@ def test_config_round_trip_uses_canonical_json(services):
 def test_real_messaging_notice_and_retirement_share_lifecycle_transactions(tmp_path):
     store = Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: 100.0)
     messaging = Messaging(store)
-    lifecycle = Lifecycle(store, messaging, id_factory=lambda: "employee-real")
+    lifecycle = Lifecycle(store, messaging)
     lifecycle.initialize("acme", "Build carefully.", CONFIG)
     hired = lifecycle.hire(FOUNDER_ID, "delivery", "Deliver the work.", "light", request_id="hire")
     sent = messaging.send(

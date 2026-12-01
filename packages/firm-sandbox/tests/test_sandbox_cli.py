@@ -30,7 +30,6 @@ def test_sandbox_only_init_needs_no_marker_database_or_vm(tmp_path, monkeypatch,
     monkeypatch.setattr(sys, "argv", ["firm-sandbox", "--config", str(config), "init"])
     cli.main()
     assert json.loads(capsys.readouterr().out)["status"] == "initialized"
-    assert not (tmp_path / "firm-release.json").exists()
     assert not (tmp_path / "durable").exists()
 
 
@@ -61,7 +60,7 @@ def test_cli_loads_one_sandbox_configuration(tmp_path, monkeypatch, capsys):
 
 
 
-def test_emergency_down_needs_no_release_marker(tmp_path, monkeypatch):
+def test_emergency_down_needs_no_release_marker(tmp_path, monkeypatch, capsys):
     config = tmp_path / "sandbox.toml"
     config.write_text("[firm]\nid = 'test-firm'\n")
 
@@ -75,6 +74,7 @@ def test_emergency_down_needs_no_release_marker(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "Sandbox", Box)
     monkeypatch.setattr(sys, "argv", ["firm-sandbox", "--config", str(config), "down"])
     cli.main()
+    assert json.loads(capsys.readouterr().out) == {"stopped": True}
 
 
 class NetworkBox:
@@ -592,7 +592,7 @@ def test_cli_expands_a_home_relative_configuration(tmp_path, monkeypatch, capsys
     assert Path(root) == firm.resolve()
 
 
-@pytest.mark.parametrize("action", ["init", "up"])
+@pytest.mark.parametrize("action", ["init", "up", "down", "force-down"])
 def test_cli_checks_the_directory_a_linked_configuration_resolves_to(
     tmp_path, monkeypatch, capsys, action
 ):

@@ -135,3 +135,11 @@ def test_sanitize_evidence_omits_secrets_and_validates_all_checks():
         "claude", runs[:1], {**probe, "concurrent_refused": False}
     )
     assert bad["passed"] is False
+
+
+def test_probe_parse_result_skips_lines_that_are_not_json():
+    probe = llm_cli_acceptance.ProbeProvider("claude", "secret-nonce", 120)
+    logs = b'{not json\n{"probe": "other"}\n{\xff}\n{"probe": "llm_cli"}\n'
+    assert probe.parse_result(logs, 0).success
+    failed = probe.parse_result(b"{truncated\n", 0)
+    assert not failed.success and failed.error.kind == "llm_cli_probe"

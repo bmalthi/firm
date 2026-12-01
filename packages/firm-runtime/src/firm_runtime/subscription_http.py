@@ -4,7 +4,7 @@ import json
 import urllib.error
 import urllib.request
 
-from .oauth_auth import open_without_redirects
+from .guest_support import open_without_redirects
 from .provider_contract import SubscriptionPollResult
 
 

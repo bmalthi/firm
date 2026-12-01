@@ -3,7 +3,9 @@
 Every SQLite, filesystem and network call leaves the ASGI event loop. Database work
 (token checks, catalog receipts, launch gates, credential binding) shares one
 limiter; slow outside calls (credential refresh, GitHub minting) use another, so a
-stalled provider or GitHub never starves authentication.
+stalled provider or GitHub never starves authentication. Role tool calls run in the
+default thread pool, which is bounded, and use neither limiter, so a slow tool (a
+summarized read can take 30 seconds) cannot starve token checks either.
 """
 
 import json
@@ -108,7 +110,8 @@ async def _read_json_body(request: Request, max_bytes: int) -> dict | None:
         return {}
     try:
         parsed = json.loads(chunks.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (ValueError, RecursionError):
+        # ValueError covers bad UTF-8, bad JSON and an integer past the digit limit.
         return None
     return parsed if isinstance(parsed, dict) else None
 
@@ -268,7 +271,7 @@ def build_http_app(
         if payload is None or not isinstance(payload.get("provider"), str):
             return _invalid_request()
         return await respond(
-            lambda: in_db(
+            lambda: in_net(
                 runtime.llm_service.start,
                 token,
                 payload["provider"],

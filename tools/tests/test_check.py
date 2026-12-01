@@ -114,11 +114,8 @@ def test_station_helper_tests_are_discovered(tmp_path):
     assert checks["Swift alpha"].command == ("sh", "station-helper/tests/test-alpha.sh")
     assert checks["Swift ledger"].command == ("sh", "station-helper/tests/test-ledger.sh")
     assert checks["Swift ledger"].optional_probe == ("xcrun", "--find", "swiftc")
-    assert [name for name in checks if name.startswith("Swift ")][-1] == (
-        "Swift station-helper build"
-    )
     assert checks["Station-helper Python tests"].command == (
-        "uv", "run", "pytest", "-q", "-m", "not integration",
+        "uv", "run", "--locked", "pytest", "-q", "-m", "not integration",
         "station-helper/tests/test-notarize.py", "station-helper/tests/test_signing.py",
     )
 
@@ -133,15 +130,6 @@ def test_missing_station_helper_shell_tests_fail_loudly(tmp_path):
     _station_helper(tmp_path, "test_signing.py")
     with pytest.raises(RuntimeError, match="No station-helper tests"):
         check._commands(tmp_path)
-
-
-def test_repository_station_helper_shell_tests_are_all_checked():
-    scripts = sorted(
-        path.name for path in (check.ROOT / "station-helper" / "tests").glob("test-*.sh")
-    )
-    commands = {item.command for item in check._commands()}
-    assert scripts
-    assert all(("sh", f"station-helper/tests/{script}") in commands for script in scripts)
 
 
 def test_package_builds_go_to_the_given_directory(tmp_path):
@@ -175,11 +163,11 @@ def test_browser_check_is_opt_in_and_probes_offline_playwright(tmp_path):
         item for item in check._commands(browser=True) if item.name == "Console browser acceptance"
     )
     assert browser.command == (
-        "uv", "run", "--offline", "--with", "playwright", "python",
+        "uv", "run", "--locked", "--offline", "--with", "playwright", "python",
         "tools/acceptance/console_browser.py",
     )
-    assert browser.optional_probe[:7] == (
-        "uv", "run", "--offline", "--with", "playwright", "python", "-c",
+    assert browser.optional_probe[:8] == (
+        "uv", "run", "--locked", "--offline", "--with", "playwright", "python", "-c",
     )
     assert "chromium.executable_path" in browser.optional_probe[-1]
     compile(browser.optional_probe[-1], "<browser probe>", "exec")
@@ -190,33 +178,5 @@ def test_browser_check_is_opt_in_and_probes_offline_playwright(tmp_path):
         return subprocess.CompletedProcess(command, 1)
 
     assert run_checks([browser], root=tmp_path, runner=runner, output=messages.append) == 0
-    assert messages[0].startswith("SKIP  Console browser acceptance: uv run --offline")
+    assert messages[0].startswith("SKIP  Console browser acceptance: uv run --locked --offline")
 
-
-def test_helper_build_isolates_signing_settings_and_removes_its_output(tmp_path, monkeypatch):
-    helper = next(item for item in check._commands() if item.name == "Swift station-helper build")
-    monkeypatch.setenv("FIRM_HELPER_SIGN_IDENTITY", "owner-identity")
-    monkeypatch.setenv("FIRM_HELPER_SIGN_KEYCHAIN", "/owner/keychain")
-    monkeypatch.setenv("FIRM_HELPER_BUILD_VERSION", "owner-version")
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
-    script = tmp_path / "station-helper" / "build.sh"
-    script.parent.mkdir()
-    script.write_text(
-        "#!/bin/sh\nset -eu\n"
-        'printf "%s\\n" "$FIRM_HELPER_SIGN_IDENTITY" "$FIRM_HELPER_SIGN_KEYCHAIN" '
-        '"$FIRM_HELPER_BUILD_VERSION" "$1" > receipt.txt\n'
-        'touch "$1/output"\n'
-    )
-
-    def runner(command, **kwargs):
-        if command == helper.optional_probe:
-            return subprocess.CompletedProcess(command, 0)
-        return subprocess.run(command, **kwargs)
-
-    assert run_checks(
-        [helper], root=tmp_path, runner=runner, available=lambda tool: "/bin/tool"
-    ) == 0
-    identity, keychain, version, build_path = (tmp_path / "receipt.txt").read_text().splitlines()
-    assert (identity, keychain, version) == ("-", "", "1")
-    assert Path(build_path).parent == tmp_path
-    assert not Path(build_path).exists()

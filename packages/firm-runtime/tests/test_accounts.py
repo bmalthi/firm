@@ -411,7 +411,7 @@ def test_stale_subscription_threshold_does_not_create_a_hold(system):
                 now[0] - accounts.SUBSCRIPTION_READING_FRESH_SECONDS - 1,
             ),
         )
-        account = runtime.accounts.config(db)["accounts"]["a"]
+        account = runtime.store.config(db)["accounts"]["a"]
         assert runtime.accounts._refresh_quota_threshold(db, "a", account) is None
     assert runtime.accounts.status()["incidents"] == []
 
@@ -434,7 +434,7 @@ def test_subscription_admission_freshness_boundary_and_codex_account_hold(system
             "INSERT INTO subscription_readings VALUES(?,?,?)",
             ("a", json.dumps([window]), now[0] - age),
         )
-        account = runtime.accounts.config(db)["accounts"]["a"]
+        account = runtime.store.config(db)["accounts"]["a"]
         incident = runtime.accounts._refresh_quota_threshold(db, "a", account)
         assert bool(incident) is held
         if held:
@@ -474,7 +474,7 @@ def test_far_future_subscription_reset_is_capped_like_retry_after(system):
             "INSERT INTO subscription_readings VALUES(?,?,?)",
             ("a", json.dumps([window]), now[0]),
         )
-        account = runtime.accounts.config(db)["accounts"]["a"]
+        account = runtime.store.config(db)["accounts"]["a"]
         cap = now[0] + accounts.MAX_RETRY_AFTER_SECONDS
         assert runtime.accounts._crossed_threshold_reset(db, "a", account) == cap
         runtime.accounts._refresh_quota_threshold(db, "a", account)
@@ -633,6 +633,27 @@ def test_retained_quota_wait_deduplicates_notices_and_expires(system):
     assert second.session_id == first.session_id
     assert role(runtime)["attempt_count"] == 1
     assert runtime.accounts.status()["incidents"] == []
+
+
+@pytest.mark.parametrize("wait", ["retry_after_zero", "past_reset"])
+def test_a_quota_wait_already_over_opens_one_owner_cleared_hold(system, wait):
+    runtime, now = system
+    first = start(runtime)
+    # The dispatcher turns retry_after:0 into "now" and passes resets_at:5 through.
+    retry_after = now[0] if wait == "retry_after_zero" else 5
+    runtime.finish(first.activation_id, "failed", category="quota", retry_after=retry_after)
+    with runtime.store.read() as db:
+        messages = db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+    for _ in range(3):
+        assert runtime.admit() is None
+        now[0] += 20
+    with runtime.store.read() as db:
+        incidents = [
+            (row["scope"], row["dependency"], row["kind"], row["until_at"], row["resolved_at"])
+            for row in db.execute("SELECT * FROM execution_incidents")
+        ]
+        assert db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == messages
+    assert incidents == [("account", "a", "quota", None, None)]
 
 
 @pytest.mark.parametrize("category,scope", [("auth", "account"), ("config", "profile")])
@@ -1201,7 +1222,7 @@ def test_accounts_without_auth_file_record_the_default_credentials_path(system, 
     runtime.owner.configure(OWNER, config)
     assert config == supplied
     with runtime.store.read() as db:
-        stored = runtime.accounts.config(db)["accounts"]
+        stored = runtime.store.config(db)["accounts"]
     assert stored["c"]["auth_file"] == str(Path.home() / "creds" / "c.json")
     assert stored["a"]["auth_file"] == "/missing/a"
     config = configuration()

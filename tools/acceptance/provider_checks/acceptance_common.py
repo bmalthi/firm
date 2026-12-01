@@ -35,10 +35,8 @@ def selected_profile(source, name, provider=None):
     return profile, accounts
 
 
-# This exact validator also runs in the guest. It reads the access projection,
-# never the host profile, and returns only fixed labels and booleans.
-AGY_PROJECTION_CHECK = r'''
 def agy_projection_evidence(raw):
+    """Check an AGY access projection; returns only fixed labels and booleans."""
     result = {'kind': 'agy-access', 'access_only': False,
               'no_refresh_token': False, 'no_email': False, 'passed': False}
     try:
@@ -71,10 +69,6 @@ def agy_projection_evidence(raw):
     except (ValueError, TypeError, UnicodeError, RecursionError):
         pass
     return result
-'''
-_projection_namespace = {"json": json}
-exec(AGY_PROJECTION_CHECK, _projection_namespace)
-agy_projection_evidence = _projection_namespace["agy_projection_evidence"]
 
 
 def agy_launch_evidence(spec):

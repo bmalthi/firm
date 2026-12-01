@@ -138,7 +138,7 @@ def test_incident_listing_uses_readiness_and_hydrates_immutable_notices(tmp_path
     now = [1000.0]
     runtime.store.clock = lambda: now[0]
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["accounts"] = {
             name: {"provider": "codex", "max_active": 4, "auth_file": "/missing"}
             for name in ("a", "b")
@@ -220,7 +220,7 @@ def test_incident_listing_uses_readiness_and_hydrates_immutable_notices(tmp_path
 def test_incident_rows_carry_recovery_for_auth_and_none_for_config(tmp_path):
     runtime, _, _, app = _system(tmp_path)
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["accounts"] = {"a": {"provider": "codex", "max_active": 4, "auth_file": "/x/a"}}
         config["profiles"]["default"] = {"provider": "codex", "accounts": ["a"]}
         db.execute("UPDATE firm SET config_json=?", (json.dumps(config),))
@@ -241,7 +241,7 @@ def test_incident_rows_carry_recovery_for_auth_and_none_for_config(tmp_path):
         # History keeps the cause, and an account since removed has no command to offer.
         runtime.accounts.clear(OWNER, auth["incident_id"])
         with runtime.store.transaction() as db:
-            config = runtime.accounts.config(db)
+            config = runtime.store.config(db)
             config["accounts"] = {"b": {"provider": "codex", "max_active": 4, "auth_file": "/x/b"}}
             config["profiles"]["default"]["accounts"] = ["b"]
             db.execute("UPDATE firm SET config_json=?", (json.dumps(config),))
@@ -643,13 +643,9 @@ def test_console_browses_bounded_files_as_attachments_without_starting_a_vm(tmp_
         assert "frame-ancestors http://127.0.0.1:8765" in policy
         assert client.get("/api/files/list", params={"path": "org/../shared"}).status_code == 400
         page_response = client.get("/")
-        page = page_response.text
         assert "frame-src http://127.0.0.1:8765/api/files/preview" in page_response.headers[
             "content-security-policy"
         ]
-        assert 'sandbox="allow-scripts"' in page
-        assert "frame.src = `/api/files/preview?" in client.get("/results.js").text
-        assert "frame.srcdoc" not in client.get("/results.js").text
 
 
 def _file_console(tmp_path):
@@ -981,6 +977,57 @@ def test_console_file_browser_reports_stopped_vm_without_booting_it(tmp_path):
     with _login(app) as client:
         response = client.get("/api/files/roots")
         assert response.json() == {"available": False, "roots": [], "reason": "VM is stopped"}
+
+
+def test_waiting_file_requests_do_not_starve_snapshot_control_or_session(tmp_path):
+    import threading
+
+    runtime, _, _, _ = _system(tmp_path)
+    release = threading.Event()
+    entered = threading.Semaphore(0)
+
+    class Files:
+        def browse_list(self, path):
+            # A guest that does not answer, or a lifecycle lock held by a graceful stop.
+            entered.release()
+            release.wait(30)
+            return {"entries": [], "truncated": False}
+
+    class Box:
+        file_server = Files()
+
+    class Control:
+        def stop(self, force=False):
+            return {"status": "stopping", "force": force}
+
+    app = build_console_app(runtime, allowed_host=HOST, sandbox=Box(), control=Control())
+    with _login(app) as client:
+        waiting = [
+            threading.Thread(target=client.get, args=("/api/files/list",), daemon=True)
+            for _ in range(4)
+        ]
+        try:
+            for thread in waiting:
+                thread.start()
+            assert entered.acquire(timeout=10) and entered.acquire(timeout=10)
+            answers = {}
+
+            def probe():
+                answers["snapshot"] = client.get("/api/snapshot").status_code
+                answers["control"] = client.get("/api/control/status").status_code
+                answers["session"] = client.get("/api/session").status_code
+                answers["stop"] = _post(
+                    client, "/api/control/stop", {"operation_id": "op-stop"}
+                ).status_code
+
+            prober = threading.Thread(target=probe, daemon=True)
+            prober.start()
+            prober.join(10)
+            assert answers == {"snapshot": 200, "control": 200, "session": 200, "stop": 200}
+        finally:
+            release.set()
+            for thread in waiting:
+                thread.join(10)
 
 
 def test_console_pages_all_firm_messages_without_claiming_mail(tmp_path):

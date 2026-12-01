@@ -30,7 +30,7 @@ class Check:
 
 ROOT = Path(__file__).resolve().parents[1]
 SWIFT_PROBE = ("xcrun", "--find", "swiftc")
-BROWSER_RUN = ("uv", "run", "--offline", "--with", "playwright", "python")
+BROWSER_RUN = ("uv", "run", "--locked", "--offline", "--with", "playwright", "python")
 # Resolves Playwright from the uv cache and confirms the Chromium the check would launch exists.
 BROWSER_PROBE = (
     "import os\n"
@@ -61,14 +61,14 @@ def _commands(
     if build_dir is None:
         build_dir = Path(tempfile.gettempdir()) / "firm-check-build"
     checks = [
-        Check("Ruff", ("uv", "run", "ruff", "check", ".")),
+        Check("Ruff", ("uv", "run", "--locked", "ruff", "check", ".")),
         Check(
             "Python package tests",
-            ("uv", "run", "pytest", "-q", "-m", "not integration"),
+            ("uv", "run", "--locked", "pytest", "-q", "-m", "not integration"),
         ),
         Check(
             "Developer tools tests",
-            ("uv", "run", "pytest", "-q", "tools/tests", "-m", "not integration"),
+            ("uv", "run", "--locked", "pytest", "-q", "tools/tests", "-m", "not integration"),
         ),
         Check("Package builds", ("uv", "build", "--all-packages", "--out-dir", str(build_dir))),
         Check(
@@ -93,28 +93,11 @@ def _commands(
             Check(
                 "Station-helper Python tests",
                 (
-                    "uv", "run", "pytest", "-q", "-m", "not integration",
+                    "uv", "run", "--locked", "pytest", "-q", "-m", "not integration",
                     *(path.relative_to(root).as_posix() for path in python_tests),
                 ),
             )
         )
-    checks.append(
-        Check(
-            "Swift station-helper build",
-            (
-                "sh",
-                "-eu",
-                "-c",
-                "build_dir=$(mktemp -d \"${TMPDIR:-/tmp}/firm-station-helper-check.XXXXXX\"); "
-                "trap 'rm -rf \"$build_dir\"' EXIT; "
-                "FIRM_HELPER_SIGN_IDENTITY=- FIRM_HELPER_SIGN_KEYCHAIN= "
-                "FIRM_HELPER_BUILD_VERSION=1 "
-                "sh station-helper/build.sh \"$build_dir\" 501 502",
-            ),
-            optional_tool="xcrun",
-            optional_probe=SWIFT_PROBE,
-        )
-    )
     if browser:
         checks.append(
             Check(

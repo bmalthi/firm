@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import threading
+import time
 
 import pytest
 from runtime_test_support import make_runtime
@@ -332,7 +334,7 @@ def test_build_prompt_preserves_hire_mandate_and_bounds_contextual_mandates(tmp_
     )
 
     with runtime.store.read() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         analyst_row = runtime.store.role(db, analyst["employee_id"])
         prompt = json.loads(levels.build_prompt(db, runtime.store, analyst_row, config))
 
@@ -340,12 +342,12 @@ def test_build_prompt_preserves_hire_mandate_and_bounds_contextual_mandates(tmp_
     assert len(prompt["hiring_manager"]["mandate"]) == 8000
     assert manager_constraint in prompt["hiring_manager"]["mandate"]
     assert prompt["hiring_manager"]["mandate"].startswith("manager-start\n")
-    assert prompt["hiring_manager"]["mandate"].endswith(levels.TRUNCATION_MARKER)
+    assert prompt["hiring_manager"]["mandate"].endswith(guidance.TRUNCATION_MARKER)
     assert prompt["hiring_manager"]["mandate_truncated"] is True
     assert len(prompt["managers_manager"]["mandate"]) == 8000
     assert founder_constraint in prompt["managers_manager"]["mandate"]
     assert prompt["managers_manager"]["mandate"].startswith("owner-start\n")
-    assert prompt["managers_manager"]["mandate"].endswith(levels.TRUNCATION_MARKER)
+    assert prompt["managers_manager"]["mandate"].endswith(guidance.TRUNCATION_MARKER)
     assert prompt["managers_manager"]["mandate_truncated"] is True
 
 
@@ -358,7 +360,7 @@ def test_build_prompt_describes_only_a_current_temporary_appointment(system):
 
     def hire_terms():
         with runtime.store.read() as db:
-            config = runtime.accounts.config(db)
+            config = runtime.store.config(db)
             row = runtime.store.role(db, hired["employee_id"])
             return json.loads(levels.build_prompt(db, runtime.store, row, config))["hire"]
 
@@ -390,7 +392,7 @@ def test_build_prompt_reports_omitted_peers_and_stable_earliest_order(system):
     )
 
     with runtime.store.read() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         role_row = runtime.store.role(db, analyst["employee_id"])
         first = json.loads(levels.build_prompt(db, runtime.store, role_row, config))
         second = json.loads(levels.build_prompt(db, runtime.store, role_row, config))
@@ -526,12 +528,16 @@ def test_large_hire_mandate_reaches_isolated_chooser_complete(system, mandate):
 
 
 @pytest.mark.parametrize("injected", [False, True], ids=["isolated", "injected"])
-@pytest.mark.parametrize("character", ["a", "💼"], ids=["ascii", "utf8"])
+@pytest.mark.parametrize("mode", ["ascii", "utf8"])
 def test_oversized_hire_defaults_once_without_reserving_or_rewriting_mandate(
-    system, monkeypatch, injected, character
+    system, monkeypatch, injected, mode
 ):
     runtime, now = system
-    mandate = character * (levels.MAX_STAFFING_PROMPT_BYTES // len(character.encode()) + 1)
+    mandate = (
+        '"' * (128 * 1024)
+        if mode == "ascii"
+        else ("💼" * 25_000) + ("\x01" * 31_000)
+    )
 
     def unexpected(*args):
         pytest.fail("oversized staffing input must fail before reservation or provider startup")
@@ -548,6 +554,12 @@ def test_oversized_hire_defaults_once_without_reserving_or_rewriting_mandate(
     employee_id = runtime.lifecycle.hire("founder", "analyst", mandate, request_id="hire-analyst")[
         "employee_id"
     ]
+    if mode == "utf8":
+        with runtime.store.read() as db:
+            prompt = levels.build_prompt(
+                db, runtime.store, runtime.store.role(db, employee_id), runtime.store.config(db)
+            )
+            assert len(prompt) < levels.MAX_STAFFING_PROMPT_BYTES < len(prompt.encode())
     assert runtime.levels.tick(background=False) == [employee_id]
     decision = record(runtime, employee_id)
     assert (decision["state"], decision["attempts"], decision["retry_at"]) == (
@@ -623,7 +635,9 @@ def test_a_late_decision_never_overwrites_an_owner_route(system):
     with SimulationDispatcher(runtime, ControlledExecutor()) as dispatcher:
         analyst = hire_through_founder(runtime, dispatcher)
     runtime.owner.route(OWNER, analyst, "fable", "route-1")
-    runtime.levels._apply(analyst, "low", "low", "late", request=record(runtime, analyst))
+    request = record(runtime, analyst)
+    with runtime.store.transaction() as db:
+        runtime.levels._apply(analyst, "low", "low", "late", request=request, db=db)
     assert role(runtime, analyst)["execution_profile"] == "fable"
     assert record(runtime, analyst)["state"] == "routed"
 
@@ -691,9 +705,6 @@ def test_isolated_staffing_turn_carries_instructions_kind_and_reservation(system
         def stop(self, handle):
             return True
 
-        def active_run_ids(self):
-            return set()
-
     runtime.start()
     service = SummaryService(Runner(), store=runtime.store, capacity=runtime.accounts)
     runtime.summary_service = service
@@ -751,16 +762,17 @@ def test_binding_and_staffing_reservation_use_configured_accounts(tmp_path):
 def test_a_decision_is_not_applied_against_configuration_that_changed(system, monkeypatch):
     runtime, _ = system
     with runtime.store.read() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
     model_class = next(iter(config["staffing"]["classes"]))
     current = copy.deepcopy(config)
     current["staffing"]["classes"] = {}
     runtime.start()
     with SimulationDispatcher(runtime, ControlledExecutor()) as dispatcher:
         analyst = hire_through_founder(runtime, dispatcher)
-    monkeypatch.setattr(runtime.accounts, "config", lambda db: current)
-    with pytest.raises(FirmError, match="no longer maps"):
-        runtime.levels._apply(analyst, model_class, "high", "why", request=record(runtime, analyst))
+    monkeypatch.setattr(runtime.store, "config", lambda db: current)
+    request = record(runtime, analyst)
+    with pytest.raises(FirmError, match="no longer maps"), runtime.store.transaction() as db:
+        runtime.levels._apply(analyst, model_class, "high", "why", request=request, db=db)
     assert record(runtime, analyst)["state"] == "pending"
 
 
@@ -810,7 +822,7 @@ def test_chooser_input_has_only_descriptions_of_chooser_entries(system):
     runtime, _ = system
     with runtime.store.read() as db:
         payload = levels.build_prompt(db, runtime.store, role(runtime, "founder"),
-                                      runtime.accounts.config(db), level=False)
+                                      runtime.store.config(db), level=False)
     value = json.loads(payload)
     assert "levels_available" not in value
     assert value["guidance_catalog"] == guidance.chooser_entries()
@@ -854,14 +866,14 @@ def test_guidance_dedup_catalog_order_and_bounded_choice_reasons(system):
     runtime.start()
     runtime.levels.tick(background=False)
     assert json.loads(role(runtime, employee)["functional_guidance"]) == ["legal", "sales"]
-    bounded = levels._clip(reason, levels.MAX_CHOICE_REASON_CHARS)
-    assert len(bounded) == levels.MAX_CHOICE_REASON_CHARS
-    assert bounded.endswith(levels.TRUNCATION_MARKER)
+    bounded = guidance.clip_text(reason, guidance.MAX_CHOICE_REASON_CHARS)
+    assert len(bounded) == guidance.MAX_CHOICE_REASON_CHARS
+    assert bounded.endswith(guidance.TRUNCATION_MARKER)
     assert guide_record(runtime, employee)["reason"] == bounded
     assert record(runtime, employee)["reason"] == bounded
     for kind in ("level.chosen", "guidance.chosen"):
         (event,) = events(runtime, kind)
-        assert event["reason"].endswith(levels.TRUNCATION_MARKER)
+        assert event["reason"].endswith(guidance.TRUNCATION_MARKER)
         assert len(json.dumps(event).encode()) < 4096
 
 
@@ -1030,16 +1042,23 @@ def test_duplicate_completions_are_guarded_by_captured_attempt_count(system):
     runtime, _ = system
     employee = guide_hire(runtime)
     level_request = record(runtime, employee)
-    runtime.levels._failed(employee, "first", request=level_request)
+    with runtime.store.transaction() as db:
+        runtime.levels._failed(employee, "first", request=level_request, db=db)
     level_after = record(runtime, employee)
-    runtime.levels._apply(employee, "high", "high", "duplicate", request=level_request)
-    runtime.levels._failed(employee, "duplicate", request=level_request)
+    with runtime.store.transaction() as db:
+        runtime.levels._apply(employee, "high", "high", "duplicate", request=level_request, db=db)
+        runtime.levels._failed(employee, "duplicate", request=level_request, db=db)
     assert record(runtime, employee) == level_after
     request = guide_record(runtime, employee)
-    guidance.failed(runtime, employee, request, "first")
+    with runtime.store.transaction() as db:
+        guidance.failed(runtime, employee, request, "first", db=db)
     after = (role(runtime, employee), guide_record(runtime, employee))
-    guidance.failed(runtime, employee, request, "duplicate")
-    guidance.apply(runtime, employee, request, {"scope": None, "functions": ["legal"]}, "duplicate")
+    with runtime.store.transaction() as db:
+        guidance.failed(runtime, employee, request, "duplicate", db=db)
+        guidance.apply(
+            runtime, employee, request, {"scope": None, "functions": ["legal"]}, "duplicate",
+            db=db,
+        )
     assert (role(runtime, employee), guide_record(runtime, employee)) == after
 
 
@@ -1064,7 +1083,7 @@ def test_automatic_clears_owner_selection_and_uses_current_revision(system, scop
     for attempt in range(4):
         with runtime.store.read() as db:
             assert guidance.effective(
-                db, role(runtime, employee), runtime.accounts.config(db)
+                db, role(runtime, employee), runtime.store.config(db)
             ) == {"scope": None, "functions": []}
         if attempt < 3:
             runtime.levels.tick(background=False)
@@ -1081,8 +1100,10 @@ def test_guidance_fallback_keeps_ids_and_sends_one_notice_then_no_retries(system
 
     runtime, now = system
     employee = guide_hire(runtime)
-    guidance.apply(runtime, employee, guide_record(runtime, employee),
-                   {"scope": "specialist-adviser", "functions": ["legal"]}, "chosen")
+    request = guide_record(runtime, employee)
+    with runtime.store.transaction() as db:
+        guidance.apply(runtime, employee, request,
+                       {"scope": "specialist-adviser", "functions": ["legal"]}, "chosen", db=db)
     with runtime.store.transaction() as db:
         guidance.request_reassessment(db, employee, 0)
     if not level_due:
@@ -1118,7 +1139,7 @@ def test_pending_guidance_settles_without_notice_when_selection_is_unavailable(s
     employee = guide_hire(runtime, execution_profile="sonnet")
     if reason == "staffing disabled":
         with runtime.store.transaction() as db:
-            config = runtime.accounts.config(db)
+            config = runtime.store.config(db)
             config["staffing"] = False
             db.execute("UPDATE firm SET config_json=?", (levels.encoded(config),))
         runtime.levels.chooser = lambda _: pytest.fail("staffing off must not call")
@@ -1180,7 +1201,7 @@ def test_long_default_reason_is_whole_in_storage_notice_and_inspection(system):
     assert record(runtime, employee)["reason"] == reason
     with runtime.store.read() as db:
         assert (
-            guidance.view(db, role(runtime, employee), runtime.accounts.config(db))["reason"]
+            guidance.view(db, role(runtime, employee), runtime.store.config(db))["reason"]
             == reason
         )
         (notice,) = db.execute(
@@ -1188,7 +1209,7 @@ def test_long_default_reason_is_whole_in_storage_notice_and_inspection(system):
         ).fetchall()
         assert reason in notice[0]
     for kind in ("level.defaulted", "guidance.defaulted"):
-        assert events(runtime, kind)[0]["reason"].endswith(levels.TRUNCATION_MARKER)
+        assert events(runtime, kind)[0]["reason"].endswith(guidance.TRUNCATION_MARKER)
 
 
 def _staffed_runtime(tmp_path):
@@ -1201,7 +1222,7 @@ def _staffed_runtime(tmp_path):
 
 def _set_staffing(runtime, staffing):
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["staffing"] = staffing
         db.execute("UPDATE firm SET config_json=?", (levels.encoded(config),))
 
@@ -1240,7 +1261,7 @@ def test_a_stale_stored_revision_still_charges_and_settles_one_call(tmp_path):
     runtime, now = _staffed_runtime(tmp_path)
     runtime.owner.automatic_guidance(OWNER, "founder", "automatic")
     with runtime.store.read() as db:
-        staffing = copy.deepcopy(runtime.accounts.config(db)["staffing"])
+        staffing = copy.deepcopy(runtime.store.config(db)["staffing"])
     _set_staffing(runtime, False)
     runtime.lifecycle.revise_mandate(OWNER, "founder", 0, "New firm", request_id="revise")
     _set_staffing(runtime, staffing)
@@ -1308,6 +1329,50 @@ def test_single_transaction_settlement_rolls_back_both_decisions_on_second_write
     assert record(runtime, employee)["attempts"] == 0
     assert guide_record(runtime, employee)["state"] == "pending"
     assert guide_record(runtime, employee)["attempts"] == 0
+
+
+
+def test_background_unexpected_failure_backs_off_instead_of_calling_each_tick(
+    system, monkeypatch, caplog
+):
+    runtime, now = system
+    employee = guide_hire(runtime)
+    calls = []
+    runtime.levels.chooser = lambda _: calls.append(now[0]) or guidance_reply(
+        scope_guidance="specialist-adviser"
+    )
+    runtime.start()
+
+    def broken_apply(*args, **kwargs):
+        raise RuntimeError("disk failure")
+
+    monkeypatch.setattr(guidance, "apply", broken_apply)
+
+    def assess_in_background():
+        started = runtime.levels.tick(background=True)
+        deadline = time.monotonic() + 5
+        # The wrapper sets the wait last, after _assess has cleaned up.
+        while True:
+            with runtime.levels._lock:
+                if runtime.levels._busy_until.get(employee, 0) > now[0]:
+                    return started
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+    with caplog.at_level(logging.ERROR, logger="firm_runtime.levels"):
+        assert employee in assess_in_background()
+        for _ in range(5):
+            now[0] += 1
+            assert runtime.levels.tick(background=True) == []
+        assert len(calls) == 1
+        assert [r.exc_info[1].args for r in caplog.records] == [("disk failure",)]
+        assert record(runtime, employee)["state"] == "pending"
+        assert record(runtime, employee)["attempts"] == 0
+        assert guide_record(runtime, employee)["attempts"] == 0
+        now[0] = calls[0] + guidance.RETRY_DELAY_SECONDS
+        assert employee in assess_in_background()
+        assert len(calls) == 2
+    runtime.levels.close(wait=True)
 
 
 class ChooserRunner:

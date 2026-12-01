@@ -1,13 +1,11 @@
 import asyncio
 import json
-import os
-import sys
 
 import pytest
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
+from mcp.server.fastmcp.exceptions import ToolError
+from runtime_test_support import MCP_ALLOWED, mcp_session
 
-from firm_runtime import mcp_server
+from firm_runtime.mcp_http import build_http_app
 from firm_runtime.mcp_server import build_server
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store
@@ -15,46 +13,7 @@ from firm_sandbox import Config
 from firm_sandbox.file_server import FileServer
 
 
-def _refused_store(database, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["firm-role-tools", str(database)])
-    monkeypatch.setenv("FIRM_ACTIVATION_TOKEN", "synthetic-token")
-    monkeypatch.setattr(
-        mcp_server,
-        "Runtime",
-        lambda _store: (_ for _ in ()).throw(AssertionError("unsafe store was opened")),
-    )
-    try:
-        mcp_server.main()
-    except SystemExit as exc:
-        assert exc.code == 2
-    else:
-        raise AssertionError("unsafe directory was accepted")
-    assert "owner-controlled" in capsys.readouterr().err
-    assert not database.exists()
-
-
-def test_stdio_server_refuses_a_redirected_durable_directory_before_writing(
-    tmp_path, monkeypatch, capsys
-):
-    database = tmp_path / "firm" / "durable" / "firm.sqlite3"
-    database.parent.parent.mkdir(mode=0o700)
-    (tmp_path / "external").mkdir(mode=0o700)
-    database.parent.symlink_to(tmp_path / "external")
-    _refused_store(database, monkeypatch, capsys)
-    assert not any((tmp_path / "external").iterdir())
-
-
-def test_stdio_server_checks_a_standalone_database_directory_like_store(
-    tmp_path, monkeypatch, capsys
-):
-    # Outside durable/, the database's own directory is the firm root.
-    standalone = tmp_path / "standalone"
-    standalone.mkdir()
-    standalone.chmod(0o777)
-    _refused_store(standalone / "firm.sqlite3", monkeypatch, capsys)
-
-
-def test_mcp_stdio_authentication_and_real_tool_call(tmp_path):
+def test_mcp_authentication_and_real_tool_call(tmp_path):
     runtime = Runtime(Store(tmp_path / "durable" / "firm.sqlite3"))
     founder = runtime.lifecycle.initialize(
         "test",
@@ -142,17 +101,8 @@ def test_mcp_stdio_authentication_and_real_tool_call(tmp_path):
         assert any(variant.get("maxLength") == 80 for variant in variants)
         assert by_name["find_roles"].annotations.readOnlyHint is True
         assert by_name["org_tree"].annotations.readOnlyHint is True
-        params = StdioServerParameters(
-            command=sys.executable,
-            args=[
-                "-c",
-                "from firm_runtime.mcp_server import main; main()",
-                str(runtime.store.path),
-            ],
-            env={**os.environ, "FIRM_ACTIVATION_TOKEN": invocation.token},
-        )
-        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
-            await session.initialize()
+        app = build_http_app(runtime, **MCP_ALLOWED)
+        async with app.router.lifespan_context(app), mcp_session(app, invocation.token) as session:
             rejected = await session.call_tool(
                 "hire",
                 {
@@ -195,9 +145,10 @@ def test_mcp_stdio_authentication_and_real_tool_call(tmp_path):
             directory = await session.call_tool("org_tree", {"depth": 0})
             assert not directory.isError
             assert founder in directory.content[0].text
-            runtime.finish(invocation.activation_id)
-            expired = await session.call_tool("peek", {})
-            assert expired.isError
-            assert "expired" in json.dumps(expired.model_dump())
+        # HTTP refuses a finished activation's bearer before any tool runs
+        # (test_mcp_http.py); the tool itself also refuses it.
+        runtime.finish(invocation.activation_id)
+        with pytest.raises(ToolError, match="expired"):
+            await server.call_tool("peek", {})
 
     asyncio.run(asyncio.wait_for(check(), timeout=20))

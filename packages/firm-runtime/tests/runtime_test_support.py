@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -254,7 +254,6 @@ def console_post(client, path, value):
         headers={
             "Origin": CONSOLE_ORIGIN,
             "Sec-Fetch-Site": "same-origin",
-            "X-Firm-Console": "same-origin",
         },
         json=value,
     )
@@ -709,3 +708,64 @@ def provider_usage(current, *, high=None, compactions=0, native_window=12_000, i
         native_compactions=compactions,
         source="test_provider",
     )
+
+
+MCP_BASE_URL = "http://firm.test"
+MCP_ALLOWED = {
+    "allowed_hosts": ["firm.test"],
+    "allowed_origins": [MCP_BASE_URL],
+}
+
+
+@asynccontextmanager
+async def mcp_session(app, token):
+    """An initialized MCP client session to ``app`` over in-process streamable HTTP."""
+    import httpx
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    transport = httpx.ASGITransport(app=app)
+    headers = {"Authorization": f"Bearer {token}", "Origin": MCP_BASE_URL}
+    async with httpx.AsyncClient(
+        transport=transport, base_url=MCP_BASE_URL, headers=headers
+    ) as client:
+        async with streamable_http_client(f"{MCP_BASE_URL}/mcp", http_client=client) as streams:
+            async with ClientSession(streams[0], streams[1]) as session:
+                await session.initialize()
+                yield session
+
+
+STUB_CREDENTIAL_MIRROR = """\
+import os
+
+
+class MirrorUnavailable(Exception):
+    pass
+
+
+class CredentialMirror:
+    def __init__(self, path):
+        self.path = path
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+def run_claude(command, path):
+    os.execvpe(command[0], command, os.environ)
+"""
+
+
+def stage_stub_credential_mirror(directory):
+    """Stage a guest ``credential-mirror`` that keeps nothing current, for launcher tests.
+
+    Every launcher runs under the mirror; this one only enters and leaves, and its
+    ``run_claude`` execs the command directly.
+    """
+    directory = Path(directory)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (directory / "credential-mirror").write_text(STUB_CREDENTIAL_MIRROR)
+    return directory

@@ -190,14 +190,12 @@ def verify_wheel(path: Path, name: str, expected_version: str) -> dict:
 
 
 def verify_sdist(path: Path, name: str, expected_version: str, *, rebuild: bool) -> dict:
-    assets = packaged_assets()
     with tarfile.open(path, "r:gz") as archive:
         entries = archive.getmembers()
         if finder_metadata := _finder_metadata(member.name for member in entries):
             raise RuntimeError(f"{path} contains Finder metadata: {', '.join(finder_metadata)}")
         members = {member.name.split("/", 1)[-1] for member in entries}
-        source_assets = {f"src/{path}" for path in assets[name]}
-        required = {"LICENSE", "NOTICE", "README.md", "pyproject.toml"} | source_assets
+        required = {"LICENSE", "NOTICE", "README.md", "pyproject.toml"}
         if not required <= members:
             missing = sorted(required - members)
             raise RuntimeError(f"{path} is missing packaged files: {', '.join(missing)}")

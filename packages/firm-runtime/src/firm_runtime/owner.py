@@ -196,7 +196,7 @@ class OwnerControls:
                     raise FirmError(
                         "confirm the old execution has stopped before routing fresh work"
                     )
-                if profile not in self.runtime.accounts.config(db)["profiles"]:
+                if profile not in self.runtime.store.config(db)["profiles"]:
                     raise FirmError("unknown execution profile")
                 recovery = json.loads(role["recovery_json"]) if role["recovery_json"] else None
                 if recovery:
@@ -279,7 +279,7 @@ class OwnerControls:
             def change():
                 if role["employment"] == "retired":
                     raise FirmError("retired roles cannot be given guidance")
-                config = self.runtime.accounts.config(db)
+                config = self.runtime.store.config(db)
                 revision = db.execute("SELECT MAX(revision) FROM mandates WHERE employee_id=?",
                                       (employee_id,)).fetchone()[0]
                 db.execute(

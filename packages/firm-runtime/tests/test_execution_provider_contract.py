@@ -282,7 +282,7 @@ def test_retained_execution_uses_captured_model_and_only_matching_current_creden
     runtime.start()
     call = runtime.admit()
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["profiles"]["main"].update(model="edited-model", effort="low")
         config["accounts"]["personal"].update(
             provider=name if same_provider else ("codex" if name != "codex" else "claude"),
@@ -357,7 +357,7 @@ def test_stateless_summary_and_llm_parsing_survive_changed_accounts_and_credenti
             (now, name, adapter.model, now + 60, hashlib.sha256(b"llm-tok").hexdigest(), now,
              call.activation_id),
         )
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["accounts"]["personal"] = {"provider": "changed", "auth_file": "/missing"}
         config["profiles"]["main"].update(provider="changed", model="changed", effort="invalid")
         db.execute("UPDATE firm SET config_json=?", (json.dumps(config),))
@@ -448,7 +448,7 @@ def test_every_spec_stages_guest_support_and_launchers_load_it_without_the_host(
         if staged.endswith("-launcher") or staged in {"llm-cli", "guest-support"}:
             (guest / staged).write_bytes(data)
     result = subprocess.run(
-        [sys.executable, "-I", "-c", GUEST_PROBE, str(guest)],
+        [sys.executable, "-I", "-S", "-c", GUEST_PROBE, str(guest)],
         capture_output=True, text=True, cwd=guest, check=True, timeout=20,
     )
     loaded = json.loads(result.stdout)
@@ -519,7 +519,7 @@ def test_preflight_checks_accounts_only_llm_uses(tmp_path):
         {"provider": "claude", "auth_file": str(good), "max_active": 1},
     )
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["accounts"]["llm_only"] = {
             "provider": "codex", "auth_file": str(tmp_path / "missing"), "max_active": 1,
         }
@@ -531,3 +531,254 @@ def test_preflight_checks_accounts_only_llm_uses(tmp_path):
     ]
     (incident,) = runtime.accounts.status()["incidents"]
     assert (incident["dependency"], incident["kind"]) == ("llm_only", "auth")
+
+
+_SESSION = "11111111-1111-4111-8111-111111111111"
+
+
+def _adapter(name):
+    from firm_runtime import agy_provider, claude_provider, codex_provider
+
+    return {"claude": claude_provider, "codex": codex_provider, "agy": agy_provider}[name]
+
+
+def _completed_turn(name, text="Done"):
+    if name == "claude":
+        return [
+            {"type": "system", "subtype": "init", "session_id": _SESSION},
+            {"type": "result", "subtype": "success", "is_error": False,
+             "session_id": _SESSION, "result": text},
+        ]
+    if name == "codex":
+        return [
+            {"type": "thread.started", "thread_id": _SESSION},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+            {"type": "turn.completed"},
+        ]
+    events = stream()
+    events[-1]["result"]["response"] = text
+    return events
+
+
+def _ndjson(*lines):
+    return "".join(
+        (line if isinstance(line, str) else json.dumps(line, ensure_ascii=False)) + "\n"
+        for line in lines
+    )
+
+
+def _read_everything(module, logs, exit_code):
+    """Every parser the host runs over a role's log; none may raise."""
+    result = module.parse_result(logs, exit_code)
+    module.parse_usage(logs)
+    module.parse_tool_calls(logs)
+    module.parse_subscription(logs)
+    return result
+
+
+ADAPTERS = ["claude", "codex", "agy"]
+HOSTILE_LINES = {
+    "deep_nesting": (
+        '{"type":"assistant","message":{"content":[{"type":"tool_use","input":'
+        + "[" * 20000 + "]" * 20000 + "}]}}"
+    ),
+    "long_integer": '{"type":"assistant","n":' + "9" * 5000 + "}",
+    "overflowing_retry": '{"type":"system","code":"x","retry_after":1' + "0" * 400 + "}",
+    "duplicate_key": '{"type":"error","type":"result"}',
+    "nonfinite": '{"type":"assistant","n":NaN}',
+}
+
+
+@pytest.mark.parametrize("name", ADAPTERS)
+@pytest.mark.parametrize("char", [" ", " ", "\u0085"], ids=["2028", "2029", "0085"])
+def test_line_separators_inside_json_strings_keep_the_completed_turn(name, char):
+    module = _adapter(name)
+    text = f"one{char}two"
+    text_logs = _ndjson(*_completed_turn(name, text))
+    for logs in (text_logs, text_logs.encode()):
+        result = _read_everything(module, logs, 0)
+        assert result.success and result.final_text == text
+
+
+@pytest.mark.parametrize("name", ADAPTERS)
+@pytest.mark.parametrize("line", HOSTILE_LINES.values(), ids=HOSTILE_LINES)
+def test_a_hostile_role_line_is_skipped_by_every_parser(name, line):
+    module = _adapter(name)
+    events = _completed_turn(name)
+    logs = _ndjson(events[0], line, *events[1:])
+    result = _read_everything(module, logs, 0)
+    assert result.success and result.final_text == "Done"
+    assert module.parse_tool_calls(logs) == {}
+
+
+UNHASHABLE_LINES = [
+    {"type": []},
+    {"type": "firm.launch_failed", "kind": []},
+    {"type": "firm.launch_failed", "kind": {"a": 1}},
+    {"event": []},
+    {"event": {"a": 1}},
+    {"type": "event_msg", "payload": {"type": []}},
+    {"type": "item.completed", "item": {"type": []}},
+    {"type": "item.completed", "item": {"type": {}}},
+    {"type": "response_item", "payload": {"type": "function_call", "name": []}},
+]
+SUMMARY_PARSERS = {"claude": "ClaudeProvider", "codex": "CodexProvider", "agy": "AgyProvider"}
+
+
+@pytest.mark.parametrize("name", ADAPTERS)
+@pytest.mark.parametrize("line", UNHASHABLE_LINES, ids=json.dumps)
+def test_an_unhashable_role_value_never_raises_from_a_parser(name, line):
+    module = _adapter(name)
+    events = _completed_turn(name)
+    logs = _ndjson(events[0], line, *events[1:])
+    for exit_code in (0, 1):
+        _read_everything(module, logs, exit_code)
+        getattr(module, SUMMARY_PARSERS[name]).parse_summary(logs, exit_code)
+
+
+@pytest.mark.parametrize("name", ADAPTERS)
+def test_counters_past_the_bound_are_unknown_rather_than_stored(name):
+    from firm_runtime.provider_contract import MAX_TOKEN_COUNT
+
+    module = _adapter(name)
+    huge = 10**20
+    events = _completed_turn(name)
+    if name == "claude":
+        events.insert(1, {"type": "assistant", "session_id": _SESSION, "message": {
+            "id": "m1", "model": "claude-x",
+            "usage": {"input_tokens": huge, "output_tokens": 5},
+        }})
+        events[-1]["modelUsage"] = {"claude-x": {"contextWindow": huge}}
+        events[-1]["model_context_window"] = huge
+    elif name == "codex":
+        events.insert(1, {"type": "firm.telemetry", "provider": "codex", "usage": {
+            "last_token_usage": {"total_tokens": huge},
+            "total_token_usage": {"input_tokens": huge, "output_tokens": 5},
+            "model_context_window": huge,
+        }})
+        events[-1]["usage"] = {"input_tokens": huge, "output_tokens": 5}
+    else:
+        events.insert(1, {"event": "step_update", "step_update": {
+            "conversation_id": "synthetic-id", "step_type": "agent_response", "step_index": 0,
+            "usage": {"input_tokens": huge, "output_tokens": 5},
+        }})
+        events[-1]["result"]["usage"] = {"input_tokens": huge, "output_tokens": 5}
+    logs = _ndjson(*events)
+    result = _read_everything(module, logs, 0)
+    assert result.success
+    usage = module.parse_usage(logs)
+    counters = {key: value for key, value in vars(usage).items() if type(value) is int}
+    assert counters and all(value <= MAX_TOKEN_COUNT for value in counters.values())
+    assert 5 in counters.values()
+
+
+def test_token_bounds_cover_single_counters_sums_and_the_usage_contract():
+    from firm_runtime.provider_contract import (
+        MAX_TOKEN_COUNT,
+        ProviderUsage,
+        token_count,
+        token_sum,
+    )
+
+    assert token_count({"n": MAX_TOKEN_COUNT}, "n") == MAX_TOKEN_COUNT
+    assert token_count({"n": MAX_TOKEN_COUNT + 1}, "n") is None
+    assert token_sum(None, None) is None
+    assert token_sum(MAX_TOKEN_COUNT, None) == MAX_TOKEN_COUNT
+    assert token_sum(MAX_TOKEN_COUNT, 1) is None
+    with pytest.raises(ValueError, match="bounded"):
+        ProviderUsage(input_tokens=MAX_TOKEN_COUNT + 1)
+    with pytest.raises(ValueError, match="model"):
+        ProviderUsage(resolved_model="m" * 129)
+
+
+@pytest.mark.parametrize("name", ADAPTERS)
+def test_an_overflowing_retry_wait_is_ignored_not_raised(name):
+    module = _adapter(name)
+    huge = 10**400
+    if name == "claude":
+        events = [
+            {"type": "system", "subtype": "init", "session_id": _SESSION},
+            {"type": "result", "subtype": "error", "is_error": True, "session_id": _SESSION,
+             "error": {"code": "rate_limit_error", "retry_after": huge}, "reset_at": huge},
+        ]
+    elif name == "codex":
+        events = [{"type": "turn.failed",
+                   "error": {"code": "rate_limit_exceeded", "retry_after": huge,
+                             "retry_after_ms": huge, "resets_at": huge}}]
+    else:
+        events = [{"type": "error",
+                   "error": {"code": "rate_limit_exceeded", "retry_after": huge}}]
+    result = _read_everything(module, _ndjson(*events), 1)
+    assert not result.success and result.error.category == "quota"
+    assert result.error.retry_after_seconds is None and result.error.reset_at is None
+
+
+def test_bounded_numbers_refuse_integers_too_large_for_a_float():
+    from firm_runtime.provider_contract import _bounded_number, reset_at, retry_after_seconds
+
+    assert _bounded_number(10**400) is None
+    assert retry_after_seconds({"retry_after": 10**400, "retry_after_ms": 10**400}) is None
+    assert reset_at({"reset_at": 10**400}) is None
+
+
+@pytest.mark.parametrize("name", ADAPTERS)
+@pytest.mark.parametrize("identifier", [5, [], {"a": 1}, True])
+def test_a_non_string_session_id_is_invalid_output_not_an_error(name, identifier):
+    module = _adapter(name)
+    events = _completed_turn(name)
+    if name == "claude":
+        events.insert(1, {"type": "system", "session_id": identifier})
+    elif name == "codex":
+        events[0]["thread_id"] = identifier
+    else:
+        events[0]["conversation_id"] = identifier
+    result = _read_everything(module, _ndjson(*events), 0)
+    assert not result.success and result.error.kind == "invalid_output"
+
+
+def test_canonical_uuid_rejects_non_strings_with_value_error():
+    from firm_runtime.provider_support import canonical_uuid
+
+    for value in (5, 5.0, [], b"11111111-1111-4111-8111-111111111111", None):
+        with pytest.raises(ValueError, match="must be a UUID"):
+            canonical_uuid(value, "session")
+    assert canonical_uuid(_SESSION, "session") == _SESSION
+
+
+@pytest.mark.parametrize("name", ADAPTERS)
+@pytest.mark.parametrize("kind", ["activation_gate", "launcher_setup"])
+@pytest.mark.parametrize("code", ["unauthenticated", "rate_limit_exceeded", "model_not_found"])
+def test_a_launch_failure_line_never_classifies_a_provider_fault(name, kind, code):
+    module = _adapter(name)
+    logs = _ndjson(
+        *_completed_turn(name), {"type": "firm.launch_failed", "kind": kind, "code": code}
+    )
+    result = module.parse_result(logs, 0)
+    assert not result.success
+    assert (result.error.kind, result.error.code, result.error.category) == (
+        kind, code, "unknown"
+    )
+
+
+@pytest.mark.parametrize("name", ["claude", "codex"])
+def test_a_reported_model_name_is_bounded(name):
+    module = _adapter(name)
+    events = _completed_turn(name)
+    for model, kept in (("m" * 400_000, None), ("bad model", None), ("model-7[1m]", "model-7[1m]")):
+        if name == "claude":
+            line = {"type": "assistant", "session_id": _SESSION, "message": {
+                "id": "m1", "model": model, "usage": {"input_tokens": 1, "output_tokens": 1},
+            }}
+        else:
+            line = {"type": "firm.telemetry", "provider": "codex", "model": model}
+        usage = module.parse_usage(_ndjson(events[0], line, *events[1:]))
+        assert (usage.resolved_model if usage else None) == kept
+
+
+def test_summary_usage_keeps_only_a_bounded_model_name():
+    from firm_runtime.summaries import SummaryService
+
+    assert SummaryService._safe_usage({"resolved_model": "m" * 400_000}) is None
+    assert SummaryService._safe_usage({"resolved_model": "claude-x"}) == {
+        "resolved_model": "claude-x"
+    }

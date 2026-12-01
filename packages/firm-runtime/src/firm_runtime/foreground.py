@@ -3,7 +3,6 @@
 import fcntl
 import json
 import os
-import re
 import signal
 import stat
 import subprocess
@@ -16,11 +15,19 @@ import webbrowser
 from pathlib import Path
 
 from firm_sandbox import Config, Sandbox
+from firm_sandbox.host_paths import atomic_write_json
 
 from .analysis_history import AnalysisObserver
-from .console import build_console_app, console_scope
+from .console import build_console_app
+from .console_context import (
+    console_cookie_name,
+    console_scope,
+    read_console_key,
+    read_owner_only_text,
+)
 from .errors import FirmError
 from .execution_activity import DEFAULT_IDLE_TIMEOUT
+from .guest_support import open_without_redirects
 from .hosting import LocalServer
 from .mcp_http import build_http_app
 from .notify import OwnerNotifier
@@ -150,49 +157,8 @@ class HostControl:
         return self._stop(force=force)
 
 
-def _write_host_record(path: Path, value: dict) -> None:
-    temporary = path.with_name(path.name + ".new")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-        json.dump(value, stream)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
-    path.chmod(0o600)
-
-
-def _read_private_text(path: Path, limit: int) -> str | None:
-    """Read a small owner-only regular file through one descriptor, or None.
-
-    The checks run on the opened descriptor, so a file swapped between a check
-    and the read cannot be substituted; links are refused rather than followed.
-    """
-    try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return None
-    try:
-        with os.fdopen(descriptor, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.getuid()
-                or stat.S_IMODE(info.st_mode) & 0o077
-            ):
-                return None
-            return stream.read(limit).decode("utf-8")
-    except (OSError, UnicodeError):
-        return None
-
-
-def _read_console_key(durable: Path) -> str | None:
-    text = _read_private_text(durable / "console-key", 128)
-    key = text.strip() if text is not None else ""
-    return key if re.fullmatch(r"[A-Za-z0-9_-]{43}", key) else None
-
-
 def _read_host_record(path: Path) -> dict | None:
-    text = _read_private_text(path, 64 * 1024)
+    text = read_owner_only_text(path, 64 * 1024)
     if text is None:
         return None
     try:
@@ -209,33 +175,26 @@ def _read_host_record(path: Path) -> dict | None:
     return value
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Refuse redirects so the console cookie is only ever sent to the probed port."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 def _console_read(record: dict, durable: Path, endpoint: str) -> dict | None:
     try:
         os.kill(record["pid"], 0)
     except (OSError, TypeError):
         return None
-    key = _read_console_key(durable)
+    key = read_console_key(durable)
     if key is None:
         return None
     expected_scope = console_scope(durable / "firm.sqlite3", record["firm_id"])
     if record.get("console_scope") != expected_scope:
         return None
     port = record["console_port"]
-    cookie = f"firm_owner_console_127.0.0.1_{port}={key}"
+    cookie = f"{console_cookie_name(f'127.0.0.1:{port}')}={key}"
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}{endpoint}",
         headers={"Host": f"127.0.0.1:{port}", "Cookie": cookie},
     )
-    opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with opener.open(request, timeout=0.5) as response:
+        # Refusing redirects keeps the console cookie on the probed port.
+        with open_without_redirects(request, timeout=0.5) as response:
             # A startup error carries its cause's text, such as a command's stderr.
             value = json.loads(response.read(256 * 1024))
             return value if response.status == 200 and isinstance(value, dict) else None
@@ -416,7 +375,7 @@ def serve(
                 LocalServer(mcp_app, port=mcp_port) as mcp_server,
                 LocalServer(console_app, port=console_port) as console_server,
             ):
-                _write_host_record(
+                atomic_write_json(
                     host_record,
                     {
                         "pid": os.getpid(),
@@ -672,7 +631,7 @@ def launch_local_host(
                     existing["console_port"],
                 )
     url = f"http://127.0.0.1:{actual_console}/"
-    key = _read_console_key(durable)
+    key = read_console_key(durable)
     if key is None:
         raise FirmError(f"The console key in {durable} is missing or not a private owner file")
     result = {

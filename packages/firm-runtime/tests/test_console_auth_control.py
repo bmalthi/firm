@@ -13,20 +13,40 @@ from runtime_test_support import CONSOLE_ORIGIN as ORIGIN
 from runtime_test_support import console_login as _login
 from runtime_test_support import console_post as _post
 from runtime_test_support import console_system as _system
+from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from firm_runtime.console import build_console_app
+from firm_runtime.console_context import MAX_MUTATION_BYTES
 from firm_runtime.errors import FirmError
 
 
 def test_console_authentication_and_local_origin_boundary(tmp_path):
-    _, _, _, app = _system(tmp_path)
+    runtime, _, _, _ = _system(tmp_path)
+
+    class Unreachable:
+        def __getattr__(self, name):
+            raise AssertionError(f"an anonymous request reached {name}")
+
+    class Box:
+        file_server = Unreachable()
+
+    app = build_console_app(runtime, allowed_host=HOST, sandbox=Box(), control=Unreachable())
     with TestClient(app, base_url=ORIGIN) as anonymous:
-        for path in (
-            "/", "/api/snapshot", "/api/messages", "/api/inbox", "/api/incidents",
-            "/api/results", "/api/roles/tree",
-        ):
-            assert anonymous.get(path).status_code == 401
+        probed = 0
+        for route in app.routes:
+            assert isinstance(route, Route), route
+            if route.path.startswith("/unlock/"):
+                continue
+            path = re.sub(r"\{[^}]+\}", "x", route.path)
+            for method in sorted(route.methods or {"GET", "HEAD", "POST"}):
+                if method == "POST":
+                    response = _post(anonymous, path, {"operation_id": "op"})
+                else:
+                    response = anonymous.request(method, path)
+                assert response.status_code == 401, (method, route.path)
+                probed += 1
+        assert probed > 40
         assert anonymous.get("/unlock/wrong").status_code == 404
         assert anonymous.get("/unlock/%C3%A9").status_code == 404
     with _login(app) as client:
@@ -111,46 +131,16 @@ def test_console_refuses_a_public_or_linked_key(tmp_path):
         build_console_app(runtime, allowed_host=HOST)
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/api/messages?scope=invalid",
-        "/api/control/start",
-        "/api/control/drain",
-        "/api/control/hard-stop",
-        "/api/mandate",
-        "/api/accounts/incidents/clear",
-        "/api/roles/stop",
-        "/api/roles/resume",
-        "/api/roles/route",
-        "/api/roles/retry",
-    ],
-)
-def test_console_rejects_unavailable_owner_routes(tmp_path, path):
-    runtime, _, analyst, app = _system(tmp_path)
+def test_console_rejects_an_unknown_control_action_without_writing(tmp_path):
+    runtime, _, _, app = _system(tmp_path)
     with runtime.store.read() as db:
         before = list(db.iterdump())
     with _login(app) as client:
-        response = client.post(
-            path,
-            headers={
-                "Origin": ORIGIN,
-                "Sec-Fetch-Site": "same-origin",
-                "X-Firm-Console": "same-origin",
-            },
-            json={
-                "employee_id": analyst,
-                "recipients": [analyst],
-                "body": "Do work",
-                "request_id": "console-mutation",
-                "expected_revision": 0,
-                "mandate": "Changed",
-            },
-        )
-        assert response.status_code in {404, 405}
+        response = _post(client, "/api/control/start", {"operation_id": "console-mutation"})
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "unknown_control_action"
         snapshot = client.get("/api/snapshot").json()
         assert snapshot["firm"]["state"] == "stopped"
-        assert snapshot["mac"] == {"configured": False, "enrolled": False, "stations": []}
     with runtime.store.read() as db:
         assert list(db.iterdump()) == before
 
@@ -170,11 +160,11 @@ def test_new_console_mutations_use_all_existing_guards(tmp_path, path, payload):
     with _login(app) as client:
         assert client.post(path, json=payload).status_code == 403
         assert _post(client, path, {**payload, "operation_id": "bad key"}).status_code == 400
-        assert _post(client, path, {**payload, "padding": "x" * 20000}).status_code == 413
+        oversized = {**payload, "padding": "x" * MAX_MUTATION_BYTES}
+        assert _post(client, path, oversized).status_code == 413
         headers = {
             "Origin": ORIGIN,
             "Sec-Fetch-Site": "same-origin",
-            "X-Firm-Console": "same-origin",
         }
         assert client.post(path, headers=headers, content="{}").status_code == 415
         assert (
@@ -252,7 +242,7 @@ def test_console_surfaces_startup_failure_and_holds_resume_until_vm_shutdown(tmp
         assert 'id="startup-error"' in client.get("/").text
 
 
-def test_console_mutations_require_session_exact_origin_and_fetch_marker(tmp_path):
+def test_console_mutations_require_session_exact_origin_and_same_origin_fetch(tmp_path):
     _, _, _, app = _system(tmp_path)
     with TestClient(app, base_url=ORIGIN) as client:
         response = client.post(
@@ -261,7 +251,6 @@ def test_console_mutations_require_session_exact_origin_and_fetch_marker(tmp_pat
             headers={
                 "Origin": ORIGIN,
                 "Sec-Fetch-Site": "same-origin",
-                "X-Firm-Console": "same-origin",
             },
         )
         assert response.status_code == 401
@@ -271,10 +260,7 @@ def test_console_mutations_require_session_exact_origin_and_fetch_marker(tmp_pat
             client.post(
                 "/api/messages/send",
                 json=payload,
-                headers={
-                    "Origin": ORIGIN,
-                    "Sec-Fetch-Site": "same-origin",
-                },
+                headers={"Origin": ORIGIN},
             ).status_code
             == 403
         )
@@ -284,10 +270,11 @@ def test_console_mutations_require_session_exact_origin_and_fetch_marker(tmp_pat
             headers={
                 "Origin": "http://evil.test",
                 "Sec-Fetch-Site": "same-origin",
-                "X-Firm-Console": "same-origin",
             },
         )
         assert response.status_code == 403
+        # Exact Origin and a same-origin fetch are the whole check; no custom marker is needed.
+        assert _post(client, "/api/messages/send", payload).status_code == 200
 
 
 def test_console_routes_keep_sqlite_off_the_event_loop(tmp_path, monkeypatch):

@@ -77,7 +77,7 @@ def test_literal_defaults_reach_each_configuration_consumer(
             db, "summary-defaults", caller_session_id=invocation.session_id
         )
         assert (reservation["model"], reservation["effort"]) == summary
-        settings = runtime.accounts.config(db)["llm"][provider]
+        settings = runtime.store.config(db)["llm"][provider]
         assert (settings["model"], settings["effort"]) == llm
     adapter = {"claude": ClaudeProvider, "codex": CodexProvider, "agy": AgyProvider}[provider]
     for effort in efforts:
@@ -202,15 +202,14 @@ def test_class_and_family_aliases_route_at_execution_boundaries(tmp_path):
 
 
 def test_guest_runner_copies_of_agy_definitions_match_the_host():
-    # The guest LLM CLI runner is stdlib-only and keeps its own AGY alias table and
-    # native tool list; they must not drift from the host's definitions.
+    # The guest LLM CLI runner is stdlib-only and keeps its own xhigh rule and native
+    # tool list; given the host's resolved model they must not drift from the host's.
     from firm_runtime import agy_launch, guest_support, llm_cli
-    from firm_runtime.provider_definitions import MODEL_ALIASES
 
-    assert llm_cli._AGY_ALIASES == dict(MODEL_ALIASES["agy"])
     for model in ("gemini-4-hydrogen", "neon", "carbon", "high"):
+        granted = resolve_model("agy", model)
         for effort in sorted(PROVIDER_DEFINITIONS["agy"].supported_efforts):
-            assert llm_cli._agy_native_model(model, effort) == native_model_id(model, effort)
+            assert llm_cli._agy_native_model(granted, effort) == native_model_id(model, effort)
             assert effective_model("agy", model, effort) == (
                 "gemini-4-carbon" if effort == "xhigh" else resolve_model("agy", model)
             )

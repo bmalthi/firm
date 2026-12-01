@@ -21,11 +21,11 @@ from .host_paths import (
     TEMP_PARENT,
     _link,
     _move_durably,
-    _owned_directory,
     _pid,
     _read_json,
     _transient_instance_entry,
     atomic_write_json,
+    private_directory,
     read_private_text,
     remove_directory,
 )
@@ -207,25 +207,25 @@ class LimaPaths:
         if not self.projected:
             return
         self.verify_runtime()
-        _owned_directory(self.root, private=True)
-        _owned_directory(self.durable_home, private=True)
+        private_directory(self.root)
+        private_directory(self.durable_home)
         # /private/tmp is world-writable and RUNTIME_PARENT a fixed name beneath it, so
         # the shared parent is validated before anything is created inside it.
-        _owned_directory(RUNTIME_PARENT.parent, private=True)
-        _owned_directory(RUNTIME_PARENT, private=True)
+        private_directory(RUNTIME_PARENT.parent)
+        private_directory(RUNTIME_PARENT)
         if not self.runtime.exists() and self.has_live_processes():
             raise RuntimeError(
                 "Short VM runtime is missing while its host process is still running"
             )
-        _owned_directory(self.runtime, private=True)
+        private_directory(self.runtime)
         # verify_runtime() refused an existing runtime that was another firm's or unowned.
         owner = self.runtime / "owner.json"
         if not owner.exists():
             self._record(owner, self.owner_binding)
-        _owned_directory(self.home, private=True)
+        private_directory(self.home)
         for name in ("_config", "_disks"):
             target = self.durable_home / name
-            _owned_directory(target, private=True)
+            private_directory(target)
             _link(self.home / name, target)
         self.synchronize()
 
@@ -239,7 +239,7 @@ class LimaPaths:
             raise RuntimeError("Cannot adopt a running VM instance")
         if not self.instance.exists():
             raise RuntimeError("New VM instance is missing")
-        _owned_directory(self.instance, private=True)
+        private_directory(self.instance)
         for entry in self.instance.iterdir():
             self._validate_persistent(entry)
             if entry.name.endswith((".pid", ".sock")):
@@ -250,8 +250,8 @@ class LimaPaths:
     def synchronize(self):
         if not self.projected or not self.durable_instance.exists():
             return
-        _owned_directory(self.durable_instance, private=True)
-        _owned_directory(self.instance, private=True)
+        private_directory(self.durable_instance)
+        private_directory(self.instance)
         for entry in tuple(self.instance.iterdir()):
             target = self.durable_instance / entry.name
             if entry.is_symlink():
@@ -337,7 +337,7 @@ class LimaPaths:
             staging = self.durable_instance / "logs.staging"
             if staging.exists():
                 remove_directory(self.durable_instance, "logs.staging")
-            _owned_directory(staging, private=True)
+            private_directory(staging)
             for entry in logs:
                 shutil.copy2(entry, staging / entry.name)
             # Rotate only when there is a published copy to rotate. After a publish that
@@ -367,7 +367,7 @@ class LimaPaths:
         if self.instance.exists() or self.instance.is_symlink():
             raise RuntimeError("Stop and remove the runtime VM instance first")
         if self.durable_instance.exists():
-            _owned_directory(self.durable_instance, private=True)
+            private_directory(self.durable_instance)
             remove_directory(self.durable_home, self.name)
 
 

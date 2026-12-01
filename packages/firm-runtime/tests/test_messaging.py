@@ -280,7 +280,7 @@ def summary_provider(messaging, callback=None, text="Derived: the author asks fo
                 callback(snapshot)
             return super().summarize(snapshot, **kwargs)
 
-    messaging.summary_service = Service(provider=Runner())
+    messaging.summary_service = Service(provider=Runner(), store=messaging.store)
 
 
 def test_thread_creation_and_immutable_subject(mailroom):
@@ -593,6 +593,40 @@ def test_dismiss_boundary_requires_no_peek_and_is_idempotent(mailroom):
     assert "No unread mail" in render_tool_result(
         "dismiss", mail.dismiss(alice, sent[1]["message_id"]),
     )
+
+
+def test_dismiss_and_clear_cover_more_pending_mail_than_sqlite_binds_at_once(mailroom):
+    store, mail, founder, (alice, bob, *_), _ = mailroom
+    # 32,761 ids plus the statement's own five values is SQLite's default variable limit.
+    count = 32_800
+
+    def flood(recipient, request_id, base):
+        first = mail.send(founder, [recipient], [], "first", request_id=request_id)
+        with store.transaction() as db:
+            db.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?) "
+                "INSERT INTO messages(message_id,sequence,conversation_id,author_id,"
+                "author_address,author_identity,recipients_json,participants_json,subject,"
+                "body,created_at) "
+                "SELECT m.message_id||'-'||i,?+i,m.conversation_id,m.author_id,m.author_address,"
+                "m.author_identity,m.recipients_json,m.participants_json,m.subject,m.body,"
+                "m.created_at FROM n, messages AS m WHERE m.message_id=?",
+                (count - 1, base, first["message_id"]),
+            )
+            db.execute(
+                "INSERT INTO message_deliveries(message_id,employee_id) "
+                "SELECT message_id,? FROM messages WHERE message_id LIKE ?",
+                (recipient, first["message_id"] + "-%"),
+            )
+        return f"{first['message_id']}-{count - 1}"
+
+    last = flood(alice, "flood-alice", 1_000_000)
+    assert len(mail.dismiss(alice, last)["message_ids"]) == count
+    assert set(states(store, alice).values()) == {"dismissed"}
+
+    last = flood(bob, "flood-bob", 2_000_000)
+    assert mail.clear(bob, last)["cleared_count"] == count
+    assert set(states(store, bob).values()) == {"dismissed"}
 
 
 def test_owner_reply_and_exact_dismiss_touch_only_target_with_receipts(mailroom):

@@ -53,7 +53,7 @@ def reserve(runtime):
 def test_defaults_keep_provider_class_and_context_on_each_route(system):
     runtime, _ = system
     with runtime.store.read() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
     staffing = config["staffing"]
     for index, level in enumerate((*CLASSES, "chooser")):
         primary = staffing["profile"] if level == "chooser" else staffing["classes"][level]

@@ -29,7 +29,6 @@ firm-sandbox = { workspace = true }
 
 [project.scripts]
 firm = "firm_runtime.cli:main"
-firm-role-tools = "firm_runtime.mcp_server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/firm_runtime"]

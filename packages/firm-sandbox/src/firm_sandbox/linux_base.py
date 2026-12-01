@@ -12,7 +12,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from .commands import Commands, lima_status, parse_lima_list
-from .guest_control import private_directory
+from .host_paths import atomic_write_bytes, private_directory
 from .lima_paths import lima_paths
 from .locking import LockBusy, locked
 from .models import MIN_DISK_GIB
@@ -185,7 +185,7 @@ class Builder:
                      "sudo", "-n", "cat", f"/var/log/{name}"], check=False, timeout=10,
                 )
                 if result.stdout:
-                    (logs / name).write_bytes(result.stdout)
+                    atomic_write_bytes(logs / name, result.stdout)
             except (OSError, RuntimeError, subprocess.SubprocessError):
                 pass
 

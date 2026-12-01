@@ -3,6 +3,7 @@ from uuid import uuid4
 
 import pytest
 from runtime_test_support import sample_invocation as invocation
+from runtime_test_support import stage_stub_credential_mirror
 
 from firm_runtime import claude_launch
 from firm_runtime.claude_provider import (
@@ -192,7 +193,7 @@ def test_summary_launcher_refuses_missing_or_denied_gate(monkeypatch):
 
 
 @pytest.mark.parametrize("summary", [False, True])
-def test_launcher_selects_isolation_after_authenticated_gate(monkeypatch, summary):
+def test_launcher_selects_isolation_after_authenticated_gate(tmp_path, monkeypatch, summary):
     class ExecReached(Exception):
         pass
 
@@ -216,7 +217,10 @@ def test_launcher_selects_isolation_after_authenticated_gate(monkeypatch, summar
     monkeypatch.setattr(claude_launch.os, "execvpe", execute)
     monkeypatch.setenv("FIRM_CLAUDE_ARGV", json.dumps(["claude", "-p"]))
     monkeypatch.setenv("FIRM_STATE_DIR", "/run/firm")
-    monkeypatch.setenv("FIRM_CREDENTIALS_DIR", "/run/firm/credentials")
+    # The staged mirror's run_claude execs the command, which is replaced above.
+    credentials = stage_stub_credential_mirror(tmp_path / "credentials")
+    monkeypatch.setenv("FIRM_CREDENTIALS_DIR", str(credentials))
+    monkeypatch.setenv("FIRM_CREDENTIALS_URL", "http://firm/credentials")
     monkeypatch.setenv("FIRM_PRIVATE_HOME", "/home/agent")
     monkeypatch.setenv("FIRM_CLAUDE_AUTH_KIND", "credentials-json")
     monkeypatch.setenv("FIRM_RUNTIME_SESSION_ID", str(uuid4()))

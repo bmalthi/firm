@@ -132,11 +132,6 @@ class Reminders:
     def release_due(self, db) -> None:
         """Caller owns admission transaction; retries cannot duplicate released mail."""
         now = self.store.clock()
-        db.execute(
-            "UPDATE reminders SET state='cancelled',resolved_at=? WHERE state='pending' "
-            "AND employee_id IN (SELECT employee_id FROM roles WHERE employment='retired')",
-            (now,),
-        )
         due = db.execute(
             "SELECT m.* FROM reminders m JOIN roles r USING(employee_id) "
             "WHERE m.state='pending' AND m.due_at<=? AND r.employment='active' "

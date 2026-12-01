@@ -85,7 +85,7 @@ PLATFORM_INSTALL_LOCK = "/var/run/firm-station-add-platform.lock"
 # The one argument that only asks whether an install is running; mac_image.py sends it.
 NO_INSTALL_RUNNING = "--no-install-running"
 WORKER = "--seal-worker"
-PLATFORM_INSTALLER_SHA256 = "db9a186eede200f206ad48bb3a0437d4a3419e39e3a4390b6dbfb8e6459d13fb"
+PLATFORM_INSTALLER_SHA256 = "57c796b07c3ec90fd00dfe4197d4a1132c884fa17585187e3f4d97624828a303"
 # The platform installer runs the selected Xcode's xcodebuild as root; no part of an
 # Xcode bundle may be writable by a group or other.
 APPLICATIONS = Path("/Applications")

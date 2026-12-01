@@ -9,9 +9,10 @@ Python stay code constants.
 
 ``build_base_image`` uses its own Lima home, separate from any firm, and copies only
 the recipe's applications into it; it downloads no simulator runtime. It owns a short
-trusted provisioning window (the guest has Lima's NAT network then) and publishes only
-the stopped Lima instance plus its ``image.json`` manifest. A dedicated firm cloned
-from it is enrolled with ``mac_enrollment``. ``apply_recipe`` then installs the
+trusted provisioning window (the guest has Lima's NAT network then) and publishes its
+whole build workspace: the stopped Lima home ``lima`` (instance, logs and cidata), the
+``base.yaml`` and ``setup.sh`` it was built from, and ``image.json``. A dedicated firm
+cloned from it is enrolled with ``mac_enrollment``. ``apply_recipe`` then installs the
 recipe's runtimes a running firm's Mac VM lacks, and ``seal_enrolled_image`` inspects
 that guest directly — runtimes, applications, Xcode, Homebrew — rather than carrying
 forward what the base image recorded, and publishes a stopped copy of its Mac VM.
@@ -38,8 +39,8 @@ from uuid import uuid4
 import yaml
 
 from .commands import Commands, lima_status, mac_sudo_command, parse_lima_list
-from .guest_control import lifecycle, private_directory, save
-from .host_paths import TEMP_PARENT, _move_durably, _owned_directory, remove_directory
+from .guest_control import lifecycle, save
+from .host_paths import TEMP_PARENT, _move_durably, private_directory, remove_directory
 from .mac_station import ASSETS, DIRTY_MARKER, station_locks
 from .mac_vm import (
     CONTROL_USER,
@@ -370,11 +371,9 @@ def _run(
     environment: dict[str, str],
     *,
     timeout: float = 1200,
-    input: bytes | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     result = subprocess.run(
         argv,
-        input=input,
         capture_output=True,
         env=environment,
         timeout=timeout,
@@ -466,7 +465,7 @@ def _write_setup(destination: Path, applications: tuple[Path, ...]) -> Path:
         "export UV_PYTHON_INSTALL_DIR=/usr/local/firm/python",
         "export UV_PYTHON_DOWNLOADS=automatic",
         "/usr/local/firm/bin/uv python install " + shlex.quote(PYTHON_VERSION),
-        "python_path=$(/usr/bin/find /usr/local/firm/python -type f -name python3.12 "
+        f"python_path=$(/usr/bin/find /usr/local/firm/python -type f -name python{PYTHON_VERSION} "
         "-perm -111 -print -quit)",
         '[ -n "$python_path" ]',
         f'/bin/ln -sfn "$python_path" {PYTHON}',
@@ -593,7 +592,7 @@ def build_base_image(
     uv_binary = _source_file(Path(uv_binary), label="uv binary")
     # /private/tmp is world-writable and WORKSPACE_PARENT a fixed name beneath it, so
     # it is validated before anything is created inside it, same as the Lima runtime.
-    _owned_directory(WORKSPACE_PARENT, private=True)
+    private_directory(WORKSPACE_PARENT)
     workspace = Path(tempfile.mkdtemp(prefix="image-", dir=WORKSPACE_PARENT))
     try:
         manifest = _build_base_image(workspace, recipe, uv_binary=uv_binary)
@@ -748,7 +747,7 @@ def _build_base_image(
         "applications": list(app_names),
         "homebrew": homebrew,
     }
-    (destination / "image.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    save(destination / "image.json", manifest)
     _progress(f"published {destination / 'image.json'}")
     return manifest
 

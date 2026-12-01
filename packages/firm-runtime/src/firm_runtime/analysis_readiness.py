@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
-import json
-from collections import Counter, defaultdict
+from collections import defaultdict
 
+from .accounts import usage as account_usage
 from .analysis_common import duration
 from .discovery import identity
 from .requests import pending_requests
+from .scheduling import IDLE_REVIEW_SOURCE
+from .store import Store
 
 
 def readiness(db, now, employee_id=None, cutoff=None, *, can_select=None):
     from . import guidance
     from .levels import level_of
-    firm = db.execute("SELECT state,config_json FROM firm").fetchone()
-    config = json.loads(firm["config_json"])
+    firm = db.execute("SELECT state FROM firm").fetchone()
+    config = Store.config(db)
     host = db.execute("SELECT infrastructure_state FROM execution_host").fetchone()
     if can_select is None:
         can_select = host is not None
@@ -46,15 +48,9 @@ def readiness(db, now, employee_id=None, cutoff=None, *, can_select=None):
         )
     }
     review_available = {
-        row["employee_id"] for row in db.execute(
-            "SELECT d.employee_id FROM message_deliveries d JOIN messages m USING(message_id) "
-            "JOIN roles r ON r.employee_id=d.employee_id WHERE d.disposition='pending' "
-            "AND m.sequence>r.last_offered_message_sequence "
-            "AND (d.scheduling_ready_at IS NULL OR d.scheduling_ready_at<=?) "
-            "AND NOT EXISTS(SELECT 1 FROM message_deliveries older JOIN messages om "
-            "USING(message_id) WHERE older.employee_id=d.employee_id "
-            "AND older.disposition='pending' AND om.sequence>r.last_offered_message_sequence "
-            "AND om.sequence<m.sequence AND older.scheduling_ready_at>?)", (now, now)
+        row["employee_id"]
+        for row in db.execute(
+            "SELECT employee_id FROM (" + IDLE_REVIEW_SOURCE + ")", (now, now)
         )
     }
     incidents = [
@@ -89,35 +85,16 @@ def readiness(db, now, employee_id=None, cutoff=None, *, can_select=None):
             "SELECT session_id,account_id,profile,provider FROM execution_bindings"
         )
     }
-    occupancy = Counter(
-        dict(
-            db.execute(
-                "SELECT b.account_id,COUNT(*) FROM activations a "
-                "JOIN execution_bindings b USING(session_id) "
-                "WHERE a.state IN ('admitted','running') GROUP BY b.account_id"
-            )
-        )
-    )
-    for account_id, llm_slots in db.execute(
-        "SELECT account_id, COALESCE(SUM(n-borrowed),0) FROM ("
-        "SELECT t.account_id, COUNT(*) AS n, CASE WHEN a.state IN ('admitted','running') "
-        "AND b.account_id=t.account_id "
-        "AND COUNT(CASE WHEN t.reason IS NULL THEN 1 END)>0 "
-        "THEN 1 ELSE 0 END AS borrowed FROM summary_runs t "
-        "JOIN activations a ON a.activation_id=t.caller_activation_id "
-        "LEFT JOIN execution_bindings b ON b.session_id=a.session_id "
-        "WHERE t.kind='llm' AND t.state='running' AND t.account_id IS NOT NULL "
-        "AND (t.deadline IS NULL OR t.deadline>?) "
-        "AND (t.lease_until IS NULL OR t.lease_until>?) "
-        "GROUP BY t.account_id, t.caller_activation_id) GROUP BY account_id",
-        (now, now),
-    ):
-        occupancy[account_id] += llm_slots
-    query = (
-        "SELECT rowid,* FROM roles"
-    )
+    occupancy = {}
+
+    def occupied(account_id):
+        # The slot count admission uses, read once per account.
+        if account_id not in occupancy:
+            occupancy[account_id] = account_usage(db, account_id, now)
+        return occupancy[account_id]
+
     rows = []
-    for role in db.execute(query):
+    for role in db.execute("SELECT rowid,* FROM roles"):
         eid = role["employee_id"]
         if employee_id and eid != employee_id or cutoff is not None and role["rowid"] > cutoff:
             continue
@@ -262,7 +239,7 @@ def readiness(db, now, employee_id=None, cutoff=None, *, can_select=None):
                     if (
                         not retained
                         and account
-                        and occupancy[account_id] >= account["max_active"]
+                        and occupied(account_id) >= account["max_active"]
                     ):
                         blockers.append("account_capacity")
                     options.append(
@@ -270,7 +247,7 @@ def readiness(db, now, employee_id=None, cutoff=None, *, can_select=None):
                             "profile": name,
                             "account_id": account_id,
                             "blockers": sorted(set(blockers)),
-                            "occupied": occupancy[account_id],
+                            "occupied": occupied(account_id),
                             "limit": account.get("max_active") if account else None,
                             "incidents": option_incidents,
                             "next_check_at": min(

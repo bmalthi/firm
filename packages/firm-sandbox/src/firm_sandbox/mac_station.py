@@ -31,7 +31,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from .guest_control import lifecycle, private_directory, read_record, save
+from .guest_control import lifecycle, read_record, save
+from .host_paths import private_directory
 from .mac_vm import PYTHON, RELAY_MASTER
 from .models import firm_identifier, identifier, role_address
 
@@ -68,7 +69,9 @@ VERIFY_RPC_TIMEOUT = 285
 RECLAIM_RPC_TIMEOUT = 110
 SESSION_ENSURE_RPC_TIMEOUT = 90
 SESSION_RESET_RPC_TIMEOUT = 210
-MOUNT_RPC_TIMEOUT = 165
+# Mount: 20 s locks + 15 s unmount + 5 s directories + two 120 s mount attempts with
+# their 10 s and 5 s checks = 295 s; 320 s allows 25 s transport.
+MOUNT_RPC_TIMEOUT = 320
 # Refuse a lease on a clean station below this much free: enough that macOS and one
 # build do not fail on a full disk, not a margin for everything a role might do.
 DISK_FLOOR_BYTES = 5 * 1024**3
@@ -625,6 +628,17 @@ class MacStation:
             f"{self.drive}/org/{address}/work",
             mount["scratch"],
         ), disk, disk_reclaimed
+
+    def abandon(self):
+        """Let go of this process's hold on a lease its Mac was powered off under.
+
+        Only ``Sandbox.up`` calls this, holding the lifecycle lock exclusively, once the
+        Mac is known stopped. The record and dirty marker stay, so the lease is released
+        from its record as a new host would release it.
+        """
+        held, self._held = self._held, None
+        if held is not None:
+            os.close(held["lock"])
 
     @lifecycle()
     def release(self, lease_id):

@@ -1,9 +1,7 @@
-"""MCP role tools shared by the trusted stdio and authenticated HTTP transports."""
+"""MCP role tools served by the authenticated HTTP transport."""
 
-import argparse
 import asyncio
 import inspect
-import os
 from collections.abc import Callable
 from functools import wraps
 
@@ -14,7 +12,6 @@ from .errors import ConfigurationError, FirmError
 from .prompt_resources import render
 from .role_output import render_tool_result
 from .runtime import Runtime
-from .store import Store
 
 MANDATE_GUIDANCE = render("tools", "mandate_guidance")
 
@@ -103,8 +100,8 @@ def _rendered(method, name):
     return call
 
 
-def register_tools(server: FastMCP, runtime: Runtime, token: str | Callable[[], str]) -> None:
-    """Register role-only tools, resolving dynamic HTTP credentials at call time."""
+def register_tools(server: FastMCP, runtime: Runtime, token: Callable[[], str]) -> None:
+    """Register role-only tools, resolving the caller's credential at call time."""
 
     signature_facade = runtime.tools("")
     # Clients run in bypass mode, so this hint never suppresses an approval. ``peek``
@@ -128,17 +125,11 @@ def register_tools(server: FastMCP, runtime: Runtime, token: str | Callable[[], 
             # Every tool runs in a worker thread below; an async tool would need its own path.
             raise TypeError(f"role tool {name} must be synchronous")
 
-        if callable(token):
+        @wraps(signature_method)
+        def invoke(*args, _name=name, **kwargs):
+            return getattr(runtime.tools(token()), _name)(*args, **kwargs)
 
-            @wraps(signature_method)
-            def invoke(*args, _name=name, **kwargs):
-                return getattr(runtime.tools(token()), _name)(*args, **kwargs)
-
-            method = invoke
-        else:
-            method = getattr(runtime.tools(token), name)
-
-        rendered = _rendered(method, name)
+        rendered = _rendered(invoke, name)
 
         @wraps(rendered)
         async def threaded(*args, _fn=rendered, **kwargs):
@@ -191,22 +182,5 @@ def register_tools(server: FastMCP, runtime: Runtime, token: str | Callable[[], 
 
 def build_server(runtime: Runtime, token: str) -> FastMCP:
     server = FastMCP("firm-role-tools")
-    register_tools(server, runtime, token)
+    register_tools(server, runtime, lambda: token)
     return server
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("database")
-    args = parser.parse_args()
-    token = os.environ.get("FIRM_ACTIVATION_TOKEN")
-    if not token:
-        parser.error("FIRM_ACTIVATION_TOKEN is required")
-    try:
-        # Store checks directory ownership before it creates or opens anything.
-        store = Store(args.database)
-    except (OSError, ValueError, RuntimeError) as exc:
-        parser.error(str(exc))
-    runtime = Runtime(store)
-    runtime.authenticate(token)
-    build_server(runtime, token).run(transport="stdio")

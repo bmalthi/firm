@@ -15,8 +15,10 @@ The steps themselves are the ``files`` operation of the Linux guest controller.
 from __future__ import annotations
 
 import base64
+import contextlib
 import secrets
 import socket
+import subprocess
 from dataclasses import dataclass
 
 from .file_grants import (
@@ -29,9 +31,10 @@ from .file_grants import (
     strip,
     vacated_grants,
 )
-from .guest_control import private_directory, read_record, save
+from .guest_control import read_record, save
+from .host_paths import private_directory
 from .linux_vm_guest import allocate_identity
-from .locking import locked
+from .locking import lifecycle_locked, locked
 from .models import Config, Organization, identifier, role_address
 
 SHARE = "firm"
@@ -40,6 +43,9 @@ SERVER_PORT = 445
 # The host loopback port the drive is forwarded to: below macOS's and Linux's ephemeral
 # ranges, so an outgoing connection never takes it between firm starts.
 PORT_RANGE = range(41000, 49000)
+# What a forward's readiness check or teardown can raise: ``ssh -O`` timing out is a
+# ``SubprocessError``, a changed or unreadable record a ``RuntimeError`` or ``ValueError``.
+FORWARD_ERRORS = (RuntimeError, OSError, ValueError, subprocess.SubprocessError)
 LEDGER = "file-server.json"
 PROFILE_LIMIT = 1024 * 1024
 # Base64 in one guest request (at most 2 * MAX_FILE); covers the station helper's
@@ -175,10 +181,16 @@ class FileServer:
         with self._lock():
             self._ready_roles.clear()
             ledger = self._load()
-            # The forwards are closed now; a port something else took since moves.
+            # On a repeated start this firm's own forward may still hold the port; that
+            # is no reason to move. A port something else took since moves.
             port = ledger["port"]
-            if type(port) is not int or port not in PORT_RANGE or not _port_free(port):
+            if type(port) is not int or port not in PORT_RANGE or not (
+                self._ours(port) or _port_free(port)
+            ):
                 ledger["port"] = _free_port()
+                if type(port) is int and port in PORT_RANGE:
+                    # A forward still bound to the old port would refuse the new binding.
+                    self._close_forwards(port)
             self._save(ledger)
             # Replay every current role's directories and account before the
             # grants, so a provisioning step lost to the guest converges here.
@@ -227,6 +239,30 @@ class FileServer:
                     if not record["archived"] and self._login(ledger["accounts"].get(role_id))
                 )
             return self.owner_access()
+
+    def _ours(self, port: int) -> bool:
+        """Whether this firm's own live host forward is what holds ``port``.
+
+        Only the owner forward listens on host loopback; the Mac's reverse forward
+        listens inside the Mac, so its being alive says nothing about the host port.
+        A check that cannot answer (it timed out or could not run) keeps the port, and
+        starting the forward decides.
+        """
+        forwards = tuple(self.forwards(port))
+        if not forwards:
+            return False
+        try:
+            forwards[0].require_ready()
+        except (RuntimeError, ValueError):
+            return False
+        except (OSError, subprocess.SubprocessError):
+            return True
+        return True
+
+    def _close_forwards(self, port: int) -> None:
+        for tunnel in self.forwards(port):
+            with contextlib.suppress(*FORWARD_ERRORS):
+                tunnel.close()
 
     def stop(self) -> None:
         with self._lock():
@@ -519,12 +555,9 @@ class FileServer:
         )[0]
         return {key: result[key] for key in ("status", "data", "size") if key in result}
 
-    def members(self) -> dict[str, str]:
-        """Current address -> account for every provisioned role."""
-        return self._members(self._load())
-
     @staticmethod
     def _members(ledger) -> dict[str, str]:
+        """Current address -> account for every provisioned role."""
         members = {}
         for role_id, record in ledger["roles"].items():
             entry = ledger["accounts"].get(role_id)
@@ -555,7 +588,10 @@ class FileServer:
         identifier(role_id)
         if replace_role_id is not None:
             identifier(replace_role_id)
-        with self._lock():
+        # Lifecycle before the ledger, as every other path takes them: the guest steps
+        # below take the lifecycle lock, so the opposite order deadlocks against an
+        # exclusive lifecycle operation waiting on the ledger.
+        with lifecycle_locked(self.config.locks), self._lock():
             self._ready_roles.discard(role_id)
             ledger = self._load()
             pending = ledger["pending_archive"]

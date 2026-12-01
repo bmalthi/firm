@@ -30,12 +30,6 @@ final class HandleStore {
   /// first and store them together with `putBatch`.
   static func makeHandle() -> String { UUID().uuidString.lowercased() }
 
-  func put(_ element: AXUIElement, pid: pid_t) -> String {
-    let handle = Self.makeHandle()
-    putBatch([(handle, element)], pid: pid)
-    return handle
-  }
-
   func putBatch(_ entries: [(handle: String, element: AXUIElement)], pid: pid_t) {
     let created = now()
     prune(at: created)

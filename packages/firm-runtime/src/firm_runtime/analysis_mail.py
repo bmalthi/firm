@@ -13,9 +13,12 @@ from .store import OWNER
 def conversations(
     db, now, start, end, employee_id, cutoffs, *, conversation_id=None
 ):
+    # The conversation list shows only an 80-character preview; read whole bodies only
+    # for the one conversation whose messages are returned.
+    body = "m.body" if conversation_id else "substr(m.body,1,200) AS body"
     cols = (
         "m.message_id,m.sequence,m.conversation_id,m.author_id,m.subject,"
-        "m.body,m.created_at,m.reply_to"
+        f"{body},m.created_at,m.reply_to"
     )
     if conversation_id:
         cols += ",m.summary"

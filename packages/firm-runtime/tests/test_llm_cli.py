@@ -154,10 +154,9 @@ def test_local_guards_help_version_and_validation(tmp_path):
     assert unknown_agy.returncode == 2
     assert "unknown agy session" in unknown_agy.stderr
 
-    assert llm_cli._agy_native_model("neon", "high") == "gemini-4-neon-high"
+    assert llm_cli._agy_native_model("gemini-4-neon", "high") == "gemini-4-neon-high"
     assert llm_cli._agy_native_model("gemini-4-hydrogen", "xhigh") == "gemini-4-carbon-high"
-    assert llm_cli._agy_native_model("high", "high") == "gemini-4-neon-high"
-    assert llm_cli._agy_native_model("carbon", "medium") == "gemini-4-carbon-medium"
+    assert llm_cli._agy_native_model("gemini-4-carbon", "medium") == "gemini-4-carbon-medium"
 
     # Codex exec -C /dir resume SESSION_ID puts -C in pre_exec and detects resumed=True.
     parsed = llm_cli._validate_and_parse(
@@ -453,3 +452,171 @@ def test_local_setup_failure_still_settles_the_run(tmp_path):
         row = db.execute("SELECT state,reason FROM summary_runs WHERE kind='llm'").fetchone()
     assert tuple(row) == ("unavailable", "launcher_setup")
     assert list(elsewhere.iterdir()) == []
+
+
+_STUB_MIRROR = """
+from pathlib import Path
+
+
+class MirrorUnavailable(Exception):
+    pass
+
+
+class CredentialMirror:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        {enter}
+
+    def __exit__(self, *args):
+        Path({record!r}).write_text("exited")
+
+    def start_polling(self):
+        pass
+"""
+
+
+def _stub_mirror(creds_dir, record, *, available):
+    enter = "return self" if available else "raise MirrorUnavailable"
+    (creds_dir / "credential-mirror").write_text(
+        _STUB_MIRROR.format(enter=enter, record=str(record)), encoding="utf-8"
+    )
+
+
+def _llm_row(runtime):
+    with runtime.store.read() as db:
+        row = db.execute("SELECT state,reason FROM summary_runs WHERE kind='llm'").fetchone()
+    return tuple(row)
+
+
+def test_unavailable_credentials_settle_the_run_and_still_show_the_mail_notice(tmp_path):
+    from firm_runtime.store import OWNER
+
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(fake_bin, "claude", "raise SystemExit('must not run')\n")
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    with LoopbackBroker(runtime) as broker:
+        state_dir, creds_dir, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        _stub_mirror(creds_dir, tmp_path / "mirror-exit", available=False)
+        runtime.owner.send_mail(OWNER, [founder.employee_id], "Check inbox", request_id="m-1")
+        result = run_shim(bin_dir, "claude", ["-p", "hi"], env)
+        assert list((state_dir / "llm").iterdir()) == []
+    assert result.returncode == 75, result.stderr
+    assert "claude credentials are currently unavailable" in result.stderr
+    assert "New mail:" in result.stderr
+    assert not (tmp_path / "mirror-exit").exists()
+    assert _llm_row(runtime) == ("unavailable", "provider_failure")
+
+
+@pytest.mark.parametrize("finish", [(200, {"status": "already_settled"}), (503, {})])
+def test_credential_refusal_is_printed_when_the_host_gives_no_reason(
+    tmp_path, monkeypatch, capsys, finish
+):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(fake_bin, "claude", "raise SystemExit('must not run')\n")
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    real_http = llm_cli._http_json
+
+    def http(url, token, payload=None, **kwargs):
+        if url.endswith("/finish"):
+            real_http(url, token, payload, **kwargs)
+            return finish
+        return real_http(url, token, payload, **kwargs)
+
+    with LoopbackBroker(runtime) as broker:
+        state_dir, creds_dir, _private, _bin_dir, _env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        _stub_mirror(creds_dir, tmp_path / "mirror-exit", available=False)
+        monkeypatch.setattr(llm_cli, "_http_json", http)
+        rc = run_main(fake_bin, "--config", str(state_dir / "llm-config.json"), "claude", "-p", "x")
+    assert rc == 75
+    assert "claude credentials are currently unavailable" in capsys.readouterr().err
+
+
+def test_agy_token_too_close_to_expiry_releases_the_mirror_and_settles(
+    tmp_path, monkeypatch, capsys
+):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(fake_bin, "agy", "raise SystemExit('must not run')\n")
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+
+    def too_close(_path):
+        raise ValueError("token expires too soon")
+
+    with LoopbackBroker(runtime) as broker:
+        state_dir, creds_dir, _private, _bin_dir, _env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        _stub_mirror(creds_dir, tmp_path / "mirror-exit", available=True)
+        monkeypatch.setattr(llm_cli.guest_support, "agy_print_timeout", too_close)
+        rc = run_main(fake_bin, "--config", str(state_dir / "llm-config.json"), "agy", "-p", "x")
+        assert list((state_dir / "llm").iterdir()) == []
+    assert rc == 75
+    assert "agy credentials are currently unavailable" in capsys.readouterr().err
+    assert (tmp_path / "mirror-exit").read_text() == "exited"
+    assert _llm_row(runtime) == ("unavailable", "provider_failure")
+
+
+def test_empty_agy_prompt_is_refused_before_start_and_a_blank_one_is_sent(tmp_path):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(
+        fake_bin,
+        "agy",
+        """
+import json, sys
+payload = json.loads(sys.stdin.readline())
+print(json.dumps({"event": "init", "conversation_id": "a-1", "init": {"model": "m"}}))
+print(json.dumps({"event": "result", "result": {
+    "conversation_id": "a-1", "status": "SUCCESS",
+    "response": "agy:" + repr(payload["message"]["content"]),
+}}))
+""",
+    )
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    with LoopbackBroker(runtime) as broker:
+        _state_dir, _creds, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        empty = run_shim(bin_dir, "agy", ["-p", ""], env)
+        assert empty.returncode == 2
+        assert "missing instruction for agy" in empty.stderr
+        with runtime.store.read() as db:
+            count = db.execute("SELECT COUNT(*) FROM summary_runs WHERE kind='llm'").fetchone()
+        assert count[0] == 0
+
+        blank = run_shim(bin_dir, "agy", ["-p", " "], env)
+        assert blank.returncode == 0, blank.stderr
+        assert blank.stdout.strip() == "agy:' '"
+
+
+def test_hostile_json_lines_in_child_output_are_skipped(tmp_path):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(
+        fake_bin,
+        "claude",
+        """
+import json
+print("[" * 200000 + "]" * 200000)
+print('{"n": ' + "9" * 5000 + "}")
+sess = "11111111-1111-4111-8111-111111111111"
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                  "session_id": sess, "result": "still here"}))
+""",
+    )
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    with LoopbackBroker(runtime) as broker:
+        _state_dir, _creds, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        result = run_shim(bin_dir, "claude", ["-p", "hi"], env)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "still here"

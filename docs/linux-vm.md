@@ -172,9 +172,12 @@ inspect machine-wide disk state with `firm analyze PATH --section overview` or
 retired roles. ROLE is the sandbox role ID, `r-` followed by the employee ID (`r-e3`);
 `storage` lists them as keys. Its JSON `roles` map reports `retired`, plus `du -s -x
 -B1` allocated-byte estimates under `scratch` and `docker` (the rootless Docker data
-root, `~/.local/share/docker`). `du` does not follow symlinks inside the measured trees or
-cross filesystem boundaries; the role-controlled path to the Docker data root can
-redirect the estimate. Both forms share one 60-second deadline across sorted roles and
+root, `~/.local/share/docker`). Each root is opened descriptor-by-descriptor
+(`_open_relative_dir(..., same_device=True)` with `O_NOFOLLOW`) without following symlinks
+or crossing filesystem boundaries before running `du -s -x -B1 /proc/self/fd/{fd}/.`;
+`du` does not follow symlinks inside the measured trees or cross filesystem boundaries,
+and `storage` reports `unknown` if a component along `~/.local/share/docker` is a symlink
+or mount. Both forms share one 60-second deadline across sorted roles and
 categories, without execution locks. Timeouts or missing totals report unknown, with
 `completed`, `timed_out` and `skipped` reasons; a nonzero `du` exit with a total marks
 it incomplete. Retry unknown roles individually. Measurements are returned on demand,

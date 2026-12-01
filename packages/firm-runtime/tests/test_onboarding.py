@@ -452,3 +452,45 @@ def test_an_unusable_saved_agy_login_signs_in_again(tmp_path, monkeypatch):
         target
     )
     assert len(logins) == 1 and saved == [b"{}"]
+
+
+def test_failed_owner_login_removes_its_temporary_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "owner-credentials")
+    monkeypatch.setattr(onboarding, "_provider_command", lambda provider: (["codex"], "codex"))
+    temporary = tmp_path / "firm-codex-login"
+
+    def mkdtemp(*, prefix):
+        temporary.mkdir(mode=0o700)
+        return str(temporary)
+
+    monkeypatch.setattr(onboarding.tempfile, "mkdtemp", mkdtemp)
+    monkeypatch.setattr(
+        onboarding.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=1)
+    )
+    with pytest.raises(FirmError, match="run `firm login` again") as error:
+        onboarding.login_provider("codex", "codex-personal")
+    assert "firm start" not in str(error.value)
+    assert not temporary.exists()
+
+
+@pytest.mark.parametrize("failure", [
+    FirmError("Node.js and npm are required"), OSError("disk full"), KeyboardInterrupt(),
+])
+def test_an_owner_login_that_stops_anywhere_removes_its_temporary_state(
+    tmp_path, monkeypatch, failure
+):
+    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "owner-credentials")
+    temporary = tmp_path / "firm-codex-login"
+
+    def mkdtemp(*, prefix):
+        temporary.mkdir(mode=0o700)
+        return str(temporary)
+
+    def stopped(provider):
+        raise failure
+
+    monkeypatch.setattr(onboarding.tempfile, "mkdtemp", mkdtemp)
+    monkeypatch.setattr(onboarding, "_provider_command", stopped)
+    with pytest.raises(type(failure)):
+        onboarding.login_provider("codex", "codex-personal")
+    assert not temporary.exists()

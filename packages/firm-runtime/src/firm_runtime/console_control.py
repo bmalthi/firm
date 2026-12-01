@@ -33,9 +33,6 @@ def routes(ctx: ConsoleContext) -> list[Route]:
     control = ctx.control
 
     async def control_status(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         state = await ctx.run(control_status_value, ctx)
         settled = (
             state["firm_state"] == "stopped" and state["infrastructure_state"] == "stopped"
@@ -54,9 +51,6 @@ def routes(ctx: ConsoleContext) -> list[Route]:
         )
 
     async def control_action(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         action = request.path_params["action"]
         if action not in {"resume", "stop", "force-stop", "close"}:
             return error_response(404, "unknown_control_action", "Control action does not exist.")
@@ -160,12 +154,8 @@ def routes(ctx: ConsoleContext) -> list[Route]:
             if isinstance(result, Response):
                 return result
             return JSONResponse(result, status_code=202)
-        return error_response(404, "unknown_control_action", "Control action does not exist.")
 
     async def analysis(request: Request) -> Response:
-        denied = ctx.require_session(request)
-        if denied is not None:
-            return denied
         section = request.path_params.get(
             "section",
             "conversations" if "conversation_id" in request.path_params else "readiness",

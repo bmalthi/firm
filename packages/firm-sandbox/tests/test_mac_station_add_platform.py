@@ -217,6 +217,20 @@ def test_a_helper_the_download_leaves_behind_does_not_outlive_it(installer, tmp_
     assert _gone(pid_file)
 
 
+def test_a_failure_recording_the_group_still_stops_the_download(installer, tmp_path):
+    pid_file = tmp_path / "pid"
+
+    def started(pgid):
+        _wait_for(pid_file)
+        raise OSError("the install lock could not be written")
+
+    with pytest.raises(OSError, match="could not be written"):
+        installer.supervise(
+            [sys.executable, "-c", SLEEPER.format(path=str(pid_file))], started=started
+        )
+    assert _gone(pid_file)
+
+
 @pytest.mark.parametrize("signum", [
     signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGUSR1, signal.SIGTSTP,
 ])

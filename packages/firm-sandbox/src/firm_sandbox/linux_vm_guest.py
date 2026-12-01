@@ -340,17 +340,17 @@ def make_relative_dirs(root, relative, mode):
 def managed_directory(path, uid, gid, mode):
     """Create a trusted directory without following a substituted ancestor."""
     path = Path(path)
-    parent = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    parent = os.open(path.anchor, DIRECTORY_FLAGS)
     try:
         for component in path.parent.parts[1:]:
-            child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            child = os.open(component, DIRECTORY_FLAGS, dir_fd=parent)
             os.close(parent)
             parent = child
         try:
             os.mkdir(path.name, mode=mode, dir_fd=parent)
         except FileExistsError:
             pass
-        fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        fd = os.open(path.name, DIRECTORY_FLAGS, dir_fd=parent)
         try:
             if privileged.owner(fd) not in (0, uid):
                 raise ValueError(f"Managed directory has an unexpected owner: {path}")
@@ -489,9 +489,7 @@ def role_scope(info, argv, cwd=None):
     """Enter the role's slice as its account: the one seam for the scope command.
 
     With ``cwd`` the account itself enters the directory once systemd-run has dropped
-    to it, so root never resolves a path the role can rewrite. If systemd-run refuses
-    ``--uid`` in scope mode, the fallback is
-    ``setpriv --reuid=<uid> --regid=<gid> --init-groups`` inside the scope.
+    to it, so root never resolves a path the role can rewrite.
     """
     enter = ["/bin/sh", "-c", ENTER_DIRECTORY, "sh", cwd] if cwd is not None else []
     return [
@@ -649,7 +647,7 @@ def link_shared_browsers(info):
         )
     except FileNotFoundError:
         return
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    flags = DIRECTORY_FLAGS
     with privileged.as_user(info):
         directory = os.open(info["home"], flags)
         try:
@@ -691,7 +689,7 @@ def update_role_json(info, directories, name, update, *, create=True):
     unreadable or non-object file starts from an empty object. Without ``create`` a
     missing file or directory is left missing.
     """
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    flags = DIRECTORY_FLAGS
     with privileged.as_user(info):
         try:
             directory = os.open(info["home"], flags)
@@ -727,7 +725,7 @@ def update_role_json(info, directories, name, update, *, create=True):
                 if not create:
                     return
                 config = {}
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):  # RecursionError: nested too deep
                 config = {}
             if not isinstance(config, dict):
                 config = {}
@@ -783,12 +781,13 @@ def reclaim_docker(info, deadline):
     A request that times out can still be in flight until the slice is stopped below.
     """
     stop_failed = False
-    errors = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError)
+    # The replies come from the role's own daemon. Whatever one holds, even JSON nested
+    # too deeply to decode, it counts as an error here and never skips the slice stop.
     try:
         containers = json.loads(docker_request(info, "containers/json", deadline, "GET").stdout)
         if not isinstance(containers, list):
             raise ValueError("Invalid container list")
-    except errors:
+    except Exception:
         containers, stop_failed = [], True
     for container in containers:
         try:
@@ -796,7 +795,7 @@ def reclaim_docker(info, deadline):
             if not isinstance(container_id, str) or not re.fullmatch(r"[0-9a-f]{64}", container_id):
                 raise ValueError("Invalid container ID")
             docker_request(info, f"containers/{container_id}/stop?t=2", deadline)
-        except errors:
+        except Exception:
             stop_failed = True
     categories = {}
     for category, endpoint, field in (
@@ -833,7 +832,7 @@ def reclaim_docker(info, deadline):
                     "docker_unavailable" if exc.returncode == 7 else "docker_error"),
                 timed_out=exc.returncode == 28,
             )
-        except (OSError, ValueError, KeyError, TypeError):
+        except Exception:
             categories[category] = reclaim_skipped("docker_error")
     if stop_failed:
         categories["docker_containers"]["skipped"]["stop_failed"] = 1
@@ -867,7 +866,7 @@ def reclaim_scratch(info, deadline, *, entire_home=False):
         counts["count"] += 1
 
     def open_directory(parent, name):
-        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        fd = os.open(name, DIRECTORY_FLAGS, dir_fd=parent)
         try:
             return name, fd, os.scandir(fd)
         except BaseException:
@@ -929,13 +928,12 @@ def reclaim_scratch(info, deadline, *, entire_home=False):
 
     try:
         # st_dev alone misses bind mounts on the same filesystem.
-        mounts = (PROC / "self/mountinfo").read_text().splitlines()
-        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        mounts = mount_points()
+        fd = os.open(parent, DIRECTORY_FLAGS)
         try:
             scratch = parent / name
-            for line in mounts:
+            for mount in mounts:
                 check_deadline()
-                mount = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), line.split()[4])
                 path = Path(mount)
                 if path == home or path == scratch or scratch in path.parents:
                     counts["skipped"]["mount"] = 1
@@ -945,7 +943,7 @@ def reclaim_scratch(info, deadline, *, entire_home=False):
             except FileNotFoundError:
                 pass
             os.mkdir(name, mode=0o700, dir_fd=fd)
-            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            child = os.open(name, DIRECTORY_FLAGS, dir_fd=fd)
             try:
                 privileged.chown(child, info["uid"], info["gid"])
             finally:
@@ -1334,8 +1332,8 @@ def heal_role_directory(info, name):
     """Make ``~/<name>`` a real directory of the account again, keeping its contents.
 
     The role could replace it while it ran, even during disposal through its own user
-    units, and root later enters ``work`` and mounts over ``drive``. Caller holds the
-    global lock and has verified that the role slice is empty.
+    units; the account later enters ``work`` and root mounts over ``drive``. Caller
+    holds the global lock and has verified that the role slice is empty.
     """
     if name not in HEALED_DIRECTORIES:
         raise ValueError("Unknown role directory")
@@ -1417,7 +1415,7 @@ def clean_stateless_home(info):
     )
     if not result["completed"] or result["skipped"]:
         raise RuntimeError("Stateless slot home cleanup could not be confirmed")
-    home = os.open(info["home"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    home = os.open(info["home"], DIRECTORY_FLAGS)
     try:
         if os.listdir(home) or privileged.owner(home) != info["uid"]:
             raise RuntimeError("Stateless slot home is not empty and owned by its account")
@@ -1591,9 +1589,10 @@ class LaunchError(RuntimeError):
 def mount_drive(info, drive):
     """Mount the shared trees at the role's drive, as root, owned by the account.
 
-    The password travels in the mount helper's environment, never on a command line
-    or the guest disk. mount.cifs resolves the mount point as root, so it must be the
-    account's own real directory, and no role process may be left to replace it.
+    The password travels in the mount helper's environment, never on a command line;
+    on the guest disk only the launch journal holds it, until the child starts.
+    mount.cifs resolves the mount point as root, so it must be the account's own real
+    directory, and no role process may be left to replace it.
     """
     unmount_drive(info)
     if not slice_empty(info["uid"]):
@@ -1649,7 +1648,7 @@ def create_credentials(info, files):
     controller into writing a root file.
     """
     with privileged.as_user(info):
-        parent = os.open(info["credentials"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        parent = os.open(info["credentials"], DIRECTORY_FLAGS)
         try:
             for name, value in files.items():
                 fd = os.open(
@@ -1813,9 +1812,9 @@ def step_clock(request):
     launch keeps its fingerprint. ``main`` calls it as the request arrives, before the
     global lock, so the time is only as old as its transport.
 
-    Nothing else keeps this clock right: Lima's plain mode runs no guest agent to sync it,
-    and the guest reaches no time server. While the host sleeps the guest clock stops and
-    then lags, and a launch reads credential lifetimes and deadlines against it.
+    Nothing else keeps this clock right: the guest runs no agent to sync it and reaches
+    no time server. While the host sleeps the guest clock stops and then lags, and a
+    launch reads credential lifetimes and deadlines against it.
     """
     host_time = request.pop("host_time", None)
     if host_time is None:
@@ -2182,7 +2181,7 @@ def write_new_file(root, directory, name, data):
     ):
         raise ValueError("Invalid file server write")
     stem, _, suffix = name.rpartition(".")
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = os.open(root, DIRECTORY_FLAGS)
     try:
         for index, part in enumerate(parts):
             if index == len(parts) - 1:
@@ -2190,7 +2189,7 @@ def write_new_file(root, directory, name, data):
                     os.mkdir(part, 0o770, dir_fd=fd)
                 except FileExistsError:
                     pass
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            child = os.open(part, DIRECTORY_FLAGS, dir_fd=fd)
             os.close(fd)
             fd = child
         for attempt in range(1, 100):
@@ -2355,13 +2354,9 @@ def file_step(root, item):
         # traverse the same descriptor-based, no-follow boundary as the root.
 
         def open_directory(parent, name):
-            return os.open(
-                name,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                dir_fd=parent,
-            )
+            return os.open(name, DIRECTORY_FLAGS, dir_fd=parent)
 
-        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        root_fd = os.open(root, DIRECTORY_FLAGS)
         directory_fd = root_fd
         try:
             for component in parts:
@@ -2466,14 +2461,108 @@ def files(request):
 
 # ---- export ----------------------------------------------------------------------------
 
+EXPORT_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+
+class _BoundedStream:
+    """A file's bytes as exactly the ``size`` its tar header records.
+
+    Roles keep writing during an export. A file that grows is cut at that size; one that
+    shrinks is padded with zeros, with its member named once on stderr, so a live copy
+    never overflows its header or breaks the stream.
+    """
+
+    def __init__(self, stream, size, name):
+        self.stream, self.remaining, self.name, self.padded = stream, size, name, False
+
+    def read(self, size=-1):
+        size = self.remaining if size < 0 else min(size, self.remaining)
+        data = self.stream.read(size)
+        if len(data) < size:
+            if not self.padded:
+                self.padded = True
+                print(f"Export zero-padded a file that shrank: {self.name}", file=sys.stderr)
+            data += b"\0" * (size - len(data))
+        self.remaining -= size
+        return data
+
+
+def export_member(entry, arcname, kind):
+    member = tarfile.TarInfo(arcname)
+    member.type, member.mode, member.mtime = kind, stat.S_IMODE(entry.st_mode), entry.st_mtime
+    member.uid, member.gid = entry.st_uid, entry.st_gid
+    return member
+
+
+def archive_directory(archive, fd, entry, arcname):
+    archive.addfile(export_member(entry, arcname, tarfile.DIRTYPE))
+    for child in sorted(os.listdir(fd)):
+        archive_tree(archive, fd, child, f"{arcname}/{child}")
+
+
+def archive_tree(archive, parent, name, arcname):
+    """Add ``name`` in the directory descriptor ``parent``, and everything below it.
+
+    Each entry is opened relative to its pinned directory and never followed, so a tree
+    that changes during the copy cannot lead outside itself. An entry that is gone, has
+    changed type or cannot be opened when it is reached is left out, as are FIFOs,
+    sockets and devices.
+    """
+    try:
+        entry = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if stat.S_ISLNK(entry.st_mode):
+            target = os.readlink(name, dir_fd=parent)
+        elif stat.S_ISDIR(entry.st_mode):
+            fd = os.open(name, DIRECTORY_FLAGS, dir_fd=parent)
+        elif stat.S_ISREG(entry.st_mode):
+            fd = os.open(name, EXPORT_FILE_FLAGS, dir_fd=parent)
+        else:
+            return
+    except OSError:
+        # Removed, replaced, turned into or out of a link since it was listed, or held
+        # by a lease or swapped for a socket: one entry that cannot be read is left out.
+        return
+    if stat.S_ISLNK(entry.st_mode):
+        member = export_member(entry, arcname, tarfile.SYMTYPE)
+        member.linkname = target
+        archive.addfile(member)
+    elif stat.S_ISDIR(entry.st_mode):
+        try:
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) == (entry.st_dev, entry.st_ino):
+                archive_directory(archive, fd, entry, arcname)
+        finally:
+            os.close(fd)
+    else:
+        try:
+            # The nonblocking open succeeds on a FIFO and a read-only one on a directory,
+            # so whatever was opened must be the very file that was looked at.
+            opened = os.fstat(fd)
+            same = stat.S_ISREG(opened.st_mode) and (opened.st_dev, opened.st_ino) == (
+                entry.st_dev, entry.st_ino
+            )
+            stream = os.fdopen(fd, "rb") if same else None
+        except BaseException:
+            os.close(fd)
+            raise
+        if stream is None:
+            os.close(fd)
+            return
+        with stream:
+            member = export_member(opened, arcname, tarfile.REGTYPE)
+            member.size = opened.st_size
+            archive.addfile(member, _BoundedStream(stream, opened.st_size, arcname))
+
 
 def export(request, stream):
     """Write the shared trees, and with ``homes`` each role's work and provider sessions,
     to ``stream`` as one tar archive.
 
     Members are ``drive/...`` and ``homes/<role>/work/...`` or ``homes/<role>/.firm/...``;
-    links are archived as links, never followed. The host unpacks the stream with its own
-    extraction filter; nothing here trusts the files the roles wrote.
+    links are archived as links, never followed, and every entry is opened relative to
+    its already-open directory, so a role renaming its tree during the copy cannot steer
+    root outside it. The host unpacks the stream with its own extraction filter; nothing
+    here trusts the files the roles wrote.
     """
     root = request["root"]
     if not isinstance(root, str) or not root.startswith("/"):
@@ -2482,19 +2571,28 @@ def export(request, stream):
         raise ValueError("Export homes must be a boolean")
     with tarfile.open(fileobj=stream, mode="w|", copybufsize=1024 * 1024) as archive:
         try:
-            os.lstat(root)
+            root_fd = os.open(root, DIRECTORY_FLAGS)
         except FileNotFoundError:
             pass  # provisioning may have failed before the shared drive existed
         else:
-            archive.add(root, arcname="drive")
+            try:
+                archive_directory(archive, root_fd, os.fstat(root_fd), "drive")
+            finally:
+                os.close(root_fd)
         if request["homes"]:
             for role, info in sorted(database()["roles"].items()):
                 if "home" not in info:
                     continue  # retired before its account existed
-                for name in ("work", ".firm"):
-                    path = os.path.join(info["home"], name)
-                    if os.path.lexists(path):
-                        archive.add(path, arcname=f"homes/{identifier(role)}/{name}")
+                prefix = f"homes/{identifier(role)}"
+                try:
+                    home = os.open(info["home"], DIRECTORY_FLAGS)
+                except FileNotFoundError:
+                    continue
+                try:
+                    for name in ("work", ".firm"):
+                        archive_tree(archive, home, name, f"{prefix}/{name}")
+                finally:
+                    os.close(home)
 
 
 # ---- dispatch --------------------------------------------------------------------------
@@ -2507,8 +2605,6 @@ def dispatch(request):
     if operation == "info":
         data = database()
         return {"roles": data["roles"], "boot": boot(), "firm_id": data.get("firm_id")}
-    if operation == "provision":
-        return provision(request["role_id"])
     if operation == "start":
         return start(request)
     if operation == "runs":

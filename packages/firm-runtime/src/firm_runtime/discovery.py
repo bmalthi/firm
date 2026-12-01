@@ -159,11 +159,11 @@ class Discovery:
     # A cursor is the view's own description, not a credential: roles see only the short
     # handles above, and every position it names is bounds-checked against the view, whose
     # snapshot digests must still match.
-    def _cursor(self, db: sqlite3.Connection, payload: dict) -> str:
+    def _cursor(self, payload: dict) -> str:
         raw = encoded(payload).encode("utf-8")
         return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
-    def _open_cursor(self, db: sqlite3.Connection, cursor: str, expected: dict) -> dict:
+    def _open_cursor(self, cursor: str, expected: dict) -> dict:
         if not isinstance(cursor, str) or not cursor or len(cursor) > MAX_CURSOR_CHARACTERS:
             raise FirmError("invalid discovery continuation")
         try:
@@ -282,7 +282,7 @@ class Discovery:
             }
             source_index, offset = 0, 0
             if cursor is not None:
-                payload = self._open_cursor(db, cursor, expected)
+                payload = self._open_cursor(cursor, expected)
                 source_index, offset = payload.get("source_index"), payload.get("offset")
                 if type(source_index) is not int or type(offset) is not int:
                     raise FirmError("invalid discovery continuation position")
@@ -337,7 +337,6 @@ class Discovery:
                     result["continuation"] = None
                 else:
                     result["continuation"] = self._cursor(
-                        db,
                         {
                             **expected,
                             "source_index": next_position[0],
@@ -505,7 +504,7 @@ class Discovery:
             }
             offset = 0
             if cursor is not None:
-                payload = self._open_cursor(db, cursor, expected)
+                payload = self._open_cursor(cursor, expected)
                 offset = payload.get("offset")
             ranked = self._rank(roles, query)
             if type(offset) is not int or not 0 <= offset <= len(ranked):
@@ -543,7 +542,7 @@ class Discovery:
                 next_offset = offset + len(items)
                 remaining = len(ranked) - next_offset
                 continuation = (
-                    self._cursor(db, {**expected, "offset": next_offset}) if remaining else None
+                    self._cursor({**expected, "offset": next_offset}) if remaining else None
                 )
                 return {
                     "query": query,
@@ -642,7 +641,7 @@ class Discovery:
             }
             offset = 0
             if cursor is not None:
-                payload = self._open_cursor(db, cursor, expected)
+                payload = self._open_cursor(cursor, expected)
                 offset = payload.get("offset")
             if type(offset) is not int or not 0 <= offset <= len(eligible):
                 raise FirmError("invalid discovery continuation position")
@@ -685,7 +684,7 @@ class Discovery:
                     "nodes": items,
                     "remaining": remaining,
                     "continuation": (
-                        self._cursor(db, {**expected, "offset": next_offset}) if remaining else None
+                        self._cursor({**expected, "offset": next_offset}) if remaining else None
                     ),
                 }
 

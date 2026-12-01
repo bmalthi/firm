@@ -22,6 +22,7 @@ from uuid import uuid4
 
 from . import analysis_history
 from .errors import AuthError, FirmError
+from .provider_contract import model_name
 from .store import encoded
 
 MAX_CONTEXT_MESSAGES = 50
@@ -132,8 +133,6 @@ class SummaryRunner(Protocol):
     def stop(self, handle: Any) -> bool:
         """Stop and return True only after the process is confirmed exited."""
         ...
-
-    def active_run_ids(self) -> set[str]: ...
 
 
 @dataclass
@@ -557,7 +556,7 @@ class SummaryService:
         self,
         provider: SummaryRunner | None = None,
         *,
-        store=None,
+        store,
         capacity: SummaryCapacity | None = None,
     ):
         self.provider = provider
@@ -566,28 +565,16 @@ class SummaryService:
         self._slots = _Slots(MAX_SUMMARY_CONCURRENCY)
         self._launch_lock = threading.RLock()
         self._accepting = True
-        self._active: dict[str, Any] = {}
         self._inflight: set[str] = set()
 
     def open(self) -> None:
         with self._launch_lock:
             self._accepting = True
 
-    def close(self, *, force: bool = False) -> bool:
-        """Close admission, optionally stop active runs with confirmed exits."""
+    def close(self) -> None:
+        """Close admission to new isolated runs; runs already started finish on their own."""
         with self._launch_lock:
             self._accepting = False
-            active = tuple(self._active.values())
-        if not force:
-            return True
-        confirmed = True
-        for handle in active:
-            try:
-                if not self.provider.stop(handle):  # type: ignore[union-attr]
-                    confirmed = False
-            except (OSError, RuntimeError, TimeoutError, subprocess.TimeoutExpired):
-                confirmed = False
-        return confirmed
 
     def available_slots(self) -> int:
         """Isolated runs this service could start now without a ``slot_busy`` refusal."""
@@ -600,17 +587,6 @@ class SummaryService:
         return lambda db, run_id: self.capacity.reserve_summary(
             db, run_id, caller_session_id=caller_session_id
         )
-
-    def _reserve(
-        self, snapshot: ContextSnapshot, caller_session_id: str | None
-    ) -> tuple[str, dict[str, Any]] | None:
-        reserved = self._reserve_run(
-            snapshot.input_bytes,
-            self._summary_reservation(caller_session_id),
-            "summary",
-            caller_session_id,
-        )
-        return None if isinstance(reserved, str) else reserved
 
     def _reserve_run(
         self,
@@ -627,12 +603,6 @@ class SummaryService:
         """
         run_id = "run-" + uuid4().hex
         start_token = secrets.token_urlsafe(32)
-        if self.store is None:
-            if isinstance(self.provider, SandboxSummaryRunner):
-                raise ValueError("sandbox summaries require durable slot reservations")
-            with self._launch_lock:
-                self._inflight.add(run_id)
-            return run_id, {"start_token": start_token}
         now = self.store.clock()
         with self.store.transaction() as db:
             occupied = {row[0] for row in db.execute(
@@ -678,8 +648,6 @@ class SummaryService:
         run only while its parent activation is still live. Anything else is an
         ``AuthError``.
         """
-        if self.store is None:
-            raise AuthError("invalid credential token")
         with self.store.read() as db:
             try:
                 activation = runtime._authenticate(db, token)
@@ -690,7 +658,7 @@ class SummaryService:
                 account_id, provider = binding["account_id"], binding["provider"]
             else:
                 account_id, provider = self._credential_run(db, token)
-            account = runtime.accounts.config(db).get("accounts", {}).get(account_id)
+            account = runtime.store.config(db).get("accounts", {}).get(account_id)
             if not account or account["provider"] != provider:
                 raise AuthError("account binding changed")
         return account_id, provider, account["auth_file"]
@@ -722,7 +690,7 @@ class SummaryService:
 
     def begin_execution(self, token: str) -> dict:
         """One-use launch permission; this token grants no role or MCP access."""
-        if self.store is None or not isinstance(token, str) or not 1 <= len(token) <= 256:
+        if not isinstance(token, str) or not 1 <= len(token) <= 256:
             raise AuthError("invalid summary launch token")
         digest = hashlib.sha256(token.encode()).hexdigest()
         with self._launch_lock, self.store.transaction() as db:
@@ -743,8 +711,6 @@ class SummaryService:
             return {"run_id": row["run_id"], "state": "running"}
 
     def _finish(self, run_id: str, result: dict[str, Any], started: float) -> None:
-        if self.store is None:
-            return
         now = self.store.clock()
         usage = self._safe_usage(result.get("usage"))
         with self.store.transaction() as db:
@@ -777,8 +743,6 @@ class SummaryService:
 
     def reconcile(self, active_run_ids: set[str], *, host_stopped=False, candidate_ids=None) -> int:
         """Release durable summary slots only for runs absent from live inventory."""
-        if self.store is None:
-            return 0
         if not isinstance(active_run_ids, set) or any(
             not isinstance(run_id, str) or not run_id for run_id in active_run_ids
         ):
@@ -826,8 +790,7 @@ class SummaryService:
             "source",
         }
         result = {}
-        model = usage.get("resolved_model")
-        if isinstance(model, str) and model.strip():
+        if model := model_name(usage.get("resolved_model")):
             result["resolved_model"] = model
         for key in allowed:
             value = usage.get(key)
@@ -839,7 +802,6 @@ class SummaryService:
 
     def _isolated_output(self, request: SummaryLaunch) -> tuple[str | SummaryOutput, str | None]:
         """Run a strict runner and return output plus a terminal failure reason."""
-        run_id = request.run_id
         handle = None
         deadline = time.monotonic() + request.timeout
 
@@ -856,7 +818,6 @@ class SummaryService:
                 if not self._accepting:
                     raise SummaryUnavailable("summary host is not accepting new work")
                 handle = self.provider.start(request)
-                self._active[run_id] = handle
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise SummaryTimedOut
@@ -885,10 +846,6 @@ class SummaryService:
             if confirmed_stop():
                 return "", "provider_error"
             return "", "provider_exit_unconfirmed"
-        finally:
-            if handle is not None:
-                with self._launch_lock:
-                    self._active.pop(run_id, None)
 
     def run_isolated(
         self,
@@ -936,7 +893,7 @@ class SummaryService:
             if isinstance(reserved, str):
                 return {"status": "unavailable", "reason": reserved}
             run_id, reservation = reserved
-            started = self.store.clock() if self.store is not None else 0.0
+            started = self.store.clock()
             request = SummaryLaunch(
                 run_id=run_id,
                 prompt=prompt,
@@ -967,16 +924,15 @@ class SummaryService:
             result = {"status": "unavailable", "reason": terminal_reason}
             if terminal_reason.endswith("unconfirmed"):
                 # The run keeps its durable slot until inventory confirms the exit.
-                if self.store is not None:
-                    with self.store.transaction() as db:
-                        db.execute(
-                            "UPDATE summary_runs SET reason=?,latency_ms=? WHERE run_id=?",
-                            (
-                                terminal_reason,
-                                max(0, round((self.store.clock() - started) * 1000)),
-                                run_id,
-                            ),
-                        )
+                with self.store.transaction() as db:
+                    db.execute(
+                        "UPDATE summary_runs SET reason=?,latency_ms=? WHERE run_id=?",
+                        (
+                            terminal_reason,
+                            max(0, round((self.store.clock() - started) * 1000)),
+                            run_id,
+                        ),
+                    )
                 return result
             self._finish(run_id, result, started)
             return result

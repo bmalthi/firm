@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import errno
 import io
 import json
 import os
@@ -1765,6 +1766,169 @@ def test_export_streams_the_drive_and_only_requested_home_directories(sim):
     with pytest.raises(ValueError, match="absolute"):
         guest.export({"operation": "export", "root": "srv", "homes": False}, io.BytesIO())
 
+
+def live_export(sim, monkeypatch, changes, *, prepare=None):
+    """Export one role's home while ``changes[name]`` runs as that file's copy begins.
+
+    Returns the members, the file contents and the raw stream; ``work/a/0-first`` is read
+    before every other file under ``work/a``, as a role's running process would race it.
+    ``prepare(work)`` runs once the tree is built, before the export starts.
+    """
+    import tarfile
+
+    secret = guest.RUN_ROOT / "other-role" / "credentials"
+    secret.mkdir(parents=True)
+    (secret / "oauth-token").write_text("OTHER-ROLE-TOKEN")
+    home = sim.tree / "home" / ACCOUNT
+    work = home / "work"
+    (work / "a" / "run").mkdir(parents=True)
+    (work / "a" / "0-first").write_bytes(b"x" * 20000)
+    (work / "a" / "zz-temporary").write_text("temporary")
+    (work / "outside").symlink_to("/etc")
+    guest.save(guest.STATE / "firm.json", {"roles": {ROLE: {"role_id": ROLE, "home": str(home)}},
+                                         "next": 1})
+    original = guest._BoundedStream
+
+    class Racing(original):
+        def read(self, size=-1):
+            change = changes.pop(self.name.rsplit("/", 1)[-1], None)
+            if change is not None:
+                change(work)
+            return super().read(size)
+
+    monkeypatch.setattr(guest, "_BoundedStream", Racing)
+    if prepare is not None:
+        prepare(work)
+    stream = io.BytesIO()
+    guest.export({"operation": "export", "root": str(sim.tree / "missing"), "homes": True},
+                 stream)
+    assert not changes, "every change ran"
+    stream.seek(0)
+    members, contents = {}, {}
+    with tarfile.open(fileobj=stream, mode="r|") as archive:
+        for member in archive:
+            members[member.name] = member
+            if member.isfile():
+                contents[member.name] = archive.extractfile(member).read()
+    return members, contents, stream.getvalue()
+
+
+def test_export_never_follows_an_ancestor_swapped_for_a_link_during_the_copy(sim, monkeypatch):
+    def swap(work):
+        # While root reads a file in work/a, the role puts a link to the tree root there.
+        os.rename(work / "a", work / "a.real")
+        os.symlink(sim.tree, work / "a")
+
+    members, contents, raw = live_export(sim, monkeypatch, {"0-first": swap})
+    assert not any("other-role" in name for name in members)
+    assert b"OTHER-ROLE-TOKEN" not in raw
+    prefix = f"homes/{ROLE}/work"
+    # The pinned directory is still walked: what it held is archived from where it went.
+    assert {f"{prefix}/a/run", f"{prefix}/a/zz-temporary"} <= set(members)
+    assert members[f"{prefix}/outside"].issym()
+
+
+def test_export_leaves_out_a_file_removed_during_the_copy(sim, monkeypatch):
+    members, contents, _ = live_export(
+        sim, monkeypatch, {"0-first": lambda work: (work / "a" / "zz-temporary").unlink()}
+    )
+    assert f"homes/{ROLE}/work/a/zz-temporary" not in members
+    assert contents[f"homes/{ROLE}/work/a/0-first"] == b"x" * 20000
+
+
+def test_export_zero_pads_a_file_that_shrinks_during_its_copy(sim, monkeypatch, capsys):
+    def shrink(work):
+        with (work / "a" / "0-first").open("r+b") as stream:
+            stream.truncate(5000)
+
+    members, contents, _ = live_export(sim, monkeypatch, {"0-first": shrink})
+    name = f"homes/{ROLE}/work/a/0-first"
+    assert members[name].size == 20000
+    assert contents[name] == b"x" * 5000 + b"\0" * 15000
+    assert contents[f"homes/{ROLE}/work/a/zz-temporary"] == b"temporary"
+    assert capsys.readouterr().err.count(f"shrank: {name}") == 1
+
+
+def test_export_caps_a_file_that_grows_during_its_copy_at_its_opened_size(sim, monkeypatch):
+    def grow(work):
+        with (work / "a" / "0-first").open("ab") as stream:
+            stream.write(b"y" * 50000)
+
+    members, contents, _ = live_export(sim, monkeypatch, {"0-first": grow})
+    name = f"homes/{ROLE}/work/a/0-first"
+    assert members[name].size == 20000 and contents[name] == b"x" * 20000
+    assert contents[f"homes/{ROLE}/work/a/zz-temporary"] == b"temporary"
+
+
+def test_export_leaves_out_entries_whose_type_changes_or_that_are_not_files(
+    sim, monkeypatch
+):
+    def directory_to_file(entry):
+        entry.rmdir()
+        entry.write_text("now a file")  # the directory open fails with ENOTDIR
+
+    def file_to_fifo(entry):
+        entry.unlink()
+        os.mkfifo(entry)  # a nonblocking open succeeds on a FIFO without a writer
+
+    def file_to_directory(entry):
+        entry.unlink()
+        entry.mkdir()  # a read-only open succeeds on a directory
+
+    changes = {"run": directory_to_file, "zz-temporary": file_to_fifo,
+               "zz-was-file": file_to_directory}
+    real_stat = guest.os.stat
+
+    def stat_then_change(name, *args, **kwargs):
+        entry = real_stat(name, *args, **kwargs)
+        change = changes.pop(name, None) if kwargs.get("dir_fd") is not None else None
+        if change is not None:
+            change(sim.tree / "home" / ACCOUNT / "work" / "a" / name)
+        return entry
+
+    def prepare(work):
+        (work / "a" / "zz-was-file").write_text("file")
+        os.mkfifo(work / "a" / "pipe")  # never archived, and never blocks the walk
+        monkeypatch.setattr(guest.os, "stat", stat_then_change)
+
+    members, _, _ = live_export(sim, monkeypatch, {}, prepare=prepare)
+    assert not changes, "every entry changed after it was looked at"
+    prefix = f"homes/{ROLE}/work/a"
+    assert {name for name in members if name.startswith(prefix + "/")} == {f"{prefix}/0-first"}
+
+
+def test_export_skips_a_link_swapped_for_a_file_before_it_is_read(sim, monkeypatch):
+    real_readlink = guest.os.readlink
+
+    def swapped(name, *args, **kwargs):
+        if name == "outside":
+            target = sim.tree / "home" / ACCOUNT / "work" / "outside"
+            target.unlink()
+            target.write_text("not a link any more")
+        return real_readlink(name, *args, **kwargs)
+
+    monkeypatch.setattr(guest.os, "readlink", swapped)
+    members, _, _ = live_export(sim, monkeypatch, {})
+    assert f"homes/{ROLE}/work/outside" not in members
+    assert f"homes/{ROLE}/work/a/0-first" in members
+
+
+@pytest.mark.parametrize(
+    "code", [errno.EWOULDBLOCK, errno.ENXIO, errno.EACCES], ids=errno.errorcode.get
+)
+def test_export_leaves_out_an_entry_it_cannot_open(sim, monkeypatch, code):
+    real_open = guest.os.open
+
+    def refuse(name, *args, **kwargs):
+        if name == "zz-temporary" and kwargs.get("dir_fd") is not None:
+            raise OSError(code, os.strerror(code))
+        return real_open(name, *args, **kwargs)
+
+    monkeypatch.setattr(guest.os, "open", refuse)
+    members, contents, _ = live_export(sim, monkeypatch, {})
+    assert f"homes/{ROLE}/work/a/zz-temporary" not in members
+    assert contents[f"homes/{ROLE}/work/a/0-first"] == b"x" * 20000
+
 @pytest.mark.parametrize("operation", ["sample", "storage", "stop"])
 def test_controller_readonly_calls_skip_global_lock(
     sim, provisioned, monkeypatch, capsys, operation
@@ -1991,6 +2155,31 @@ def test_launch_heals_only_substituted_scratch(sim, provisioned, kind, capsys):
     else:
         assert not list(scratch.iterdir())
         assert "replaced_non_directory" in diagnostic
+
+
+@pytest.mark.parametrize("operation", ["dispose", "settle"])
+def test_a_docker_reply_nested_too_deeply_never_skips_the_slice_stop(
+    sim, provisioned, monkeypatch, operation
+):
+    original = sim.run
+
+    def run(argv, **options):
+        if argv[0] == "/usr/bin/setpriv":
+            return SimpleNamespace(stdout="[" * 100000 + "]" * 100000)
+        return original(argv, **options)
+
+    monkeypatch.setattr(sim, "run", run)
+    reports = guest.reclaim_docker(provisioned, guest.time.monotonic() + 60)
+    assert all(report["skipped"] == {"docker_error": 1, **({"stop_failed": 1}
+               if name == "docker_containers" else {})} for name, report in reports.items())
+    sim.commands.clear()
+    if operation == "dispose":
+        assert guest.dispose_role(ROLE)["disposed"] == ROLE
+    else:
+        reclaim = {}
+        guest.settle(provisioned, reclaim=reclaim)  # a launch that asks for clean-up
+        assert reclaim["categories"]["docker_containers"]["skipped"]["docker_error"] == 1
+    assert ["systemctl", "stop", f"user-{UID}.slice"] in sim.commands
 
 
 @pytest.mark.parametrize("code,reason", [(7, "docker_unavailable"), (22, "docker_error"),
@@ -2246,6 +2435,16 @@ def test_retirement_strips_the_run_proxy_from_the_roles_docker_settings(sim, mon
     }
     guest.retire_role("r-e2")
     assert not (Path(other["home"]) / ".docker").exists()
+
+
+def test_retirement_rewrites_docker_settings_nested_too_deeply_to_read(sim):
+    info = guest.provision(ROLE)
+    config = Path(info["home"]) / ".docker" / "config.json"
+    config.parent.mkdir()
+    config.write_text('{"a":' * 100000 + "{}" + "}" * 100000)
+    guest.retire_role(ROLE)
+    assert json.loads(config.read_text()) == {}
+    assert guest.database()["roles"][ROLE]["retired"] is True
 
 
 def test_a_fifo_in_place_of_the_docker_settings_never_blocks_and_counts_as_none(sim):

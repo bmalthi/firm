@@ -139,7 +139,7 @@ def discover_firms(firms_directory: Path) -> list[Path]:
             for child in firms_directory.iterdir()
             if child.is_dir()
             and not child.name.startswith(".")
-            and (child / "durable" / "firm.json").is_file()
+            and (child / "durable" / "firm.sqlite3").is_file()
         ),
         key=lambda path: path.name,
     )

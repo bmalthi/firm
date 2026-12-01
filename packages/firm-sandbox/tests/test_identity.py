@@ -70,3 +70,28 @@ def test_load_rejects_an_oversized_identity_file(tmp_path):
     config.identity_file.write_text(padded)
     with pytest.raises(RuntimeError, match="Unsafe firm identity file"):
         load_runtime_id(config)
+
+
+def test_a_failed_identity_write_leaves_no_file_behind(tmp_path, monkeypatch):
+    config = Config(tmp_path)
+
+    def full(descriptor):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "fsync", full)
+    with pytest.raises(OSError, match="No space"):
+        ensure_runtime_id(config)
+    assert not config.identity_file.exists()
+    assert list(config.durable.iterdir()) == []
+    monkeypatch.undo()
+    runtime_id = ensure_runtime_id(config)
+    assert load_runtime_id(config) == runtime_id
+
+
+def test_a_concurrent_creators_identity_wins(tmp_path):
+    config = Config(tmp_path)
+    config.durable.mkdir(mode=0o700)
+    config.identity_file.write_text(json.dumps({"runtime_id": "0123456789abcdef"}))
+    config.identity_file.chmod(0o600)
+    assert ensure_runtime_id(config) == "0123456789abcdef"
+    assert [path.name for path in config.durable.iterdir()] == ["firm.json"]

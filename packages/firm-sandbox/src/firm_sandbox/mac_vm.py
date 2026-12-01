@@ -30,9 +30,9 @@ from .commands import (
     parse_lima_list,
     resize_instance,
 )
-from .guest_control import GuestControl, lifecycle, private_directory, read_record, save
+from .guest_control import GuestControl, lifecycle, read_record, save
 from .host_network import HostNetwork
-from .host_paths import _copy_file, atomic_write_bytes
+from .host_paths import _copy_file, atomic_write_bytes, private_directory
 from .models import VMSettings
 
 INSTANCE = "mac"
@@ -273,7 +273,7 @@ class MacVM(GuestControl):
             [self.lima, "list", "--json", "base"], env={"LIMA_HOME": str(image / "lima")}
         )
         rows = parse_lima_list(listing.stdout)
-        if len(rows) != 1 or rows[0].get("status") != "Stopped":
+        if len(rows) != 1 or lima_status(rows[0]) != "stopped":
             raise ValueError("Base image must be stopped before cloning")
         return base
 

@@ -111,6 +111,14 @@ def setup(tmp_path):
             runner.close()
 
 
+def reserve(service):
+    """Durably reserve one summary run as ``summarize`` does, or None when refused."""
+    reserved = service._reserve_run(
+        summary_snapshot().input_bytes, service._summary_reservation(None), "summary", None
+    )
+    return None if isinstance(reserved, str) else reserved
+
+
 def test_real_sandbox_facade_supports_summary_stream_and_cleanup(tmp_path):
     # A real facade, with its own launch bookkeeping, over a Linux VM that never boots.
     box = Sandbox(
@@ -165,7 +173,7 @@ def test_summary_inventory_is_recognized_and_slot_account_remains_reusable(setup
     host.start()
     with runtime.store.read() as db:
         assert db.execute("SELECT state FROM summary_runs").fetchone()[0] == "summarized"
-    assert runtime.summary_service._reserve(summary_snapshot(), None)[1]["stateless_slot"] == 0
+    assert reserve(runtime.summary_service)[1]["stateless_slot"] == 0
 
 
 def test_unregistered_summary_prefix_does_not_bypass_inventory_ownership(setup):
@@ -181,7 +189,7 @@ def test_unregistered_summary_prefix_does_not_bypass_inventory_ownership(setup):
 
 def test_failed_launch_handle_requires_inventory_after_launch_settles(setup):
     runtime, box, runner, host = setup
-    run_id, _ = runtime.summary_service._reserve(summary_snapshot(), None)
+    run_id, _ = reserve(runtime.summary_service)
     handle = summaries._SummaryHandle(SummaryLaunch(run_id, "fixture", 30))
     runner._handles[run_id] = handle
     handle.launch_pending = False
@@ -201,7 +209,7 @@ def test_new_failed_launch_cannot_use_inventory_from_before_its_reservation(setu
 
     def create_after_inventory():
         inventory = original_inventory()
-        run_id, reservation = runtime.summary_service._reserve(summary_snapshot(), None)
+        run_id, reservation = reserve(runtime.summary_service)
         handle = summaries._SummaryHandle(SummaryLaunch(run_id, "fixture", 30))
         handle.launch_pending = False
         handle.result.set_exception(RuntimeError("sandbox call failed after creation"))
@@ -229,7 +237,7 @@ def test_one_late_summary_is_powered_off_while_another_launch_remains_pending(se
     runtime, box, runner, host = setup
     handles = []
     for _ in range(2):
-        run_id, reservation = runtime.summary_service._reserve(summary_snapshot(), None)
+        run_id, reservation = reserve(runtime.summary_service)
         handle = summaries._SummaryHandle(SummaryLaunch(
             run_id, "fixture", 30, stateless_slot=reservation["stateless_slot"],
         ))
@@ -303,7 +311,7 @@ def test_pending_start_timeout_and_dead_network_hard_stop_retain_ownership(setup
 
 def test_failed_slot_cleanup_survives_poweroff_without_preventing_firm_stop(setup, monkeypatch):
     runtime, box, runner, host = setup
-    run_id, reservation = runtime.summary_service._reserve(summary_snapshot(), None)
+    run_id, reservation = reserve(runtime.summary_service)
     runtime.summary_service._inflight.discard(run_id)  # The unavailable caller already returned.
     run = Run(summaries.summary_role_id(run_id, reservation["stateless_slot"]), run_id, "f" * 64)
     box.invocations[run_id] = [run, False, b"", 125]
@@ -319,10 +327,10 @@ def test_failed_slot_cleanup_survives_poweroff_without_preventing_firm_stop(setu
     with runtime.store.read() as db:
         row = db.execute("SELECT state FROM summary_runs WHERE run_id=?", (run_id,)).fetchone()
         assert row[0] == "running"
-    assert runtime.summary_service._reserve(summary_snapshot(), None)[1]["stateless_slot"] == 1
+    assert reserve(runtime.summary_service)[1]["stateless_slot"] == 1
     dirty = False
     host.reconcile()
-    assert runtime.summary_service._reserve(summary_snapshot(), None)[1]["stateless_slot"] == 0
+    assert reserve(runtime.summary_service)[1]["stateless_slot"] == 0
 
 
 def test_stream_limit_stops_collection_before_unbounded_allocation(setup):
@@ -340,7 +348,7 @@ def test_stream_limit_stops_collection_before_unbounded_allocation(setup):
 @pytest.mark.parametrize("closure", ["drain", "hard", "expired", "replay"])
 def test_summary_gate_is_one_use_and_refuses_closed_or_expired_launches(setup, closure):
     runtime, box, runner, host = setup
-    run_id, reservation = runtime.summary_service._reserve(summary_snapshot(), None)
+    run_id, reservation = reserve(runtime.summary_service)
     token = reservation["start_token"]
     with pytest.raises(FirmError):
         runtime.authenticate(token)
@@ -357,7 +365,7 @@ def test_summary_gate_is_one_use_and_refuses_closed_or_expired_launches(setup, c
 
 def test_http_summary_gate_accepts_only_the_separate_one_use_token(setup):
     runtime, box, runner, host = setup
-    run_id, reservation = runtime.summary_service._reserve(summary_snapshot(), None)
+    run_id, reservation = reserve(runtime.summary_service)
     app = build_http_app(
         runtime, allowed_hosts=["testserver"], allowed_origins=["http://testserver"]
     )
@@ -461,7 +469,7 @@ def test_unexpected_off_observation_does_not_release_a_launch_that_settles_after
     setup, monkeypatch
 ):
     runtime, box, runner, host = setup
-    run_id, _ = runtime.summary_service._reserve(summary_snapshot(), None)
+    run_id, _ = reserve(runtime.summary_service)
     handle = summaries._SummaryHandle(SummaryLaunch(run_id, "fixture", 30))
     runner._handles[run_id] = handle
     host.stop()

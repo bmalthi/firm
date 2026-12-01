@@ -25,11 +25,15 @@ from .provider_contract import (
     SubscriptionWarning,
     SubscriptionWindow,
     category_for_code,
+    iter_events,
+    log_text,
+    model_name,
     reset_at,
     retry_after_seconds,
     safe_code,
     summary_error,
     token_count,
+    token_sum,
     tool_name,
 )
 from .provider_definitions import PROVIDER_DEFINITIONS, resolve_model
@@ -56,7 +60,6 @@ class ClaudeProvider:
         model: str,
         effort: str,
         auth_file: Path,
-        executable: str | None = None,
     ) -> None:
         try:
             self.model = resolve_model("claude", text_setting(model, "model"))
@@ -77,24 +80,9 @@ class ClaudeProvider:
         if not isinstance(auth_file, Path):
             raise TypeError("auth_file must be a Path")
         self.auth_file = auth_file
-        if executable is None:
-            self.executable = None
-            return
-        try:
-            self.executable = text_setting(executable, "executable")
-        except ValueError as exc:
-            raise ProviderSetupError(
-                category="config", code="invalid_executable", message=str(exc)
-            ) from None
-        if not self.executable.startswith("/"):
-            raise ProviderSetupError(
-                category="config",
-                code="invalid_executable",
-                message="executable must be an absolute sandbox path",
-            )
 
     def _executable(self, layout: Layout) -> str:
-        return self.executable or f"{layout.tools}/claude"
+        return f"{layout.tools}/claude"
 
     def validate_credentials(self):
         claude_auth.validate_credentials(self.auth_file)
@@ -387,9 +375,12 @@ def _error(
         "process_exit": "Claude exited before completing the turn",
         "invalid_output": "Claude did not produce a valid completed turn",
     }
-    # A launcher setup failure is local to one role's sandbox (a replaced session link,
-    # a full disk): it never names a shared configuration fault, so it holds nothing.
-    category = "unknown" if kind == "launcher_setup" else category_for_code(code)
+    # Firm's own launch failures (a closed activation gate, a replaced session link, a
+    # full disk) never name a shared provider fault, and a role can print one, so they
+    # hold nothing.
+    category = (
+        "unknown" if kind in {"activation_gate", "launcher_setup"} else category_for_code(code)
+    )
     return ProviderError(
         kind=kind,
         category=category,
@@ -407,11 +398,7 @@ def _claude_usage(mapping: object) -> tuple[int | None, int | None, int | None, 
     plain = token_count(mapping, "input_tokens")
     created = token_count(mapping, "cache_creation_input_tokens")
     read = token_count(mapping, "cache_read_input_tokens")
-    inputs = (
-        None
-        if plain is None and created is None and read is None
-        else sum(value or 0 for value in (plain, created, read))
-    )
+    inputs = token_sum(plain, created, read)
     reasoning = token_count(mapping, "reasoning_output_tokens")
     details = mapping.get("output_tokens_details")
     thinking = token_count(details, "thinking_tokens")
@@ -434,7 +421,7 @@ def _claude_context(
     inputs, _, output, _ = usage
     if provisional:
         return inputs
-    return inputs + output if inputs is not None and output is not None else None
+    return token_sum(inputs, output) if inputs is not None and output is not None else None
 
 
 def parse_tool_calls(logs: bytes | str) -> dict[str, int]:
@@ -443,17 +430,10 @@ def parse_tool_calls(logs: bytes | str) -> dict[str, int]:
     Claude streams one assistant event per content block and repeats a request's usage
     across them, so blocks are deduplicated by their own identifier where one is given.
     """
-    raw = logs.decode(errors="replace") if isinstance(logs, bytes) else logs
-    if not isinstance(raw, str):
-        raise TypeError("logs must be bytes or str")
     tally: Counter[str] = Counter()
     seen: set[str] = set()
-    for line in raw.splitlines():
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict) or event.get("type") != "assistant":
+    for _, event in iter_events(log_text(logs)):
+        if event.get("type") != "assistant":
             continue
         message = event.get("message")
         if not isinstance(message, dict):
@@ -475,9 +455,7 @@ def parse_tool_calls(logs: bytes | str) -> dict[str, int]:
 
 def parse_usage(logs: bytes | str) -> ProviderUsage | None:
     """Separate terminal accounting from per-request context occupancy."""
-    raw = logs.decode(errors="replace") if isinstance(logs, bytes) else logs
-    if not isinstance(raw, str):
-        raise TypeError("logs must be bytes or str")
+    raw = log_text(logs)
     requests: dict[str, tuple[int | None, int | None, int | None, int | None]] = {}
     terminal = None
     terminal_iterations: list[tuple[int | None, int | None, int | None, int | None]] = []
@@ -485,18 +463,11 @@ def parse_usage(logs: bytes | str) -> ProviderUsage | None:
     compactions = 0
     current_model = None
     assistant_after_compaction = False
-    for index, line in enumerate(raw.splitlines()):
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
+    for index, event in iter_events(raw):
         if event.get("type") == "assistant":
             message = event.get("message")
             if isinstance(message, dict):
-                model = message.get("model")
-                if isinstance(model, str) and model.strip():
+                if model := model_name(message.get("model")):
                     current_model = model
                 usage = _claude_usage(message.get("usage"))
                 if any(value is not None for value in usage):
@@ -523,8 +494,7 @@ def parse_usage(logs: bytes | str) -> ProviderUsage | None:
                         if (parsed := _claude_usage(item))
                         and any(value is not None for value in parsed)
                     ]
-            model = event.get("model")
-            if isinstance(model, str) and model.strip():
+            if model := model_name(event.get("model")):
                 current_model = model
         if event.get("type") == "system" and event.get("subtype") == "compact_boundary":
             compactions += 1
@@ -557,10 +527,10 @@ def parse_usage(logs: bytes | str) -> ProviderUsage | None:
             )
             for _, details in candidates:
                 if isinstance(details, dict):
-                    candidate_window = details.get("contextWindow")
+                    candidate_window = token_count(details, "contextWindow")
                     if candidate_window is None:
-                        candidate_window = details.get("context_window")
-                    if type(candidate_window) is int and candidate_window > 0:
+                        candidate_window = token_count(details, "context_window")
+                    if candidate_window is not None and candidate_window > 0:
                         window = candidate_window
                         break
     values = list(requests.values())
@@ -578,10 +548,7 @@ def parse_usage(logs: bytes | str) -> ProviderUsage | None:
     ):
         return None
     request_totals = tuple(
-        sum(value[position] or 0 for value in values)
-        if any(value[position] is not None for value in values)
-        else None
-        for position in range(4)
+        token_sum(*(value[position] for value in values)) for position in range(4)
     )
     totals_source = (
         tuple(
@@ -607,16 +574,9 @@ def parse_usage(logs: bytes | str) -> ProviderUsage | None:
 
 def parse_subscription(logs: bytes | str) -> SubscriptionObservation | None:
     """Return the latest structured subscription allowance event, if any."""
-    raw = logs.decode(errors="replace") if isinstance(logs, bytes) else logs
-    if not isinstance(raw, str):
-        raise TypeError("logs must be bytes or str")
     latest = None
-    for index, line in enumerate(raw.splitlines()):
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict) or event.get("type") != "rate_limit_event":
+    for index, event in iter_events(log_text(logs)):
+        if event.get("type") != "rate_limit_event":
             continue
         info = event.get("rate_limit_info")
         if not isinstance(info, dict):
@@ -729,12 +689,7 @@ def _refused_reset(info: dict) -> float | None:
 
 def parse_result(logs: bytes | str, exit_code: int) -> ProviderResult:
     """Extract the exact session, terminal text, and bounded structured errors."""
-    if isinstance(logs, bytes):
-        raw = logs.decode(errors="replace")
-    elif isinstance(logs, str):
-        raw = logs
-    else:
-        raise TypeError("logs must be bytes or str")
+    raw = log_text(logs)
     if isinstance(exit_code, bool) or not isinstance(exit_code, int):
         raise TypeError("exit_code must be an integer")
 
@@ -745,16 +700,10 @@ def parse_result(logs: bytes | str, exit_code: int) -> ProviderResult:
     launcher_failure = None
     refused_resets = []
     refused_reset_unknown = False
-    for line in raw.splitlines():
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
+    for _, event in iter_events(raw):
         if event.get("type") == "firm.launch_failed":
             kind = event.get("kind")
-            if kind in {"activation_gate", "launcher_setup"}:
+            if kind in ("activation_gate", "launcher_setup"):
                 launcher_failure = (kind, _event_code(event))
             continue
         candidate = event.get("session_id")
@@ -769,7 +718,7 @@ def parse_result(logs: bytes | str, exit_code: int) -> ProviderResult:
                 session_id = candidate
         if event.get("type") == "result":
             terminal = event
-        elif event.get("type") in {"error", "turn.failed"} or (
+        elif event.get("type") in ("error", "turn.failed") or (
             event.get("type") == "assistant" and _event_code(event) is not None
         ):
             native_failure = event

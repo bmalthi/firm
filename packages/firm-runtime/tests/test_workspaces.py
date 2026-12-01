@@ -1,4 +1,3 @@
-import hashlib
 
 import pytest
 from runtime_test_support import local_runner
@@ -7,7 +6,6 @@ from firm_runtime.errors import FirmError
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import Store
 from firm_runtime.workspaces import (
-    database_identity,
     ensure_runtime_role,
     grants_for,
     provision_runtime_role,
@@ -54,35 +52,6 @@ def firm(tmp_path):
         runtime.store, tmp_path, employee_id, files=files
     )
     return runtime, tmp_path
-
-
-def test_an_existing_firm_keeps_its_file_server_after_upgrade(tmp_path):
-    """A firm whose file server an older runtime bound to sha256(discovery_cursor)."""
-    tmp_path.chmod(0o700)
-    files = file_server(tmp_path)
-    path = tmp_path / ".state/runtime.sqlite3"
-    store = Store.scratch(path)
-    legacy = "5a" * 32
-    with store.transaction() as db:
-        db.execute("DELETE FROM runtime_secrets")
-        db.execute("INSERT INTO runtime_secrets VALUES('discovery_cursor',?)", (legacy,))
-    files.bind_identity(hashlib.sha256(legacy.encode()).hexdigest())
-    with pytest.raises(ValueError, match="different runtime database"):
-        files.bind_identity(hashlib.sha256(("0" * 64).encode()).hexdigest())
-
-    runtime = Runtime(Store.scratch(path))
-    runtime.lifecycle.initialize(
-        "test",
-        "Build",
-        {"max_active": 8, "staffing": False, "founder_profile": "default",
-         "profiles": {"default": {}}},
-    )
-    with runtime.store.read() as db:
-        assert database_identity(db) == files.database_identity()
-    assert provision_runtime_role(runtime.store, tmp_path, "founder", files=files)
-    assert ensure_runtime_role(runtime.store, tmp_path, "founder", files=files) == (
-        workspace_path(files, "founder")
-    )
 
 
 def hire(runtime, parent, slug):

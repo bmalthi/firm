@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import secrets
 from pathlib import Path
 
-from .host_paths import UnsafePrivateFile, read_private_json
+from .host_paths import UnsafePrivateFile, create_if_absent, read_private_json
 
 # runtime_id identifies this firm's sandbox installation and is the only key.
 REQUIRED_KEYS = {"runtime_id"}
@@ -47,12 +46,8 @@ def ensure_runtime_id(config) -> str:
     config.durable.mkdir(mode=0o700, exist_ok=True)
     runtime_id = secrets.token_hex(8)
     payload = json.dumps({"runtime_id": runtime_id}, sort_keys=True, separators=(",", ":"))
-    try:
-        descriptor = os.open(config.identity_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
+    # Whole or absent: a write that fails never leaves an empty file every later
+    # construction would refuse. A concurrent creator's ID wins.
+    if not create_if_absent(config.identity_file, payload.encode()):
         return load_runtime_id(config)
-    with os.fdopen(descriptor, "w") as handle:
-        handle.write(payload)
-        handle.flush()
-        os.fsync(handle.fileno())
     return runtime_id

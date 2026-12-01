@@ -27,6 +27,7 @@ from .workspaces import grants_for, sandbox_role_id
 
 FOUNDER_ID = "founder"
 MAX_REASON_BYTES = 8 * 1024
+MAX_MANDATE_BYTES = 128 * 1024
 MAX_ROLE_DEPTH = 16
 MAX_ADDRESS_CHARS = 1024
 ROLE_SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -40,13 +41,10 @@ class Lifecycle:
         self,
         store: Store,
         messaging: Any,
-        *,
-        id_factory: Callable[[], str] | None = None,
     ) -> None:
         self.store = store
         self.appointments = Appointments(store, messaging)
         self.messaging = messaging
-        self._id_factory = id_factory
         self.provision_role: Callable[[str], None] | None = None
         # The execution host replaces this with its sandbox's per-role layout on entry;
         # offline previews use the same pure function.
@@ -167,7 +165,7 @@ class Lifecycle:
             if actor_id in {OWNER, OPERATIONS}:
                 raise FirmError("only an active employee may hire a direct report")
             actor = self.store.require_actor(db, actor_id)
-            config = json.loads(self.store.firm(db)["config_json"])
+            config = self.store.config(db)
             address = f"{actor['address']}/{slug}"
             _require_address(address)
 
@@ -184,11 +182,7 @@ class Lifecycle:
                 ).fetchone()
                 if occupied is not None:
                     raise FirmError("role address is already in use")
-                employee_id = (
-                    self._id_factory() if self._id_factory else self.store.allocate_employee_id(db)
-                )
-                if not isinstance(employee_id, str) or not employee_id:
-                    raise RuntimeError("employee ID factory returned an invalid ID")
+                employee_id = self.store.allocate_employee_id(db)
                 now = self.store.clock()
                 try:
                     db.execute(
@@ -294,7 +288,7 @@ class Lifecycle:
                     "VALUES(?,?,?,?,?,?)",
                     (employee_id, revision, actor_id, mandate, reason, self.store.clock()),
                 )
-                if json.loads(self.store.firm(db)["config_json"]).get("staffing"):
+                if self.store.config(db).get("staffing"):
                     guidance.request_reassessment(db, employee_id, revision)
                 role = self.store.role(db, employee_id)
                 result = {
@@ -340,8 +334,8 @@ class Lifecycle:
     ) -> dict:
         """Retire one direct report while preserving its execution and drive workspace.
 
-        Retirement stops new admissions; a work period already running drains to its
-        normal finish, while pending reminders and requests end now.
+        Retirement stops new admissions and stops a work period already running, as the
+        owner's stop-role does; pending reminders and requests end now.
         """
         _require_reason(reason, required=True)
         payload = {"employee_id": employee_id, "reason": reason}
@@ -373,6 +367,22 @@ class Lifecycle:
                         "WHERE employee_id=?",
                         (employee_id,),
                     )
+                    # A retired role has no Firm tools or credential refresh, so its open
+                    # run is stopped the way stop-role stops one; the dispatcher ends it.
+                    for (activation_id,) in db.execute(
+                        "SELECT activation_id FROM activations WHERE employee_id=? "
+                        "AND state IN ('admitted','running')",
+                        (employee_id,),
+                    ).fetchall():
+                        db.execute(
+                            "UPDATE activations SET token_hash=NULL WHERE activation_id=?",
+                            (activation_id,),
+                        )
+                        db.execute(
+                            "UPDATE sandbox_runs SET stop_cause='owner_stop' "
+                            "WHERE activation_id=? AND stop_cause IS NULL",
+                            (activation_id,),
+                        )
                     db.execute("DELETE FROM execution_requests WHERE employee_id=?", (employee_id,))
                     cancel_for_role(db, employee_id, self.store.clock())
                     self.messaging.retire(db, employee_id)
@@ -525,6 +535,8 @@ def _require_address(address: str) -> None:
 def _require_mandate(mandate: str) -> None:
     if not isinstance(mandate, str) or not mandate.strip():
         raise FirmError("mandate must be a non-empty string")
+    if len(mandate.encode()) > MAX_MANDATE_BYTES:
+        raise FirmError(f"mandate must be at most {MAX_MANDATE_BYTES // 1024} KiB")
 
 
 def _require_revision(revision: int) -> None:

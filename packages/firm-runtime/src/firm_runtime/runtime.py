@@ -25,7 +25,7 @@ from .owner import OwnerControls
 from .prompt_resources import render
 from .reminders import Reminders
 from .requests import OwnerRequests
-from .scheduling import acknowledge_opportunities
+from .scheduling import IDLE_REVIEW_SOURCE, acknowledge_opportunities
 from .store import CONTROL_PRIORITY, OPERATIONS, ORDINARY_PRIORITY, OWNER, Store, encoded
 from .summaries import SummaryService
 from .telemetry import ContextTelemetry, handoff_checklist
@@ -269,17 +269,10 @@ class Runtime:
         """Runnable employees in admission order."""
         if now is None:
             now = self.store.clock()
-        wait_guidance = (self.accounts.config(db).get("staffing") is not False
+        wait_guidance = (self.store.config(db).get("staffing") is not False
                          and self.levels.can_select())
         source = (
-            "SELECT d.employee_id,0 AS priority,m.sequence AS ready_at FROM message_deliveries d "
-            "JOIN messages m USING(message_id) JOIN roles r ON r.employee_id=d.employee_id "
-            "WHERE d.disposition='pending' AND m.sequence>r.last_offered_message_sequence "
-            "AND (d.scheduling_ready_at IS NULL OR d.scheduling_ready_at<=?) "
-            "AND NOT EXISTS(SELECT 1 FROM message_deliveries older JOIN messages om "
-            "USING(message_id) WHERE older.employee_id=d.employee_id "
-            "AND older.disposition='pending' AND om.sequence>r.last_offered_message_sequence "
-            "AND om.sequence<m.sequence AND older.scheduling_ready_at>?)"
+            IDLE_REVIEW_SOURCE
             if idle else "SELECT employee_id,priority,ready_at FROM scheduling_opportunities "
             "WHERE ready_at<=?"
         )
@@ -313,7 +306,7 @@ class Runtime:
             active = db.execute(
                 "SELECT COUNT(*) FROM activations WHERE state IN ('admitted','running')"
             ).fetchone()[0]
-            if active >= json.loads(firm["config_json"])["max_active"]:
+            if active >= self.store.config(db)["max_active"]:
                 return None
             now = self.store.clock()
             self.llm_service._sweep_expired(db, now)
@@ -372,7 +365,7 @@ class Runtime:
             fresh = role["session_id"] is None
             manager = self.store.resolve(db, role["manager_id"])
             selection = guidance.encoded(
-                guidance.effective(db, role, json.loads(firm["config_json"]))
+                guidance.effective(db, role, self.store.config(db))
             )
             context = {
                 "guidance": selection,
@@ -662,6 +655,9 @@ class Runtime:
                 failure = "provider: mcp_connection_unavailable"
             if outcome == "failed" and activation["launch_attempted_at"] is None:
                 raise FirmError("a failed launch must have a recorded attempt")
+            # After the catalog downgrade, which turns an unstarted completion into a failure.
+            if outcome == "completed" and activation["state"] != "running":
+                raise FirmError("unstarted execution cannot complete")
             role = self.store.role(db, activation["employee_id"])
             now = self.store.clock()
             session_resumable = not discard_session and (
@@ -674,16 +670,13 @@ class Runtime:
                     is not None
                 )
             )
-            try:
-                snapshot_items = json.loads(activation["wake_snapshot"])
-            except (TypeError, ValueError):
-                snapshot_items = []
+            # Only admit writes the snapshot. Its idle_inbox_review item has no priority.
+            snapshot_items = json.loads(activation["wake_snapshot"])
             wake_priority = max(
                 (
                     item.get("priority", ORDINARY_PRIORITY)
                     for item in snapshot_items
-                    if isinstance(item, dict)
-                    and type(item.get("priority")) is int
+                    if type(item.get("priority")) is int
                 ),
                 default=ORDINARY_PRIORITY,
             )
@@ -695,7 +688,10 @@ class Runtime:
                     is None
                 ):
                     if failure_code != "model_quota_reached":
-                        raise FirmError("failure category requires a provider/account adapter")
+                        raise FirmError(
+                            "an account failure with no bound account requires a "
+                            "provider/account adapter"
+                        )
                     # Nothing shared stands for this session's model, so it is this role's
                     # own failure: the ordinary bounded retries and, if they run out, a
                     # role hold its manager is told about.
@@ -710,8 +706,6 @@ class Runtime:
                 "DELETE FROM discovery_continuations WHERE activation_id=?", (activation_id,)
             )
             if outcome == "completed":
-                if activation["state"] != "running":
-                    raise FirmError("unstarted execution cannot complete")
                 db.execute(
                     "UPDATE roles SET attempt_count=0,recovery_episode=?,retry_at=NULL "
                     "WHERE employee_id=?",
@@ -779,35 +773,22 @@ class Runtime:
                 unstarted_idle_review = (
                     activation["started_at"] is None
                     and bool(snapshot_items)
-                    and all(
-                        isinstance(item, dict) and item.get("reason") == "idle_inbox_review"
-                        for item in snapshot_items
-                    )
+                    and all(item["reason"] == "idle_inbox_review" for item in snapshot_items)
                 )
 
                 def restore_unstarted_reasons(ready_at: float | None = None) -> None:
                     if activation["started_at"] is not None:
                         return
                     for item in snapshot_items:
-                        if not isinstance(item, dict):
-                            continue
-                        item_reason = item.get("reason")
-                        if item_reason in WAKE_REASONS - {"message", "idle_inbox_review"}:
-                            item_priority = (
-                                item["priority"]
-                                if type(item.get("priority")) is int
-                                else wake_priority
-                            )
-                            item_source = (
-                                item["source_id"] if isinstance(item.get("source_id"), str) else ""
-                            )
+                        # These came from execution_requests, so priority and source are set.
+                        if item["reason"] in WAKE_REASONS - {"message", "idle_inbox_review"}:
                             self.store.request_execution(
                                 db,
                                 role["employee_id"],
-                                item_reason,
-                                item_priority,
+                                item["reason"],
+                                item["priority"],
                                 ready_at=ready_at,
-                                source_id=item_source,
+                                source_id=item["source_id"],
                             )
 
                 if (category == "owner_stop"
@@ -858,7 +839,7 @@ class Runtime:
                             priority=CONTROL_PRIORITY,
                         )
                     else:
-                        config = json.loads(self.store.firm(db)["config_json"])
+                        config = self.store.config(db)
                         delays = config.get("retry_delays", RETRY_DELAYS)
                         ready = max(now + delays[attempts - 1], retry_after or 0)
                         db.execute(

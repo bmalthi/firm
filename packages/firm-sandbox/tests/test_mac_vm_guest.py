@@ -1861,7 +1861,7 @@ def test_reclaim_refuses_mounted_drive_before_any_deletion(station, monkeypatch)
     assert (station.temp / "Deleting-device").read_text() == "kept"
 
 
-def test_reclaim_unlinks_symlinks_and_skips_hard_links(station, tmp_path):
+def test_reclaim_unlinks_symlinks_and_hard_link_names(station, tmp_path):
     outside = tmp_path / "another-account"
     outside.mkdir()
     sentinel = outside / "sentinel"
@@ -1869,12 +1869,38 @@ def test_reclaim_unlinks_symlinks_and_skips_hard_links(station, tmp_path):
     (station.home / "linked").symlink_to(outside, target_is_directory=True)
     (station.home / "homebrew").symlink_to("/opt/homebrew")
     os.link(sentinel, station.home / "hard-link")
+    # Two names for one file, both in scratch, as a local git clone makes.
+    packs = [station.home / f"scratch/{clone}/.git/objects/pack" for clone in ("a", "b")]
+    for pack in packs:
+        pack.mkdir(parents=True)
+    (packs[0] / "objects.pack").write_bytes(b"123456")
+    os.link(packs[0] / "objects.pack", packs[1] / "objects.pack")
+    links = sum(os.lstat(station.home / name).st_size for name in ("linked", "homebrew"))
     report = guest.station_reclaim(guest.station_info(1))
     assert report["completed"] is True
-    assert report["categories"]["home"]["skipped"] == {"hard_link": {"count": 1, "bytes": 4}}
-    assert sentinel.read_text() == "kept" and (station.home / "hard-link").exists()
+    home = report["categories"]["home"]
+    assert home["skipped"] == {}
+    # A name another name outlives frees nothing; the clone's file counts once, at its last.
+    assert home["bytes"] == links + 6
+    assert sentinel.read_text() == "kept" and not os.path.lexists(station.home / "hard-link")
+    assert list((station.home / "scratch").iterdir()) == []
     assert not os.path.lexists(station.home / "linked")
     assert not os.path.lexists(station.home / "homebrew")
+
+
+@pytest.mark.skipif(not hasattr(os, "chflags"), reason="BSD file flags")
+def test_reclaim_skips_a_user_immutable_hard_link(station, tmp_path):
+    sentinel = tmp_path / "sentinel"
+    sentinel.write_text("kept")
+    link = station.home / "locked-link"
+    os.link(sentinel, link)
+    os.chflags(link, stat.UF_IMMUTABLE)
+    try:
+        report = guest.station_reclaim(guest.station_info(1))
+        assert report["categories"]["home"]["skipped"] == {"hard_link": {"count": 1, "bytes": 4}}
+        assert link.exists() and sentinel.stat().st_flags & stat.UF_IMMUTABLE
+    finally:
+        os.chflags(link, 0)
 
 
 def changed_stat(entry, **changes):
@@ -2179,15 +2205,27 @@ def test_new_operations_use_explicit_info_not_default_station(station, tmp_path,
         assert Path(path).stat().st_mode & 0o777 == 0o700
 
 
-def test_mount_refuses_linked_scratch_before_mounting(station, tmp_path, monkeypatch):
+@pytest.mark.parametrize("point", ["drive", "scratch"])
+@pytest.mark.parametrize("kind", ["link", "file"])
+def test_mount_replaces_a_linked_or_file_mount_point_without_following_it(
+    station, tmp_path, monkeypatch, point, kind
+):
     outside = tmp_path / "outside"
     outside.mkdir()
-    (station.home / "scratch").symlink_to(outside, target_is_directory=True)
-    monkeypatch.setattr(guest, "mount_drive", lambda *args: pytest.fail("mounted anyway"))
-    with pytest.raises(OSError):
-        guest.station_mount(
-            {"user": "a", "password": "b", "port": 445, "share": "f"}, guest.station_info(1),
-        )
+    outside.chmod(0o755)
+    if kind == "link":
+        (station.home / point).symlink_to(outside, target_is_directory=True)
+    else:
+        (station.home / point).write_text("left by a lease")
+    mounted = []
+    monkeypatch.setattr(guest, "mount_drive", lambda *args: mounted.append(args))
+    result = guest.station_mount(
+        {"user": "a", "password": "b", "port": 445, "share": "f"}, guest.station_info(1),
+    )
+    assert result["mounted"] is True and len(mounted) == 1
+    for name in ("drive", "scratch"):
+        assert (station.home / name).is_dir() and not (station.home / name).is_symlink()
+    assert list(outside.iterdir()) == [] and outside.stat().st_mode & 0o777 == 0o755
 
 
 def test_mount_unmounts_before_setting_up_directories(station, monkeypatch):

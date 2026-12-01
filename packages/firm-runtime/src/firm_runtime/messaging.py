@@ -31,6 +31,7 @@ MAX_ATTACHMENTS = 10
 MAX_PEEK_BYTES = LIST_RESULT_BYTES - CONTROL_RESERVE_BYTES
 MAX_RESULT_BYTES = DETAIL_RESULT_BYTES - CONTROL_RESERVE_BYTES
 MAX_SELECTION = 100
+DISPOSITION_BATCH = 500
 # How far back context follows a conversation into the ones it continues.
 MAX_CONTINUATION_DEPTH = 5
 NO_RECIPIENT = "no active or paused role at that address"
@@ -152,7 +153,7 @@ class Messaging:
         if notifier is None:
             return
         firm = self.store.firm(db)
-        enabled = json.loads(firm["config_json"]).get("owner", {}).get("notifications", True)
+        enabled = self.store.config(db).get("owner", {}).get("notifications", True)
         if not enabled:
             return
         self.store.after_commit(
@@ -690,20 +691,25 @@ class Messaging:
                 "UPDATE message_read_sequence SET sequence=sequence+1 "
                 "WHERE singleton=1 RETURNING sequence"
             ).fetchone()[0]
-        placeholders = ",".join("?" for _ in message_ids)
-        db.execute(
-            f"UPDATE message_deliveries SET disposition=?,disposition_at=?,read_sequence=?,"
-            f"read_activation_id=? WHERE employee_id=? AND disposition='pending' "
-            f"AND message_id IN ({placeholders})",
-            (
-                disposition,
-                self.store.clock(),
-                read_sequence,
-                activation_id if disposition == "read" else None,
-                actor_id,
-                *message_ids,
-            ),
-        )
+        now = self.store.clock()
+        # Slices stay well under SQLite's bound-variable limit, which dismiss and clear
+        # could otherwise exceed for one large thread.
+        for start in range(0, len(message_ids), DISPOSITION_BATCH):
+            batch = message_ids[start : start + DISPOSITION_BATCH]
+            placeholders = ",".join("?" for _ in batch)
+            db.execute(
+                f"UPDATE message_deliveries SET disposition=?,disposition_at=?,read_sequence=?,"
+                f"read_activation_id=? WHERE employee_id=? AND disposition='pending' "
+                f"AND message_id IN ({placeholders})",
+                (
+                    disposition,
+                    now,
+                    read_sequence,
+                    activation_id if disposition == "read" else None,
+                    actor_id,
+                    *batch,
+                ),
+            )
 
     def _activation(
         self, db: sqlite3.Connection, actor_id: str, activation_id: str, *,

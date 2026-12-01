@@ -41,7 +41,7 @@ func app(_ pid: pid_t, _ executable: String, started: UInt64) -> ProcessIdentity
     let prelaunch = try LeaseLedger(socketPath: socket)
     try prelaunch.beginLaunch(directory: one)
     let restarted = try LeaseLedger(socketPath: socket)
-    precondition(!restarted.isClean && restarted.launching == one)
+    precondition(!restarted.isClean && restarted.state.launching == one)
     expectThrows({ try restarted.beginLaunch(directory: two) }, "pending launch must block launch")
     let running = [app(900, one + "/One", started: 50)]
     precondition(restarted.remaining(in: running) == ["unverified launch of \(one)"])
@@ -63,8 +63,8 @@ func app(_ pid: pid_t, _ executable: String, started: UInt64) -> ProcessIdentity
     let clone = app(1700, cloneExecutable, started: 80)
     try pendingChrome.identifyLaunch(clone)
     let restartedChrome = try LeaseLedger(socketPath: socket)
-    precondition(restartedChrome.launching == chromeDir)
-    precondition(restartedChrome.launchingIdentity == clone)
+    precondition(restartedChrome.state.launching == chromeDir)
+    precondition(restartedChrome.state.launchingIdentity == clone)
     precondition(restartedChrome.remaining(in: [clone]) == ["unverified launch of \(chromeDir)"])
     expectThrows({ try restartedChrome.abandonLaunch(processes: [clone]) },
       "a live cloned launch must not be abandoned")
@@ -84,7 +84,7 @@ func app(_ pid: pid_t, _ executable: String, started: UInt64) -> ProcessIdentity
     expectThrows({ try trampolined.record(app(951, two + "/Two", started: 60)) },
       "another bundle's executable is not this launch")
     try trampolined.record(sibling)
-    precondition(trampolined.launching == nil && trampolined.apps == [sibling])
+    precondition(trampolined.state.launching == nil && trampolined.state.apps == [sibling])
     precondition(trampolined.remaining(in: [sibling]) == ["pid 950 \(one)/OneHelper"])
     try trampolined.clearAfterVerifiedCleanup(processes: [app(950, one + "/One", started: 61)])
     precondition(trampolined.isClean)
@@ -99,7 +99,7 @@ func app(_ pid: pid_t, _ executable: String, started: UInt64) -> ProcessIdentity
     expectThrows({ try ledger.abandonLaunch(processes: [app(102, two + "/Two", started: 2)]) },
       "a surviving failed launch must stay recorded")
     try ledger.abandonLaunch(processes: [first])
-    precondition(ledger.launching == nil && ledger.apps == [first])
+    precondition(ledger.state.launching == nil && ledger.state.apps == [first])
     let data = try Data(contentsOf: marker(socket))
     let object = try JSONSerialization.jsonObject(with: data) as! [String: Any]
     precondition((object["apps"] as? [[String: Any]])?.count == 1 && object["launching"] == nil)
@@ -113,7 +113,7 @@ func app(_ pid: pid_t, _ executable: String, started: UInt64) -> ProcessIdentity
     // Tracked apps survive a restart and clear only once gone by pid and start time;
     // a reused pid with another start time is a different process.
     let reloaded = try LeaseLedger(socketPath: socket)
-    precondition(reloaded.apps == [first] && !reloaded.isClean)
+    precondition(reloaded.state.apps == [first] && !reloaded.isClean)
     precondition(reloaded.entries(excluding: [first]).isEmpty && reloaded.entries().count == 1)
     expectThrows({ try reloaded.clearAfterVerifiedCleanup(processes: [first]) },
       "a live tracked app must not clear")
@@ -132,7 +132,7 @@ func app(_ pid: pid_t, _ executable: String, started: UInt64) -> ProcessIdentity
       as! [String: Any]
     precondition(((stored["apps"] as! [[String: Any]])[0]["executable"]) is NSNull)
     let reread = try LeaseLedger(socketPath: socket)
-    precondition(reread.isClean == false && reread.apps == [unlinked])
+    precondition(reread.isClean == false && reread.state.apps == [unlinked])
     let execed = ProcessIdentity(pid: 300, uid: 502, executable: one + "/Other", startSeconds: 9,
       startMicroseconds: 7)
     precondition(reread.entries(excluding: [execed]).isEmpty)
@@ -149,7 +149,7 @@ func app(_ pid: pid_t, _ executable: String, started: UInt64) -> ProcessIdentity
     let readOnly = try LeaseLedger(socketPath: socket)
     expectThrows({ try readOnly.beginLaunch(directory: one) }, "an unwritable ledger refuses")
     precondition(chmod(root.path, 0o700) == 0)
-    precondition(readOnly.isClean && readOnly.launching == nil)
+    precondition(readOnly.isClean && readOnly.state.launching == nil)
     precondition(!FileManager.default.fileExists(atPath: marker(socket).path))
     let leftovers = try FileManager.default.contentsOfDirectory(atPath: root.path)
     precondition(leftovers.isEmpty, "a failed write left \(leftovers)")

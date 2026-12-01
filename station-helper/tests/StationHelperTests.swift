@@ -193,7 +193,8 @@ func testHandleStore() throws {
   let element = AXUIElementCreateApplication(getpid())
   let clock = Clock()
   let store = HandleStore(now: { clock.now })
-  let handle = store.put(element, pid: 1)
+  let handle = HandleStore.makeHandle()
+  store.putBatch([(handle, element)], pid: 1)
   _ = try store.get(handle, pid: 1)
   expectThrows("a handle belongs to its pid") { _ = try store.get(handle, pid: 2) }
   expectThrows("an unknown handle") { _ = try store.get("unknown", pid: 1) }
@@ -202,7 +203,8 @@ func testHandleStore() throws {
   clock.now += .seconds(1)
   expectThrows("a handle expires after five minutes") { _ = try store.get(handle, pid: 1) }
   // The next put prunes what expired.
-  let fresh = store.put(element, pid: 1)
+  let fresh = HandleStore.makeHandle()
+  store.putBatch([(fresh, element)], pid: 1)
   precondition(store.count == 1)
   _ = try store.get(fresh, pid: 1)
 

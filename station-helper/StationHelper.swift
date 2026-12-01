@@ -37,10 +37,15 @@ struct Configuration {
     guard accounts.contains(stationUID) else {
       throw HelperError.unavailable("helper UID is outside the configured station range")
     }
+    // build.sh always writes the key and the installer requires it: a bundle without it
+    // is not a station helper, so it fails closed instead of assuming vm-session.
+    guard
+      let value = Bundle.main.object(forInfoDictionaryKey: "FirmStationEnvironment") as? String
+    else {
+      throw HelperError.unavailable("helper bundle has no station environment")
+    }
     let environment = try StationEnvironment.parse(
-      Bundle.main.object(forInfoDictionaryKey: "FirmStationEnvironment") as? String
-        ?? StationEnvironment.virtualMachine.rawValue,
-      isVirtualMachine: StationEnvironment.isVirtualMachine)
+      value, isVirtualMachine: StationEnvironment.isVirtualMachine)
     return Configuration(controlUID: accounts.control, stationUID: stationUID, environment: environment)
   }
 }
@@ -132,12 +137,6 @@ func primitive(_ value: CFTypeRef?, limit: Int = 512) -> Any? {
   if let string = value as? String { return String(string.prefix(limit)) }
   if let number = value as? NSNumber, number.doubleValue.isFinite { return number }
   return nil
-}
-
-func axValue(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
-  var value: CFTypeRef?
-  return AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success
-    ? value : nil
 }
 
 func axRequired(_ result: AXError, _ operation: String) throws {

@@ -20,6 +20,7 @@ from types import SimpleNamespace
 # `python -I` leaves this directory off sys.path; the shared helpers live beside this file.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import probe  # noqa: E402
 from egress.acceptance_common import Report, code, fields, firm, proxy_records  # noqa: E402
 
 HOST = "example.com"
@@ -153,17 +154,7 @@ CHECKS = (
 
 def program_reports(logs):
     """Each work period's report, by phase, from the program's `complete` lines."""
-    reports = {}
-    for line in logs.splitlines():
-        if not line.startswith(b"{"):
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(row, dict) and row.get("probe") == "complete":
-            reports[row["phase"]] = row["report"]
-    return reports
+    return {row["phase"]: row["report"] for row in probe.probe_rows(logs, "complete")}
 
 
 def curl_result(value):
@@ -183,30 +174,10 @@ def refused_with_note(answer):
         and answer.get("owner_note") == REASON
 
 
-class ProbeProvider:
-    name = "probe"
-    model = "probe"
-
-    def validate_credentials(self):
-        return None
-
-    def build_summary_spec(self, request, layout):
-        raise NotImplementedError("probe only executes roles")
-
-    def parse_summary(self, logs, exit_code):
-        raise NotImplementedError("probe only executes roles")
-
-    def parse_usage(self, logs):
-        return None
-
-    def parse_tool_calls(self, logs):
-        return {}
-
-    def parse_subscription(self, logs):
-        return None
+class ProbeProvider(probe.ProbeProvider):
+    failure = SimpleNamespace(kind="requests_probe", category="config")
 
     def build_spec(self, request, *, layout):
-        self.request = request
         invocation = request.invocation
         role_id, run_id, mcp_url = request.role_id, request.run_id, request.mcp_url
         from firm_sandbox import RunSpec
@@ -221,14 +192,6 @@ class ProbeProvider:
                 "probe-program": PROGRAM.encode(),
             },
             secret_env={"FIRM_ACTIVATION_TOKEN": "activation-token"},
-        )
-
-    def parse_result(self, logs, exit_code):
-        complete = bool(program_reports(logs))
-        return SimpleNamespace(
-            provider_session_id=None,
-            success=exit_code == 0 and complete,
-            error=None if complete else SimpleNamespace(kind="requests_probe", category="config"),
         )
 
 
@@ -448,14 +411,8 @@ class RequestsCheck:
         return render("notices", name, resource=host)
 
     def drain(self):
-        self.dispatcher.stop()
-        deadline = time.monotonic() + 60
-        while (state := self.runtime.status()["state"]) != "stopped":
-            if time.monotonic() > deadline:
-                return False, {"state": state}
-            self.dispatcher.tick()
-            time.sleep(0.2)
-        return True, {"state": state}
+        probe.drain(self.runtime, self.dispatcher)
+        return True, {"state": "stopped"}
 
     def cleanup(self):
         try:

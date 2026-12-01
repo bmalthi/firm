@@ -18,6 +18,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import unicodedata
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,9 +27,15 @@ import yaml
 
 from . import linux_base
 from .commands import Commands, VMStateError, lima_status, parse_lima_list, resize_instance
-from .guest_control import GuestControl, lifecycle, private_directory, read_record, save
+from .guest_control import GuestControl, lifecycle, read_record, save
 from .host_network import HostNetwork
-from .host_paths import UnsafePrivateFile, atomic_write_bytes, atomic_write_text, read_private_text
+from .host_paths import (
+    UnsafePrivateFile,
+    atomic_write_bytes,
+    atomic_write_text,
+    private_directory,
+    read_private_text,
+)
 from .lima_paths import lima_paths
 from .models import VMSettings
 from .release import release_identifier
@@ -93,23 +100,33 @@ QUIET_CONTROLLER_SUDO = (
 
 EXPORT_EXIT_TIMEOUT = 60  # After the stream ends, the guest controller only exits.
 EXPORT_BOUNDARY_INTERVAL = 5.0
+# The copy stops once the destination volume has less than this free. Holes in the
+# guest's files arrive as real zeros, so nothing else bounds what an export writes.
+EXPORT_FREE_SPACE_RESERVE = 2 * 1024**3
 
 
 class _BoundaryStream:
-    """The export's tar stream, read only while the VM's network boundary holds.
+    """The export's tar stream, read only while the VM's network boundary holds and the
+    host volume it is unpacked onto keeps a reserve free.
 
     An export can run for minutes beside working roles; once the filter is lost the
-    copy stops rather than finishing from a guest whose boundary is gone.
+    copy stops rather than finishing from a guest whose boundary is gone, and a guest
+    tree larger than the host can hold stops it before the host volume fills.
     """
 
-    def __init__(self, stream, network):
-        self.stream, self.network = stream, network
+    def __init__(self, stream, network, destination):
+        self.stream, self.network, self.destination = stream, network, destination
         self.checked = time.monotonic()
 
     def read(self, size=-1):
         if time.monotonic() - self.checked >= EXPORT_BOUNDARY_INTERVAL:
             if not self.network.ready():
                 raise RuntimeError("VM network boundary was lost during the export")
+            if shutil.disk_usage(self.destination).free < EXPORT_FREE_SPACE_RESERVE:
+                raise RuntimeError(
+                    f"Export stopped: less than {EXPORT_FREE_SPACE_RESERVE // 1024**3} GiB "
+                    f"is free on the volume holding {self.destination}"
+                )
             self.checked = time.monotonic()
         return self.stream.read(size)
 
@@ -493,14 +510,20 @@ sync
                 # The power-off follows even when the copy itself is interrupted.
                 kept = None
                 try:
-                    if started and provisioning_pending and isinstance(exc, Exception):
-                        kept = self._keep_provision_log()
-                finally:
                     try:
-                        self._lima("stop", "--force", "--tty=false", INSTANCE, check=False)
+                        if started and provisioning_pending and isinstance(exc, Exception):
+                            kept = self._keep_provision_log()
                     finally:
-                        self.paths.preserve_logs()
-                        self.network.stop()
+                        try:
+                            self._lima("stop", "--force", "--tty=false", INSTANCE, check=False)
+                        finally:
+                            self.paths.preserve_logs()
+                            self.network.stop()
+                except BaseException as cleanup:
+                    # A failing power-off must not hide where the first boot's logs went.
+                    if kept is not None:
+                        cleanup.add_note(f"First boot failed: {exc}; {kept}")
+                    raise
                 if kept is not None:
                     raise RuntimeError(f"{exc}; {kept}; retry firm start") from exc
                 raise
@@ -616,21 +639,36 @@ sync
 
         The guest's files are role-written, so every member passes the ``data``
         extraction filter; a member it refuses (an absolute or escaping link, a device)
-        is skipped and its name returned. A stream that ends before the guest controller
-        exits successfully is an error, not a shorter export.
+        is skipped and its name returned. So is a later member whose name differs from an
+        earlier one only in case or Unicode normalization: on a case-insensitive host
+        volume it would overwrite that file. Anything under a refused member is refused
+        too. A stream that ends before the guest controller exits successfully is an
+        error, not a shorter export.
         """
         if not self.network.ready():
             raise RuntimeError("VM network boundary is unavailable; stop the VM")
         # Launched directly, not through _lima, so check the runtime it acts on here.
         self.paths.verify_runtime()
-        refused = []
+        refused, unpacked, denied = [], {}, set()
 
         def data(member, path):
-            try:
-                return tarfile.data_filter(member, path)
-            except tarfile.FilterError:
-                refused.append(member.name)
-                return None
+            # extractall calls this again for each directory when it sets its times,
+            # so only a different name under the same key is a collision, and a member
+            # already unpacked stays kept whatever was refused after it.
+            key = unicodedata.normalize("NFD", member.name).casefold()
+            parents = key.split("/")[:-1]
+            if unpacked.get(key) == member.name or not any(
+                "/".join(parents[: i + 1]) in denied for i in range(len(parents))
+            ):
+                try:
+                    filtered = tarfile.data_filter(member, path)
+                except tarfile.FilterError:
+                    filtered = None
+                if filtered is not None and unpacked.setdefault(key, member.name) == member.name:
+                    return filtered
+            refused.append(member.name)
+            denied.add(key)
+            return None
 
         argv = [
             self.lima,
@@ -655,7 +693,7 @@ sync
                 start_new_session=True,
             )
             unreadable = None
-            stream = _BoundaryStream(process.stdout, self.network)
+            stream = _BoundaryStream(process.stdout, self.network, destination)
             try:
                 try:
                     with tarfile.open(fileobj=stream, mode="r|") as archive:

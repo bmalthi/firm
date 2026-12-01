@@ -9,20 +9,11 @@ import urllib.request
 
 from . import claude_auth, codex_auth
 from .credential_files import MAX_AUTH_BYTES, failure
+from .guest_support import open_without_redirects
 from .provider_contract import ProviderSetupError
 
 REFRESH_MARGIN = 600
 MAX_RESPONSE_BYTES = MAX_AUTH_BYTES
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def open_without_redirects(request, *, timeout):
-    """Open ``request`` refusing every redirect, so a bearer token is never forwarded."""
-    return urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout)
 
 
 def refresh_credentials(provider, document, now):

@@ -148,7 +148,7 @@ class ContextTelemetry:
             provider = binding["provider"]
         else:
             profile_name = role["execution_profile"]
-            profile = self.runtime.accounts.config(db)["profiles"][profile_name]
+            profile = self.runtime.store.config(db)["profiles"][profile_name]
             provider = profile.get("provider")
         window, fraction, reserve = context_policy(profile)
         db.execute(

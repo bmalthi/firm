@@ -27,9 +27,7 @@ except ImportError:
     )
 
 NATIVE_TOOLS = guest_support.AGY_NATIVE_TOOLS
-NATIVE_INVENTORY = guest_support.AGY_NATIVE_INVENTORY
 MODE_TOOLS = {"role": NATIVE_TOOLS, "tool_free": []}
-STARTUP_MARGIN = guest_support.AGY_STARTUP_MARGIN
 MAX_EVENT_BYTES = 1024 * 1024
 NATIVE_ID = guest_support.AGY_NATIVE_ID
 
@@ -303,16 +301,13 @@ def main():
                 llm_url,
             )
         with ExitStack() as stack:
-            if os.environ.get("FIRM_CREDENTIALS_URL"):
-                module = runpy.run_path(
-                    str(_absolute("FIRM_CREDENTIALS_DIR") / "credential-mirror")
+            module = runpy.run_path(str(_absolute("FIRM_CREDENTIALS_DIR") / "credential-mirror"))
+            try:
+                stack.enter_context(
+                    module["CredentialMirror"](_absolute("FIRM_CREDENTIALS_DIR") / "agy-auth")
                 )
-                try:
-                    stack.enter_context(
-                        module["CredentialMirror"](_absolute("FIRM_CREDENTIALS_DIR") / "agy-auth")
-                    )
-                except module["MirrorUnavailable"]:
-                    return 72
+            except module["MirrorUnavailable"]:
+                return 72
             # Shared mirror polling is harmless; native reads this token only once.
             # Bound generation by the token actually staged at native startup.
             try:

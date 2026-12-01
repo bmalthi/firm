@@ -10,7 +10,7 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 ACCEPTANCE = REPOSITORY / "tools" / "acceptance"
 ENTRYPOINTS = sorted(
     path for path in ACCEPTANCE.rglob("*.py")
-    if path.name not in {"acceptance_common.py", "agy_protocol.py"}
+    if path.name not in {"acceptance_common.py", "agy_protocol.py", "probe.py"}
 )
 
 

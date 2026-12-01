@@ -19,7 +19,13 @@ from firm_sandbox import Run, Sandbox
 from .errors import FirmError
 from .execution_activity import DEFAULT_IDLE_TIMEOUT, record_activity
 from .prompt_records import record_inputs, role_tool_catalog
-from .provider_contract import ExecutionProvider, ProviderSetupError, RoleLaunchRequest
+from .provider_contract import (
+    ExecutionProvider,
+    ProviderError,
+    ProviderResult,
+    ProviderSetupError,
+    RoleLaunchRequest,
+)
 from .provider_support import activation_url
 from .public_profiles import ingest_public_profiles
 from .runtime import Runtime
@@ -158,8 +164,7 @@ class SandboxDispatcher:
                     raise FirmError("another execution host owns this firm or sandbox") from exc
                 self._locks.append(handle)
             with self.runtime.store.transaction() as db:
-                firm = self.runtime.store.firm(db)
-                config = json.loads(firm["config_json"])
+                config = self.runtime.store.config(db)
                 existing = db.execute("SELECT * FROM execution_host WHERE singleton=1").fetchone()
                 root, firm_id = str(self.sandbox.config.root), self.sandbox.config.firm_id
                 identity = self.sandbox.identity()
@@ -466,6 +471,9 @@ class SandboxDispatcher:
         for run_id, (_run, info) in inventory.items():
             if run_id not in registered and info["running"]:
                 raise FirmError("sandbox has active execution not registered to this firm")
+        # One run that cannot settle yet (an unconfirmed cleanup or stop) must not leave
+        # the runs after it unpolled; the tick still fails once all were tried.
+        stuck = None
         for row in records:
             entry = inventory.get(row["run_id"])
             if row["state"] not in {"admitted", "running"}:
@@ -483,8 +491,11 @@ class SandboxDispatcher:
                 self._missing(row)
             else:
                 run, info = entry
-                self._save_run(row["activation_id"], run)
-                self._poll_run(row, run, info)
+                try:
+                    self._save_run(row["activation_id"], run)
+                    self._poll_run(row, run, info)
+                except FirmError as exc:
+                    stuck = stuck or exc
         # Crash between admission and creation of a launch record has no external process.
         with self.runtime.store.read() as db:
             orphans = [
@@ -497,6 +508,8 @@ class SandboxDispatcher:
         for aid in orphans:
             self.runtime.finish(aid, "interrupted", category="host_restart")
         self._prune_run_journals(inventory)
+        if stuck is not None:
+            raise stuck
         return inventory
 
     def _record_settlement(self, run, info):
@@ -556,10 +569,9 @@ class SandboxDispatcher:
                     self._record_usage(row["activation_id"], info.get("usage"))
                 self._record_settlement(run, info)
                 self.sandbox.remove(run)
-            except (
-                OSError, RuntimeError, TypeError, ValueError, OverflowError, sqlite3.Error,
-                subprocess.TimeoutExpired,
-            ) as exc:
+            except Exception as exc:
+                # Whatever an old journal's log or a failed write raises, the journal is
+                # kept for a later sweep; it never fails the tick that found it.
                 LOGGER.warning("Run journal %s retained (%s)", run_id, type(exc).__name__)
             finally:
                 if row is not None:
@@ -603,32 +615,79 @@ class SandboxDispatcher:
                     (row["session_id"], row["execution_profile"], native),
                 )
 
+    def _parse_result(self, row, logs, exit_code):
+        """The run's outcome as its provider reads it; an unreadable log fails only this run.
+
+        The role writes the log, so whatever a parser raises on it becomes an ordinary
+        ``invalid_output`` failure of that run, never an error of the tick collecting it.
+        """
+        try:
+            return self._provider(row).parse_result(logs, exit_code)
+        except Exception as exc:
+            LOGGER.warning(
+                "Result for %s unreadable (%s)", row["activation_id"], type(exc).__name__
+            )
+            return ProviderResult(
+                None,
+                False,
+                None,
+                ProviderError(
+                    kind="invalid_output",
+                    category="unknown",
+                    message="The provider log could not be read",
+                    exit_code=exit_code,
+                ),
+            )
+
     def _observe_usage(self, row, logs, *, historical=False, strict=False):
         provider = self._provider(row)
+        # Advisory telemetry must not fail otherwise valid role execution: a log the
+        # parser cannot read, or a reading the store refuses, leaves usage unrecorded.
         try:
-            self.runtime.record_usage(
-                row["activation_id"], provider.parse_usage(logs), historical=historical
-            )
-        except (TypeError, ValueError, OverflowError):
+            usage = provider.parse_usage(logs)
+        except Exception as exc:
             if strict:
                 raise
-            # Advisory telemetry must not fail otherwise valid role execution.
-            pass
+            LOGGER.warning("Usage for %s unreadable (%s)", row["activation_id"], type(exc).__name__)
+        else:
+            try:
+                self.runtime.record_usage(row["activation_id"], usage, historical=historical)
+            except (TypeError, ValueError, OverflowError, sqlite3.Error) as exc:
+                if strict or isinstance(exc, FirmError):
+                    raise
+                LOGGER.warning(
+                    "Usage for %s not recorded (%s)", row["activation_id"], type(exc).__name__
+                )
         if historical:
             return  # Old journal windows must never become fresh subscription readings.
-        reading = provider.parse_subscription(logs)
+        try:
+            reading = provider.parse_subscription(logs)
+        except Exception as exc:
+            LOGGER.warning(
+                "Subscription reading for %s unreadable (%s)",
+                row["activation_id"],
+                type(exc).__name__,
+            )
+            return
         aid = row["activation_id"]
         if reading is None or self._subscription_events.get(aid) == reading.event_id:
             return
         with self.runtime.store.read() as db:
             binding = self.runtime.accounts.binding(db, row["session_id"])
         if binding:
-            self.runtime.accounts.record_subscription(
-                binding["account_id"],
-                list(reading.windows),
-                status=reading.status,
-                warning=reading.warning,
-            )
+            try:
+                self.runtime.accounts.record_subscription(
+                    binding["account_id"],
+                    list(reading.windows),
+                    status=reading.status,
+                    warning=reading.warning,
+                )
+            except (TypeError, ValueError, OverflowError, sqlite3.Error) as exc:
+                if strict or isinstance(exc, FirmError):
+                    raise
+                LOGGER.warning(
+                    "Subscription reading for %s not recorded (%s)", aid, type(exc).__name__
+                )
         self._subscription_events[aid] = reading.event_id
 
     def _read_logs(self, row, run, info):
@@ -681,14 +740,21 @@ class SandboxDispatcher:
     def _record_tool_calls(self, row, logs, *, strict=False):
         """Tally what the period called, from the log this collection already holds."""
         provider = self._provider(row)
+        # A changed provider log shape or a failed write leaves the period unmeasured,
+        # which coverage reports; it must not fail an otherwise valid role execution or
+        # the tick collecting it.
         try:
-            self.runtime.record_tool_calls(row["activation_id"], provider.parse_tool_calls(logs))
-        except (TypeError, ValueError, OverflowError, sqlite3.Error) as exc:
+            tally = provider.parse_tool_calls(logs)
+        except Exception as exc:
             if strict:
                 raise
-            # A changed provider log shape or a failed write leaves the period
-            # unmeasured, which coverage reports; it must not fail an otherwise valid
-            # role execution or the tick collecting it.
+            LOGGER.warning("Tool calls for %s not recorded: %s", row["activation_id"], exc)
+            return
+        try:
+            self.runtime.record_tool_calls(row["activation_id"], tally)
+        except (TypeError, ValueError, OverflowError, sqlite3.Error) as exc:
+            if strict or isinstance(exc, FirmError):
+                raise
             LOGGER.warning("Tool calls for %s not recorded: %s", row["activation_id"], exc)
 
     def _finish_run(self, row, run, info, *, parsed=None, logs=None):
@@ -721,7 +787,7 @@ class SandboxDispatcher:
         if parsed is None:
             logs = self._read_logs(row, run, info)
             if logs is not None:
-                parsed = self._provider(row).parse_result(logs, info["exit_code"])
+                parsed = self._parse_result(row, logs, info["exit_code"])
             elif row["stop_cause"] not in {"owner_stop", "timeout"}:
                 return  # Retry terminal collection; missing logs are not a provider outcome.
         if logs is not None:
@@ -823,7 +889,7 @@ class SandboxDispatcher:
                 "SELECT 1 FROM provider_sessions WHERE session_id=?", (row["session_id"],)
             ).fetchone()
         if not session and logs is not None:
-            parsed = self._provider(row).parse_result(logs, 0)
+            parsed = self._parse_result(row, logs, 0)
             self._remember_session(row, parsed)
         # One reading of the clock decides both whether a stop may be due and, below,
         # whether the deadline passed, so no timeout is claimed that was not refreshed for.
@@ -882,7 +948,7 @@ class SandboxDispatcher:
             if row["stop_cause"] in {"owner_stop", "timeout"}:
                 self._finish_run(row, run, info)
             return
-        parsed = self._provider(row).parse_result(logs, info["exit_code"])
+        parsed = self._parse_result(row, logs, info["exit_code"])
         state = self.runtime.status()["state"]
         if (
             row["stop_cause"] is None
@@ -1180,7 +1246,7 @@ class SandboxDispatcher:
                 invocation.context["workspace_references"] = grants.references
                 with self.runtime.store.read() as db:
                     role = self.runtime.store.role(db, invocation.employee_id)
-                    config = self.runtime.accounts.config(db)
+                    config = self.runtime.store.config(db)
                     session = db.execute(
                         "SELECT * FROM provider_sessions WHERE session_id=?",
                         (invocation.session_id,),

@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import re
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
 from . import guidance
 from .prompt_resources import prompt, render
-from .runtime import Invocation
 from .store import OWNER
+
+if TYPE_CHECKING:
+    from .runtime import Invocation
 
 MCP_TIMEOUT_SECONDS = 120
 
@@ -35,9 +38,11 @@ def role_mcp_settings(request) -> tuple[tuple[str, ...], int]:
 
 
 def canonical_uuid(value: str, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a UUID")
     try:
         parsed = UUID(value)
-    except (TypeError, ValueError):
+    except ValueError:
         raise ValueError(f"{label} must be a UUID") from None
     if str(parsed) != value:
         raise ValueError(f"{label} must be a canonical UUID")

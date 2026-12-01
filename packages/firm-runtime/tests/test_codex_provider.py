@@ -6,8 +6,9 @@ from uuid import uuid4
 
 import pytest
 from runtime_test_support import sample_invocation as invocation
+from runtime_test_support import stage_stub_credential_mirror
 
-from firm_runtime import codex_launch
+from firm_runtime import codex_launch, guest_support
 from firm_runtime.codex_provider import (
     CodexProvider,
     parse_result,
@@ -112,6 +113,52 @@ def test_builds_fresh_sandbox_spec_without_exposing_credentials(tmp_path, config
     assert call.activation_id not in prompt
     assert call.session_id not in prompt
     assert call.token not in prompt
+
+
+ISOLATION_FLAGS = (
+    "features.memories=false",
+    "features.plugins=false",
+    "features.skill_search=false",
+    "features.skip_host_skill_discovery=true",
+    "features.hooks=false",
+)
+
+
+def _config_pairs(command):
+    """The ``-c`` overrides given before the ``exec`` subcommand."""
+    head = command[: command.index("exec")]
+    return [head[index + 1] for index, item in enumerate(head) if item == "-c"]
+
+
+@pytest.mark.parametrize("session", [None, "11111111-1111-4111-8111-111111111111"])
+def test_role_command_isolates_host_memories_plugins_skills_and_hooks(tmp_path, session):
+    adapter = provider(tmp_path)
+    spec = adapter.build_spec(
+        RoleLaunchRequest(
+            invocation=invocation(),
+            role_id="r-example",
+            run_id="run-example",
+            mcp_url="http://firm.local:8421/mcp",
+            provider_session_id=session,
+            offered_tools=tuple(TOOL_DESCRIPTIONS),
+        ),
+        layout=Layout(),
+    )
+    overrides = _config_pairs(json.loads(spec.env["FIRM_CODEX_ARGV"]))
+    for flag in ISOLATION_FLAGS:
+        assert overrides.count(flag) == 1
+    # A role keeps its live web search; only summary turns disable it.
+    assert "tools.web_search=true" in overrides
+    summary = adapter.build_summary_spec(
+        SummaryLaunch(
+            run_id="s-" + "a" * 32, prompt="x", timeout=30, provider="codex",
+            model=adapter.model, effort="high", start_url="http://firm.local/summary/start",
+            start_token="t",
+        ),
+        Layout(),
+    )
+    summary_overrides = _config_pairs(json.loads(summary.env["FIRM_CODEX_ARGV"]))
+    assert set(ISOLATION_FLAGS) <= set(summary_overrides)
 
 
 def test_builds_summary_spec_without_role_authority_or_tools(tmp_path):
@@ -701,7 +748,7 @@ def test_guest_rollout_model_identity_reaches_usage(tmp_path, capsys, invalid):
 
 
 def test_guest_rollout_projection_emits_only_structured_numeric_facts():
-    projected = codex_launch._usage_event(
+    projected = guest_support.codex_usage_event(
         {
             "type": "event_msg",
             "payload": {
@@ -724,7 +771,7 @@ def test_guest_rollout_projection_emits_only_structured_numeric_facts():
             "model_context_window": 1_000,
         },
     }
-    assert codex_launch._usage_event(
+    assert guest_support.codex_usage_event(
         {"type": "event_msg", "payload": {"type": "context_compacted"}}
     ) == {"type": "firm.telemetry", "provider": "codex", "native_compaction": True}
 
@@ -752,7 +799,7 @@ def test_codex_rollout_subscription_windows_are_projected_and_parsed():
             },
         },
     }
-    projected = codex_launch._usage_event(record)
+    projected = guest_support.codex_usage_event(record)
     assert projected == {
         "type": "firm.telemetry",
         "provider": "codex",
@@ -783,7 +830,7 @@ def test_codex_rollout_subscription_windows_are_projected_and_parsed():
 
 
 def test_codex_rate_limit_only_token_count_survives_null_usage_info():
-    projected = codex_launch._usage_event(
+    projected = guest_support.codex_usage_event(
         {
             "type": "event_msg",
             "payload": {
@@ -810,6 +857,25 @@ def test_codex_subscription_parser_ignores_missing_rate_limit_snapshots():
         json.dumps({"type": "firm.telemetry", "provider": "codex", "usage": {}})
     )
     assert reading is not None and reading.windows == ()
+
+
+@pytest.mark.parametrize(
+    "limit_id",
+    ["\ud800", "codex/primary", "x" * 65, "", 7],
+    ids=["surrogate", "slash", "long", "empty", "number"],
+)
+def test_codex_subscription_keeps_only_a_limit_id_the_guest_would_emit(limit_id):
+    line = json.dumps({
+        "type": "firm.telemetry",
+        "provider": "codex",
+        "usage": {},
+        "rate_limits": {
+            "limit_id": limit_id,
+            "primary": {"used_percent": 5, "resets_at": 2000},
+        },
+    })
+    (window,) = parse_subscription(line).windows
+    assert window["limit_id"] is None
 
 
 @pytest.mark.parametrize(
@@ -952,6 +1018,9 @@ def test_launcher_child_environment_uses_selected_credentials_for_both_paths(
     monkeypatch.setenv("FIRM_SUMMARY_START_URL", "http://firm/summary/start")
     monkeypatch.setenv("CODEX_HOME", "ambient-home")
     monkeypatch.setenv("FIRM_STATE_DIR", str(tmp_path))
+    credentials = stage_stub_credential_mirror(tmp_path / "credentials")
+    monkeypatch.setenv("FIRM_CREDENTIALS_DIR", str(credentials))
+    monkeypatch.setenv("FIRM_CREDENTIALS_URL", "http://firm/credentials")
     monkeypatch.setattr(codex_launch, "_prepare_home", lambda _: None)
     monkeypatch.setattr(codex_launch, "_begin_activation", lambda *_: True)
     seen = {}
@@ -1045,8 +1114,6 @@ def test_launcher_setup_failure_is_local_and_opens_no_shared_hold():
 
 
 def test_role_and_summary_specs_stage_the_guest_helper(tmp_path):
-    from firm_runtime import guest_support
-
     adapter = provider(tmp_path)
     role = adapter.build_spec(
         RoleLaunchRequest(

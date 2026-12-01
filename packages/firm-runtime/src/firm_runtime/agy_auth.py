@@ -11,10 +11,11 @@ import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
+
+from firm_sandbox.host_paths import atomic_write_bytes
 
 from .credential_files import failure as credential_failure
 from .credential_files import read_private_credential
@@ -86,8 +87,8 @@ def private_directory(path):
     path.chmod(0o700)
 
 
-def profile_home(auth_file):
-    """Require the dedicated native layout, never the user's ordinary HOME."""
+def _layout(auth_file):
+    """The token path and its dedicated profile home, which is never the user's HOME."""
     path = Path(auth_file).expanduser()
     if len(path.parents) < 3:
         raise failure("credential_profile_invalid")
@@ -96,6 +97,12 @@ def profile_home(auth_file):
         raise failure("credential_profile_invalid")
     if home.resolve() == Path.home().resolve():
         raise failure("credential_profile_invalid")
+    return path, home
+
+
+def profile_home(auth_file):
+    """Require the dedicated native layout, never the user's ordinary HOME."""
+    path, home = _layout(auth_file)
     # Inspect ancestors without following links; no ordinary AGY state is read.
     for directory in (home.parent, home, home / ".gemini", path.parent):
         try:
@@ -128,14 +135,7 @@ def environment(home):
 
 
 def prepare_profile(auth_file):
-    path = Path(auth_file).expanduser()
-    if len(path.parents) < 3:
-        raise failure("credential_profile_invalid")
-    home = path.parents[2]
-    if not path.is_absolute() or path != home / TOKEN_PATH or home.name != "home":
-        raise failure("credential_profile_invalid")
-    if home.resolve() == Path.home().resolve():
-        raise failure("credential_profile_invalid")
+    path, home = _layout(auth_file)
     # The credential area's ancestors may be ordinary owner directories. Every
     # directory inside the dedicated profile is private and cannot be a symlink.
     home.parent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -165,13 +165,7 @@ def prepare_profile(auth_file):
             settings.update(value["userSettings"])
         else:
             document.update(value)
-        descriptor, temporary = tempfile.mkstemp(prefix=".firm-settings-", dir=target.parent)
-        try:
-            with os.fdopen(descriptor, "w") as output:
-                json.dump(document, output)
-            os.replace(temporary, target)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
+        atomic_write_bytes(target, json.dumps(document).encode())
     return home
 
 
@@ -296,15 +290,10 @@ def force_renew(auth_file, *, replace):
     raw, original = read_native(auth_file)
     prior = access_projection(original)
     backup = _expiry_backup(auth_file)
-    descriptor, temporary = tempfile.mkstemp(prefix=".agy-expiry-", dir=backup.parent)
-    try:
-        with os.fdopen(descriptor, "w") as output:
-            json.dump({key: original["token"][key] for key in ("access_token", "expiry")}, output)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, backup)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    atomic_write_bytes(
+        backup,
+        json.dumps({key: original["token"][key] for key in ("access_token", "expiry")}).encode(),
+    )
     cached = {**original, "token": {**original["token"], "expiry": FORCED_EXPIRY}}
     # Native models otherwise renews only inside 300s. expires_in is unchanged.
     try:

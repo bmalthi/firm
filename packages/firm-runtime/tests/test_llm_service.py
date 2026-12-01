@@ -117,7 +117,7 @@ def test_llm_config_defaults_validation_and_task_rejection(tmp_path):
         },
     )
     with runtime.store.read() as db:
-        cfg = runtime.accounts.config(db)
+        cfg = runtime.store.config(db)
     assert LlmService.enabled_clis(cfg) == ["claude", "codex", "agy"]
     assert LlmService.enabled_clis({**cfg, "llm": {**cfg["llm"], "enabled": False}}) == []
 
@@ -189,7 +189,7 @@ def test_start_refusal_reasons_disabled_unconfigured_hold_stopping_and_effort(tm
 
     # Disabled in config.
     with runtime.store.transaction() as db:
-        cfg = runtime.accounts.config(db)
+        cfg = runtime.store.config(db)
         cfg["llm"]["enabled"] = False
         db.execute("UPDATE firm SET config_json=?", (json.dumps(cfg),))
     assert runtime.llm_service.start(founder.token, "claude") == {
@@ -427,7 +427,7 @@ def test_expired_llm_lease_does_not_block_admit(tmp_path):
     now = [1000.0]
     runtime = _setup_runtime(tmp_path, max_active=1, clock=lambda: now[0])
     with runtime.store.read() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
     config["default_profile"] = "codex_profile"
     runtime.owner.configure(OWNER, config)
 
@@ -608,3 +608,102 @@ def test_launch_settings_stage_the_guest_helper_beside_the_runner():
     _env, secrets, _secret_env = LlmService.launch_settings("http://firm.local/llm")
     assert secrets["guest-support"] == Path(guest_support.__file__).read_bytes()
 
+
+
+_HOSTILE_LOGS = [
+    '{"n": ' + "9" * 5000 + "}",
+    "[" * 200000 + "]" * 200000,
+    '{"type": "result", "subtype": "success", "is_error": false, "result": "ok"',
+    json.dumps(
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": "ok",
+            "session_id": "33333333-3333-4333-8333-333333333333",
+            "usage": {"input_tokens": 10**20, "output_tokens": 10**20},
+        }
+    ),
+    json.dumps(
+        {
+            "type": "turn.completed",
+            "usage": {"input_tokens": 10**20, "cached_input_tokens": -1, "output_tokens": "9"},
+        }
+    ),
+]
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+@pytest.mark.parametrize("logs", _HOSTILE_LOGS, ids=range(len(_HOSTILE_LOGS)))
+def test_finish_settles_the_run_whatever_the_guest_logs_contain(tmp_path, provider, logs):
+    runtime = _setup_runtime(tmp_path, max_active=2)
+    founder = _start_founder(runtime)
+    grant = runtime.llm_service.start(founder.token, provider)
+    result = runtime.llm_service.finish(grant["run_token"], exit_code=0, logs=logs)
+    assert result["status"] in {"completed", "unavailable"}
+    with runtime.store.read() as db:
+        row = db.execute(
+            "SELECT state,input_tokens,output_tokens FROM summary_runs WHERE run_id=?",
+            (grant["run_id"],),
+        ).fetchone()
+    assert row["state"] in {"summarized", "unavailable"}
+    assert row["input_tokens"] is None and row["output_tokens"] is None
+
+
+class _RaisingParser:
+    def __init__(self, result_error=None, usage_error=None):
+        self.result_error = result_error
+        self.usage_error = usage_error
+
+    def parse_result(self, logs, exit_code):
+        from firm_runtime.provider_contract import ProviderResult
+
+        if self.result_error is not None:
+            raise self.result_error
+        return ProviderResult("44444444-4444-4444-8444-444444444444", True, "ok", None)
+
+    def parse_usage(self, logs):
+        if self.usage_error is not None:
+            raise self.usage_error
+        return None
+
+
+def test_finish_treats_a_failing_parser_as_invalid_output(tmp_path, monkeypatch):
+    runtime = _setup_runtime(tmp_path, max_active=2)
+    founder = _start_founder(runtime)
+
+    monkeypatch.setattr(
+        llm_service_module,
+        "provider_implementation",
+        lambda _provider: _RaisingParser(result_error=RecursionError("deep")),
+    )
+    grant = runtime.llm_service.start(founder.token, "claude")
+    assert runtime.llm_service.finish(grant["run_token"], exit_code=0, logs="x") == {
+        "status": "unavailable",
+        "reason": "provider_failure",
+        "session_id": None,
+        "controls_notice": "",
+    }
+
+    monkeypatch.setattr(
+        llm_service_module,
+        "provider_implementation",
+        lambda _provider: _RaisingParser(usage_error=OverflowError("huge")),
+    )
+    grant = runtime.llm_service.start(founder.token, "claude")
+    result = runtime.llm_service.finish(grant["run_token"], exit_code=0, logs="x")
+    assert result["status"] == "completed"
+    with runtime.store.read() as db:
+        row = db.execute(
+            "SELECT state,input_tokens FROM summary_runs WHERE run_id=?", (grant["run_id"],)
+        ).fetchone()
+    assert tuple(row) == ("summarized", None)
+
+    monkeypatch.setattr(
+        llm_service_module,
+        "provider_implementation",
+        lambda _provider: _RaisingParser(result_error=FirmError("refused")),
+    )
+    grant = runtime.llm_service.start(founder.token, "claude")
+    with pytest.raises(FirmError, match="refused"):
+        runtime.llm_service.finish(grant["run_token"], exit_code=0, logs="x")

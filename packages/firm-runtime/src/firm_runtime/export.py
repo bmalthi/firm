@@ -79,7 +79,8 @@ def write(directory: Path, firm_id: str, *, destination=None, homes=False, boot=
             "entries": entries,
         }
         (staging / MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-        verify(staging, expected_firm_id=firm_id)
+        # The entries were just hashed from staging, so only the database is checked.
+        _verify_database(staging, firm_id)
         _swap(staging, destination)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
@@ -115,6 +116,14 @@ def verify(directory: Path, *, expected_firm_id: str | None = None) -> dict:
     for path in sorted(set(recorded) | set(actual)):
         if recorded.get(path) != actual.get(path):
             raise FirmError(f"export does not match its manifest at {path}")
+    _verify_database(directory, manifest["firm_id"], expected_firm_id=expected_firm_id)
+    return manifest
+
+
+def _verify_database(
+    directory: Path, firm_id: str, *, expected_firm_id: str | None = None
+) -> None:
+    """Check the exported database's integrity and that it holds the manifest's firm."""
     try:
         db = sqlite3.connect((directory / DATABASE).absolute().as_uri() + "?mode=ro", uri=True)
         try:
@@ -126,11 +135,10 @@ def verify(directory: Path, *, expected_firm_id: str | None = None) -> dict:
         raise FirmError(f"exported database is unreadable: {exc}") from exc
     if check != "ok":
         raise FirmError(f"exported database failed its integrity check: {check}")
-    if firm is None or firm[0] != manifest["firm_id"]:
+    if firm is None or firm[0] != firm_id:
         raise FirmError("exported database does not match the manifest's firm id")
     if expected_firm_id is not None and firm[0] != expected_firm_id:
         raise FirmError("export belongs to a different firm")
-    return manifest
 
 
 def _copy_host_records(config: Config, staging: Path) -> None:

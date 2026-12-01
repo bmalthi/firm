@@ -231,10 +231,7 @@ class DefaultedGuidance:
         return self.decision["reason"]
 
 
-def apply(runtime, employee_id, request, selection, reason, *, db=None) -> bool:
-    if db is None:
-        with runtime.store.transaction() as tx:
-            return apply(runtime, employee_id, request, selection, reason, db=tx)
+def apply(runtime, employee_id, request, selection, reason, *, db) -> bool:
     current = _current(db, employee_id, request)
     if not current:
         return False
@@ -259,15 +256,12 @@ def apply(runtime, employee_id, request, selection, reason, *, db=None) -> bool:
     return True
 
 
-def failed(
-    runtime, employee_id, request, reason, *, retry=True, notice=True, db=None
-) -> DefaultedGuidance | None:
-    """Charge only the pending request captured before the call; return defaulted state."""
-    if db is None:
-        with runtime.store.transaction() as tx:
-            return failed(
-                runtime, employee_id, request, reason, retry=retry, notice=notice, db=tx
-            )
+def failed(runtime, employee_id, request, reason, *, retry=True, db) -> DefaultedGuidance | None:
+    """Charge only the pending request captured before the call; return defaulted state.
+
+    The caller sends the owner notice (``default_notice``), so one message can cover a
+    level and guidance that fell back together.
+    """
     current = _current(db, employee_id, request)
     if current is None:
         return None
@@ -295,17 +289,14 @@ def failed(
         attempts=attempts,
         reason=clip_text(reason, 500),
     )
-    settled = DefaultedGuidance(
+    return DefaultedGuidance(
         role, {**decision, "state": "defaulted", "attempts": attempts, "reason": reason}
     )
-    if notice:
-        default_notice(runtime, db, settled)
-    return settled
 
 
 def default_notice(runtime, db, guide: DefaultedGuidance, level: dict | None = None):
     """One owner notice for a guidance fallback, and the level's when both fell back."""
-    selection = describe(effective(db, guide.role, runtime.accounts.config(db), guide.decision))
+    selection = describe(effective(db, guide.role, runtime.store.config(db), guide.decision))
     reason = guide.reason
     if level and level["reason"] != guide.reason:
         reason = f"level: {level['reason']}; guidance: {guide.reason}"
@@ -328,7 +319,7 @@ def default_notice(runtime, db, guide: DefaultedGuidance, level: dict | None = N
 
 def reconcile(db, runtime) -> None:
     known = {e["id"] for e in catalog()}
-    config = runtime.accounts.config(db)
+    config = runtime.store.config(db)
     for row in db.execute("SELECT * FROM roles WHERE employment!='retired'").fetchall():
         role = dict(row)
         functions = json.loads(role["functional_guidance"])

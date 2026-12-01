@@ -15,6 +15,8 @@ from firm_sandbox.host_paths import (
     _pid,
     atomic_write_bytes,
     atomic_write_json,
+    create_if_absent,
+    private_directory,
     read_private_json,
     read_private_text,
     read_text_file,
@@ -154,6 +156,40 @@ def test_a_failed_atomic_write_keeps_the_old_file_and_no_staging(tmp_path: Path,
     assert path.read_text() == "old"
     assert [entry.name for entry in tmp_path.iterdir()] == ["vm.json"]
 
+
+
+def test_private_directory_creates_an_owner_only_directory(tmp_path: Path):
+    path = tmp_path / "a" / "b"
+    private_directory(path)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o700
+    private_directory(path)  # An existing private directory is accepted as it is.
+
+
+@pytest.mark.parametrize("unsafe", ["link", "group-readable"])
+def test_private_directory_refuses_a_link_or_a_shared_directory(tmp_path: Path, unsafe):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    path = tmp_path / "state"
+    if unsafe == "link":
+        path.symlink_to(elsewhere, target_is_directory=True)
+    else:
+        path.mkdir(mode=0o700)
+        path.chmod(0o750)
+    with pytest.raises(RuntimeError, match="Unsafe host state directory"):
+        private_directory(path)
+
+
+def test_create_if_absent_creates_once_and_never_replaces_or_follows(tmp_path: Path):
+    path = tmp_path / "firm.json"
+    assert create_if_absent(path, b"first") is True
+    assert path.read_bytes() == b"first" and path.stat().st_mode & 0o777 == 0o600
+    assert create_if_absent(path, b"second") is False
+    assert path.read_bytes() == b"first"
+    dangling = tmp_path / "link"
+    dangling.symlink_to(tmp_path / "elsewhere")
+    assert create_if_absent(dangling, b"x") is False
+    assert not (tmp_path / "elsewhere").exists()
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["firm.json", "link"]
 
 # ---- moves across volumes ----------------------------------------------------------
 

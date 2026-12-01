@@ -106,11 +106,8 @@ def main() -> int:
             # The guest denies the nested namespaces Claude's optional subprocess
             # environment sandbox requires, for workers as well as roles.
             os.environ["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "0"
-            if os.environ.get("FIRM_CREDENTIALS_URL"):
-                mirror = runpy.run_path(str(_auth_source().parent / "credential-mirror"))
-                return mirror["run_claude"](command, claude_home / ".credentials.json")
-            os.execvpe(command[0], command, os.environ)
-            return 0
+            mirror = runpy.run_path(str(_auth_source().parent / "credential-mirror"))
+            return mirror["run_claude"](command, claude_home / ".credentials.json")
         token = os.environ["FIRM_ACTIVATION_TOKEN"]
         if not token:
             raise ValueError("missing activation token")
@@ -132,14 +129,11 @@ def main() -> int:
         # The role runs as an ordinary account inside the firm's Linux VM, whose
         # policy denies the nested namespaces Claude's optional PID sandbox needs.
         os.environ["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "0"
-        if os.environ.get("FIRM_CREDENTIALS_URL"):
-            mirror = runpy.run_path(str(_auth_source().parent / "credential-mirror"))
-            return mirror["run_claude"](command, claude_home / ".credentials.json")
-        os.execvpe(command[0], command, os.environ)
+        mirror = runpy.run_path(str(_auth_source().parent / "credential-mirror"))
+        return mirror["run_claude"](command, claude_home / ".credentials.json")
     except (KeyError, OSError, ValueError, json.JSONDecodeError):
         guest_support.emit_launch_failed("launcher_setup")
         return 71
-    return 71
 
 
 if __name__ == "__main__":

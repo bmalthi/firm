@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import shlex
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from datetime import datetime
 from importlib import resources
 from pathlib import Path
 
+from firm_sandbox.firm_paths import require_owner_directory
 from firm_sandbox.host_paths import read_text_file
 
 from . import export as exports
@@ -28,7 +30,7 @@ from .onboarding import (
     login_provider,
 )
 from .provider_contract import ProviderSetupError
-from .provider_definitions import PROVIDER_NAMES
+from .provider_definitions import PROVIDER_DEFINITIONS, PROVIDER_NAMES
 from .runtime import Runtime
 from .store import OWNER, Store
 
@@ -106,22 +108,20 @@ def _choose_task(*, input_fn=None) -> tuple[str, str]:
             print("Enter 1 for the weekly planner or 2 for your own task.", file=sys.stderr)
 
 
-def _provider_for_directory(directory: Path) -> tuple[str, dict, str]:
+def _provider_for_directory(directory: Path) -> str:
     try:
         from .levels import founder_execution
         from .lifecycle import validate_config
 
         config = validate_config(tomllib.loads(read_text_file(directory / "firm.toml")))
         # The founder's profile as initialization resolves it, including staffing's default.
-        profile = config["profiles"][founder_execution(config)[0]]
-        provider = profile["provider"]
-        account_id = profile["accounts"][0]
+        provider = config["profiles"][founder_execution(config)[0]]["provider"]
     except (OSError, ValueError, KeyError, TypeError, tomllib.TOMLDecodeError):
         raise FirmError(
             f"{directory} has incomplete or invalid firm.toml; run `firm check {directory}` "
             "and repair the reported files."
         ) from None
-    return provider, profile, account_id
+    return provider
 
 
 def _show_check(report: dict) -> bool:
@@ -133,8 +133,7 @@ def _show_check(report: dict) -> bool:
 
 
 def _announce_first_run(provider: str, *, directory: Path | None = None) -> None:
-    model = {"codex": "gpt-6.1-terra", "claude": "Claude Sonnet",
-             "agy": "Gemini 4 Neon (experimental)"}[provider]
+    model = PROVIDER_DEFINITIONS[provider].onboarding.model
     allocation = "8 GiB of RAM and a 60 GiB maximum virtual disk"
     if directory is not None and (directory / "sandbox.toml").is_file():
         try:
@@ -280,13 +279,7 @@ def _run_guided_start(args) -> None:
         )
     data_root = Path(args.data_dir or default_data_directory()).expanduser().absolute()
     data_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    details = data_root.lstat()
-    if (
-        not stat.S_ISDIR(details.st_mode)
-        or details.st_uid != os.getuid()
-        or details.st_mode & 0o022
-    ):
-        raise FirmError("owner data directory must be controlled by the current user")
+    require_owner_directory(data_root, "Owner data directory")
     os.chmod(data_root, 0o700)
 
     firms = list_firms(data_root)
@@ -296,7 +289,7 @@ def _run_guided_start(args) -> None:
         for index, firm in enumerate(firms, start=2):
             print(f"  {index}) Resume {firm['name']} ({firm['state']})", file=sys.stderr)
         while True:
-            choice = _ask("Choose [1]: ", input_fn=input) or "1"
+            choice = _ask("Choose [1]: ") or "1"
             if choice == "1":
                 selected = None
                 break
@@ -310,9 +303,9 @@ def _run_guided_start(args) -> None:
     initialized = False
     runtime = None
     if selected is None:
-        provider = _choose_provider(input_fn=input)
+        provider = _choose_provider()
         _announce_first_run(provider)
-        task_kind, mandate = _choose_task(input_fn=input)
+        task_kind, mandate = _choose_task()
         selected = choose_directory(data_root, mandate)
         create_firm_files(selected, provider, mandate)
         task_label = "weekly planner" if task_kind == "starter" else mandate.strip().splitlines()[0]
@@ -340,30 +333,23 @@ def _run_guided_start(args) -> None:
             task_label = "resume existing firm"
         else:
             if (selected / "firm.toml").is_file():
-                provider = _provider_for_directory(selected)[0]
+                provider = _provider_for_directory(selected)
             else:
-                provider = _choose_provider(input_fn=input)
+                provider = _choose_provider()
             _announce_first_run(provider, directory=selected)
             if (selected / "mandate.md").is_file():
                 mandate = read_text_file(selected / "mandate.md")
             else:
-                _task_kind, mandate = _choose_task(input_fn=input)
+                _task_kind, mandate = _choose_task()
             create_missing_files(selected, provider, mandate)
             task_label = mandate.strip().splitlines()[0]
             print(f"Resuming setup for {selected.name}.", file=sys.stderr)
 
-    if selected is None:
-        raise FirmError("no firm selected")
     config = _owner_config(selected / "firm.toml")
 
     from .setup_check import check_setup
 
-    preflight = check_setup(
-        selected,
-        mcp_port=args.mcp_port,
-        console_port=args.console_port,
-        check_ports=not initialized,
-    )
+    preflight = check_setup(selected, mcp_port=args.mcp_port, console_port=args.console_port)
     hard_failures = [
         item
         for item in preflight["checks"]
@@ -376,12 +362,7 @@ def _run_guided_start(args) -> None:
         )
     _repair_accounts(selected, config, runtime)
 
-    report = check_setup(
-        selected,
-        mcp_port=args.mcp_port,
-        console_port=args.console_port,
-        check_ports=not initialized,
-    )
+    report = check_setup(selected, mcp_port=args.mcp_port, console_port=args.console_port)
     if not _show_check(report):
         raise FirmError(
             f"setup is saved at {selected}; fix the listed items and rerun `firm start` to resume."
@@ -391,7 +372,7 @@ def _run_guided_start(args) -> None:
         return
 
     print(f"Starting the first task: {task_label}", file=sys.stderr)
-    _initialize_firm(selected, firm_id=selected.name, terminal=sys.stdin.isatty())
+    _initialize_firm(selected, firm_id=selected.name.lower(), terminal=True)
     _start_selected(args, selected, guided=True)
 
 
@@ -404,18 +385,18 @@ def _initialize_firm(
     terminal: bool = False,
 ) -> dict:
     """Create the founder account and initial firm state without choosing output format."""
+    from .lifecycle import FIRM_ID
+
     directory = Path(directory)
+    firm_id = firm_id or directory.resolve().name
+    # Reject a bad id before creating the database or running GitHub App setup.
+    if len(firm_id) > 64 or FIRM_ID.fullmatch(firm_id) is None:
+        raise FirmError(f"invalid firm_id: {firm_id!r}")
     mandate = read_text_file(mandate_path or directory / "mandate.md")
     config = _owner_config(config_path or directory / "firm.toml")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        info = os.fstat(descriptor)
-        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o022:
-            raise FirmError("firm directory must be owner-controlled")
-        os.fchmod(descriptor, 0o700)
-    finally:
-        os.close(descriptor)
+    require_owner_directory(directory, "Firm directory")
+    os.chmod(directory, 0o700)
     database = directory / "durable" / "firm.sqlite3"
     database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
@@ -437,7 +418,7 @@ def _initialize_firm(
             )
     runtime = Runtime(Store(database))
     github.ensure_app(config, terminal)
-    return runtime.lifecycle.initialize(firm_id or directory.resolve().name, mandate, config)
+    return runtime.lifecycle.initialize(firm_id, mandate, config)
 
 
 def _start_selected(args, directory: Path, *, guided: bool = False) -> None:
@@ -707,7 +688,10 @@ def _firm_database(args) -> Path:
     if args.command == "analyze" and (args.directory / exports.MANIFEST).is_file():
         database = args.directory / exports.DATABASE
     if not database.is_file():
-        raise FirmError("firm database does not exist")
+        raise FirmError(
+            f"firm database {database} does not exist; initialize the firm with "
+            f"`firm init {shlex.quote(str(args.directory))}`"
+        )
     from firm_sandbox.firm_paths import validate_firm_directories
 
     validate_firm_directories(args.directory)
@@ -821,16 +805,13 @@ def _cmd_network(args, runtime):
         raise FirmError("allow and revoke take one host; status, on and off take none")
     sandbox = _sandbox(args.directory, args.sandbox_config)
     runtime.hosts.sandbox = sandbox
-    try:
-        if args.mode == "status":
-            return sandbox.network_status()
-        if args.mode in {"on", "off"}:
-            return sandbox.set_network_enabled(args.mode == "on")
-        if args.mode == "allow":
-            return runtime.hosts.allow(OWNER, args.host)
-        return runtime.hosts.revoke(OWNER, args.host)
-    except RuntimeError as exc:
-        raise FirmError(str(exc)) from exc
+    if args.mode == "status":
+        return sandbox.network_status()
+    if args.mode in {"on", "off"}:
+        return sandbox.set_network_enabled(args.mode == "on")
+    if args.mode == "allow":
+        return runtime.hosts.allow(OWNER, args.host)
+    return runtime.hosts.revoke(OWNER, args.host)
 
 
 def _cmd_requests(args, runtime):
@@ -840,12 +821,9 @@ def _cmd_requests(args, runtime):
         return runtime.requests.listing(OWNER)
     # A host decision rewrites the recorded grants to the sandbox.
     runtime.hosts.sandbox = _sandbox(args.directory, args.sandbox_config)
-    try:
-        if args.action == "deny":
-            return runtime.requests.deny(OWNER, args.request_id, args.reason)
-        return runtime.requests.grant(OWNER, args.request_id)
-    except RuntimeError as exc:
-        raise FirmError(str(exc)) from exc
+    if args.action == "deny":
+        return runtime.requests.deny(OWNER, args.request_id, args.reason)
+    return runtime.requests.grant(OWNER, args.request_id)
 
 
 def _cmd_send(args, runtime):
@@ -1006,7 +984,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         result = _run_command(args)
-    except (FirmError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+    except (
+        FirmError,
+        OSError,
+        ValueError,
+        RuntimeError,
+        sqlite3.Error,
+        subprocess.SubprocessError,
+    ) as exc:
         parser.exit(2, f"firm: {exc}\n")
     if result is not _PRINTED:
         print(json.dumps(result, indent=2, ensure_ascii=False))

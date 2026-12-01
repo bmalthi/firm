@@ -55,7 +55,7 @@ class Providers:
     def __init__(self, runtime):
         self.runtime = runtime
         with runtime.store.read() as db:
-            config = runtime.accounts.config(db)
+            config = runtime.store.config(db)
             validate_accounts(config)
             if "accounts" not in config:
                 raise FirmError("sandbox execution requires named accounts in firm configuration")
@@ -67,7 +67,7 @@ class Providers:
         responses. A local repair never implicitly clears a shared incident.
         """
         with self.runtime.store.read() as db:
-            config = self.runtime.accounts.config(db)
+            config = self.runtime.store.config(db)
         checked = set()
         result = []
         for name, profile in config["profiles"].items():
@@ -113,7 +113,7 @@ class Providers:
                 raise FirmError("execution has no durable provider/account binding")
             profile = json.loads(binding["settings_json"])
             current = (
-                self.runtime.accounts.config(db).get("accounts", {}).get(binding["account_id"])
+                self.runtime.store.config(db).get("accounts", {}).get(binding["account_id"])
             )
             account = (
                 current
@@ -130,7 +130,7 @@ class Providers:
             # SummaryLaunch carries the authenticated account reservation, while the
             # runner deliberately receives no role token, shares, or MCP URL.
             with self.runtime.store.read() as db:
-                config = self.runtime.accounts.config(db)
+                config = self.runtime.store.config(db)
                 account = config.get("accounts", {}).get(request.account_id)
             if not account or account.get("provider") != request.provider:
                 raise FirmError("summary account/provider binding changed")

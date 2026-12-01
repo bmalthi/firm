@@ -825,19 +825,39 @@ class EgressProxy:
     # ---- one connection --------------------------------------------------------------
 
     async def _serve(self, reader, writer):
+        counted = cancelled = False
         try:
             if self.connections >= MAX_CONNECTIONS:
                 await respond(writer, 503, "The egress proxy is at its connection limit")
                 return
             self.connections += 1
-            try:
-                await self._exchange(reader, writer)
-            finally:
-                self.connections -= 1
+            counted = True
+            await self._exchange(reader, writer)
         except OSError:
             pass  # The client went away; its record, if any, was already written.
+        except asyncio.CancelledError:
+            cancelled = True  # A revocation, a cutoff or the proxy's stop.
+            raise
         finally:
-            writer.close()
+            # The connection stays counted until its socket has closed: asyncio closes it
+            # only once the client has read what is still buffered, so a client that stops
+            # reading would otherwise hold a descriptor the cap no longer sees. A slow
+            # reader gets ``idle`` to take the tail of its answer, then the socket goes.
+            try:
+                writer.close()
+                if cancelled:
+                    writer.transport.abort()  # The stop must not wait on any client.
+                else:
+                    try:
+                        await asyncio.wait_for(writer.wait_closed(), self.idle)
+                    except (TimeoutError, OSError):
+                        writer.transport.abort()
+                    except asyncio.CancelledError:
+                        writer.transport.abort()
+                        raise
+            finally:
+                if counted:
+                    self.connections -= 1
 
     def _identity(self, headers):
         """The role named by valid credentials, or ``None``."""
@@ -953,8 +973,10 @@ class EgressProxy:
             if method == "CONNECT":
                 writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 await writer.drain()
-                # The tunnel carries TLS to the name it was opened for and to no other
-                # name served from the same address: the ClientHello's SNI must be it.
+                # The first ClientHello's cleartext SNI must be the CONNECT host. The proxy
+                # does not see inside TLS: an Encrypted Client Hello's inner name goes
+                # unchecked. It is not refused, since browsers send a GREASE one in every
+                # hello; the address dialled is still the one resolved for the host.
                 try:
                     first, name = await asyncio.wait_for(client_hello(reader), CONNECT_TIMEOUT)
                 except (NotTLS, asyncio.IncompleteReadError, TimeoutError):

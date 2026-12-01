@@ -8,10 +8,10 @@ from runtime_test_support import AGY_QUOTA_SENTENCE as QUOTA_SENTENCE
 from runtime_test_support import agy_account as account
 from runtime_test_support import agy_quota_stream as quota_stream
 from runtime_test_support import agy_stream as stream
-from runtime_test_support import encode, fake_agy
+from runtime_test_support import encode, fake_agy, stage_stub_credential_mirror
 from runtime_test_support import sample_invocation as invocation
 
-from firm_runtime import agy_launch
+from firm_runtime import agy_launch, guest_support
 from firm_runtime.agy_provider import (
     AgyProvider,
     native_model_id,
@@ -590,7 +590,7 @@ def test_mode_permissions_include_explicit_native_denials(mode):
         assert settings["toolPermission"] == "strict"
         assert agy_launch._mode_tools(mode) == []
         for namespace in (
-            *agy_launch.NATIVE_INVENTORY, "command", "read_file", "write_file", "mcp",
+            *guest_support.AGY_NATIVE_INVENTORY, "command", "read_file", "write_file", "mcp",
         ):
             assert f"{namespace}(*)" in denied
     else:
@@ -716,7 +716,7 @@ print(json.dumps({'event': 'result', 'result': {'conversation_id': identifier,
         "FIRM_STATE_DIR": str(state),
         "FIRM_CREDENTIALS_DIR": str(staged),
     }
-    env.pop("FIRM_CREDENTIALS_URL")
+    stage_stub_credential_mirror(staged)
     for key, name in spec.secret_env.items():
         env[key] = spec.secrets[name].decode()
     launcher = [

@@ -145,7 +145,7 @@ def test_primary_preflight_config_failure_leaves_independent_fallback_eligible(
 ):
     runtime, _ = runtime_with_accounts(tmp_path)
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["profiles"]["codex"]["accounts"] = ["good"]
         config["profiles"]["fallback"] = {**config["profiles"]["codex"], "model": "fallback"}
         config["profiles"]["codex"]["alternates"] = ["fallback"]
