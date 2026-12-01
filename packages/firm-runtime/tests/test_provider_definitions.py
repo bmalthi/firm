@@ -199,3 +199,20 @@ def test_class_and_family_aliases_route_at_execution_boundaries(tmp_path):
         assert reservation["model"] == "gpt-6.1-terra"
     llm = runtime.llm_service.start(invocation.token, "codex")
     assert llm["status"] == "granted" and llm["model"] == "gpt-6.2-astra"
+
+
+def test_guest_runner_copies_of_agy_definitions_match_the_host():
+    # The guest LLM CLI runner is stdlib-only and keeps its own AGY alias table and
+    # native tool list; they must not drift from the host's definitions.
+    from firm_runtime import agy_launch, guest_support, llm_cli
+    from firm_runtime.provider_definitions import MODEL_ALIASES
+
+    assert llm_cli._AGY_ALIASES == dict(MODEL_ALIASES["agy"])
+    for model in ("gemini-4-hydrogen", "neon", "carbon", "high"):
+        for effort in sorted(PROVIDER_DEFINITIONS["agy"].supported_efforts):
+            assert llm_cli._agy_native_model(model, effort) == native_model_id(model, effort)
+            assert effective_model("agy", model, effort) == (
+                "gemini-4-carbon" if effort == "xhigh" else resolve_model("agy", model)
+            )
+    assert llm_cli.AGY_NATIVE_TOOLS is guest_support.AGY_NATIVE_TOOLS
+    assert agy_launch.NATIVE_TOOLS is guest_support.AGY_NATIVE_TOOLS

@@ -11,10 +11,11 @@ from .workspaces import sandbox_role_id
 def ingest_public_profiles(store: Store, *, files) -> dict:
     """Refresh public profile state only; this intentionally creates no wake requests."""
     with store.read() as db:
-        employee_ids = [
-            row["employee_id"]
-            for row in db.execute("SELECT employee_id FROM roles WHERE employment!='retired'")
-        ]
+        current = {
+            row["employee_id"]: dict(row)
+            for row in db.execute("SELECT * FROM roles WHERE employment!='retired'")
+        }
+    employee_ids = list(current)
 
     profiles = files.profiles()
     if not isinstance(profiles, dict):
@@ -39,37 +40,45 @@ def ingest_public_profiles(store: Store, *, files) -> dict:
             profile, digest = "", None
         observed[employee_id] = status, profile, digest
     changed = 0
-    with store.transaction() as db:
-        for employee_id, (status, profile, digest) in observed.items():
-            role = store.role(db, employee_id)
-            if role["employment"] == "retired":
-                continue
-            display_identity = identity(
-                {
-                    **role,
-                    "public_profile": profile if status == "available" else "",
-                }
-            )
-            result = db.execute(
-                "UPDATE roles SET public_profile_status=?,public_profile=?,"
-                "public_profile_digest=?,identity=? "
-                "WHERE employee_id=? AND employment!='retired' "
-                "AND (public_profile_status!=? OR public_profile!=? "
-                "OR public_profile_digest IS NOT ? OR identity!=?)",
-                (
-                    status,
-                    profile,
-                    digest,
-                    display_identity,
-                    employee_id,
-                    status,
-                    profile,
-                    digest,
-                    display_identity,
-                ),
-            )
-            changed += result.rowcount
+    # Most scans change nothing; only a difference takes the firm's write lock.
+    if any(
+        _differs(current[employee_id], *values) for employee_id, values in observed.items()
+    ):
+        with store.transaction() as db:
+            for employee_id, (status, profile, digest) in observed.items():
+                changed += _update(db, store.role(db, employee_id), status, profile, digest)
     counts = {"available": 0, "missing": 0, "unreadable": 0}
     for status, _, _ in observed.values():
         counts[status] += 1
     return {"scanned": len(observed), "changed": changed, "statuses": counts}
+
+
+def _display_identity(role: dict, status: str, profile: str) -> str:
+    return identity({**role, "public_profile": profile if status == "available" else ""})
+
+
+def _differs(role: dict, status: str, profile: str, digest: str | None) -> bool:
+    return (
+        role["public_profile_status"],
+        role["public_profile"],
+        role["public_profile_digest"],
+        role["identity"],
+    ) != (status, profile, digest, _display_identity(role, status, profile))
+
+
+def _update(db, role: dict, status: str, profile: str, digest: str | None) -> int:
+    """Write one role's scanned profile unless it was retired or already matches."""
+    if role["employment"] == "retired":
+        return 0
+    display_identity = _display_identity(role, status, profile)
+    return db.execute(
+        "UPDATE roles SET public_profile_status=?,public_profile=?,"
+        "public_profile_digest=?,identity=? "
+        "WHERE employee_id=? AND employment!='retired' "
+        "AND (public_profile_status!=? OR public_profile!=? "
+        "OR public_profile_digest IS NOT ? OR identity!=?)",
+        (
+            status, profile, digest, display_identity, role["employee_id"],
+            status, profile, digest, display_identity,
+        ),
+    ).rowcount

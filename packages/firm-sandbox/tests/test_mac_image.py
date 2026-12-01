@@ -852,7 +852,7 @@ def test_apply_installs_only_the_runtimes_the_guest_lacks(tmp_path):
     # The installer never inherits the password file sudo read: its stdin is /dev/null.
     assert installs[0].startswith(
         "/usr/bin/sudo -k -S -p '' /bin/sh -c 'exec \"$@\" 0</dev/null' sh "
-        "/usr/local/firm/bin/python3 "
+        "/usr/local/firm/bin/python3 -I /Users/firmvm/mac-station-add-platform-"
     )
     # Xcode chooses its default itself: no version is passed for an entry without one.
     assert installs[0].endswith(" watchOS < /Users/firmvm/password")
@@ -1114,6 +1114,30 @@ def test_sealed_image_is_stopped_cloneable_and_excludes_host_state(tmp_path, sta
     )
     assert '"applications": ["Xcode-beta.app"]' in sealed[2]
     assert '"stations": 2' in sealed[2]
+
+
+def test_seal_runs_root_python_isolated_and_then_forgets_the_console_passwords(
+    tmp_path, station
+):
+    vm = FakeVM(tmp_path / "source")
+    credentials = vm.root / "enrollment-credentials.txt"
+    credentials.write_text("Administrator password: 12345678\n")
+    image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", RECIPE)
+    root_python = [call[2] for call in vm.calls if call[0] == "/bin/zsh"]
+    assert len(root_python) == 2
+    assert all(" /usr/local/firm/bin/python3 -I /Users/firmvm/mac-station-seal-" in command
+               for command in root_python)
+    assert not credentials.exists()
+
+
+def test_a_failed_seal_keeps_the_console_passwords(tmp_path, station):
+    vm = FakeVM(tmp_path / "source")
+    credentials = vm.root / "enrollment-credentials.txt"
+    credentials.write_text("Administrator password: 12345678\n")
+    vm.rejection = "station 2 has an unfinished application ledger"
+    with pytest.raises(RuntimeError, match="unfinished application ledger"):
+        image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", RECIPE)
+    assert credentials.exists()
 
 
 def test_sealed_image_carries_the_recipe_applications_xcode_and_homebrew(tmp_path, station):
@@ -1385,7 +1409,7 @@ def test_installer_writes_the_lease_shell_startup_files_the_seal_pins():
     assert heredoc(install, "ZPROFILE") == seal.LEASE_ZDOTDIR_FILES[".zprofile"]
     assert heredoc(install, "ZSHRC") == seal.LEASE_ZDOTDIR_FILES[".zshrc"]
     assert f'block = """{seal.ZSHENV_BLOCK}"""' in install
-    assert "path.write_text(block + text)" in install  # first, before anything else it holds
+    assert "stream.write(block + text)" in install  # first, before anything else it holds
     assert f"ZDOTDIR={seal.LEASE_ZDOTDIR}\n" in seal.ZSHENV_BLOCK
     assert "firmstations | /usr/bin/grep" in " ".join(seal.ZSHENV_BLOCK.split())
     assert "    PermitUserRC no\n" in install and "PermitUserRC no" in seal.LEASE_DIRECTIVES
@@ -1566,6 +1590,9 @@ def seal_module():
         "daemon",
         "loaded",
         "running",
+        "directory-rights",
+        "attribute-rights-only",
+        "not-inherited",
     ],
 )
 def test_seal_requires_group_shared_idle_homebrew(tmp_path, monkeypatch, fault):
@@ -1592,6 +1619,16 @@ def test_seal_requires_group_shared_idle_homebrew(tmp_path, monkeypatch, fault):
     running = "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder\n"
     if fault == "absent":
         shutil.rmtree(homebrew)
+    elif fault == "directory-rights":
+        # How ls names a directory's rights: list is read, add_file write, search execute.
+        acl = (" 0: group:firmstations allow list,add_file,search,delete,add_subdirectory,"
+               "delete_child,readattr,writeattr,readextattr,writeextattr,readsecurity,"
+               "file_inherit,directory_inherit\n")
+    elif fault == "attribute-rights-only":
+        # "readattr" and "writeattr" merely contain the words; they grant neither.
+        acl = " 0: group:firmstations allow readattr,writeattr,file_inherit,directory_inherit\n"
+    elif fault == "not-inherited":
+        acl = " 0: group:firmstations allow read,write\n"
     elif fault == "foreign-root":
         monkeypatch.setattr(module, "ROOT_UID", os.getuid() + 1)
     elif fault == "missing-acl":
@@ -1625,7 +1662,7 @@ def test_seal_requires_group_shared_idle_homebrew(tmp_path, monkeypatch, fault):
         "running_executables",
         lambda: running.replace("/opt/homebrew/", f"{homebrew}/").splitlines(),
     )
-    if fault is None:
+    if fault in (None, "directory-rights"):
         assert module.verify_homebrew(stations) == str(homebrew)
     elif fault == "absent":
         assert module.verify_homebrew(stations) is None
@@ -1633,6 +1670,8 @@ def test_seal_requires_group_shared_idle_homebrew(tmp_path, monkeypatch, fault):
         expected = {
             "foreign-root": "not the root-owned shared prefix",
             "missing-acl": "lacks the inheritable firmstations ACL",
+            "attribute-rights-only": "lacks the inheritable firmstations ACL",
+            "not-inherited": "lacks the inheritable firmstations ACL",
             "unwritable": "not writable by firmstation2",
             "paths-d-file": "system PATH entry names Homebrew: .*paths.d/homebrew",
             "paths-d-entry": "system PATH entry names Homebrew: .*paths.d/tools",
@@ -2200,7 +2239,7 @@ def test_seal_reads_platform_metadata_before_clearing_image_identity():
     # until that path has an executable fixture; the lock checks above run real code.
     script = (ASSETS / "mac-station-seal.py").read_text()
     main = script[script.index("def main():") :]
-    cleared = main.index("temporary.replace(record)")
+    cleared = main.index("os.replace(temporary, record)")
     for step in (
         "read_application(name)",
         "read_xcode()",

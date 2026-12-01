@@ -345,6 +345,61 @@ def test_allow_answers_covered_requests_and_revoke_withdraws_them(tmp_path, cloc
                                     "status": "withdrawn"}
 
 
+def test_long_host_names_are_granted_and_declined_with_their_full_title(tmp_path, clock):
+    runtime, founder = request_firm(tmp_path, clock)
+    tools = runtime.tools(founder.token)
+    granted = ".".join(["a" * 49, "b" * 45, "com"])  # 99 characters
+    declined = ".".join(["c" * 60, "d" * 60, "e" * 60, "example", "org"])
+    assert len(granted) > 80 and len(declined) > 160
+    tools.request_access("network_host", granted, "Mirror", "ask-granted")
+    tools.request_access("network_host", declined, "Paste", "ask-declined")
+    runtime.requests.grant(OWNER, "q1")
+    runtime.requests.deny(OWNER, "q2", "No.")
+    bodies = [mail["body"] for mail in mail_to(runtime, founder.employee_id)]
+    assert bodies[0].startswith(f"Access granted: {granted}\n\n")
+    assert bodies[1].startswith(f"Access declined: {declined}\n\n")
+
+
+def test_revoking_a_wildcard_withdraws_only_requests_nothing_else_covers(tmp_path, clock):
+    runtime, founder = request_firm(tmp_path, clock)
+    tools = runtime.tools(founder.token)
+    tools.request_access("network_host", "api.example.com", "Docs", "ask-api")
+    tools.request_access("network_host", "cdn.example.com", "Assets", "ask-cdn")
+    runtime.hosts.allow(OWNER, "*.example.com")
+    runtime.hosts.allow(OWNER, "api.example.com")
+    revoked = runtime.hosts.revoke(OWNER, "*.example.com")
+    assert revoked["withdrawn"] == ["q2"]
+    assert revoked["granted_hosts"] == ["api.example.com"]
+    assert rows(runtime, "SELECT request_id,status FROM owner_requests ORDER BY rowid") == [
+        {"request_id": "q1", "status": "granted"},
+        {"request_id": "q2", "status": "withdrawn"},
+    ]
+
+
+@pytest.mark.parametrize("decision", ["grant", "deny", "revoke"])
+def test_a_failed_database_write_never_reaches_the_sandbox(
+    tmp_path, clock, monkeypatch, decision
+):
+    runtime, founder = request_firm(tmp_path, clock)
+    runtime.tools(founder.token).request_access("network_host", "pypi.org", "Install", "ask")
+    if decision == "revoke":
+        runtime.hosts.allow(OWNER, "files.example.com")
+    writes = list(runtime.hosts.sandbox.writes)
+
+    def broken(*args, **kwargs):
+        raise FirmError("database write failed")
+
+    monkeypatch.setattr(runtime.requests, "answer", broken)
+    with pytest.raises(FirmError, match="database write failed"):
+        if decision == "grant":
+            runtime.requests.grant(OWNER, "q1")
+        elif decision == "deny":
+            runtime.requests.deny(OWNER, "q1", "No.")
+        else:
+            runtime.hosts.revoke(OWNER, "files.example.com")
+    assert runtime.hosts.sandbox.writes == writes
+
+
 def test_network_section_groups_traffic_by_role_and_carries_its_caveats(tmp_path, clock):
     runtime, founder = request_firm(tmp_path, clock, baseline=["pypi.org"])
     runtime.hosts.allow(OWNER, "npmjs.org")

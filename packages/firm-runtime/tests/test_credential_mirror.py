@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import urllib.error
 
 import pytest
@@ -33,6 +34,33 @@ def test_mirror_updates_atomically_and_retains_access_on_transport_failure(tmp_p
     with pytest.raises(MirrorUnavailable):
         mirror.__enter__()
     assert path.read_bytes() == before
+
+
+def test_mirror_writes_setup_token_into_given_env_and_polls_only_when_asked(
+    tmp_path, monkeypatch
+):
+    from firm_runtime import credential_mirror
+
+    class Opener:
+        def open(self, request, timeout):
+            return io.BytesIO(json.dumps({"kind": "oauth-token", "data": "fresh"}).encode())
+
+    monkeypatch.setattr(credential_mirror.urllib.request, "build_opener", lambda *_: Opener())
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    child_env = {"PATH": "/usr/bin"}
+    mirror = CredentialMirror(
+        tmp_path / "auth", url="http://firm.test/credentials", token="run",
+        env=child_env, start_polling=False, interval=3600,
+    )
+    with mirror:
+        assert child_env == {"PATH": "/usr/bin", "CLAUDE_CODE_OAUTH_TOKEN": "fresh"}
+        assert "CLAUDE_CODE_OAUTH_TOKEN" not in os.environ
+        assert mirror.thread is None
+        mirror.start_polling()
+        thread = mirror.thread
+        mirror.start_polling()
+        assert mirror.thread is thread and thread.is_alive()
+    assert not thread.is_alive()
 
 
 def test_mirror_auth_failure_emits_only_safe_code(tmp_path, monkeypatch, capsys):
@@ -76,6 +104,8 @@ def test_real_backend_projection_delivered_by_copied_standalone_assets(
     guest.mkdir()
     for name in ("credential_mirror", "claude_launch", "codex_launch", "agy_launch", "llm_cli"):
         shutil.copyfile(source / f"{name}.py", guest / f"{name}.py")
+    # Staged under its credential name, beside the launchers that load it by path.
+    shutil.copyfile(source / "guest_support.py", guest / "guest-support")
     auth = (tmp_path / "profile/home" / agy_auth.TOKEN_PATH if provider == "agy"
             else tmp_path / "host-auth")
     store = CredentialStore(provider, auth)

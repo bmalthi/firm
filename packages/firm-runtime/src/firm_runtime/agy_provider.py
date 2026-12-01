@@ -11,7 +11,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from firm_sandbox import Layout, RunSpec
 
-from . import agy_launch, credential_mirror
+from . import agy_launch, credential_mirror, guest_support
 from .provider_contract import (
     ProviderError,
     ProviderResult,
@@ -304,11 +304,11 @@ def parse_usage(logs):
     )
 
 
-def _tool_calls(logs, *, failed=False):
+def parse_tool_calls(logs):
     events, _, _, _, valid = _stream(logs)
     if not valid:
         return {}
-    steps, failures = {}, set()
+    steps = {}
     for event in events:
         if event.get("event") != "step_update":
             continue
@@ -321,18 +321,8 @@ def _tool_calls(logs, *, failed=False):
             name = "mcp__firm__" + tool_name(name.removeprefix("mcp_firm_"))
         elif name == "call_mcp_tool":
             name = "other"  # Only eager Firm tools have verified identity.
-        if payload.get("state") == "ERROR":
-            failures.add(index)
         steps[index] = name if index not in steps or steps[index] == name else "other"
-    return dict(Counter(name for index, name in steps.items() if not failed or index in failures))
-
-
-def parse_tool_calls(logs):
-    return _tool_calls(logs)
-
-
-def parse_failed_tool_calls(logs):
-    return _tool_calls(logs, failed=True)
+    return dict(Counter(steps.values()))
 
 
 def parse_summary(logs, exit_code):
@@ -363,7 +353,12 @@ class AgyProvider:
             raise TypeError("auth_file must be a Path")
         self.auth_file = auth_file
         if executable is not None:
-            executable = text_setting(executable, "executable")
+            try:
+                executable = text_setting(executable, "executable")
+            except ValueError as exc:
+                raise ProviderSetupError(
+                    category="config", code="invalid_executable", message=str(exc)
+                ) from None
             if not executable.startswith("/"):
                 raise ProviderSetupError(
                     category="config",
@@ -408,7 +403,12 @@ class AgyProvider:
                 code="invalid_invocation",
                 message="AGY admission URL is required",
             )
-        canonical_uuid(session_id, "runtime session ID")
+        try:
+            canonical_uuid(session_id, "runtime session ID")
+        except ValueError as exc:
+            raise ProviderSetupError(
+                category="config", code="invalid_invocation", message=str(exc)
+            ) from None
         if native_id is not None and (
             not isinstance(native_id, str) or not NATIVE_ID.fullmatch(native_id)
         ):
@@ -454,6 +454,7 @@ class AgyProvider:
                 "agy-auth": self._access_snapshot(),
                 "agy-launcher": Path(agy_launch.__file__).read_bytes(),
                 "credential-mirror": Path(credential_mirror.__file__).read_bytes(),
+                "guest-support": Path(guest_support.__file__).read_bytes(),
                 "role-instructions" if role else "summary-instructions": instructions.encode(),
             },
             secret_env={"FIRM_ACTIVATION_TOKEN" if role else "FIRM_SUMMARY_TOKEN": token_name},
@@ -465,7 +466,7 @@ class AgyProvider:
 
         # Like other providers, stage locally; the first mirror fetch obtains headroom.
         snapshot = CredentialStore(self.name, self.auth_file).snapshot(
-            margin=agy_launch.STARTUP_MARGIN + 1
+            margin=guest_support.AGY_STARTUP_MARGIN + 1
         )
         return json.dumps(snapshot["data"]).encode()
 
@@ -475,6 +476,9 @@ class AgyProvider:
         mcp_url, provider_session_id = request.mcp_url, request.provider_session_id
         try:
             mcp_tools, mcp_timeout = role_mcp_settings(request)
+            instructions = standing(invocation.context)
+            prompt = render_invocation(invocation, provider_session_id)
+            start_url = activation_url(mcp_url)
         except ValueError as exc:
             raise ProviderSetupError(
                 category="config", code="invalid_invocation", message=str(exc)
@@ -493,9 +497,9 @@ class AgyProvider:
             layout=layout,
             model=self.model,
             effort=self.effort,
-            instructions=standing(invocation.context),
-            prompt=render_invocation(invocation, provider_session_id),
-            start_url=activation_url(mcp_url),
+            instructions=instructions,
+            prompt=prompt,
+            start_url=start_url,
             token=invocation.token,
             mcp_url=mcp_url,
             native_id=provider_session_id,
@@ -537,6 +541,5 @@ class AgyProvider:
 
     parse_usage = staticmethod(parse_usage)
     parse_tool_calls = staticmethod(parse_tool_calls)
-    parse_failed_tool_calls = staticmethod(parse_failed_tool_calls)
     parse_summary = staticmethod(parse_summary)
     parse_subscription = staticmethod(parse_subscription)

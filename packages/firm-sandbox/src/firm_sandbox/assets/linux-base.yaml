@@ -28,10 +28,20 @@ provision:
       set -x
       export DEBIAN_FRONTEND=noninteractive
       # Node takes the newest release of this line; the provider CLIs below stay pinned
-      # because Firm parses their output.
+      # because Firm parses their output. Every download that runs as root is pinned by
+      # content: the Docker repository by its signing key, the rest by their digests.
       NODE_MAJOR=24
+      DOCKER_KEY_FINGERPRINT=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
+      UV_VERSION=0.13.9
+      UV_SHA256=0797542018e541a9288855df555c8077eed06f7a47d206362030480e8ecc9f3d
+      PLAYWRIGHT_VERSION=1.65.2
       CLAUDE_CODE_VERSION=2.1.327
       CODEX_VERSION=0.170.0
+      # The registry's integrity (SHA-512) of each npm tarball, as hex.
+      CLAUDE_CODE_SHA512=413a0db62908ba9a9532cc5151d0c750fd274bfbafdd6738def71b4fc60d468ec5b50384f4cbd82ea3cb40fa15849d8341054f385301e4f91a04d25b9cd61e56
+      CLAUDE_CODE_ARM64_SHA512=bc8e32812c23e9ef1fd215b3336b11c5eeabd8ebd0537e47828219b71d2b92fbb9ef8971085514294a67f6181677a170c0c173da0432461c100fb94f993816f4
+      CODEX_SHA512=770a2e82182a8e28a4fbe08568d923439cbaa493ba2d4ceee4fd73f07cb82d4789f9a218717fd03b53f9ace4271e6046e1a80e33b63e85ce0bb55a3f6b81858b
+      CODEX_ARM64_SHA512=9892e6e5e89afc672e902ad17d51276150f974e5c613b726a5df5d27f8b191288a89fcc300f686abcdd9126c15864dcfc5b7533d448b4699d765029b352e47a0
       AGY_URL=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.11-6132547114106880/linux-arm/cli_linux_arm64.tar.gz
       # Vendor SHA-512 from the linux_arm64 (glibc) manifest, resolved at release time:
       # https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64.json
@@ -50,13 +60,36 @@ provision:
       apt-get install -y $PACKAGES
       apt-get install -y --no-install-recommends $OFFICE_PACKAGES
       ln -sf /usr/bin/python3 /usr/local/bin/python
-      $CURL https://get.docker.com | sh
+      # Docker's apt repository, trusted only once its key has the published fingerprint.
+      install -d -o root -g root -m 0755 /etc/apt/keyrings
+      docker_key=/etc/apt/keyrings/docker.asc
+      gpg_home=$(mktemp -d)
+      $CURL https://download.docker.com/linux/ubuntu/gpg -o "$docker_key"
+      # The primary fingerprint of every key in the file: apt would trust each of them,
+      # so the file must hold Docker's key and nothing else.
+      docker_keys=$(gpg --homedir "$gpg_home" --batch --show-keys --with-colons "$docker_key" \
+        | awk -F: '$1 == "pub" {primary = 1} $1 == "fpr" && primary {print $10; primary = 0}')
+      test "$docker_keys" = "$DOCKER_KEY_FINGERPRINT"
+      rm -rf "$gpg_home"
+      chmod 0644 "$docker_key"
+      printf 'Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: %s\nComponents: stable\nArchitectures: arm64\nSigned-By: %s\n' \
+        "$(. /etc/os-release && echo "$VERSION_CODENAME")" "$docker_key" \
+        > /etc/apt/sources.list.d/docker.sources
+      apt-get update
+      apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin \
+        docker-compose-plugin docker-ce-rootless-extras
       # Roles run rootless daemons; the privileged system units stay off.
       systemctl disable --now docker.service docker.socket containerd.service
       printf 'ip_tables\niptable_nat\nnf_tables\n' > /etc/modules-load.d/firm.conf
       systemctl disable --now nmbd
-      $CURL https://astral.sh/uv/install.sh \
-        | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
+      uv_stage=$(mktemp -d)
+      $CURL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-aarch64-unknown-linux-gnu.tar.gz" \
+        -o "$uv_stage/uv.tar.gz"
+      printf '%s  %s\n' "$UV_SHA256" "$uv_stage/uv.tar.gz" | sha256sum --check --status
+      tar -xzf "$uv_stage/uv.tar.gz" -C "$uv_stage" --no-same-owner
+      install -o root -g root -m 0755 "$uv_stage/uv-aarch64-unknown-linux-gnu/uv" \
+        "$uv_stage/uv-aarch64-unknown-linux-gnu/uvx" /usr/local/bin/
+      rm -rf "$uv_stage"
       # Name the release once, then fetch it and its checksums from its own directory,
       # so a release published in between cannot mismatch them.
       node_file=$($CURL "https://nodejs.org/dist/latest-v${NODE_MAJOR}.x/SHASUMS256.txt" \
@@ -70,29 +103,49 @@ provision:
         '$2 == file {print $1 "  " path}' "$node_stage/SHASUMS256.txt" | sha256sum --check --strict
       tar -xJf "$node_stage/$node_file" -C /usr/local --strip-components=1 --no-same-owner
       rm -rf "$node_stage"
-      npm install -g --prefix /usr/local \
-        "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "@openai/codex@${CODEX_VERSION}"
-      # npm 11+ skips unallowlisted postinstall scripts; install.cjs is idempotent.
+      # The provider CLIs and their arm64 platform packages, placed where npm's global
+      # install would put them. npm itself is not used: a global install ignores
+      # --omit=optional and would fetch the platform packages without these digests.
+      modules=/usr/local/lib/node_modules
+      npm_package() {  # <registry tarball path> <sha512> <destination>
+        package_stage=$(mktemp -d)
+        $CURL "https://registry.npmjs.org/$1" -o "$package_stage/package.tgz"
+        printf '%s  %s\n' "$2" "$package_stage/package.tgz" | sha512sum --check --status
+        install -d -o root -g root -m 0755 "$3"
+        tar -xzf "$package_stage/package.tgz" -C "$3" --strip-components=1 --no-same-owner
+        rm -rf "$package_stage"
+      }
+      npm_package "@anthropic-ai/claude-code/-/claude-code-${CLAUDE_CODE_VERSION}.tgz" \
+        "$CLAUDE_CODE_SHA512" "$modules/@anthropic-ai/claude-code"
+      npm_package "@anthropic-ai/claude-code-linux-arm64/-/claude-code-linux-arm64-${CLAUDE_CODE_VERSION}.tgz" \
+        "$CLAUDE_CODE_ARM64_SHA512" "$modules/@anthropic-ai/claude-code-linux-arm64"
+      npm_package "@openai/codex/-/codex-${CODEX_VERSION}.tgz" \
+        "$CODEX_SHA512" "$modules/@openai/codex"
+      # The name Codex's own optional dependency aliases its platform package to.
+      npm_package "@openai/codex/-/codex-${CODEX_VERSION}-linux-arm64.tgz" \
+        "$CODEX_ARM64_SHA512" "$modules/@openai/codex-linux-arm64"
+      chmod 0755 "$modules/@openai/codex/bin/codex.js"
+      ln -sfn ../lib/node_modules/@openai/codex/bin/codex.js /usr/local/bin/codex
+      # install.cjs places the platform binary beside it; it is idempotent.
       /usr/local/bin/node /usr/local/lib/node_modules/@anthropic-ai/claude-code/install.cjs
+      ln -sfn ../lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe /usr/local/bin/claude
       /usr/local/bin/claude --version
       /usr/local/bin/codex --version
-      # Playwright's newest Chromium, with the OS libraries that version needs, shared
-      # read-only by every role. The version is PyPI's, since roles add Playwright with
-      # uv; Playwright changes browsers only in minor releases, so X.Y.0 is recorded.
-      playwright_release=$($CURL https://pypi.org/pypi/playwright/json \
-        | python3 -c 'import json, sys; print(json.load(sys.stdin)["info"]["version"])')
+      # Playwright's Chromium, with the OS libraries that version needs, shared read-only
+      # by every role. Roles add Playwright with uv; Playwright changes browsers only in
+      # minor releases, so X.Y.0 is recorded.
       playwright_stage=$(mktemp -d)
       playwright() {
         env HOME="$playwright_stage" UV_CACHE_DIR="$playwright_stage/cache" \
           PLAYWRIGHT_BROWSERS_PATH=/opt/firm/ms-playwright \
-          uvx --python /usr/bin/python3 --from "playwright==${playwright_release}" playwright "$@"
+          uvx --python /usr/bin/python3 --from "playwright==${PLAYWRIGHT_VERSION}" playwright "$@"
       }
       install -d -o root -g root -m 0755 /opt/firm /opt/firm/ms-playwright
       playwright install --with-deps chromium
       # A browser that cannot start fails the build rather than a role.
       playwright pdf about:blank "$playwright_stage/check.pdf"
       test -s "$playwright_stage/check.pdf"
-      printf '%s.0\n' "${playwright_release%.*}" > /opt/firm/playwright-version
+      printf '%s.0\n' "${PLAYWRIGHT_VERSION%.*}" > /opt/firm/playwright-version
       chown -R root:root /opt/firm
       chmod -R u+rwX,go+rX,go-w,ug-s /opt/firm
       rm -rf "$playwright_stage"
@@ -128,7 +181,7 @@ provision:
       GH
       chmod 0755 /usr/local/bin/gh
       chown -R root:root /usr/local/lib/node_modules /usr/local/bin
-      for command in mount.cifs setfacl smbpasswd smbd newuidmap newgidmap dbus-run-session \
+      for command in mount.cifs setfacl smbpasswd smbd smbstatus setpriv newuidmap newgidmap dbus-run-session \
         docker uv node npm claude codex agy gh git curl xz gcc g++ make modprobe python \
         pdftotext pdftoppm rsvg-convert ffmpeg pandoc jq rg zip unzip soffice; do
         command -v "$command" >/dev/null

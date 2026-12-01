@@ -162,8 +162,10 @@ def test_primary_preflight_config_failure_leaves_independent_fallback_eligible(
 
     monkeypatch.setattr(providers_module, "provider_adapter", adapter)
     report = providers.preflight()
+    # No profile names "broken" any more, but [llm] CLI calls can still draw on it.
     assert report["failures"] == [
-        {"scope": "profile", "dependency": "codex", "code": "invalid_model"}
+        {"scope": "profile", "dependency": "codex", "code": "invalid_model"},
+        {"scope": "account", "dependency": "broken", "code": "credential_unreadable"},
     ]
     runtime.start()
     invocation = runtime.admit()

@@ -786,8 +786,8 @@ def test_network_status_reports_the_firm_and_each_vm(box):
     mac.egress_summary = lambda: {"live": True, "entries": [{**entry, "role": "mac"}],
                                   "overflow": 1}
     status = box.network_status()
-    assert set(status) == {"enabled", "mode", "allowed_hosts", "egress", "vms"}
-    assert (status["enabled"], status["mode"]) == (True, "observe")
+    assert set(status) == {"enabled", "mode", "tooling_hosts", "allowed_hosts", "egress", "vms"}
+    assert (status["enabled"], status["mode"], status["tooling_hosts"]) == (True, "observe", True)
     assert status["egress"] == {
         "live": True, "overflow": 4,
         "entries": [{**entry, "vm": "linux"}, {**entry, "role": "mac", "vm": "mac"}],
@@ -824,6 +824,14 @@ def test_network_status_reports_the_firm_and_each_vm(box):
         row["host"] == "boot.example" and row["source"] == "config"
         for row in live_status["allowed_hosts"]
     )
+    # The live filter's tooling tranche, not the edited configuration's, is reported.
+    (scratch / "network.json").write_text(
+        json.dumps({"mode": "enforce", "allow_hosts": [], "tooling_hosts": False})
+    )
+    live_status = box.network_status()
+    baseline = {row["host"] for row in live_status["allowed_hosts"] if row["source"] == "baseline"}
+    assert live_status["tooling_hosts"] is False
+    assert baseline == set(sandbox.PROVIDER_BASELINE_HOSTS)
     (scratch / "network.json").write_text("{corrupt")
     with pytest.raises(RuntimeError, match="unreadable"):
         box.network_status()
@@ -1111,6 +1119,16 @@ def test_emergency_stop_powers_off_before_tunnel_cleanup(box):
     box.down(force=True)
     assert events == ["power-off", "linux-off", "tunnel-close"]
     assert box._runtime_tunnel is None
+
+
+def test_emergency_stop_powers_off_linux_before_waiting_on_the_file_server(box):
+    # A wedged guest call holds the file server's lock until the guest is gone.
+    events = []
+    box.mac.force_down = lambda: events.append("mac-off")
+    box.linux.force_down = lambda: events.append("linux-off")
+    box._file_server.stop = lambda: events.append("files-stop")
+    box.down(force=True)
+    assert events[:3] == ["mac-off", "linux-off", "files-stop"]
 
 
 def test_stopped_vm_still_cleans_runtime_tunnel(box):
@@ -2048,6 +2066,113 @@ def test_storage_rpc_and_sandbox_shape_without_run_checks(box, role):
     assert box.storage(role) == {}
     payload = {"timeout": 90, **({"role_id": role} if role is not None else {})}
     assert box.linux.calls == [("storage", payload)]
+
+
+def test_tooling_hosts_opt_out_reaches_both_vms_and_the_reported_baseline(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox, "LinuxVM", FakeLinux)
+    monkeypatch.setattr(sandbox, "MacVM", FakeMac)
+    path = tmp_path / "sandbox.toml"
+    path.write_text('[firm]\nid = "demo"\n')
+    assert Config.load(path).tooling_hosts is True
+    path.write_text('[firm]\nid = "demo"\n[mac]\nimage = "/private/base"\n'
+                    "[network]\ntooling_hosts = false\n")
+    config = Config.load(path)
+    assert config.tooling_hosts is False
+    box = Sandbox(config)
+    assert box.linux.settings.tooling_hosts is False and box.mac.settings.tooling_hosts is False
+    baseline = {row["host"] for row in box.allowed_hosts() if row["source"] == "baseline"}
+    assert baseline == set(sandbox.PROVIDER_BASELINE_HOSTS) != set(sandbox.BASELINE_HOSTS)
+    for value in ('"no"', "0"):
+        path.write_text(f'[firm]\nid = "demo"\n[network]\ntooling_hosts = {value}\n')
+        with pytest.raises(ValueError, match="tooling_hosts must be true or false"):
+            Config.load(path)
+
+
+def test_the_linux_network_is_built_with_the_firms_tooling_choice(tmp_path):
+    from firm_sandbox import linux_vm
+    from firm_sandbox.host_network import policy_id
+    from firm_sandbox.models import VMSettings
+
+    def network(tooling):
+        root = tmp_path / str(tooling) / "durable" / "linux"
+        root.parent.mkdir(parents=True)
+        vm = linux_vm.LinuxVM(
+            VMSettings(root, firm_locks=tmp_path / "locks", firm_id="demo", cpus=2,
+                       memory_gib=4, tooling_hosts=tooling),
+            limactl="/usr/local/bin/limactl",
+        )
+        return vm.network
+
+    on, off = network(True), network(False)
+    assert (on.tooling_hosts, off.tooling_hosts) == (True, False)
+    assert off.policy == policy_id(off.gateway, off.proxy_port, "observe", tooling_hosts=False)
+    assert off.policy != policy_id(off.gateway, off.proxy_port, "observe")
+
+
+def test_the_mac_boots_with_the_linux_vms_grants_and_cutoff(box):
+    from firm_sandbox.host_network import read_egress, write_egress
+
+    box.linux.root.mkdir(parents=True)
+    (box.linux.root / "hosts.json").write_text(json.dumps({"hosts": ["pkg.example"]}))
+    write_egress(box.linux.root / "egress.json", False)
+    seen = []
+    box.mac.up = lambda **_: seen.append((
+        json.loads((box.mac.root / "hosts.json").read_text()),
+        read_egress(box.mac.root / "egress.json"),
+    )) or setattr(box.mac, "running", True)
+    box.up()
+    assert seen == [({"hosts": ["pkg.example"]}, False)]
+    for name in ("hosts.json", "egress.json"):
+        assert (box.mac.root / name).stat().st_mode & 0o777 == 0o600
+
+
+def test_mac_replacement_needs_the_configured_image(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox, "LinuxVM", FakeLinux)
+    monkeypatch.setattr(sandbox, "MacVM", FakeMac)
+    (tmp_path / "durable" / "mac").mkdir(parents=True, mode=0o700)
+    (tmp_path / "durable" / "mac" / "vm.json").write_text("{}")
+    box = Sandbox(Config(tmp_path))  # The retained Mac outlived its [mac] table.
+    box._file_server = FakeFiles()
+    assert box.mac is not None and box.config.mac_image is None
+    for operation in (box.replace, box.mac_replace):
+        with pytest.raises(ValueError, match=r"\[mac\] image"):
+            operation()
+    assert box.mac.calls == [] and "remove" not in box.linux.calls
+
+
+def test_an_export_without_boot_holds_the_lifecycle_lock(box, monkeypatch):
+    from firm_sandbox import locking
+
+    held = []
+    box.linux.running = True
+    box.linux.export = lambda destination, **_: held.append(locking._held.get()) or []
+    box.export(box.config.root / "export")
+    assert held and held[0]  # Shared: a stop cannot land between the check and the copy.
+    assert all(not exclusive for _, exclusive in held[0])
+
+
+def test_closing_the_runtime_tunnel_forgets_its_record(box):
+    box.linux.root.mkdir(parents=True, exist_ok=True)
+    record = box.linux.root / "runtime-mcp.json"
+    record.write_text(json.dumps({"generation": "a" * 32, "forward": ["-R", "x:1:y:1"]}))
+    closed = []
+    box._runtime_tunnel = type("Tunnel", (), {"close": lambda self: closed.append(True)})()
+    box.down()
+    assert closed == [True] and not record.exists()
+    box.down()  # Nothing is rebuilt from a stale record.
+    assert closed == [True]
+
+
+def test_a_restored_hosts_file_is_owner_only_and_leaves_no_staging(box):
+    box.set_allowed_hosts(["old.example"])
+    box.mac.network.fail = "Allowed hosts change was not confirmed"
+    with pytest.raises(RuntimeError, match="restored"):
+        box.set_allowed_hosts(["new.example"])
+    for vm in (box.linux, box.mac):
+        path = vm.root / "hosts.json"
+        assert json.loads(path.read_text()) == {"hosts": ["old.example"]}
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert sorted(p.name for p in vm.root.iterdir() if "hosts" in p.name) == ["hosts.json"]
 
 
 def test_sandbox_refuses_durable_symlink_before_identity_creation(tmp_path, monkeypatch):

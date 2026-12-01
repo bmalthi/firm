@@ -19,7 +19,7 @@ from firm_sandbox.mac_vm import PYTHON
 # The iOS fixture a role publishes on its drive for the leased station to clone.
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "LeaseProbeApp"
 # Helper operations that post input: their replies acknowledge posting, not consumption.
-INPUT_OPERATIONS = frozenset({"press_key", "type_text", "click", "drag", "tap_sequence"})
+INPUT_OPERATIONS = frozenset({"press_key", "type_text", "click", "drag", "scroll", "tap_sequence"})
 
 PROGRAM = r"""
 import json, os, pathlib, subprocess, time

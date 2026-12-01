@@ -10,9 +10,18 @@ final class UnixSocketListener {
   private let name: String
   private let identity: stat
 
+  /// `path` must be written plainly: absolute, without empty, `.` or `..` components or a
+  /// trailing slash, so the parent the helper opens is the one the path names. Only its
+  /// syntax is checked. A parent reached through a system link, such as `/var` for
+  /// `/private/var`, is accepted; the socket's own name is never followed as a link.
   init(path: String, station: uid_t) throws {
-    guard path.hasPrefix("/"), path.utf8.count <= 103, !path.utf8.contains(0) else {
-      throw HelperError.invalid("socket path must be absolute, at most 103 bytes, and contain no NUL")
+    let components = path.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
+    guard path.hasPrefix("/"), path.utf8.count <= 103, !path.utf8.contains(0),
+      !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." })
+    else {
+      throw HelperError.invalid(
+        "socket path must be absolute with no empty, . or .. components, at most 103 bytes, "
+          + "and contain no NUL")
     }
     let url = URL(fileURLWithPath: path)
     let parent = url.deletingLastPathComponent().path
@@ -87,8 +96,10 @@ final class UnixSocketListener {
       (created.st_mode & S_IFMT) == S_IFSOCK, created.st_uid == station
     else { throw HelperError.operation("cannot identify bound socket") }
     boundIdentity = created
+    // Connections are served one at a time; the backlog lets a reconnecting relay and
+    // peer probes wait instead of being refused while one is served.
     guard fchmodat(directory, name, 0o666, AT_SYMLINK_NOFOLLOW) == 0,
-      listen(listener, 1) == 0
+      listen(listener, 16) == 0
     else { throw HelperError.operation("socket permission/listen setup failed") }
     self.descriptor = listener
     self.directory = directory

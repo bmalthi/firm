@@ -1,18 +1,23 @@
 """One SQLite database per firm, with short transactions for state transitions."""
 
 import json
+import logging
 import os
 import secrets
 import sqlite3
 import stat
+import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .errors import FirmError
+from .errors import AuthError, FirmError
+
+LOGGER = logging.getLogger(__name__)
 
 OWNER = "owner"
 OPERATIONS = "runtime"
@@ -185,13 +190,12 @@ def schema_modules():
         reminders,
         requests,
         scheduling,
-        store,
         summaries,
         telemetry,
     )
 
     return (
-        store,
+        sys.modules[__name__],
         messaging,
         scheduling,
         accounts,
@@ -238,6 +242,22 @@ def read_employee_sequence(path: Path) -> int | None:
     return value
 
 
+@dataclass(frozen=True)
+class _TxState:
+    """One scope frame; nested scopes push a new frame instead of mutating the caller's.
+
+    Context copies (``asyncio.to_thread``, anyio workers) therefore never observe a
+    depth or connection change made by another context. ``after_commit_hooks`` is
+    the outermost write transaction's list, shared by every nested frame, and is
+    ``None`` for read snapshots.
+    """
+
+    db: sqlite3.Connection
+    writable: bool
+    depth: int
+    after_commit_hooks: list[Callable[[], None]] | None
+
+
 class Store:
     def allocate_employee_id(self, db: sqlite3.Connection) -> str:
         """Reserve outside rollback; the caller's IMMEDIATE transaction serializes writers.
@@ -247,7 +267,7 @@ class Store:
         Whole-firm backup/restore must include this file; failed hires may leave gaps.
         """
         active = self._connection.get()
-        if active is None or active[0] is not db or not active[1] or not db.in_transaction:
+        if active is None or active.db is not db or not active.writable or not db.in_transaction:
             raise RuntimeError("employee allocation requires the registration transaction")
         sequence = self.path.with_name(self.path.name + ".employee-sequence")
         temporary = sequence.with_name("." + sequence.name + "." + secrets.token_hex(8))
@@ -312,15 +332,23 @@ class Store:
         self.path = absolute.resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.clock = clock
-        self._connection: ContextVar[tuple[sqlite3.Connection, bool] | None] = ContextVar(
+        self._connection: ContextVar[_TxState | None] = ContextVar(
             f"firm_connection_{id(self)}", default=None
         )
         with self._connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             for module in schema_modules():
                 db.executescript(module.SCHEMA)
+            # The file server binds its ledgers to this value. Firms made before it had
+            # its own name used the old discovery_cursor secret, so that value carries
+            # over; only a new database draws a fresh one.
             db.execute(
-                "INSERT OR IGNORE INTO runtime_secrets VALUES('discovery_cursor',?)",
+                "INSERT OR IGNORE INTO runtime_secrets(name,value) "
+                "SELECT 'file_server_identity',value FROM runtime_secrets "
+                "WHERE name='discovery_cursor'"
+            )
+            db.execute(
+                "INSERT OR IGNORE INTO runtime_secrets VALUES('file_server_identity',?)",
                 (secrets.token_hex(32),),
             )
 
@@ -350,12 +378,12 @@ class Store:
         """Share one snapshot across nested observations; reuse an owned write if present."""
         current = self._connection.get()
         if current is not None:
-            yield current[0]
+            yield current.db
             return
         with self._connect() as db:
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
-            token = self._connection.set((db, False))
+            token = self._connection.set(_TxState(db, False, 0, None))
             try:
                 yield db
             finally:
@@ -364,25 +392,82 @@ class Store:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
+        """One IMMEDIATE write transaction; nested scopes are savepoints inside it.
+
+        A nested scope shares the caller's connection, authorization, and final
+        commit, but an exception leaving it undoes only that scope's writes (and the
+        post-commit work it queued), so a caller that catches the error keeps a
+        consistent transaction.
+        """
         current = self._connection.get()
         if current is not None:
-            if not current[1]:
+            if not current.writable:
                 raise RuntimeError("cannot upgrade a read snapshot to a write transaction")
-            # Nested service operations share the caller's authorization and commit.
-            yield current[0]
+            with self._savepoint(current) as db:
+                yield db
             return
+        hooks: list[Callable[[], None]] = []
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            token = self._connection.set((db, True))
+            token = self._connection.set(_TxState(db, True, 0, hooks))
             try:
                 yield db
             except BaseException:
                 db.rollback()
+                hooks.clear()
                 raise
             else:
                 db.commit()
             finally:
                 self._connection.reset(token)
+        # Committed, unbound from this context, and closed: hooks may open fresh scopes.
+        self._run_after_commit(hooks)
+
+    @contextmanager
+    def _savepoint(self, current: _TxState) -> Iterator[sqlite3.Connection]:
+        db, hooks = current.db, current.after_commit_hooks
+        assert hooks is not None
+        depth = current.depth + 1
+        name = f"firm_tx_sp_{depth}"
+        queued = len(hooks)
+        db.execute(f"SAVEPOINT {name}")
+        token = self._connection.set(_TxState(db, True, depth, hooks))
+        try:
+            yield db
+        except BaseException:
+            # SQLite may already have abandoned the whole transaction (for example
+            # SQLITE_FULL); the outer scope then sees and reports that state itself.
+            if db.in_transaction:
+                db.execute(f"ROLLBACK TO {name}")
+                db.execute(f"RELEASE {name}")
+            del hooks[queued:]
+            raise
+        else:
+            db.execute(f"RELEASE {name}")
+        finally:
+            self._connection.reset(token)
+
+    def after_commit(self, hook: Callable[[], None]) -> None:
+        """Run ``hook`` once the outermost write transaction commits; drop it on rollback.
+
+        Hooks run in order after the connection is closed and unbound, so they may
+        open their own transactions. Outside a write transaction it runs now.
+        """
+        current = self._connection.get()
+        if current is None or current.after_commit_hooks is None:
+            self._run_after_commit([hook])
+            return
+        current.after_commit_hooks.append(hook)
+
+    @staticmethod
+    def _run_after_commit(hooks: list[Callable[[], None]]) -> None:
+        for hook in hooks:
+            try:
+                hook()
+            except Exception:
+                # The transaction is already durable; a failed side effect must not
+                # report the committed operation as failed.
+                LOGGER.exception("Post-commit work failed")
 
     def firm(self, db: sqlite3.Connection) -> dict:
         row = db.execute("SELECT * FROM firm WHERE singleton=1").fetchone()
@@ -417,6 +502,30 @@ class Store:
         if role is None or role["employee_id"] != actor_id or role["employment"] != "active":
             raise FirmError("actor is not an active employee")
         return role
+
+    def live_activation(
+        self,
+        db: sqlite3.Connection,
+        activation_id: str,
+        employee_id: str,
+        *,
+        allow_admitted: bool = False,
+    ) -> dict:
+        """The activation, if it still authorizes its active employee's operations.
+
+        Tools that release their authorizing transaction before slow work call this
+        again in each later transaction. ``allow_admitted`` serves admission's own
+        first inbox read, before the work period starts.
+        """
+        row = db.execute(
+            "SELECT a.* FROM activations a JOIN roles r USING(employee_id) "
+            "WHERE a.activation_id=? AND a.employee_id=? AND r.employment='active'",
+            (activation_id, employee_id),
+        ).fetchone()
+        states = {"admitted", "running"} if allow_admitted else {"running"}
+        if row is None or row["state"] not in states or self.firm(db)["state"] == "stopping":
+            raise AuthError("activation does not authorize this operation")
+        return dict(row)
 
     def request_execution(
         self,
@@ -479,10 +588,12 @@ class Store:
         action: Callable[[], dict],
         *,
         activation_id: str | None = None,
+        report_replay: bool = False,
     ) -> dict:
+        """Run ``action`` once per request ID; ``report_replay`` marks a stored answer."""
         prior = self.replay(db, actor_id, request_id, operation, payload)
         if prior is not None:
-            return prior
+            return {**prior, "replayed": True} if report_replay else prior
         body = encoded(payload)
         result = action()
         if activation_id is None:

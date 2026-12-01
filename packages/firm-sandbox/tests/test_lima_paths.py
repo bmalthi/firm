@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import shutil
@@ -97,6 +98,46 @@ def test_lima_atomic_replacement_is_synchronized_back_into_firm(projection):
     assert (paths.durable_instance / "lima.yaml").read_text() == "new Lima metadata"
     assert not (paths.instance / "ssh.config").is_symlink()
     assert not (paths.durable_instance / "ssh.config").exists()
+
+
+def test_a_rewritten_lima_yaml_is_synchronized_back_across_volumes(projection, monkeypatch):
+    """/private/tmp and the firm can be different volumes; the durable file is replaced."""
+    paths = projection
+    paths.prepare()
+    config = paths.instance / "lima.yaml"
+    config.unlink()
+    config.write_text("new Lima metadata")
+    real = os.replace
+
+    def replace(source, destination, **kwargs):
+        if Path(source) == config:
+            raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+        return real(source, destination, **kwargs)
+
+    monkeypatch.setattr(paths_module.os, "replace", replace)
+    paths.synchronize()
+    assert config.is_symlink()
+    assert (paths.durable_instance / "lima.yaml").read_text() == "new Lima metadata"
+    assert not [e for e in paths.durable_instance.iterdir() if e.name.startswith(".")]
+
+
+def test_host_records_are_written_owner_only(projection):
+    paths = projection
+    paths.prepare()
+    paths._record(paths.running_record, {"runtime": str(paths.runtime), "pids": [99999]})
+    for record in (paths.running_record, paths.runtime / "owner.json"):
+        assert record.stat().st_mode & 0o777 == 0o600
+    assert not [e for e in paths.root.iterdir() if e.name.endswith(".new")]
+
+
+def test_a_running_record_that_is_a_link_is_refused(projection, tmp_path):
+    paths = projection
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"runtime": str(paths.runtime), "pids": [99999]}))
+    paths.running_record.symlink_to(outside)
+    reloaded = paths_module.lima_paths(paths.root, instance="linux")
+    with pytest.raises(RuntimeError, match="Unsafe host state record"):
+        reloaded.verify_runtime()
 
 
 def test_runtime_alias_collision_and_symlink_substitution_fail_closed(projection, tmp_path):

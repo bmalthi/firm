@@ -26,6 +26,7 @@ from acceptance_common import (
     station_uid,
     write_json,
 )
+
 from firm_sandbox import Config, Sandbox
 from firm_sandbox.commands import mac_sudo_command
 from firm_sandbox.mac_enrollment import console_user
@@ -118,7 +119,7 @@ with open('/var/db/firm/lock', 'a') as machine:
             started = time.monotonic()
             result = {"held_seconds": hold, "budget_seconds": budget}
             try:
-                result["reply"] = box.mac._rpc("station-status", station=station, timeout=budget)
+                result["reply"] = box.mac._rpc("station-account", station=station, timeout=budget)
             except TimeoutError as exc:
                 result["timeout"] = str(exc)
             result["seconds"] = time.monotonic() - started

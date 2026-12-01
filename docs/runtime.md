@@ -132,14 +132,16 @@ suffixes `-1`, `-2` and so on. If the founder profile lists `alternates`, defaul
 generates matching class and chooser routes for those providers too.
 
 Codex uses Terra (`gpt-6.1-terra`), Sol (`gpt-6.2-sol`) and Astra (`gpt-6.2-astra`) for low,
-medium and high; Claude uses Sonnet (`sonnet`), Opus (`opus`) and Fable (`fable`). Initialization
-saves the expanded settings in the firm's database. The generated Codex high-class
-profile uses medium effort. A hire's chosen effort still overrides its profile default.
+medium and high; Claude uses Sonnet (`sonnet`), Opus (`opus`) and Fable (`fable`); AGY uses
+Hydrogen (`gemini-4-hydrogen`) for low and Neon (`gemini-4-neon`) for medium and high.
+Initialization saves the expanded settings in the firm's database. The generated Codex
+high-class profile uses medium effort, and the AGY high-class profile is Neon at high effort.
+A hire's chosen effort still overrides its profile default.
 
 Explicit profiles, `[summary]`, and `[llm]` may also use family or class aliases in place
 of versioned model IDs: Codex resolves `terra`/`sol`/`astra` and `low`/`medium`/`high` to
-`gpt-6.1-terra`/`gpt-6.2-sol`/`gpt-6.2-astra`; AGY resolves `hydrogen`/`neon`/`carbon` to
-`gemini-4-hydrogen`/`gemini-4-neon`/`gemini-4-carbon` and `low`/`medium`/`high` to
+`gpt-6.1-terra`/`gpt-6.2-sol`/`gpt-6.2-astra`; AGY resolves `hydrogen`/`neon`/`carbon`/`argon` to
+`gemini-4-hydrogen`/`gemini-4-neon`/`gemini-4-carbon`/`gemini-4-argon` and `low`/`medium`/`high` to
 `gemini-4-hydrogen`/`gemini-4-neon`/`gemini-4-neon`; Claude
 resolves `low`/`medium`/`high` to `sonnet`/`opus`/`fable` (which the Claude CLI routes natively).
 New Linux VMs install Codex CLI 0.170.0, Claude Code 2.1.327, and AGY CLI 1.5.11. Model
@@ -1420,7 +1422,7 @@ to session counters, with thinking included in output. Activation deltas, contex
 occupancy/window, compactions and quota are unknown. Fresh summary, chooser and guest CLI
 sessions also report session totals as run totals, without double counting.
 Summary/chooser `output_tokens` use the raw reported total; reasoning is also
-reported separately. Those turns use a 30-second timeout, configured effort,
-brevity instructions, a 256 KiB stream cap and 16 KiB answer-text cap. Overlong
+reported separately. Summary turns time out after 30 seconds and chooser turns after
+120 seconds; both use configured effort, brevity instructions, a 256 KiB stream cap and 16 KiB answer-text cap. Overlong
 summaries are cut with a visible marker; overlong chooser answers are rejected.
 These byte caps do not cap generation cost.

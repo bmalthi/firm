@@ -236,11 +236,11 @@ def test_handoff_cleanup_parameter_and_description_contract(tmp_path):
 
 
 def test_handoff_keeps_baseline_mcp_annotations(tmp_path):
-    from firm_runtime.mcp_server import build_server
+    from firm_runtime.mcp_server import build_server, registered_tools
 
     runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
     server = build_server(runtime, "")
-    tool = next(t for t in server._tool_manager.list_tools() if t.name == "handoff")
+    tool = next(t for t in registered_tools(server) if t.name == "handoff")
     assert tool.annotations.readOnlyHint is False
     assert tool.annotations.destructiveHint is False
     assert tool.annotations.idempotentHint is True

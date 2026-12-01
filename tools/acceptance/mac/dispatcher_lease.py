@@ -27,7 +27,6 @@ from acceptance_common import (
     station_status,
     write_json,
 )
-from firm_sandbox import Config, RunSpec, Sandbox
 
 from firm_runtime.console import build_console_app, console_key
 from firm_runtime.hosting import LocalServer
@@ -36,6 +35,7 @@ from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import Store
 from firm_runtime.workspaces import sandbox_role_id
+from firm_sandbox import Config, RunSpec, Sandbox
 
 PROGRAM = r"""
 import json, os, re, subprocess, time, urllib.error, urllib.request

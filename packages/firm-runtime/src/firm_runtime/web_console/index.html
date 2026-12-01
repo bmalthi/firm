@@ -155,7 +155,8 @@
           <button type="button" data-section="mac" aria-pressed="false" hidden>Mac</button>
           <button type="button" data-section="resources" aria-pressed="false">Resources</button>
         </nav>
-        <label id="analysis-view-options" hidden>Group usage by <select id="analysis-breakdown"><option value="role">Role</option><option value="model">Model</option><option value="session">Conversation</option><option value="workload">Work type</option><option value="tool">Tool</option></select></label>
+        <label id="analysis-timeline-options">Show <select id="analysis-timeline-type"><option value="activation">Work periods</option><option value="llm">LLM calls</option></select></label>
+        <label id="analysis-view-options" hidden>Group usage by <select id="analysis-breakdown"><option value="role">Role</option><option value="model">Model</option><option value="session">Conversation</option><option value="workload">Work type</option><option value="tool">Tool</option><option value="llm">LLM call</option></select></label>
         <p id="analysis-description" class="role-meta"></p>
         <div id="analysis-content" class="analysis-content"></div>
         <button id="analysis-more" type="button" hidden>Load more</button>

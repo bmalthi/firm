@@ -18,6 +18,8 @@ from .prompt_resources import render
 from .store import OWNER, encoded
 
 MAX_PURPOSE = 300
+# The owner's note is quoted in a notice body bounded in bytes; 1000 characters are at
+# most 4000 UTF-8 bytes, so this limit bounds both.
 MAX_REASON = 1000
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS owner_requests (
@@ -163,7 +165,9 @@ class OwnerRequests:
         if not isinstance(purpose, str) or not purpose.strip() or len(purpose) > MAX_PURPOSE:
             raise FirmError(f"purpose must contain 1–{MAX_PURPOSE} characters")
         payload = {"kind": kind, "resource": resource, "purpose": purpose}
+        live = self.runtime.require_live_activation
         with self.store.read() as db:
+            live(db, actor["activation_id"], employee_id)
             prior = self.store.replay(db, employee_id, request_id, "request_access", payload)
         if prior is not None:
             return prior
@@ -178,6 +182,8 @@ class OwnerRequests:
         if isinstance(outcome, Unrecorded):
             return outcome.result
         with self.store.transaction() as db:
+            # The work period may have ended while the kind was asked.
+            live(db, actor["activation_id"], employee_id)
 
             def action():
                 if isinstance(outcome, AskOwner):

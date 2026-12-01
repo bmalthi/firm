@@ -1371,6 +1371,87 @@ def test_quota_incident_reason_names_the_scope_that_is_paused(system, scope, dep
         for other in {"profile_quota_hold", "account_quota_hold"} - {reason}
     )
     assert row["account_options"][0]["blockers"] == [reason]
+    assert row["actionable_by"] == "runtime_or_time"
+
+
+@pytest.mark.parametrize("scope,dependency", [("profile", "main"), ("account", "a")])
+def test_an_untimed_quota_hold_waits_on_the_owner_or_manager(system, scope, dependency):
+    runtime, _, reader = system
+    runtime.start()
+    runtime.accounts.pause(OWNER, scope, dependency, "quota")
+    row = read(reader, "readiness")["rows"][0]
+    assert f"{scope}_quota_hold" in row["reasons"]
+    assert row["actionable_by"] == "owner_or_manager"
+
+
+def test_an_untimed_hold_beside_a_timed_one_is_still_a_wait(system):
+    runtime, now, reader = system
+    runtime.start()
+    with runtime.store.transaction() as db:
+        config = json.loads(db.execute("SELECT config_json FROM firm").fetchone()[0])
+        config["accounts"]["b"] = {"provider": "claude", "max_active": 1, "auth_dir": "/secret/b"}
+        config["profiles"]["main"]["accounts"] = ["a", "b"]
+        db.execute("UPDATE firm SET config_json=?", (json.dumps(config),))
+    runtime.accounts.pause(OWNER, "account", "a", "quota")
+    runtime.accounts.pause(OWNER, "account", "b", "quota", until=now[0] + 600)
+    row = read(reader, "readiness")["rows"][0]
+    options = {o["account_id"]: o["blockers"] for o in row["account_options"]}
+    assert options == {"a": ["account_quota_hold"], "b": ["account_quota_hold"]}
+    assert row["actionable_by"] == "runtime_or_time"
+
+
+def test_llm_calls_page_newest_first(system):
+    runtime, _, reader = system
+    invocation = start(runtime)
+    with runtime.store.transaction() as db:
+        # Run ids sort against start order, so only an explicit sort reads newest first.
+        for run_id, started in (("a-latest", 1030), ("b-middle", 1020), ("c-earliest", 1010)):
+            db.execute(
+                "INSERT INTO summary_runs(run_id,started_at,finished_at,state,input_bytes,"
+                "kind,caller_activation_id) VALUES(?,?,?,'summarized',0,'llm',?)",
+                (run_id, started, started + 1, invocation.activation_id),
+            )
+    page = read(reader, "timeline", row_type="llm", limit=2)
+    rest = read(reader, "timeline", row_type="llm", limit=2, cursor=page["next_cursor"])
+    assert [r["run_id"] for r in page["rows"] + rest["rows"]] == [
+        "a-latest", "b-middle", "c-earliest"
+    ]
+
+
+def test_a_conversation_is_titled_by_its_first_message(system):
+    runtime, _, reader = system
+    founder = "founder"
+    analyst = runtime.lifecycle.hire(
+        founder, "analyst", "Own analysis.", "main", request_id="hire-analyst"
+    )["employee_id"]
+    first = runtime.messaging.send(
+        founder, [analyst], [], "Opening question body", request_id="open"
+    )
+    runtime.messaging.reply(
+        analyst, first["message_id"], [founder], "A later reply body", request_id="reply"
+    )
+    conversation = next(
+        r for r in read(reader, "conversations")["rows"] if r["type"] == "conversation"
+    )
+    assert conversation["messages"] == 2
+    assert conversation["subject"] is None
+    assert conversation["preview"] == "Opening question body"
+
+
+def test_a_work_period_without_a_session_does_not_form_one(system):
+    runtime, _, reader = system
+    invocation = start(runtime)
+    with runtime.store.transaction() as db:
+        db.execute(
+            "INSERT INTO activations(activation_id,employee_id,session_id,state,"
+            "wake_snapshot,context_json,created_at,started_at) "
+            "SELECT 'no-session',employee_id,'','completed',wake_snapshot,context_json,"
+            "1001,1001 FROM activations WHERE activation_id=?",
+            (invocation.activation_id,),
+        )
+    data = read(reader, "usage")
+    assert data["sessions_first_admitted"] == 1
+    assert data["sessions_first_started"] == 1
 
 
 def test_overview_names_low_machines_without_blocking_any_role(system):
@@ -1901,3 +1982,43 @@ def test_readiness_counts_non_borrowed_running_llm_calls_in_account_occupancy(sy
     founder = next(r for r in rows if r["employee_id"] == "founder")
     option = next(o for o in founder["account_options"] if o["account_id"] == bound_account)
     assert option["occupied"] == 2
+
+
+@pytest.mark.parametrize(
+    ("calls", "caller_finished", "expected"),
+    [
+        # (reason, deadline, lease_until) per running same-account CLI call.
+        ([(None, None, None), (None, None, None)], False, 2),  # the first borrows
+        ([(None, None, None), (None, None, None)], True, 2),  # no live caller to borrow
+        ([("cli_setup_failed", None, None)], False, 2),  # a failed call borrows nothing
+        ([(None, 999, None), (None, None, 999)], False, 1),  # expired calls hold nothing
+        ([], False, 1),
+    ],
+)
+def test_readiness_occupancy_matches_the_accounts_slot_count(
+    system, calls, caller_finished, expected
+):
+    """Readiness repeats Accounts._usage's borrowed-slot query; the two must agree."""
+    runtime, now, _ = system
+    caller = start(runtime)
+    with runtime.store.transaction() as db:
+        account = runtime.accounts.binding(db, caller.session_id)["account_id"]
+        for index, (reason, deadline, lease_until) in enumerate(calls):
+            db.execute(
+                "INSERT INTO summary_runs(run_id,started_at,state,reason,input_bytes,account_id,"
+                "profile,provider,kind,caller_activation_id,deadline,lease_until) "
+                "VALUES(?,999,'running',?,0,?,'main','codex','llm',?,?,?)",
+                (f"llm-{index}", reason, account, caller.activation_id, deadline, lease_until),
+            )
+        if caller_finished:
+            # A caller that exited while its runs stayed unresolved (finish() settles them).
+            db.execute(
+                "UPDATE activations SET state='completed',finished_at=999 WHERE activation_id=?",
+                (caller.activation_id,),
+            )
+    with runtime.store.transaction() as db:
+        rows = AnalysisReader.readiness(db, now[0])
+        slots = runtime.accounts._usage(db, account, now=now[0])
+    founder = next(r for r in rows if r["employee_id"] == "founder")
+    option = next(o for o in founder["account_options"] if o["account_id"] == account)
+    assert (option["occupied"], slots) == (expected, expected)

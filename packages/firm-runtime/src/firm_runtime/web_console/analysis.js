@@ -1,5 +1,5 @@
 // Observations only. No runtime commands or provider-backed summaries.
-import {bytes, machineName, seconds, mailTitle, mailText} from "./format.js";
+import {bytes, machineName, seconds, mailTitle, mailText, parseJsonSafe} from "./format.js";
 
 const $ = (selector) => document.querySelector(selector);
 const root = $("#analysis");
@@ -10,6 +10,7 @@ const conversationContents = new Map();
 let section = "timeline", cursor = null, filters = {}, generation = 0;
 let pageMeta = null, overviewBusy = false;
 let usageBreakdown = "role";
+let timelineType = "activation";
 let viewError = "";
 const number = (value) => value == null ? "Unknown" : Number(value).toLocaleString();
 const time = (value) => value == null ? "Unknown" : new Date(value * 1000).toLocaleString();
@@ -53,9 +54,11 @@ function status(text, error = false) {
   $("#analysis-status").classList.toggle("error", error || Boolean(viewError));
 }
 async function api(path, params = {}) {
-  const response = await fetch(`/api/analysis/${path}?${new URLSearchParams(params)}`);
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error?.message || `Analysis unavailable (${response.status})`);
+  const response = await fetch(`/api/analysis/${path}?${new URLSearchParams(params)}`, {
+    signal: AbortSignal.timeout(15000), headers: {Accept: "application/json"},
+  });
+  const data = await parseJsonSafe(response);
+  if (!response.ok || data === null) throw new Error(data?.error?.message || `Analysis unavailable (${response.status})`);
   return data;
 }
 function captureFilters() {
@@ -104,7 +107,8 @@ function token(metric) {
   return metric.value == null ? "Not reported" : `${number(metric.value)}${metric.complete ? "" : " · partial"}`;
 }
 async function overview() {
-  if (!root.open || overviewBusy) return;
+  // Diagnostics lives on the System page; polling it from another page is wasted work.
+  if (!root.open || overviewBusy || $("#route-system").hidden) return;
   overviewBusy = true;
   const current = generation;
   try {
@@ -124,7 +128,16 @@ async function overview() {
   } catch (error) { if (generation === current) status(error.message, true); }
   finally { overviewBusy = false; }
 }
+// Calls a role made with the guest `llm` command, each charged to its work period.
+function llmCalls(items) {
+  const calls = [...items].sort((a, b) => b.started_at - a.started_at || a.id.localeCompare(b.id));
+  const outcome = (r) => r.open ? "Running · last recorded" : r.reason ? `Unavailable · ${reason(r.reason)}` : reason(r.outcome || r.state);
+  return [table(["Role", "Started", "Duration", "Provider", "Account", "Outcome"], calls.map((r) => [
+    label(r.employee_id), time(r.started_at), r.duration_seconds == null ? "—" : seconds(r.duration_seconds),
+    r.provider || "Unknown", r.account_id || "Unknown", outcome(r)]))];
+}
 function timeline(items) {
+  if (timelineType === "llm") return llmCalls(items);
   const outcome = (r) => {
     if (r.open) return r.started_at == null ? "Starting" : "Working · last recorded";
     if (r.failure_category === "host_restart") return "Interrupted · end uncertain";
@@ -159,6 +172,13 @@ function usage(items) {
     const meta = pageMeta.tool_calls || {};
     return [el("p", `${number(meta.calls)} tool calls from ${number(meta.tallied_executions)} of ${number(meta.eligible_executions)} work periods. Periods with no tally were not measured, not idle. Names only: arguments and results are never recorded.`, "role-meta"),
       table(["Tool", "Where", "Calls", "Work periods"], tools.map((r) => [r.label, r.group === "guest" ? "In the guest" : `Runtime · ${r.group}`, number(r.calls), number(r.executions)]))];
+  }
+  if (usageBreakdown === "llm") {
+    const calls = [...items].sort((a, b) => (b.usage.input_tokens?.value ?? -1) - (a.usage.input_tokens?.value ?? -1) || a.id.localeCompare(b.id));
+    return [el("p", `${number(pageMeta.total_rows)} LLM calls started in this window. Each is charged to the work period that made it.`, "role-meta"),
+      table(["Role", "Configured model", "Reported model", "Input tokens", "Cached input", "Output tokens"], calls.map((r) => [
+        label(r.employee_id), [r.provider, r.model].map((v) => v || "Unknown").join(" / "), r.resolved_model || "Unknown",
+        ...["input_tokens", "cached_input_tokens", "output_tokens"].map((key) => token(r.usage[key]))]))];
   }
   const titleFor = (r) => r.type === "session" ? `${label(r.employee_id)} · ${r.session_id.slice(0, 8)}`
     : r.type === "role" ? label(r.label) : Array.isArray(r.label) ? r.label.map((v) => v || "Unknown").join(" / ") : r.label || "Unknown";
@@ -277,7 +297,7 @@ async function load(more = false) {
   const current = generation;
   $("#analysis-more").disabled = true;
   try {
-    const rowType = section === "timeline" ? "activation" : section === "usage" ? usageBreakdown
+    const rowType = section === "timeline" ? timelineType : section === "usage" ? usageBreakdown
       : section === "resources" ? "run" : null;
     const data = await api(section, {...filters, ...(rowType ? {row_type: rowType} : {}), ...(more && cursor ? {cursor} : {})});
     if (current !== generation) return;
@@ -286,7 +306,9 @@ async function load(more = false) {
     cursor = data.next_cursor; pageMeta = data; viewError = "";
     rememberNames(data);
     const descriptions = {
-      timeline: "Each row is one work period: why it was woken, and what it called while it ran. An ended period does not mean the role is done; new mail can start another.",
+      timeline: timelineType === "llm"
+        ? "Each row is one call a role made with the guest llm command, newest first, with its provider, account and outcome."
+        : "Each row is one work period: why it was woken, and what it called while it ran. An ended period does not mean the role is done; new mail can start another.",
       usage: "Usage for runs admitted in this window. Cached input is part of input; conversations can span several work periods.",
       conversations: "Messages sent in this window, by the people talking, with their current pickup status. Picking up mail does not mean the task is complete.",
       readiness: "Current recorded activity and blockers, regardless of the selected history window. Host liveness is unverified.",
@@ -295,6 +317,7 @@ async function load(more = false) {
     };
     $("#analysis-description").textContent = `${descriptions[section]} Updated ${time(data.sampled_at)}.${data.has_more ? ` Showing ${rows.size} of ${data.total_rows}; load more for the rest.` : ""}`;
     $("#analysis-view-options").hidden = section !== "usage";
+    $("#analysis-timeline-options").hidden = section !== "timeline";
     render();
   } catch (error) { if (current === generation) { viewError = `Analysis failed: ${error.message}. Last loaded observations remain visible.`; status(viewError, true); } }
   finally { $("#analysis-more").disabled = false; }
@@ -320,4 +343,11 @@ $("#analysis-breakdown").addEventListener("change", (event) => {
   generation++; cursor = null;
   load();
 });
+$("#analysis-timeline-type").addEventListener("change", (event) => {
+  timelineType = event.target.value;
+  generation++; cursor = null;
+  load();
+});
+// The shell shows or hides the System page on the same event; let it run first.
+window.addEventListener("hashchange", () => setTimeout(overview, 0));
 setInterval(overview, 3000);

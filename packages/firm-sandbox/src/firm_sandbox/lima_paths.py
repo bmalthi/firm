@@ -9,7 +9,6 @@ using the existing host_paths ownership and sparse-file publication helpers.
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import os
 import shutil
@@ -26,6 +25,8 @@ from .host_paths import (
     _pid,
     _read_json,
     _transient_instance_entry,
+    atomic_write_json,
+    read_private_text,
     remove_directory,
 )
 
@@ -134,20 +135,14 @@ class LimaPaths:
     def ssh_port(self):
         """The host-side port of the instance's sshd, from Lima's generated ssh.config."""
         self.verify_runtime()
-        for line in self.ssh_config.read_text().splitlines():
+        for line in read_private_text(self.ssh_config).splitlines():
             fields = line.split()
             if len(fields) == 2 and fields[0] == "Port" and fields[1].isdigit():
                 return int(fields[1])
         raise RuntimeError(f"No SSH port recorded in {self.ssh_config}")
 
     def _record(self, path, value):
-        temporary = path.with_suffix(".new")
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w") as stream:
-            json.dump(value, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.replace(path)
+        atomic_write_json(path, value)
 
     def has_live_processes(self):
         if not self.running_record.exists():

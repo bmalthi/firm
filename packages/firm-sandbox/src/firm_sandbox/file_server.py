@@ -18,7 +18,6 @@ import base64
 import secrets
 import socket
 from dataclasses import dataclass
-from pathlib import Path
 
 from .file_grants import (
     GROUP,
@@ -38,6 +37,9 @@ from .models import Config, Organization, identifier, role_address
 SHARE = "firm"
 OWNER = "firmowner"
 SERVER_PORT = 445
+# The host loopback port the drive is forwarded to: below macOS's and Linux's ephemeral
+# ranges, so an outgoing connection never takes it between firm starts.
+PORT_RANGE = range(41000, 49000)
 LEDGER = "file-server.json"
 PROFILE_LIMIT = 1024 * 1024
 # Base64 in one guest request (at most 2 * MAX_FILE); covers the station helper's
@@ -46,6 +48,10 @@ WORK_FILE_LIMIT = 11 * 1024 * 1024
 BROWSE_LIST_LIMIT = 200
 BROWSE_FILE_LIMIT = 6 * 1024 * 1024
 
+# The only Samba configuration; setup writes it to the guest. ``create mask`` drops
+# world access and keeps the group bits rwx: under a default ACL those bits become the
+# new file's ACL mask, which caps every named user's grant, so 0640 would leave the
+# reporting line unable to write what a role creates.
 SMB_CONF = f"""[global]
   server role = standalone server
   passdb backend = tdbsam
@@ -62,7 +68,7 @@ SMB_CONF = f"""[global]
   admin users = {OWNER}
   inherit acls = yes
   inherit owner = yes
-  create mask = 0777
+  create mask = 0770
   directory mask = 0777
   nt acl support = no
   map readonly = no
@@ -96,21 +102,24 @@ class Credentials:
         }
 
 
-def local_runner(root: Path):
-    """Run the guest controller's file steps against a local tree, recording commands."""
-    from . import linux_vm_guest as guest
+def _port_free(port: int) -> bool:
+    with socket.socket() as probe:
+        # As the forwards' own listeners do, so a closed forward's TIME_WAIT is no obstacle.
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
 
-    recorder = guest.Privileged(simulate=True)  # accounts persist across calls, as in a guest
 
-    def run(request: dict) -> list[dict]:
-        with guest.simulation(recorder):
-            samba, guest.SMB_CONF = guest.SMB_CONF, Path(root) / "smb.conf"
-            try:
-                return guest.files({**request, "root": str(root)})
-            finally:
-                guest.SMB_CONF = samba
-
-    return run
+def _free_port() -> int:
+    start = secrets.randbelow(len(PORT_RANGE))
+    for offset in range(len(PORT_RANGE)):
+        port = PORT_RANGE[(start + offset) % len(PORT_RANGE)]
+        if _port_free(port):
+            return port
+    raise RuntimeError("No free loopback port for the file server")
 
 
 class FileServer:
@@ -166,10 +175,10 @@ class FileServer:
         with self._lock():
             self._ready_roles.clear()
             ledger = self._load()
-            if ledger["port"] is None:
-                with socket.socket() as probe:
-                    probe.bind(("127.0.0.1", 0))
-                    ledger["port"] = probe.getsockname()[1]
+            # The forwards are closed now; a port something else took since moves.
+            port = ledger["port"]
+            if type(port) is not int or port not in PORT_RANGE or not _port_free(port):
+                ledger["port"] = _free_port()
             self._save(ledger)
             # Replay every current role's directories and account before the
             # grants, so a provisioning step lost to the guest converges here.
@@ -193,9 +202,12 @@ class FileServer:
                         "directories": [directory + "/work" for _, directory in vacated],
                     }
                 )
+            # A retirement whose guest step was interrupted finishes here.
+            owed = [entry for entry in ledger["accounts"].values() if entry.get("retiring")]
+            steps += [self._retire_step(entry) for entry in owed]
             for role_id, record in ledger["roles"].items():
                 entry = ledger["accounts"].get(role_id)
-                if record["archived"] or not entry or entry.get("retired"):
+                if record["archived"] or not self._login(entry):
                     continue
                 steps.append({"action": "provision", "directories": self._directories(record)})
                 steps.append(self._account_step(entry))
@@ -203,25 +215,28 @@ class FileServer:
             grants = list(dict.fromkeys(grants))
             steps.append({"action": "grants", "grants": [grant.argv for grant in grants]})
             self._remote(*steps)
+            if owed:
+                for entry in owed:
+                    self._retired(entry)
+                self._save(ledger)
             for tunnel in self.forwards(ledger["port"]):
                 tunnel.start()
             if not ledger["pending_archive"]:
                 self._ready_roles.update(
                     role_id for role_id, record in ledger["roles"].items()
-                    if not record["archived"]
-                    and (entry := ledger["accounts"].get(role_id))
-                    and entry.get("account") and not entry.get("retired")
+                    if not record["archived"] and self._login(ledger["accounts"].get(role_id))
                 )
             return self.owner_access()
 
     def stop(self) -> None:
-        self._ready_roles.clear()
-        if not self.record.exists():
-            return
-        port = read_record(self.record)["port"]
-        if port is not None:
-            for tunnel in self.forwards(port):
-                tunnel.close()
+        with self._lock():
+            self._ready_roles.clear()
+            if not self.record.exists():
+                return
+            port = read_record(self.record)["port"]
+            if port is not None:
+                for tunnel in self.forwards(port):
+                    tunnel.close()
 
     def reconnect(self) -> None:
         """Restore forwards after a Mac reboot without rewriting live Linux grants."""
@@ -241,8 +256,9 @@ class FileServer:
 
     def discard(self) -> None:
         """Forget every account and address; the guest disk is gone with them."""
-        self._ready_roles.clear()
-        self.record.unlink(missing_ok=True)
+        with self._lock():
+            self._ready_roles.clear()
+            self.record.unlink(missing_ok=True)
 
     def owner_access(self) -> dict:
         ledger = self._load()
@@ -265,16 +281,25 @@ class FileServer:
         identifier(role_id)
         ledger = self._load()
         entry = ledger["accounts"].get(role_id)
-        if entry is None or entry.get("retired"):
+        if not self._login(entry):
             raise RuntimeError(f"Role {role_id} has no file server login")
         return Credentials(entry["account"], entry["password"], ledger["port"])
+
+    @staticmethod
+    def _login(entry) -> bool:
+        """Whether an account entry is a live login; retiring or revoking drops its password."""
+        return bool(
+            entry and entry.get("account") and entry.get("password") and not entry.get("retired")
+        )
 
     def _account(self, ledger, role_id) -> dict:
         if ledger["port"] is None:
             raise RuntimeError("Start the file server before provisioning roles")
         entry = ledger["accounts"].get(role_id)
-        if entry is not None and entry.get("retired"):
+        if entry is not None and (entry.get("retired") or entry.get("retiring")):
             raise RuntimeError("File server role has been retired")
+        if entry is not None and not entry.get("password"):
+            raise RuntimeError("File server login was revoked with its archived workspace")
         if entry is None:
             used = {item.get("uid") for item in ledger["accounts"].values()}
             account, uid = allocate_identity(
@@ -309,6 +334,15 @@ class FileServer:
         return {role for role, account in self._load()["accounts"].items()
                 if account.get("retired")}
 
+    @staticmethod
+    def _retire_step(entry) -> dict:
+        return {"action": "retire", "account": entry["account"], "group": GROUP}
+
+    @staticmethod
+    def _retired(entry) -> None:
+        entry.pop("retiring", None)
+        entry.update({"retired": True, "password": None})
+
     def retire_role(self, role_id: str) -> dict:
         identifier(role_id)
         with self._lock():
@@ -318,19 +352,27 @@ class FileServer:
             if entry is None:
                 ledger["accounts"][role_id] = {"account": None, "uid": None, "retired": True}
             elif not entry.get("retired"):
-                steps = [{"action": "retire", "account": entry["account"], "group": GROUP}]
+                # Write-ahead: the password is gone before the guest step, and an
+                # interrupted step is owed, so this call or the next start finishes it.
+                entry.update({"retiring": True, "password": None})
+                self._save(ledger)
+                steps = [self._retire_step(entry)]
                 record = ledger["roles"].get(role_id)
                 if record is not None and not record["archived"]:
-                    # Its reporting line keeps reading the work it leaves and stops writing it.
-                    members = self._members(ledger)
-                    members.pop(record["address"], None)
-                    grants = vacated_grants(record["address"], record["directory"], members)
+                    # Its reporting line keeps reading the work it leaves and stops writing
+                    # it: every entry that let anyone write there goes first.
+                    work = record["directory"] + "/work"
+                    grants = [
+                        strip(f"{TREE}/{work}"),
+                        *vacated_grants(record["address"], record["directory"],
+                                        self._members(ledger)),
+                    ]
                     steps += [
-                        {"action": "provision", "directories": [record["directory"] + "/work"]},
+                        {"action": "provision", "directories": [work]},
                         {"action": "grants", "grants": [grant.argv for grant in grants]},
                     ]
                 self._remote(*steps)
-                entry.update({"retired": True, "password": None})
+                self._retired(entry)
             self._save(ledger)
             return {"role_id": role_id, "retired": True}
 
@@ -444,9 +486,7 @@ class FileServer:
         relative, name = self.validate_browse_file(path, name)
         ledger = self._load()
         record = ledger["roles"].get(role_id)
-        account = ledger["accounts"].get(role_id) or {}
-        if (record is None or record["archived"] or account.get("retired")
-                or not account.get("account")):
+        if record is None or record["archived"] or not self._login(ledger["accounts"].get(role_id)):
             raise ValueError("Attachment sender has no file access")
         roots = ["shared"]
         workspaces = [(address, "org/" + address) for address in self._members(ledger)]
@@ -487,21 +527,22 @@ class FileServer:
     def _members(ledger) -> dict[str, str]:
         members = {}
         for role_id, record in ledger["roles"].items():
-            entry = ledger["accounts"].get(role_id) or {}
-            if not record["archived"] and entry.get("account") and not entry.get("retired"):
+            entry = ledger["accounts"].get(role_id)
+            if not record["archived"] and FileServer._login(entry):
                 members[record["address"]] = entry["account"]
         return members
 
     @staticmethod
     def _vacated(ledger) -> list[tuple[str, str]]:
-        """Address and directory of the work of every archived or retired role.
+        """Address and directory of the work of every archived, retired or retiring role.
 
         A role retired before its login existed never had a directory on the server.
         """
         vacated = []
         for role_id, record in ledger["roles"].items():
             entry = ledger["accounts"].get(role_id) or {}
-            if record["archived"] or (entry.get("retired") and entry.get("account")):
+            leaving = entry.get("retired") or entry.get("retiring")
+            if record["archived"] or (leaving and entry.get("account")):
                 vacated.append((record["address"], record["directory"]))
         return vacated
 
@@ -562,25 +603,45 @@ class FileServer:
         pending = ledger["pending_archive"]
         source = pending["source"]
         destination = "org/.retired/" + pending["role"]
+        archived = [
+            role_id for role_id, record in ledger["roles"].items()
+            if record["directory"] == source or record["directory"].startswith(source + "/")
+        ]
+        # The replaced role and every report under it lose their logins with their
+        # workspace. Write-ahead, before any record moves: a replay finds them again by
+        # place, and the passwords are already gone.
+        revoked = [
+            entry for role_id in archived
+            if (entry := ledger["accounts"].get(role_id))
+            and entry.get("account") and not entry.get("retired")
+        ]
+        if any(entry.get("password") for entry in revoked):
+            for entry in revoked:
+                entry["password"] = None
+            self._save(ledger)
         moved = []
-        for role_id, record in ledger["roles"].items():
-            if record["directory"] == source or record["directory"].startswith(source + "/"):
-                self._ready_roles.discard(role_id)
-                record["directory"] = destination + record["directory"][len(source) :]
-                record["archived"] = True
-                moved.append(record)
-                if ledger["addresses"].get(record["address"]) == role_id:
-                    del ledger["addresses"][record["address"]]
+        for role_id in archived:
+            record = ledger["roles"][role_id]
+            self._ready_roles.discard(role_id)
+            record["directory"] = destination + record["directory"][len(source) :]
+            record["archived"] = True
+            moved.append(record)
+            if ledger["addresses"].get(record["address"]) == role_id:
+                del ledger["addresses"][record["address"]]
         # Only the address's current reporting line reads the archive, and nobody writes it.
         members = self._members(ledger)
         grants = [strip(f"{TREE}/{destination}")]
         for record in moved:
             grants += vacated_grants(record["address"], record["directory"], members)
         self._remote(
+            *(self._retire_step(entry) for entry in revoked),
             {"action": "archive", "source": source, "destination": destination},
             {"action": "provision", "directories": [item["directory"] + "/work" for item in moved]},
             {"action": "grants", "grants": [grant.argv for grant in dict.fromkeys(grants)]},
         )
+        for entry in revoked:
+            if entry.get("retiring"):
+                self._retired(entry)  # A retirement that was owed is done too.
         ledger["pending_archive"] = None
         self._save(ledger)
 
@@ -588,8 +649,8 @@ class FileServer:
 
     def _role_grants(self, ledger, role_id) -> list[Grant]:
         record = ledger["roles"][role_id]
-        entry = ledger["accounts"].get(role_id) or {}
-        if record["archived"] or entry.get("retired") or not entry.get("account"):
+        entry = ledger["accounts"].get(role_id)
+        if record["archived"] or not self._login(entry):
             return []
         return role_grants(
             entry["account"],

@@ -17,8 +17,6 @@ import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
-from firm_sandbox import Config, RunSpec, Sandbox
-
 from firm_runtime import credential_mirror
 from firm_runtime.hosting import LocalServer
 from firm_runtime.llm_service import LlmService
@@ -26,6 +24,7 @@ from firm_runtime.mcp_http import build_http_app
 from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import Store
+from firm_sandbox import Config, RunSpec, Sandbox
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from provider_checks.acceptance_common import PROVIDERS, selected_profile  # noqa: E402

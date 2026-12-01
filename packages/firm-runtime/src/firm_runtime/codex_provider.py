@@ -11,8 +11,9 @@ from uuid import NAMESPACE_URL, uuid5
 
 from firm_sandbox import Layout, RunSpec
 
-from . import codex_auth, codex_launch, credential_mirror
+from . import codex_auth, codex_launch, credential_mirror, guest_support
 from .credential_store import access_credentials
+from .guest_support import safe_call_id
 from .provider_contract import (
     ErrorKind,
     ProviderError,
@@ -195,6 +196,7 @@ class CodexProvider:
             },
             secrets={
                 "credential-mirror": Path(credential_mirror.__file__).read_bytes(),
+                "guest-support": Path(guest_support.__file__).read_bytes(),
                 "activation-token": invocation.token.encode(),
                 "codex-auth": access_credentials("codex", codex_auth.read_auth(self.auth_file)),
                 "codex-launcher": launcher,
@@ -229,7 +231,7 @@ class CodexProvider:
             raise ProviderSetupError(
                 category="config", code="provider_mismatch", message="summary provider mismatch"
             )
-        model = request.model or self.model
+        model = resolve_model(self.name, request.model) if request.model else self.model
         effort = request.effort or self.effort
         if effort not in PROVIDER_DEFINITIONS["codex"].supported_efforts:
             raise ProviderSetupError(
@@ -316,6 +318,7 @@ class CodexProvider:
             },
             secrets={
                 "credential-mirror": Path(credential_mirror.__file__).read_bytes(),
+                "guest-support": Path(guest_support.__file__).read_bytes(),
                 "codex-auth": access_credentials("codex", codex_auth.read_auth(self.auth_file)),
                 "codex-launcher": Path(codex_launch.__file__).read_bytes(),
                 "summary-token": request.start_token.encode(),
@@ -350,7 +353,9 @@ def _error(
         "process_exit": "Codex exited before completing the turn",
         "invalid_output": "Codex did not produce a valid completed turn",
     }
-    category = "config" if kind == "launcher_setup" else category_for_code(code)
+    # A launcher setup failure is local to one role's sandbox (a replaced session link,
+    # a full disk): it never names a shared configuration fault, so it holds nothing.
+    category = "unknown" if kind == "launcher_setup" else category_for_code(code)
     return ProviderError(
         kind=kind,
         category=category,
@@ -395,7 +400,7 @@ def _image_generation_event(event: dict) -> tuple[bool, str | None]:
         and event.get("provider") == "codex"
         and event.get("tool_call") == "image_generation"
     ):
-        return True, codex_launch.safe_call_id(event.get("call_id"))
+        return True, safe_call_id(event.get("call_id"))
     payload = event.get("payload")
     if not isinstance(payload, dict):
         return False, None
@@ -409,9 +414,7 @@ def _image_generation_event(event: dict) -> tuple[bool, str | None]:
     )
     is_end_img = event_type == "event_msg" and payload_type == "image_generation_end"
     if is_response_img or is_end_img:
-        call_id = codex_launch.safe_call_id(payload.get("call_id")) or codex_launch.safe_call_id(
-            payload.get("id")
-        )
+        call_id = safe_call_id(payload.get("call_id")) or safe_call_id(payload.get("id"))
         return True, call_id
     return False, None
 

@@ -11,6 +11,10 @@ import time
 GATEWAY_MAC = bytes.fromhex("5a94efe40cdd")
 BROADCAST = b"\xff" * 6
 MAX_FRAME = 1514
+# A host SSH connection's replies stay allowed this long after the host's last frame on
+# it; at most this many connections hold a grant, the least recently active given up.
+SSH_GRANT_SECONDS = 300
+SSH_GRANTS = 128
 
 
 class Address(ctypes.Structure):
@@ -144,6 +148,7 @@ class PacketPolicy:
                 or payload[8:11] != b"\x01\x01\x06"
                 or payload[36:42] != source_mac
                 or source_mac[0] & 1
+                or source_mac == b"\0" * 6
             ):
                 return False
             if self.mac is None:
@@ -152,11 +157,12 @@ class PacketPolicy:
         if source_mac != self.mac or source != self.address or destination_mac != GATEWAY_MAC:
             return False
         if protocol == 6 and destination == self.gateway and sport == 22:
-            # Only replies to host-initiated SSH control connections. A new SYN
-            # cannot borrow this grant to dial a host service at the same port.
+            # Only replies to host-initiated SSH control connections, which only the host's
+            # own frames keep alive. A new SYN cannot borrow this grant to dial a host
+            # service at the same port.
             last = self.ssh_replies.get(dport)
-            if last is not None and time.monotonic() - last < 300 and payload[13] & 0x14:
-                self.ssh_replies[dport] = time.monotonic()
+            if (last is not None and time.monotonic() - last < SSH_GRANT_SECONDS
+                    and payload[13] & 0x14):
                 return True
         # The one way out: the proxy, unless the owner has cut egress off.
         return bool(
@@ -178,7 +184,12 @@ class PacketPolicy:
         if frame[6:12] != GATEWAY_MAC:
             return False
         if protocol == 17 and payload[:4] == b"\x00\x43\x00\x44":
-            if source != self.gateway or len(payload) < 248 or payload[36:42] != self.mac:
+            if (
+                source != self.gateway
+                or len(payload) < 248
+                or payload[8:11] != b"\x02\x01\x06"  # BOOTREPLY for an Ethernet address
+                or payload[36:42] != self.mac
+            ):
                 return False
             assigned = payload[24:28]
             if assigned[:3] != self.network_prefix or assigned[3] not in (1, *range(3, 255)):
@@ -188,11 +199,10 @@ class PacketPolicy:
         if protocol == 6 and source == self.gateway and destination == self.address:
             sport, dport = struct.unpack("!HH", payload[:4])
             if dport == 22:
-                now = time.monotonic()
-                self.ssh_replies = {
-                    port: seen for port, seen in self.ssh_replies.items() if now - seen < 300
-                }
-                if sport not in self.ssh_replies and len(self.ssh_replies) >= 128:
-                    return False
-                self.ssh_replies[sport] = now
+                # Refresh this connection's grant as the newest, giving up the oldest past
+                # the bound: constant work per frame, never a rebuild.
+                self.ssh_replies.pop(sport, None)
+                self.ssh_replies[sport] = time.monotonic()
+                if len(self.ssh_replies) > SSH_GRANTS:
+                    del self.ssh_replies[next(iter(self.ssh_replies))]
         return destination == self.address

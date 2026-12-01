@@ -9,10 +9,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from firm_sandbox.linux_base import RECIPE
 
 from firm_runtime import github_credential
 from firm_runtime.github_credential import repository
+from firm_sandbox.linux_base import RECIPE
 
 ACTIVATION_TOKEN = "activation-secret"
 GRANTS = {"firmery/app": "write", "firmery/docs": "read"}

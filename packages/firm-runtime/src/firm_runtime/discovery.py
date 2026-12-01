@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import hmac
 import json
 import math
 import re
@@ -125,7 +124,7 @@ class Discovery:
         self.files = files
 
     def resolve_continuation(self, activation_id: str, reference: str | None) -> str | None:
-        """Role tools expose short work-period handles; signed view validation stays below."""
+        """Role tools expose short work-period handles; view validation stays below."""
         if reference is None:
             return None
         if not isinstance(reference, str) or re.fullmatch(r"d[1-9][0-9]{0,18}", reference) is None:
@@ -154,43 +153,27 @@ class Discovery:
             ).fetchone()[0]
             return {**result, "continuation": f"d{number}"}
 
-    def _secret(self, db: sqlite3.Connection) -> bytes:
-        row = db.execute(
-            "SELECT value FROM runtime_secrets WHERE name='discovery_cursor'"
-        ).fetchone()
-        if row is None:
-            raise RuntimeError("discovery cursor secret is unavailable")
-        return bytes.fromhex(row["value"])
-
     def _firm_id(self, db: sqlite3.Connection) -> str:
         return self.store.firm(db)["firm_id"]
 
+    # A cursor is the view's own description, not a credential: roles see only the short
+    # handles above, and every position it names is bounds-checked against the view, whose
+    # snapshot digests must still match.
     def _cursor(self, db: sqlite3.Connection, payload: dict) -> str:
         raw = encoded(payload).encode("utf-8")
-        signature = hmac.new(self._secret(db), raw, hashlib.sha256).digest()
-        return ".".join(
-            base64.urlsafe_b64encode(part).rstrip(b"=").decode("ascii") for part in (raw, signature)
-        )
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
     def _open_cursor(self, db: sqlite3.Connection, cursor: str, expected: dict) -> dict:
         if not isinstance(cursor, str) or not cursor or len(cursor) > MAX_CURSOR_CHARACTERS:
             raise FirmError("invalid discovery continuation")
         try:
-            left, right = cursor.split(".", 1)
-            raw = base64.urlsafe_b64decode(left + "=" * (-len(left) % 4))
-            supplied = base64.urlsafe_b64decode(right + "=" * (-len(right) % 4))
-            if any(
-                base64.urlsafe_b64encode(part).rstrip(b"=").decode("ascii") != value
-                for part, value in ((raw, left), (supplied, right))
-            ):
+            raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+            if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != cursor:
                 raise ValueError
-            valid = hmac.compare_digest(
-                supplied, hmac.new(self._secret(db), raw, hashlib.sha256).digest()
-            )
             payload = json.loads(raw)
         except (ValueError, TypeError, json.JSONDecodeError):
             raise FirmError("invalid discovery continuation") from None
-        if not valid or not isinstance(payload, dict):
+        if not isinstance(payload, dict):
             raise FirmError("invalid discovery continuation")
         if any(payload.get(key) != value for key, value in expected.items()):
             raise FirmError(render("references", "changed_view"))

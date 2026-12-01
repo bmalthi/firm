@@ -6,6 +6,7 @@ import json
 import os
 from datetime import UTC, datetime
 
+from .host_paths import read_private_text
 from .locking import locked
 from .models import Config, Run
 
@@ -29,7 +30,7 @@ class Events:
         with locked(self.config.locks, "events"):
             fd = os.open(
                 self.config.durable / "events.jsonl",
-                os.O_WRONLY | os.O_APPEND | os.O_CREAT,
+                os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
                 0o600,
             )
             with os.fdopen(fd, "wb") as handle:
@@ -39,8 +40,9 @@ class Events:
     def read(self) -> list[dict]:
         path = self.config.durable / "events.jsonl"
         with locked(self.config.locks, "events", shared=True):
-            return (
-                [json.loads(line) for line in path.read_text().splitlines()]
-                if path.exists()
-                else []
-            )
+            try:
+                # The log only grows, so it is read whole rather than capped.
+                text = read_private_text(path, limit=None)
+            except FileNotFoundError:
+                return []
+        return [json.loads(line) for line in text.splitlines()]

@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 check_path = Path(__file__).resolve().parents[1] / "check.py"
 spec = importlib.util.spec_from_file_location("check", check_path)
 check = importlib.util.module_from_spec(spec)
@@ -90,6 +92,105 @@ def test_required_checks_fail_for_missing_tool_and_failed_probe(tmp_path: Path):
     assert messages[0] == "FAIL  node: node is unavailable"
     assert messages[1] == "FAIL  swift: probe is unavailable"
     assert messages[-1] == "Results: 1 passed, 0 skipped, 2 failed"
+
+
+def _station_helper(root: Path, *names: str) -> Path:
+    tests = root / "station-helper" / "tests"
+    tests.mkdir(parents=True)
+    for name in names:
+        (tests / name).write_text("")
+    return tests
+
+
+def test_station_helper_tests_are_discovered(tmp_path):
+    _station_helper(
+        tmp_path,
+        "test-ledger.sh", "test-alpha.sh", "LedgerTests.swift", "test_signing.py",
+        "test-notarize.py", "helpers.py", "test_notes.txt",
+    )
+
+    checks = {item.name: item for item in check._commands(tmp_path, build_dir=tmp_path / "out")}
+
+    assert checks["Swift alpha"].command == ("sh", "station-helper/tests/test-alpha.sh")
+    assert checks["Swift ledger"].command == ("sh", "station-helper/tests/test-ledger.sh")
+    assert checks["Swift ledger"].optional_probe == ("xcrun", "--find", "swiftc")
+    assert [name for name in checks if name.startswith("Swift ")][-1] == (
+        "Swift station-helper build"
+    )
+    assert checks["Station-helper Python tests"].command == (
+        "uv", "run", "pytest", "-q", "-m", "not integration",
+        "station-helper/tests/test-notarize.py", "station-helper/tests/test_signing.py",
+    )
+
+
+def test_station_helper_python_check_is_omitted_without_python_tests(tmp_path):
+    _station_helper(tmp_path, "test-ledger.sh")
+    names = [item.name for item in check._commands(tmp_path, build_dir=tmp_path / "out")]
+    assert "Station-helper Python tests" not in names
+
+
+def test_missing_station_helper_shell_tests_fail_loudly(tmp_path):
+    _station_helper(tmp_path, "test_signing.py")
+    with pytest.raises(RuntimeError, match="No station-helper tests"):
+        check._commands(tmp_path)
+
+
+def test_repository_station_helper_shell_tests_are_all_checked():
+    scripts = sorted(
+        path.name for path in (check.ROOT / "station-helper" / "tests").glob("test-*.sh")
+    )
+    commands = {item.command for item in check._commands()}
+    assert scripts
+    assert all(("sh", f"station-helper/tests/{script}") in commands for script in scripts)
+
+
+def test_package_builds_go_to_the_given_directory(tmp_path):
+    build = next(
+        item for item in check._commands(build_dir=tmp_path) if item.name == "Package builds"
+    )
+    assert build.command == ("uv", "build", "--all-packages", "--out-dir", str(tmp_path))
+
+
+def test_main_builds_into_a_removed_temporary_directory(monkeypatch):
+    seen = {}
+
+    def record(checks, *, root, required):
+        build = next(item for item in checks if item.name == "Package builds")
+        seen["out"] = Path(build.command[-1])
+        seen["existed"] = seen["out"].is_dir()
+        seen["names"] = [item.name for item in checks]
+        return 0
+
+    monkeypatch.setattr(check, "run_checks", record)
+    assert check.main([]) == 0
+    assert seen["existed"]
+    assert not seen["out"].exists()
+    assert not seen["out"].is_relative_to(check.ROOT)
+    assert "Console browser acceptance" not in seen["names"]
+
+
+def test_browser_check_is_opt_in_and_probes_offline_playwright(tmp_path):
+    assert "Console browser acceptance" not in {item.name for item in check._commands()}
+    browser = next(
+        item for item in check._commands(browser=True) if item.name == "Console browser acceptance"
+    )
+    assert browser.command == (
+        "uv", "run", "--offline", "--with", "playwright", "python",
+        "tools/acceptance/console_browser.py",
+    )
+    assert browser.optional_probe[:7] == (
+        "uv", "run", "--offline", "--with", "playwright", "python", "-c",
+    )
+    assert "chromium.executable_path" in browser.optional_probe[-1]
+    compile(browser.optional_probe[-1], "<browser probe>", "exec")
+
+    messages: list[str] = []
+
+    def runner(command, **kwargs):
+        return subprocess.CompletedProcess(command, 1)
+
+    assert run_checks([browser], root=tmp_path, runner=runner, output=messages.append) == 0
+    assert messages[0].startswith("SKIP  Console browser acceptance: uv run --offline")
 
 
 def test_helper_build_isolates_signing_settings_and_removes_its_output(tmp_path, monkeypatch):

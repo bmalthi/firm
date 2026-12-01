@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ from types import SimpleNamespace
 from urllib.parse import unquote
 
 import pytest
+from linux_guest_sim import simulation
 
 from firm_sandbox import Layout
 from firm_sandbox import linux_vm_guest as guest
@@ -39,7 +41,7 @@ def sim(tmp_path, monkeypatch):
     (tmp_path / "proc/self/mountinfo").write_text("")
     monkeypatch.setattr(guest, "boot", lambda: "boot-1")
     monkeypatch.setattr(guest.time, "sleep", lambda _seconds: None)
-    with guest.simulation() as privileged:
+    with simulation() as privileged:
         privileged.replies[("/usr/bin/setpriv",)] = (0, json.dumps({
             "ContainersDeleted": [], "ImagesDeleted": [], "CachesDeleted": [], "SpaceReclaimed": 0,
         }))
@@ -63,6 +65,10 @@ def user_systemctl(*args):
 def scope(*argv):
     return ["systemd-run", "--quiet", "--collect", "--scope", f"--slice=user-{UID}.slice",
             f"--uid={UID}", f"--gid={UID}", "--", *argv]
+
+
+def entered(cwd):
+    return ["/bin/sh", "-c", 'cd -- "$1" && shift && exec "$@"', "sh", cwd]
 
 
 SETTLE = [
@@ -94,6 +100,12 @@ def journal(run_id, request, record=None):
     guest.save(directory / "request.json", request)
     guest.save(directory / "record.json", record or {"role_id": ROLE, "run_id": run_id})
     return directory
+
+
+def test_the_installed_controller_carries_no_test_harness():
+    source = Path(guest.__file__).read_text()
+    assert not hasattr(guest, "simulation") and "simulate" not in source
+    assert type(guest.privileged) is guest.Privileged
 
 
 # ---- identity, ranges, units -----------------------------------------------------------
@@ -660,7 +672,7 @@ guest.provision = lambda role, **kwargs: {{"role_id": role, "account": "test", "
                                  "gid": {UID}}}
 guest.settle = lambda info: None
 guest.prepare_run_state = lambda info: None
-guest.heal_scratch = lambda info: None
+guest.heal_role_directory = lambda info, name: None
 guest.boot = lambda: "boot"
 save = guest.save
 def interrupted(path, value):
@@ -701,14 +713,35 @@ def test_boot_change_interrupts_the_run_and_drops_its_request(sim, monkeypatch):
 
 
 def test_supervisor_identity_is_verified_before_a_run_counts_as_running(sim, monkeypatch):
+    pid = os.getpid()
     journal("run-1", {"role_id": ROLE}, {"role_id": ROLE, "run_id": "run-1", "boot": "boot-1",
-                                          "supervisor": os.getpid()})
-    sim.replies[("ps",)] = (0, f"/usr/bin/python3 -I {guest.CONTROLLER} --supervise run-1\n")
+                                          "supervisor": pid})
+    interpreter = sim.tree / "python3"
+    interpreter.write_text("")
+    monkeypatch.setattr(guest, "PYTHON", str(interpreter))
+    (guest.PROC / str(pid)).mkdir()
+    (guest.PROC / str(pid) / "exe").symlink_to(interpreter)
+    command = f"{interpreter} -I {guest.CONTROLLER} --supervise run-1"
+    sim.replies[("ps",)] = (0, f"    0 {command}\n")
     assert guest.status("run-1")["status"] == "running"
-    assert sim.commands[-1] == ["ps", "-p", str(os.getpid()), "-o", "args="]
-    sim.replies[("ps",)] = (0, f"/usr/bin/python3 -I {guest.CONTROLLER} --supervise run-2\n")
-    state = guest.status("run-1")
-    assert state["status"] == "unresolved" and "identity" in state["error"]
+    assert sim.commands[-1] == ["ps", "-p", str(pid), "-o", "uid=,args="]
+    for reply in (
+        f"    0 {interpreter} -I {guest.CONTROLLER} --supervise run-2",
+        f" 2000 {command}",  # A role naming its own process like the supervisor.
+        f"    0 {command} --supervise run-1",
+        f"    0 /bin/sh -c '{command}'",
+    ):
+        sim.replies[("ps",)] = (0, reply + "\n")
+        state = guest.status("run-1")
+        assert state["status"] == "unresolved" and "identity" in state["error"], reply
+    sim.replies[("ps",)] = (0, f"    0 {command}\n")
+    impostor = sim.tree / "impostor"
+    impostor.write_text("")
+    (guest.PROC / str(pid) / "exe").unlink()
+    (guest.PROC / str(pid) / "exe").symlink_to(impostor)
+    assert guest.status("run-1")["unresolved"] is True
+    (guest.PROC / str(pid) / "exe").unlink()
+    assert guest.status("run-1")["unresolved"] is True
     sim.replies[("ps",)] = (1, "")
     assert guest.status("run-1")["unresolved"] is True
 
@@ -770,8 +803,10 @@ def test_supervise_mounts_starts_services_runs_in_the_slice_settles_and_unmounts
     assert mount_environment["PASSWD"] == "pw-secret" and mount_environment["USER"] == DRIVE["user"]
     assert "pw-secret" not in " ".join(sim.commands[0])
     ((argv, options),) = sim.spawned
-    assert argv == scope("/bin/sh", "-c", "work")
-    assert options["cwd"] == f"{provisioned['drive']}/org/founder/dev/work"
+    # The account enters the workspace after the drop; root resolves no role path.
+    assert argv == scope(*entered(f"{provisioned['drive']}/org/founder/dev/work"),
+                         "/bin/sh", "-c", "work")
+    assert options["cwd"] == "/"
     environment = options["env"]
     assert environment["TOKEN"] == "synthetic-secret" and environment["EXAMPLE"] == "1"
     assert environment["FIRM_CREDENTIALS_DIR"] == provisioned["credentials"]
@@ -862,8 +897,36 @@ def test_a_plain_run_works_in_its_private_work_without_a_mount(sim, provisioned)
         user_systemctl("start", "docker.service"),
         *SETTLE,
     ]
-    assert sim.spawned[0][1]["cwd"] == provisioned["home"] + "/work"
+    ((argv, options),) = sim.spawned
+    assert argv == scope(*entered(provisioned["home"] + "/work"), "/bin/true")
+    assert options["cwd"] == "/"
     assert json.loads((directory / "exit.json").read_text())["status"] == "exited"
+
+
+def test_the_supervisor_drops_the_credential_journal_as_soon_as_the_run_starts(
+    sim, provisioned, monkeypatch
+):
+    directory = journal("run-1", {"role_id": ROLE, "argv": ["/bin/true"]})
+    seen = []
+
+    def read():
+        seen.append(sorted(path.name for path in directory.iterdir()))
+        return b""
+
+    sim.processes.append(SimpleNamespace(pid=77, stdout=SimpleNamespace(
+        read1=lambda _size: read(), close=lambda: None), wait=lambda: 0))
+    guest.supervise("run-1")
+    assert seen and "request.json" not in seen[0] and "stdin" not in seen[0]
+
+
+@pytest.mark.parametrize("organization", ["../../etc", "founder/../x", "founder/work", "/abs"])
+def test_an_invalid_organization_address_never_names_a_working_directory(
+    sim, organization
+):
+    with pytest.raises(ValueError, match="organization address"):
+        guest.start({"role_id": ROLE, "run_id": "run-1", "argv": ["true"],
+                     "organization": organization, "drive": DRIVE})
+    assert sim.commands == [] and not guest.run_path("run-1").exists()
 
 
 def test_settlement_with_processes_left_in_the_slice_is_unresolved(sim, provisioned, monkeypatch):
@@ -1216,7 +1279,7 @@ def test_reclaim_and_daemon_timeouts_leave_time_for_slice_stop(sim, provisioned,
 def test_scratch_worker_is_killed_at_its_deadline(sim, provisioned, monkeypatch, tmp_path):
     worker = tmp_path / "blocked-worker.py"
     worker.write_text("import time\ntime.sleep(30)\n")
-    monkeypatch.setattr(sim, "simulate", False)
+    monkeypatch.setattr(guest, "privileged", guest.Privileged())  # A real worker process.
     monkeypatch.setattr(guest, "PYTHON", sys.executable)
     monkeypatch.setattr(guest, "CONTROLLER", str(worker))
     started = guest.time.monotonic()
@@ -1228,15 +1291,17 @@ def test_scratch_worker_is_killed_at_its_deadline(sim, provisioned, monkeypatch,
 def test_scratch_worker_receives_remaining_budget_with_reporting_margin(
     sim, provisioned, monkeypatch,
 ):
-    monkeypatch.setattr(sim, "simulate", False)
+    real = guest.Privileged()
+    monkeypatch.setattr(guest, "privileged", real)
     monkeypatch.setattr(guest.time, "monotonic", lambda: 8.0)
     calls = []
 
     def run(argv, **options):
         calls.append(options)
+        assert argv == [guest.PYTHON, "-I", guest.CONTROLLER, "--reclaim-scratch"]
         return SimpleNamespace(stdout=json.dumps({**guest.reclaim_counts(), "completed": True}))
 
-    monkeypatch.setattr(sim, "run", run)
+    monkeypatch.setattr(real, "run", run)
     assert guest.scratch_worker(provisioned, 20)["completed"]
     assert calls[0]["timeout"] == 12 - guest.SCRATCH_REPORT_MARGIN
     assert json.loads(calls[0]["input"])["deadline"] == 20 - guest.SCRATCH_REPORT_MARGIN - 0.1
@@ -2021,11 +2086,15 @@ def test_storage_du_arguments_and_unknown_results(sim, provisioned, monkeypatch,
         return SimpleNamespace(returncode=0 if outcome == "ok" else 1,
                                stdout="" if outcome == "error" else "8192\tpath\n")
 
+    (Path(provisioned["home"]) / ".local/share/docker").mkdir(parents=True)
     monkeypatch.setattr(sim, "run", du)
     with guest.lock():  # storage reads do not take execution locks.
         result = guest.storage(ROLE)["roles"][ROLE]
-    for (argv, options), relative in zip(calls, ("scratch", ".local/share/docker"), strict=True):
-        assert argv == ["du", "-s", "-x", "-B1", str(Path(provisioned["home"]) / relative)]
+    assert len(calls) == 2
+    for argv, options in calls:
+        # du measures the directory root opened without following links.
+        (fd,) = options["pass_fds"]
+        assert argv == ["du", "-s", "-x", "-B1", f"/proc/self/fd/{fd}/."]
         assert options["check"] is False and 0 < options["timeout"] <= 60
     for category in ("scratch", "docker"):
         assert result[category]["bytes"] == (8192 if outcome in {"ok", "partial"} else None)
@@ -2078,3 +2147,274 @@ def test_disposal_stops_running_containers_before_pruning_with_shared_budget(
         {"stop_failed": 1} if failure else {})
     assert categories["docker_containers"]["completed"] is (failure is None)
     assert categories["scratch"]["completed"] and list(scratch.iterdir()) == []
+
+
+# ---- the root path boundary -------------------------------------------------------------
+
+
+def test_launch_heals_a_drive_and_work_the_roles_own_units_replaced_during_disposal(
+    sim, provisioned, monkeypatch, capsys
+):
+    home = Path(provisioned["home"])
+    outside = sim.tree / "outside"
+    outside.mkdir()
+    (home / "work" / "notes").write_text("keep")
+    services = guest.start_services
+
+    def role_unit_runs(info, environment=None, *, timeout=None):
+        # A role's own ExecStartPre runs as the account while disposal starts Docker.
+        (home / "drive").rmdir()
+        (home / "drive").symlink_to(outside)
+        shutil.move(home / "work", sim.tree / "moved-work")
+        (home / "work").write_text("not a directory")
+        services(info, environment, timeout=timeout)
+
+    monkeypatch.setattr(guest, "start_services", role_unit_runs)
+    guest.start({"role_id": ROLE, "run_id": "run-1", "argv": ["true"], "clean_up": True})
+    diagnostic = capsys.readouterr().err
+    for name in ("drive", "work"):
+        assert (home / name).is_dir() and not (home / name).is_symlink()
+        assert sim.owned[(home / name).stat().st_ino] == (UID, UID)
+        assert f"{name.capitalize()} repaired for {ROLE}: replaced_non_directory" in diagnostic
+    assert list(outside.iterdir()) == []
+    assert (sim.tree / "moved-work" / "notes").read_text() == "keep"
+
+
+@pytest.mark.parametrize("obstacle", ["symlink", "foreign", "processes"])
+def test_the_drive_is_mounted_only_on_the_accounts_own_directory(
+    sim, provisioned, monkeypatch, obstacle
+):
+    drive = Path(provisioned["drive"])
+    if obstacle == "symlink":
+        drive.rmdir()
+        drive.symlink_to(sim.tree / "etc")
+    elif obstacle == "foreign":
+        sim.owned[drive.stat().st_ino] = (0, 0)
+    else:
+        monkeypatch.setattr(guest, "slice_empty", lambda uid: False)
+    with pytest.raises(guest.LaunchError, match="mount refused"):
+        guest.mount_drive(provisioned, DRIVE)
+    assert not any(argv[0] == "mount.cifs" for argv in sim.commands)
+
+
+def test_mounts_are_read_from_the_kernels_list_not_from_the_path(sim, provisioned, tmp_path):
+    drive = provisioned["drive"]
+    spaced = str(tmp_path / "with space")
+    (guest.PROC / "self/mountinfo").write_text(
+        f"36 25 0:32 / {drive} rw - cifs //127.0.0.1/firm rw\n"
+        f"37 25 0:33 / {spaced.replace(' ', chr(92) + '040')} rw - tmpfs tmpfs rw\n"
+    )
+    real = guest.Privileged()
+    assert real.mounted(drive) and real.mounted(spaced)
+    assert not real.mounted(provisioned["home"])
+    # A drive replaced by a link is never handed to umount, which would resolve it as root.
+    sim.mounts.add(drive)
+    Path(drive).rmdir()
+    Path(drive).symlink_to(sim.tree / "etc")
+    with pytest.raises(RuntimeError, match="not a directory"):
+        guest.unmount_drive(provisioned)
+    assert not any(argv[0] == "umount" for argv in sim.commands)
+
+
+def test_acting_as_the_account_restores_roots_supplementary_groups(monkeypatch):
+    calls = []
+    monkeypatch.setattr(guest.os, "getgroups", lambda: [0, 4])
+    for name in ("setgroups", "setegid", "seteuid"):
+        monkeypatch.setattr(guest.os, name, lambda value, name=name: calls.append((name, value)))
+    with pytest.raises(RuntimeError), guest.Privileged().as_user({"uid": 2001, "gid": 2001}):
+        raise RuntimeError("synthetic failure as the account")
+    assert calls == [
+        ("setgroups", [2001]), ("setegid", 2001), ("seteuid", 2001),
+        ("seteuid", 0), ("setegid", 0), ("setgroups", [0, 4]),
+    ]
+
+
+def test_retirement_strips_the_run_proxy_from_the_roles_docker_settings(sim, monkeypatch):
+    info = guest.provision(ROLE)
+    other = guest.provision("r-e2")
+    config = Path(info["home"]) / ".docker" / "config.json"
+    config.parent.mkdir()
+    config.write_text(json.dumps({
+        "auths": {"registry.example": {}},
+        "proxies": {"default": {"httpsProxy": "http://r-e1:token@192.168.5.2:1"},
+                    "registry.example": {"httpsProxy": "http://other:1"}},
+    }))
+    guest.retire_role(ROLE)
+    assert json.loads(config.read_text()) == {
+        "auths": {"registry.example": {}},
+        "proxies": {"registry.example": {"httpsProxy": "http://other:1"}},
+    }
+    guest.retire_role("r-e2")
+    assert not (Path(other["home"]) / ".docker").exists()
+
+
+def test_a_fifo_in_place_of_the_docker_settings_never_blocks_and_counts_as_none(sim):
+    info = guest.provision(ROLE)
+    config = Path(info["home"]) / ".docker" / "config.json"
+    config.parent.mkdir()
+    os.mkfifo(config, 0o600)
+    seen = []
+    guest.update_role_json(info, (".docker",), "config.json", seen.append, create=False)
+    assert seen == [] and stat.S_ISFIFO(config.lstat().st_mode)
+    guest.update_role_json(
+        info, (".docker",), "config.json", lambda value: value.update(written=True)
+    )
+    assert stat.S_ISREG(config.lstat().st_mode)
+    assert json.loads(config.read_text()) == {"written": True}
+
+
+def test_stateless_services_hide_other_accounts_processes(sim):
+    info = guest.provision("s-slot-0", stateless=True)
+    command = guest.stateless_command(info, {"run_id": "r1", "argv": ["true"]}, {}, info["home"])
+    assert "--property=ProtectProc=invisible" in command
+    # ProcSubset=pid would hide /proc/meminfo and /proc/cpuinfo from Python and V8.
+    assert not any("ProcSubset" in argument for argument in command)
+
+
+def test_storage_never_measures_through_a_substituted_directory(sim, provisioned, monkeypatch):
+    scratch = Path(provisioned["home"]) / "scratch"
+    shutil.rmtree(scratch)
+    scratch.symlink_to(sim.tree / "etc")
+    calls = []
+    monkeypatch.setattr(sim, "run", lambda argv, **options: calls.append(argv))
+    result = guest.storage(ROLE)["roles"][ROLE]
+    assert result["scratch"] == guest.storage_unknown("du_error")
+    assert calls == []  # Neither the link nor the missing Docker directory reached du.
+
+
+@pytest.mark.parametrize("grant", [
+    ["rm", "-rf", "/"],
+    ["setfacl", "-m", "u:firmfile-a:rwx", "/etc"],
+    ["setfacl", "-R", "-m", "u:firmfile-a:rwx", "/srv/firm/org/../../etc"],
+    ["setfacl", "-R", "-m", "u:firmfile-a:rwx", "/srv/firmament"],
+    ["setfacl", "--set-file=/tmp/acl", "/srv/firm/org"],
+    ["setfacl", "-m", "u:firmfile-a:rwx,o::rwx", "/srv/firm/org"],
+    ["setfacl", "-m", "u:firmfile-a:", "/srv/firm/org"],
+    ["setfacl", "-R", "-L", "-m", "u:firmfile-a:rx", "/srv/firm/org"],
+    ["setfacl", "-m", "u:firmfile-a:rx", "/srv/firm/org", "/etc"],
+])
+def test_grants_run_only_acl_entries_on_the_shared_trees(sim, grant):
+    root = str(sim.tree / "srv")
+    valid = ["setfacl", "-R", "-m", "u:firmfile-a:rwx,d:u:firmfile-a:rwx",
+             "/srv/firm/org/founder/work"]
+    with pytest.raises(ValueError, match="grant|relative path"):
+        guest.files({"root": root, "steps": [{"action": "grants", "grants": [valid, grant]}]})
+    assert sim.commands == []  # Validated as a batch: nothing ran.
+    (reply,) = guest.files({"root": root, "steps": [{"action": "grants", "grants": [
+        valid, ["setfacl", "-R", "-b", "/srv/firm/org"], ["setfacl", "-m", "g:firmfiles:x", root],
+    ]}]})
+    assert len(reply["commands"]) == 3
+
+
+def sessions(*entries):
+    return json.dumps({"sessions": {
+        str(index): {"session_id": str(index), "username": name,
+                     "server_id": {"pid": str(pid), "task_id": "0"}}
+        for index, (name, pid) in enumerate(entries)
+    }})
+
+
+@pytest.mark.parametrize("survives", [None, "TERM", "KILL"])
+def test_retirement_ends_the_accounts_smb_sessions_and_proves_it(sim, monkeypatch, survives):
+    root = str(sim.tree / "srv")
+    sim.accounts["firmfile-gone"] = SimpleNamespace(pw_name="firmfile-gone", pw_uid=50001)
+    clock = [0.0]
+    monkeypatch.setattr(guest.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        guest.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    signals = []
+    original = sim.run
+
+    def run(argv, **options):
+        if argv[0] == "kill":
+            signals.append(argv[2])
+        if argv[0] == "smbstatus":
+            ended = "KILL" in signals or ("TERM" in signals and survives is None)
+            alive = [] if ended and survives != "KILL" else [("firmfile-gone", 701)]
+            return subprocess.CompletedProcess(argv, 0, sessions(*alive, ("firmfile-kept", 702)))
+        return original(argv, **options)
+
+    monkeypatch.setattr(sim, "run", run)
+    step = {"action": "retire", "account": "firmfile-gone", "group": "firmfiles"}
+    if survives == "KILL":
+        with pytest.raises(RuntimeError, match="survived retirement"):
+            guest.files({"root": root, "steps": [step]})
+    else:
+        guest.files({"root": root, "steps": [step]})
+    assert signals == {None: ["TERM"], "TERM": ["TERM", "KILL"], "KILL": ["TERM", "KILL"]}[survives]
+    assert ["kill", "-s", "TERM", "701"] in sim.commands
+    assert not any(argv[:1] == ["kill"] and argv[-1] == "702" for argv in sim.commands)
+    assert (["setfacl", "-R", "-x", "u:firmfile-gone,d:u:firmfile-gone"] in
+            [argv[:4] for argv in sim.commands]) is (survives != "KILL")
+
+
+def test_retirement_fails_closed_when_smbstatus_cannot_answer(sim):
+    sim.accounts["firmfile-gone"] = SimpleNamespace(pw_name="firmfile-gone", pw_uid=50001)
+    sim.replies[("smbstatus",)] = (1, "")
+    with pytest.raises(RuntimeError, match="smbstatus"):
+        guest.files({"root": str(sim.tree / "srv"), "steps": [
+            {"action": "retire", "account": "firmfile-gone", "group": "firmfiles"}]})
+
+
+def test_setup_binds_shared_onto_itself_once(sim):
+    root = sim.tree / "srv"
+    step = {"action": "setup", "group": "firmfiles", "owner": "firmowner",
+            "owner_password": "pw", "smb_conf": "[global]\n"}
+    (first,) = guest.files({"root": str(root), "steps": [step]})
+    shared = str(root / "shared")
+    # A rename between areas then fails with EXDEV, so SMB clients copy and the copy
+    # takes the destination's default ACLs.
+    assert ["mount", "--bind", shared, shared] in first["commands"]
+    assert first["commands"].index(["mount", "--bind", shared, shared]) < first["commands"].index(
+        ["systemctl", "enable", "--now", "smbd"])
+    (again,) = guest.files({"root": str(root), "steps": [step]})
+    assert not any(argv[0] == "mount" for argv in again["commands"])
+
+
+@pytest.mark.parametrize("relative", ["../escape", "org/a/../../escape", "/etc", "org//a", ""])
+def test_provision_and_archive_refuse_paths_outside_the_tree(sim, relative):
+    root = sim.tree / "srv"
+    (root / "org").mkdir(parents=True)
+    for step in ({"action": "provision", "directories": [relative]},
+                 {"action": "archive", "source": relative, "destination": "org/.retired/x"},
+                 {"action": "archive", "source": "org/a", "destination": relative}):
+        with pytest.raises(ValueError, match="relative path"):
+            guest.file_step(str(root), step)
+    assert not (sim.tree / "escape").exists()
+
+
+def test_provision_never_follows_a_linked_directory(sim):
+    root = sim.tree / "srv"
+    (root / "org").mkdir(parents=True)
+    outside = sim.tree / "outside"
+    outside.mkdir()
+    (root / "org" / "founder").symlink_to(outside)
+    with pytest.raises(OSError):
+        guest.file_step(str(root), {"action": "provision", "directories": ["org/founder/work"]})
+    assert list(outside.iterdir()) == []
+    guest.file_step(str(root), {"action": "provision", "directories": ["org/eng/work"]})
+    assert (root / "org/eng/work").is_dir()
+
+
+def test_profiles_are_checked_before_they_are_read(sim):
+    root = sim.tree / "srv"
+    for name in ("plain", "fifo", "hardlink", "linked-file"):
+        (root / "org" / name / "work").mkdir(parents=True)
+    (root / "org/plain/work/profile.md").write_text("# Plain")
+    os.mkfifo(root / "org/fifo/work/profile.md")  # Reading it would block the controller.
+    secret = sim.tree / "secret"
+    secret.write_text("private")
+    (root / "org/hardlink/work/profile.md").hardlink_to(secret)
+    (root / "org/linked-file/work/profile.md").symlink_to(secret)
+    (root / "org/linked-dir").mkdir()
+    (root / "org/linked-dir/work").symlink_to(root / "org/plain/work")
+    paths = {name: f"org/{name}/work" for name in (
+        "plain", "fifo", "hardlink", "linked-file", "linked-dir", "absent")}
+    reply = guest.file_step(str(root), {"action": "profiles", "paths": paths, "limit": 100})
+    assert reply["plain"]["status"] == "available" and reply["plain"]["text"] == "# Plain"
+    assert {name: reply[name]["status"] for name in paths if name != "plain"} == {
+        "fifo": "unreadable", "hardlink": "unreadable", "linked-file": "unreadable",
+        "linked-dir": "unreadable", "absent": "missing",
+    }
+    with pytest.raises(ValueError, match="relative path"):
+        guest.file_step(str(root), {"action": "profiles", "paths": {"x": "../org"}, "limit": 1})

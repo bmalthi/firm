@@ -25,6 +25,7 @@ from acceptance_common import (
     select_station,
     start_worker,
 )
+
 from firm_sandbox import Config, Sandbox
 
 ROLE = "mac-self-service"

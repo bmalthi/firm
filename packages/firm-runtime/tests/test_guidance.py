@@ -96,6 +96,58 @@ def test_catalog_refuses_packaging_errors(tmp_path, monkeypatch, defect):
         guidance.catalog.cache_clear()
 
 
+def test_catalog_ignores_dotfiles_beside_the_bodies(tmp_path, monkeypatch):
+    source = Path(__file__).parents[1] / "src/firm_runtime/prompts/guidance"
+    target = tmp_path / "prompts/guidance"
+    shutil.copytree(source, target)
+    (target / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
+    monkeypatch.setattr(guidance, "files", lambda _: tmp_path)
+    guidance.catalog.cache_clear()
+    try:
+        assert len(guidance.catalog()) == 22
+    finally:
+        guidance.catalog.cache_clear()
+
+
+def test_catalog_callers_cannot_change_the_cached_catalog():
+    first = guidance.catalog()
+    first[0]["title"] = "Changed by a caller"
+    first.append({"id": "injected"})
+    guidance.chooser_entries()[0]["applies"] = "Changed too"
+    fresh = guidance.catalog()
+    assert len(fresh) == 22
+    assert fresh[0]["title"] != "Changed by a caller"
+    assert guidance.chooser_entries()[0]["applies"] != "Changed too"
+    # Callers serialize entries, so each must stay a plain dict.
+    assert json.loads(json.dumps(fresh)) == fresh
+
+
+def test_combined_default_notice_names_both_distinct_reasons(system):
+    runtime, _ = system
+    employee = hire(runtime)
+    with runtime.store.transaction() as db:
+        guidance.register(db, employee)
+        request = guidance.record(db, employee)
+        guide = guidance.failed(
+            runtime, employee, request, "guidance reply has an unknown scope",
+            retry=False, notice=False, db=db,
+        )
+        assert isinstance(guide, guidance.DefaultedGuidance)
+        level = {
+            "model_class": "medium", "effort": "high",
+            "reason": "chooser reply has an unknown effort", "attempts": 1,
+        }
+        guidance.default_notice(runtime, db, guide, level)
+        guidance.default_notice(runtime, db, guide, {**level, "reason": guide.reason})
+    with runtime.store.read() as db:
+        combined, shared = (
+            row[0] for row in db.execute("SELECT body FROM messages ORDER BY rowid")
+        )
+    assert "level: chooser reply has an unknown effort" in combined
+    assert "guidance: guidance reply has an unknown scope" in combined
+    assert "Last reason: guidance reply has an unknown scope." in shared
+
+
 def test_org_chart_keeps_paused_and_exhausted_reports_then_restores_chooser_scope(system):
     runtime, _ = system
     assert selection(runtime) == {"scope": "firm-leader", "functions": []}
@@ -276,7 +328,9 @@ def test_guidance_resource_directory_contains_only_catalog_bodies():
     assert (
         (directory / "guidance-introduction.md").read_text().startswith("## Guidance for your role")
     )
-    assert {f.name for f in (directory / "guidance").iterdir()} == {
+    assert {
+        f.name for f in (directory / "guidance").iterdir() if not f.name.startswith(".")
+    } == {
         "catalog.json", *(entry["id"] + ".md" for entry in guidance.catalog())
     }
 

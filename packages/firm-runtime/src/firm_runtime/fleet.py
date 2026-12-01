@@ -5,11 +5,11 @@ import json
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from firm_sandbox import Config, Sandbox, host_paths
-from firm_sandbox.locking import lifecycle_locked
+from firm_sandbox.locking import lifecycle_locked, locked
 
 from . import export as exports
 from .errors import FirmError
@@ -182,19 +182,28 @@ def durable_size(durable: Path) -> int:
 
 
 def newest_event_time(durable: Path) -> datetime | None:
+    """The newest sandbox event time, in UTC; unreadable events and lines say nothing."""
     events_path = durable / "events.jsonl"
     if not events_path.is_file():
         return None
+    try:
+        # The sandbox appends under this lock; a shared hold never reads half a line.
+        with locked(durable.parent / "locks", "events", shared=True):
+            text = events_path.read_text(errors="replace")
+    except OSError:
+        return None
     newest = None
-    for line in events_path.read_text().splitlines():
+    for line in text.splitlines():
         if not line:
             continue
         try:
             when = datetime.fromisoformat(json.loads(line)["time"])
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+            # Events are written in UTC; an offset-free time is read as UTC too.
+            when = (when if when.tzinfo else when.replace(tzinfo=UTC)).astimezone(UTC)
+            if newest is None or when > newest:
+                newest = when
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError, OverflowError):
             continue
-        if newest is None or when > newest:
-            newest = when
     return newest
 
 

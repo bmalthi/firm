@@ -659,3 +659,40 @@ def test_display_freshness_exact_boundary_and_snapshot_has_no_io(age, state):
     assert observer.snapshot("a")["windows"][0]["used_percent"] == 5
     assert calls == ["fetch"]
     assert "expired" not in original
+
+
+def test_one_accounts_unusable_settings_never_hide_the_others():
+    reading = {"window": "five_hour", "used_percent": 5, "resets_at": 3000}
+    observer = QuotaObserver(
+        lambda: {
+            "broken": {"provider": "retired-provider", "auth_file": "/unused"},
+            "missing": {"provider": "claude"},
+            "a": {"provider": "claude", "auth_file": "/unused"},
+        },
+        fetchers={"claude": lambda _: SubscriptionPollResult("reading", (reading,))},
+        clock=lambda: 1000,
+    )
+    observer.refresh()
+    assert observer.snapshot("a")["windows"][0]["used_percent"] == 5
+    assert observer.snapshot("broken")["state"] == "unsupported"
+
+
+def test_snapshot_with_known_provider_does_not_reread_every_account():
+    calls = []
+
+    def accounts():
+        calls.append("accounts")
+        return {"a": {"provider": "claude", "auth_file": "/unused"}}
+
+    observer = QuotaObserver(
+        accounts,
+        fetchers={"claude": lambda _: SubscriptionPollResult("stream_only")},
+    )
+    observer.refresh()
+    calls.clear()
+    assert observer.snapshot("a", provider="claude")["state"] == "awaiting_stream"
+    assert observer.snapshot("x", provider="unknown") == {
+        "state": "unsupported", "windows": [], "polled": False,
+        "capability": {"stream": False, "poll": "unsupported"},
+    }
+    assert calls == []

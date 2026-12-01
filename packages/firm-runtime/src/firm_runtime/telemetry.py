@@ -99,6 +99,29 @@ def handoff_checklist() -> str:
     return prompt("context-handoff.md")
 
 
+def classify_context_pressure(tokens: int | None, session) -> tuple[str, int | None, int | None]:
+    """``(level, window, handoff_at)`` for ``tokens`` under one context session's policy.
+
+    The window is the configured soft window, else the provider's reported one; the
+    level is ``unknown`` without a window or a measurement.
+    """
+    if session is None:
+        return "unknown", None, None
+    window = session["soft_context_window"] or session["provider_context_window"]
+    if window is None:
+        return "unknown", None, None
+    gate = max(0, window - session["handoff_reserve"])
+    if tokens is None:
+        return "unknown", window, gate
+    if tokens >= gate:
+        level = "handoff_required"
+    elif tokens >= math.ceil(window * session["advisory_fraction"]):
+        level = "advisory"
+    else:
+        level = "normal"
+    return level, window, gate
+
+
 def _maximum(old: int | None, new: int | None) -> int | None:
     if old is None:
         return new
@@ -135,9 +158,22 @@ class ContextTelemetry:
         )
 
     def refresh_policies(self, db, config: dict) -> int:
-        """Apply policy-only corrections to matching retained profile bindings."""
+        """Apply policy-only corrections to retained sessions of an unchanged identity.
+
+        An account-routed session keeps its captured settings in ``execution_bindings``;
+        a direct-mode session has none and follows its role's profile in the config.
+        """
         changed = 0
         rows = list(db.execute("SELECT * FROM execution_bindings"))
+        direct = list(db.execute(
+            "SELECT c.session_id,c.execution_profile,c.provider FROM context_sessions c "
+            "JOIN roles r ON r.session_id=c.session_id WHERE NOT EXISTS("
+            "SELECT 1 FROM execution_bindings b WHERE b.session_id=c.session_id)"
+        ))
+        for row in direct:
+            current = config["profiles"].get(row["execution_profile"])
+            if current is not None and current.get("provider") == row["provider"]:
+                changed += self._refresh_session(db, row["session_id"], current)
         for row in rows:
             current = config["profiles"].get(row["profile"])
             if current is None:
@@ -157,19 +193,20 @@ class ContextTelemetry:
                     "UPDATE execution_bindings SET settings_json=? WHERE session_id=?",
                     (encoded(revised), row["session_id"]),
                 )
-            window, fraction, reserve = context_policy(revised)
-            result = db.execute(
-                "UPDATE context_sessions SET soft_context_window=?,advisory_fraction=?,"
-                "handoff_reserve=? WHERE session_id=? AND (soft_context_window IS NOT ? "
-                "OR advisory_fraction!=? OR handoff_reserve!=?)",
-                (window, fraction, reserve, row["session_id"], window, fraction, reserve),
-            )
-            changed += result.rowcount
-            if result.rowcount:
-                analysis_history.context_observed(
-                    db, self.store.clock(), row["session_id"], "policy"
-                )
+            changed += self._refresh_session(db, row["session_id"], revised)
         return changed
+
+    def _refresh_session(self, db, session_id: str, profile: dict) -> int:
+        window, fraction, reserve = context_policy(profile)
+        result = db.execute(
+            "UPDATE context_sessions SET soft_context_window=?,advisory_fraction=?,"
+            "handoff_reserve=? WHERE session_id=? AND (soft_context_window IS NOT ? "
+            "OR advisory_fraction!=? OR handoff_reserve!=?)",
+            (window, fraction, reserve, session_id, window, fraction, reserve),
+        )
+        if result.rowcount:
+            analysis_history.context_observed(db, self.store.clock(), session_id, "policy")
+        return result.rowcount
 
     def record(
         self, activation_id: str, usage: ProviderUsage | None, *, historical: bool = False,
@@ -377,19 +414,10 @@ class ContextTelemetry:
         ).fetchone()
         if usage is None or session is None or usage["current_context_tokens"] is None:
             return None
-        window = session["soft_context_window"] or session["provider_context_window"]
+        current = usage["current_context_tokens"]
+        level, window, gate = classify_context_pressure(current, session)
         if window is None:
             return None
-        current = usage["current_context_tokens"]
-        gate = max(0, window - session["handoff_reserve"])
-        advisory = math.ceil(window * session["advisory_fraction"])
-        level = (
-            "handoff_required"
-            if current >= gate
-            else "advisory"
-            if current >= advisory
-            else "normal"
-        )
         waiting = db.execute(
             "SELECT COUNT(*) FROM message_deliveries WHERE employee_id=? AND disposition='pending'",
             (activation["employee_id"],),

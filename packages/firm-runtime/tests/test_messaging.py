@@ -1,12 +1,11 @@
 import json
 
 import pytest
-from firm_sandbox import Config, Layout, Organization
-from firm_sandbox.file_server import FileServer, local_runner
+from linux_guest_sim import local_runner
 
 from firm_runtime.errors import FirmError
 from firm_runtime.lifecycle import Lifecycle
-from firm_runtime.messaging import MAX_BODY_BYTES, Messaging
+from firm_runtime.messaging import MAX_BODY_BYTES, MAX_NOTICE_TITLE_CHARS, Messaging
 from firm_runtime.role_output import render_tool_result
 from firm_runtime.store import OPERATIONS, OWNER, Store, encoded  # noqa: F401
 from firm_runtime.summaries import (
@@ -16,6 +15,8 @@ from firm_runtime.summaries import (
     SummaryService,
 )
 from firm_runtime.workspaces import sandbox_role_id
+from firm_sandbox import Config, Layout, Organization
+from firm_sandbox.file_server import FileServer
 
 
 @pytest.fixture
@@ -691,6 +692,22 @@ def test_notice_combined_body_limit_and_owner_notification_title(mailroom, monke
         with pytest.raises(FirmError, match="message body exceeds"):
             mail.notice(db, [founder], "x" * (MAX_BODY_BYTES - 2), subject="Title")
     assert notified == ["Notice title"]
+
+
+def test_notice_titles_are_not_thread_subjects(mailroom):
+    store, mail, founder, *_ = mailroom
+    title = "Access granted: " + "h" * 200
+    with store.transaction() as db:
+        sent = mail.notice(db, [founder], "Body", subject=title)
+        for bad in ("", "t" * (MAX_NOTICE_TITLE_CHARS + 1), None):
+            with pytest.raises(FirmError, match="notice title"):
+                mail.notice(db, [founder], "Body", subject=bad)
+        with pytest.raises(FirmError, match="nonempty"):
+            mail.notice(db, [founder], "", subject="Title")
+        body = db.execute(
+            "SELECT body,subject FROM messages WHERE message_id=?", (sent["message_id"],)
+        ).fetchone()
+    assert tuple(body) == (title + "\n\nBody", None)
 
 
 def test_clear_across_threads_without_peek_preserves_later_and_other_readers(mailroom):

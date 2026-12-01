@@ -3,9 +3,9 @@ import tomllib
 from pathlib import Path
 
 import pytest
-from firm_sandbox.release import release_identifier
 
 from firm_runtime.store import Store
+from firm_sandbox.release import release_identifier
 
 ROOT = Path(__file__).parents[3]
 

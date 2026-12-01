@@ -108,6 +108,9 @@ def decode(raw):
         if not isinstance(document, dict):
             raise ValueError
         return "credentials-json", document
+    except ProviderSetupError:
+        # parse_auth's own codes (for example credential_too_large) stay precise.
+        raise
     except (UnicodeError, ValueError, AttributeError, TypeError):
         raise failure("credential_invalid") from None
 

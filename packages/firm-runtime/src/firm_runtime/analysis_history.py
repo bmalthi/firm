@@ -8,6 +8,12 @@ import threading
 from functools import wraps
 from uuid import uuid4
 
+from .disk_policy import (
+    DISK_RECOVERY_FRACTION,
+    LOW_DISK_FRACTION,
+    RESOURCE_INTERVAL,
+    disk_state,
+)
 from .prompt_resources import render
 
 LOGGER = logging.getLogger(__name__)
@@ -53,8 +59,6 @@ CREATE TABLE IF NOT EXISTS resource_samples (
 CREATE INDEX IF NOT EXISTS resource_samples_by_machine
     ON resource_samples(machine,observed_at);
 """
-RESOURCE_INTERVAL = 60.0
-DISK_RECOVERY_FRACTION = 0.80
 RESOURCE_FIELDS = (
     "boot",
     "cpus",
@@ -268,8 +272,6 @@ def context_observed(db, now, session_id, cause):
     current = row["current_context_tokens"]
     level = None
     if window is not None and current is not None:
-        import math
-
         level = (
             "handoff_required"
             if current >= max(0, window - row["handoff_reserve"])
@@ -307,8 +309,6 @@ def context_observed(db, now, session_id, cause):
 
 
 def _linux_disk_alerted(db):
-    from .analysis import LOW_DISK_FRACTION
-
     # resource_samples_by_machine(machine, observed_at) scans newest readings first.
     outside_band = db.execute(
         "SELECT 1.0*disk_used_bytes/disk_total_bytes AS fraction FROM resource_samples "
@@ -322,7 +322,6 @@ def _linux_disk_alerted(db):
 
 
 def record_resources(db, now, machine, sample, *, notice=None, sandbox_toml=None):
-    from .analysis import disk_state
     from .store import OWNER
 
     state = disk_state({**sample, "observed_at": now, "machine": machine,

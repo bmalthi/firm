@@ -19,10 +19,11 @@ why, and what it does not.
 - [Development limits](#development-limits)
 
 The base image trusts the pinned Ubuntu cloud image, Ubuntu package repositories,
-Docker's installation script, Astral's uv installer, nodejs.org's newest Node 24,
-PyPI's newest Playwright and the Chromium it downloads, and the pinned provider CLI
-downloads in `assets/linux-base.yaml`. The Docker, uv and Playwright installers execute
-as guest root and are not pinned by content digest.
+Docker's apt repository, checked against Docker's published signing-key fingerprint,
+nodejs.org's newest Node 24, and the Chromium that the pinned Playwright release
+downloads. Every other download `assets/linux-base.yaml` installs as guest root is
+pinned by content digest: uv's release tarball by SHA-256, and the Claude Code and
+Codex npm tarballs with their arm64 platform packages, and the AGY CLI, by SHA-512.
 
 ## Create and start a firm
 
@@ -57,7 +58,7 @@ without sudo: poppler's PDF tools, ImageMagick, `rsvg-convert`, ffmpeg, pandoc, 
 ripgrep, zip, and LibreOffice without a display (with metric-compatible Calibri and
 Cambria fonts).
 
-The build also installs the newest Playwright release's Chromium, with the OS libraries
+The build also installs the pinned Playwright release's Chromium, with the OS libraries
 that version needs, into `/opt/firm/ms-playwright`, owned by root and read-only to roles,
 and records its minor version as `X.Y.0` in `/opt/firm/playwright-version`. Each new
 role's own Playwright cache, `~/.cache/ms-playwright`, links to those browsers.
@@ -98,8 +99,9 @@ server is reachable), so each run's launch sets the guest clock to the host's wh
 they differ by more than 2 seconds, for example after the host slept.
 `[network]` defaults to `egress = "observe"`, allowing all public HTTP/HTTPS hosts
 and logging per-role traffic while blocking private/loopback/LAN ranges. The stricter
-opt-in `egress = "enforce"` restricts hosts to the baseline, `allow_hosts` and owner grants; see
-[network access](#network-access-and-cutoff). An optional `[mac]` table names an enrolled
+opt-in `egress = "enforce"` restricts hosts to the baseline, `allow_hosts` and owner grants,
+and `tooling_hosts = false` (default `true`) narrows that baseline to the model
+providers; see [network access](#network-access-and-cutoff). An optional `[mac]` table names an enrolled
 Mac image; that image records its one to eight station accounts (see
 [the Mac station guide](mac-station.md)); without it the firm has one VM.
 
@@ -381,18 +383,24 @@ the package registries, Ubuntu and Debian package mirrors, `astral.sh` and its i
 redirect host `releases.astral.sh`, and, for a Mac, Apple's download hosts),
 `[network] allow_hosts` in `sandbox.toml`, and the hosts the owner granted while the
 firm ran. An entry is an exact lower-case name or `*.example.com` for every subdomain.
+The baseline is the model providers' hosts plus a developer tooling tranche (GitHub,
+the registries, the mirrors and Apple's hosts), both listed in the
+[sandbox design](../design/sandbox.md#network-filter--egress-proxy-egress_proxypy).
+`[network] tooling_hosts = false` drops the tooling tranche from the proxies of both the
+Linux VM and the Mac VM, leaving the providers, `allow_hosts` and grants; like the mode,
+it changes on the next VM start.
 Anything else is refused with `403`, which a role reads as a host the firm has not
 allowed yet and asks for with `request_access`; see
 [owner requests](runtime.md#owner-requests).
 
 Every role's run carries the proxy in its environment with a credential that names
-the role, so `curl`, `git`, `uv`, `npm`, `apt`, Claude Code and Codex go through it
+the role, so `curl`, `git`, `uv`, `npm`, `apt`, Claude Code, Codex and AGY go through it
 unchanged and each request is attributed. The role's rootless Docker daemon pulls
 through it, and its Docker client configuration passes the same settings into every
 container and build. A tool that resolves names itself fails fast, because the guest's
-resolver points nowhere. Web search needs none of this: Claude Code's WebSearch and
-Codex's web search run on the provider's side, so only the provider API has to be
-reachable. WebFetch and `curl` reach public hosts, subject to the allowlist in enforce mode.
+resolver points nowhere. Web search needs none of this: Claude Code's WebSearch,
+Codex's web search and AGY's `search_web` run on the provider's side, so only the
+provider API has to be reachable. WebFetch and `curl` reach public hosts, subject to the allowlist in enforce mode.
 
 When opting into enforce, read the hosts a workload uses from
 `firm analyze --section network` and put the ones it needs in `allow_hosts`.

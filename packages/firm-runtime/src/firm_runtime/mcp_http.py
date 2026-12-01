@@ -1,8 +1,14 @@
-"""Authenticated Streamable HTTP MCP endpoint for sandboxed role executions."""
+"""Authenticated Streamable HTTP MCP endpoint for sandboxed role executions.
 
-import hashlib
+Every SQLite, filesystem and network call leaves the ASGI event loop. Database work
+(token checks, catalog receipts, launch gates, credential binding) shares one
+limiter; slow outside calls (credential refresh, GitHub minting) use another, so a
+stalled provider or GitHub never starves authentication.
+"""
+
 import json
 from collections.abc import Sequence
+from functools import partial
 
 import anyio
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -14,7 +20,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
 
-from .errors import FirmError
+from .credential_store import CredentialStore
+from .errors import AuthError, FirmError
 from .github import GitHubRefused, GitHubUnavailable
 from .mcp_server import register_tools
 from .provider_contract import ProviderSetupError
@@ -22,18 +29,30 @@ from .runtime import Runtime
 from .store import OWNER
 
 ROLE_SCOPE = "firm:role"
+MAX_BEARER_TOKEN_LEN = 256
+LIMITER_TOKENS = 16
+NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _token_in_bounds(token: object) -> bool:
+    return isinstance(token, str) and 1 <= len(token) <= MAX_BEARER_TOKEN_LEN
 
 
 class ActivationTokenVerifier:
     """Resolve a live activation on every HTTP request without caching credentials."""
 
-    def __init__(self, runtime: Runtime):
+    def __init__(self, runtime: Runtime, limiter: anyio.CapacityLimiter | None = None):
         self.runtime = runtime
+        self.limiter = limiter
 
     async def verify_token(self, token: str) -> AccessToken | None:
+        if not _token_in_bounds(token):
+            return None
         try:
-            activation = self.runtime.authenticate(token)
-        except FirmError:
+            activation = await anyio.to_thread.run_sync(
+                self.runtime.authenticate, token, limiter=self.limiter
+            )
+        except AuthError:
             return None
         return AccessToken(
             token=token,
@@ -46,13 +65,13 @@ class ActivationTokenVerifier:
 def _request_token() -> str:
     access_token = get_access_token()
     if access_token is None:
-        raise FirmError("invalid or expired activation token")
+        raise AuthError("invalid or expired activation token")
     return access_token.token
 
 
 def _bearer_token(request: Request) -> str | None:
     parts = request.headers.get("authorization", "").split()
-    if len(parts) != 2 or parts[0].lower() != "bearer":
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not _token_in_bounds(parts[1]):
         return None
     return parts[1]
 
@@ -61,8 +80,15 @@ def _auth_error() -> JSONResponse:
     return JSONResponse(
         {"error": "invalid_token", "error_description": "Authentication required"},
         status_code=401,
-        headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+        headers={"WWW-Authenticate": 'Bearer error="invalid_token"', **NO_STORE},
     )
+
+
+def _invalid_request(message: str | None = None) -> JSONResponse:
+    body = {"error": "invalid_request"}
+    if message is not None:
+        body["message"] = message
+    return JSONResponse(body, status_code=400, headers=NO_STORE)
 
 
 async def _read_json_body(request: Request, max_bytes: int) -> dict | None:
@@ -107,16 +133,25 @@ def build_http_app(
         allowed_origins=list(allowed_origins),
     )
     security = TransportSecurityMiddleware(security_settings)
+    db_limiter = anyio.CapacityLimiter(LIMITER_TOKENS)
+    net_limiter = anyio.CapacityLimiter(LIMITER_TOKENS)
+
+    async def offloaded(limiter, function, *args, **kwargs):
+        return await anyio.to_thread.run_sync(partial(function, *args, **kwargs), limiter=limiter)
+
+    in_db = partial(offloaded, db_limiter)
+    in_net = partial(offloaded, net_limiter)
+
     class RoleMCP(FastMCP):
         async def list_tools(self):
             tools = await super().list_tools()
             if tools:
-                await anyio.to_thread.run_sync(runtime.record_mcp_catalog, _request_token())
+                await in_db(runtime.record_mcp_catalog, _request_token())
             return tools
 
     server = RoleMCP(
         "firm-role-tools",
-        token_verifier=ActivationTokenVerifier(runtime),
+        token_verifier=ActivationTokenVerifier(runtime, db_limiter),
         auth=AuthSettings(
             issuer_url="http://firm.local",
             resource_server_url=None,
@@ -128,234 +163,151 @@ def build_http_app(
     )
     register_tools(server, runtime, _request_token)
 
-    @server.custom_route("/activation/start", methods=["POST"])
-    async def activation_start(request: Request):
+    async def admitted(request: Request) -> tuple[str | None, JSONResponse | None]:
         rejection = await security.validate_request(request)
         if rejection is not None:
-            return rejection
+            return None, rejection
         token = _bearer_token(request)
         if token is None:
-            return _auth_error()
+            return None, _auth_error()
+        return token, None
+
+    async def respond(call) -> JSONResponse:
+        """Run one route's work: auth failures are 401, other contract errors 400."""
         try:
-            result = await anyio.to_thread.run_sync(runtime.begin_execution, token)
-        except FirmError:
+            result = await call()
+        except AuthError:
             return _auth_error()
-        return JSONResponse(result)
+        except FirmError as exc:
+            return _invalid_request(str(exc))
+        return JSONResponse(result, headers=NO_STORE)
+
+    @server.custom_route("/activation/start", methods=["POST"])
+    async def activation_start(request: Request):
+        token, rejection = await admitted(request)
+        if rejection is not None:
+            return rejection
+        return await respond(lambda: in_db(runtime.begin_execution, token))
 
     @server.custom_route("/summary/start", methods=["POST"])
     async def summary_start(request: Request):
-        rejection = await security.validate_request(request)
+        token, rejection = await admitted(request)
         if rejection is not None:
             return rejection
-        token = _bearer_token(request)
-        if token is None:
-            return _auth_error()
-        try:
-            result = await anyio.to_thread.run_sync(runtime.summary_service.begin_execution, token)
-        except FirmError:
-            return _auth_error()
-        return JSONResponse(result)
+        return await respond(lambda: in_db(runtime.summary_service.begin_execution, token))
 
     def credential_account(token):
-        with runtime.store.read() as db:
-            try:
-                activation = runtime._authenticate(db, token)
-                binding = runtime.accounts.binding(db, activation["session_id"])
-                if not binding:
-                    raise FirmError("No bound account")
-                account_id = binding["account_id"]
-                provider = binding["provider"]
-            except FirmError:
-                now = runtime.store.clock()
-                summary = db.execute(
-                    "SELECT account_id,provider,kind,caller_activation_id FROM summary_runs "
-                    "WHERE token_hash=? "
-                    "AND state='running' AND provider_started_at IS NOT NULL "
-                    "AND deadline>? AND (lease_until IS NULL OR lease_until>?)",
-                    (hashlib.sha256(token.encode()).hexdigest(), now, now),
-                ).fetchone()
-                if summary is None or runtime.store.firm(db)["state"] not in {
-                    "running",
-                    "draining",
-                }:
-                    raise FirmError("Invalid credential token") from None
-                if summary["kind"] == "llm":
-                    parent = db.execute(
-                        "SELECT a.state,s.stop_cause,s.deadline FROM activations a "
-                        "LEFT JOIN sandbox_runs s USING(activation_id) WHERE a.activation_id=?",
-                        (summary["caller_activation_id"],),
-                    ).fetchone()
-                    if (
-                        not parent
-                        or parent["state"] != "running"
-                        or parent["stop_cause"] is not None
-                        or (parent["deadline"] is not None and parent["deadline"] <= now)
-                    ):
-                        raise FirmError("LLM CLI parent is no longer live") from None
-                account_id, provider = summary["account_id"], summary["provider"]
-            account = runtime.accounts.config(db).get("accounts", {}).get(account_id)
-            if not account or account["provider"] != provider:
-                raise FirmError("Account binding changed")
-        return account_id, provider, account["auth_file"]
+        return runtime.summary_service.resolve_credential_account(runtime, token)
+
+    def reverify_and_pause(token, identity, failure: ProviderSetupError) -> bool:
+        """Open the auth hold only while the caller is still bound to the same account."""
+        if credential_account(token) != identity:
+            return False
+        if failure.category == "auth":
+            runtime.accounts.pause(OWNER, "account", identity[0], "auth", code=failure.code)
+        return True
 
     @server.custom_route("/credentials", methods=["GET"])
     async def credentials(request: Request):
         """Access-only credentials for the caller's bound account, never arbitrary paths."""
-        rejection = await security.validate_request(request)
+        token, rejection = await admitted(request)
         if rejection is not None:
             return rejection
-        token = _bearer_token(request)
-        if token is None or len(token) > 256:
-            return _auth_error()
         try:
-            identity = credential_account(token)
-            account_id, provider, auth_file = identity
-        except FirmError:
-            return _auth_error()
-        from .credential_store import CredentialStore
-
-        try:
-            snapshot = await anyio.to_thread.run_sync(CredentialStore(provider, auth_file).snapshot)
-        except ProviderSetupError as exc:
+            identity = await in_db(credential_account, token)
+            _account_id, provider, auth_file = identity
             try:
-                if credential_account(token) != identity:
+                snapshot = await in_net(CredentialStore(provider, auth_file).snapshot)
+            except ProviderSetupError as exc:
+                if not await in_db(reverify_and_pause, token, identity, exc):
                     return _auth_error()
-            except FirmError:
+                return JSONResponse(
+                    {
+                        "error": "authentication_failed"
+                        if exc.category == "auth"
+                        else "service_unavailable"
+                    },
+                    status_code=403 if exc.category == "auth" else 503,
+                    headers=NO_STORE,
+                )
+            if await in_db(credential_account, token) != identity:
                 return _auth_error()
-            if exc.category == "auth":
-                runtime.accounts.pause(OWNER, "account", account_id, "auth", code=exc.code)
-            return JSONResponse(
-                {
-                    "error": "authentication_failed"
-                    if exc.category == "auth"
-                    else "service_unavailable"
-                },
-                status_code=403 if exc.category == "auth" else 503,
-                headers={"Cache-Control": "no-store"},
-            )
-        try:
-            if credential_account(token) != identity:
-                return _auth_error()
-        except FirmError:
+        except AuthError:
             return _auth_error()
-        return JSONResponse(snapshot, headers={"Cache-Control": "no-store"})
+        except FirmError as exc:
+            return _invalid_request(str(exc))
+        return JSONResponse(snapshot, headers=NO_STORE)
 
     @server.custom_route("/github/token", methods=["GET"])
     async def github_token(request: Request):
         """An installation token scoped to the caller's grant, for its running activation."""
-        rejection = await security.validate_request(request)
+        token, rejection = await admitted(request)
         if rejection is not None:
             return rejection
-        token = _bearer_token(request)
-        if token is None or len(token) > 256:
-            return _auth_error()
         repo = request.query_params.get("repo")
         try:
-            issued = await anyio.to_thread.run_sync(runtime.github.issue, token, repo)
-        except FirmError:
+            issued = await in_net(runtime.github.issue, token, repo)
+        except AuthError:
             return _auth_error()
+        except FirmError as exc:
+            return _invalid_request(str(exc))
         except GitHubRefused as refusal:
             status, body = 403, {"error": refusal.code, "repo": repo}
         except GitHubUnavailable:
             status, body = 503, {"error": "github_unavailable"}
         else:
             status, body = 200, issued
-        return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
+        return JSONResponse(body, status_code=status, headers=NO_STORE)
 
     @server.custom_route("/llm/start", methods=["POST"])
     async def llm_start(request: Request):
-        rejection = await security.validate_request(request)
+        token, rejection = await admitted(request)
         if rejection is not None:
             return rejection
-        token = _bearer_token(request)
-        if token is None or len(token) > 256:
-            return _auth_error()
         payload = await _read_json_body(request, 64 * 1024)
         if payload is None or not isinstance(payload.get("provider"), str):
-            return JSONResponse(
-                {"error": "invalid_request"}, status_code=400, headers={"Cache-Control": "no-store"}
+            return _invalid_request()
+        return await respond(
+            lambda: in_db(
+                runtime.llm_service.start,
+                token,
+                payload["provider"],
+                effort=payload.get("effort"),
+                resumed=payload.get("resumed", False),
             )
-        effort = payload.get("effort")
-        resumed = payload.get("resumed", False)
-        try:
-            result = await anyio.to_thread.run_sync(
-                lambda: runtime.llm_service.start(
-                    token, payload["provider"], effort=effort, resumed=resumed
-                )
-            )
-        except FirmError as exc:
-            if "token" in str(exc):
-                return _auth_error()
-            return JSONResponse(
-                {"error": "invalid_request", "message": str(exc)},
-                status_code=400,
-                headers={"Cache-Control": "no-store"},
-            )
-        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        )
 
     @server.custom_route("/llm/heartbeat", methods=["POST"])
     async def llm_heartbeat(request: Request):
-        rejection = await security.validate_request(request)
+        token, rejection = await admitted(request)
         if rejection is not None:
             return rejection
-        token = _bearer_token(request)
-        if token is None or len(token) > 256:
-            return _auth_error()
         payload = await _read_json_body(request, 16 * 1024)
         if payload is None:
-            return JSONResponse(
-                {"error": "invalid_request"}, status_code=400, headers={"Cache-Control": "no-store"}
+            return _invalid_request()
+        return await respond(
+            lambda: in_db(
+                runtime.llm_service.heartbeat, token, progress=payload.get("progress", False)
             )
-        progress = payload.get("progress", False)
-        try:
-            result = await anyio.to_thread.run_sync(
-                lambda: runtime.llm_service.heartbeat(token, progress=progress)
-            )
-        except FirmError as exc:
-            if "token" in str(exc):
-                return _auth_error()
-            return JSONResponse(
-                {"error": "invalid_request", "message": str(exc)},
-                status_code=400,
-                headers={"Cache-Control": "no-store"},
-            )
-        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        )
 
     @server.custom_route("/llm/finish", methods=["POST"])
     async def llm_finish(request: Request):
-        rejection = await security.validate_request(request)
+        token, rejection = await admitted(request)
         if rejection is not None:
             return rejection
-        token = _bearer_token(request)
-        if token is None or len(token) > 256:
-            return _auth_error()
         payload = await _read_json_body(request, 1024 * 1024)
         if payload is None:
-            return JSONResponse(
-                {"error": "invalid_request"}, status_code=400, headers={"Cache-Control": "no-store"}
+            return _invalid_request()
+        return await respond(
+            lambda: in_db(
+                runtime.llm_service.finish,
+                token,
+                exit_code=payload.get("exit_code"),
+                logs=payload.get("logs"),
+                reason=payload.get("reason"),
+                resumed=payload.get("resumed", False),
             )
-        exit_code = payload.get("exit_code")
-        logs = payload.get("logs")
-        reason = payload.get("reason")
-        resumed = payload.get("resumed", False)
-        try:
-            result = await anyio.to_thread.run_sync(
-                lambda: runtime.llm_service.finish(
-                    token,
-                    exit_code=exit_code,
-                    logs=logs,
-                    reason=reason,
-                    resumed=resumed,
-                )
-            )
-        except FirmError as exc:
-            if "token" in str(exc):
-                return _auth_error()
-            return JSONResponse(
-                {"error": "invalid_request", "message": str(exc)},
-                status_code=400,
-                headers={"Cache-Control": "no-store"},
-            )
-        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        )
 
     return server.streamable_http_app()

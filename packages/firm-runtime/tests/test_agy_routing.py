@@ -236,7 +236,7 @@ def test_transient_build_failure_retries_without_shared_hold(tmp_path, monkeypat
             assert role["retry_at"] > runtime.store.clock()
 
 
-def test_llm_model_quota_refusal_is_reported_once_and_holds_nothing(tmp_path):
+def test_llm_model_quota_refusal_settles_only_the_run(tmp_path):
     from test_agy_provider import quota_stream
 
     runtime = runtime_for(tmp_path)
@@ -263,18 +263,18 @@ def test_llm_model_quota_refusal_is_reported_once_and_holds_nothing(tmp_path):
                  call.activation_id),
             )
 
-    # Cancelled runs do not inspect provider errors or report setup failures.
+    # Cancelled runs do not inspect provider errors.
     seed("llm-0", "tok-0")
     stopped = runtime.llm_service.finish("tok-0", exit_code=0, logs=logs, reason="cancelled")
     assert stopped["status"] == "unavailable" and stopped["reason"] == "cancelled"
-    assert notices() == []
+    # A refusal read from guest logs names the run's reason only: the guest wrote those
+    # logs, so they open no hold and send the owner no setup notice.
     for idx in (1, 2):
         seed(f"llm-{idx}", f"tok-{idx}")
         refused = runtime.llm_service.finish(f"tok-{idx}", exit_code=0, logs=logs)
         assert refused["status"] == "unavailable" and refused["reason"] == "configuration"
     assert runtime.accounts.status()["incidents"] == []
-    (notice,) = notices()
-    assert "gemini-4-llm" in notice[0] and "model_quota_reached" in notice[0]
+    assert notices() == []
 
 
 @pytest.mark.parametrize("code", ["resume_state_missing", "settings_invalid", "token_headroom"])
@@ -294,4 +294,29 @@ def test_local_llm_failure_never_creates_account_hold(tmp_path, code):
     logs = encode([{"type": "firm.launch_failed", "kind": "launcher_setup", "code": code}])
     result = runtime.llm_service.finish("tok-local", exit_code=71, logs=logs)
     assert result["status"] == "unavailable" and result["reason"] == "provider_failure"
+    assert runtime.accounts.status()["incidents"] == []
+
+
+@pytest.mark.parametrize("code", ["authentication_failed", "service_unavailable"])
+def test_guest_reported_mirror_errors_never_hold_the_shared_account(tmp_path, code):
+    # A guest can print any error event; only host-side credential reads may hold accounts.
+    runtime = runtime_for(tmp_path)
+    runtime.start()
+    call = runtime.admit()
+    runtime.mark_started(call.activation_id)
+    with runtime.store.transaction() as db:
+        now = runtime.store.clock()
+        db.execute(
+            "INSERT INTO summary_runs(run_id,started_at,state,input_bytes,account_id,provider,"
+            "model,deadline,token_hash,provider_started_at,kind,caller_activation_id) "
+            "VALUES('llm-forged',?,'running',0,'subscription','agy','gemini-4-hydrogen',?,?,?,"
+            "'llm',?)",
+            (now, now + 60, hashlib.sha256(b"tok-forged").hexdigest(), now, call.activation_id),
+        )
+    logs = encode([{"type": "error", "error": {"code": code}}])
+    result = runtime.llm_service.finish("tok-forged", exit_code=72, logs=logs)
+    assert result == {
+        "status": "unavailable", "reason": "provider_failure", "session_id": None,
+        "controls_notice": result["controls_notice"],
+    }
     assert runtime.accounts.status()["incidents"] == []

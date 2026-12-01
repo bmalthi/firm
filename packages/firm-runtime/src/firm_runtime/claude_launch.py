@@ -6,12 +6,17 @@ import json
 import os
 import runpy
 import shutil
-import stat
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
+
+try:  # The host imports this module; the sandbox runs it beside its staged helper.
+    from . import guest_support
+except ImportError:
+    guest_support = SimpleNamespace(
+        **runpy.run_path(str(Path(__file__).with_name("guest-support")))
+    )
 
 
 def _absolute(name: str) -> Path:
@@ -45,27 +50,15 @@ def _uuid(value: str) -> str:
     return value
 
 
-def _directory(path: Path) -> None:
-    """Create one private directory without following a role-created symlink."""
-    try:
-        details = path.lstat()
-    except FileNotFoundError:
-        path.mkdir(mode=0o700)
-        return
-    if not stat.S_ISDIR(details.st_mode):
-        raise ValueError("provider session path must be a directory")
-    path.chmod(0o700)
-
-
 def _prepare_home(runtime_session_id: str) -> None:
     os.umask(0o077)
     sessions = _session_root()
-    _directory(sessions.parent)
-    _directory(sessions)
+    guest_support.safe_directory(sessions.parent)
+    guest_support.safe_directory(sessions)
     session_root = sessions / _uuid(runtime_session_id)
-    _directory(session_root)
+    guest_support.safe_directory(session_root)
     projects = session_root / "projects"
-    _directory(projects)
+    guest_support.safe_directory(projects)
 
     claude_home = _claude_home()
     claude_home.mkdir(mode=0o700)
@@ -86,43 +79,9 @@ def _prepare_auth(kind: str) -> None:
     raise ValueError("invalid Claude authentication kind")
 
 
-def _safe_code(value: object) -> str | None:
-    if isinstance(value, int) and 100 <= value <= 599:
-        return f"http_{value}"
-    return None
-
-
-def _event(kind: str, code: str | None = None) -> None:
-    event = {"type": "firm.launch_failed", "kind": kind}
-    if code is not None:
-        event["code"] = code
-    print(json.dumps(event), flush=True)
-
-
 def _begin_activation(url: str, token: str) -> bool:
-    request = urllib.request.Request(
-        url,
-        data=b"",
-        headers={"Authorization": f"Bearer {token}"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            if response.status == 200:
-                return True
-            _event("activation_gate", _safe_code(response.status))
-    except urllib.error.HTTPError as exc:
-        _event("activation_gate", _safe_code(exc.code))
-    except (OSError, TimeoutError, urllib.error.URLError):
-        _event("activation_gate", "connection")
-    return False
-
-
-def _begin_summary(url: str, token: str) -> bool:
-    """Enter the one-use summary gate without granting role/MCP authority."""
-    if not url or not token:
-        return False
-    return _begin_activation(url, token)
+    """Enter the one-use role or summary gate; a summary gate grants no role/MCP authority."""
+    return guest_support.begin_gate(url, token)
 
 
 def main() -> int:
@@ -138,7 +97,7 @@ def main() -> int:
         _prepare_auth(os.environ["FIRM_CLAUDE_AUTH_KIND"])
         if os.environ.get("FIRM_SUMMARY_RUN") == "1":
             token = os.environ.get("FIRM_SUMMARY_TOKEN", "")
-            if not _begin_summary(os.environ.get("FIRM_SUMMARY_START_URL", ""), token):
+            if not _begin_activation(os.environ.get("FIRM_SUMMARY_START_URL", ""), token):
                 return 70
             for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"):
                 os.environ.pop(name, None)
@@ -178,7 +137,7 @@ def main() -> int:
             return mirror["run_claude"](command, claude_home / ".credentials.json")
         os.execvpe(command[0], command, os.environ)
     except (KeyError, OSError, ValueError, json.JSONDecodeError):
-        _event("launcher_setup")
+        guest_support.emit_launch_failed("launcher_setup")
         return 71
     return 71
 

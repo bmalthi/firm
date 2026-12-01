@@ -1,11 +1,11 @@
 import pytest
-from firm_sandbox import Layout
 
 from firm_runtime.errors import FirmError
 from firm_runtime.provider_support import render_invocation
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store
 from firm_runtime.workspaces import sandbox_role_id
+from firm_sandbox import Layout
 
 
 @pytest.fixture
@@ -63,6 +63,29 @@ def test_period_budget_is_not_spent_by_admission_or_setup_failure(system):
     runtime.finish(analyst.activation_id, "interrupted", category="owner_stop")
     with runtime.store.read() as db:
         assert runtime.appointments.terms(db, hired["employee_id"])["remaining_periods"] == 1
+
+
+def test_refused_period_consumption_rolls_back_the_launch_attempt(system):
+    # The simulation dispatcher catches mark_started() failures inside its own transaction.
+    runtime, _, tools = system
+    hired = tools.hire("analyst", "Own work", "hire", temporary_periods=1)
+    analyst = runtime.admit()
+    with runtime.store.transaction() as db:
+        db.execute(
+            "UPDATE appointments SET remaining_periods=0 WHERE employee_id=?",
+            (hired["employee_id"],),
+        )
+    with runtime.store.transaction() as db:
+        with pytest.raises(FirmError, match="renewal"):
+            runtime.mark_started(analyst.activation_id)
+        activation = db.execute(
+            "SELECT state,launch_attempted_at FROM activations WHERE activation_id=?",
+            (analyst.activation_id,),
+        ).fetchone()
+        assert (activation["state"], activation["launch_attempted_at"]) == ("admitted", None)
+        assert runtime.store.role(db, hired["employee_id"])["attempt_count"] == 0
+    with runtime.store.read() as db:
+        assert runtime.store.role(db, hired["employee_id"])["attempt_count"] == 0
 
 
 def test_promotion_preserves_identity_and_does_not_clear_unrelated_hold(system):

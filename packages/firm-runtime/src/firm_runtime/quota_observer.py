@@ -43,47 +43,64 @@ class QuotaObserver:
         for account_id, account in accounts.items():
             if self._stop.is_set():
                 return
-            provider = account.get("provider")
-            support = subscription_support(provider)
-            if support.poll is None:
-                continue
-            fetch = support.poll if self.fetchers is None else self.fetchers.get(provider)
-            if fetch is None:
-                continue
-            checked_at = self.clock()
             try:
-                reading = fetch(account["auth_file"])
-            except Exception as exc:
-                reading = unavailable(exc)
-            with self._lock:
-                previous = self._cache.get(account_id, {})
-                if reading.outcome in ("stream_only", "unsupported_auth"):
-                    self._cache[account_id] = {
-                        "polled": False,
-                        "windows": [],
-                        "poll_outcome": reading.outcome,
-                    }
-                    continue
-                error = reading.reason
-                self._cache[account_id] = {
-                    "polled": True,
-                    "source": support.poll_source,
-                    "checked_at": checked_at,
-                    "observed_at": previous.get("observed_at") if error else self.clock(),
-                    "windows": previous.get("windows", [])
-                    if error
-                    else [dict(window) for window in reading.windows],
-                    "error": error,
-                    "poll_outcome": reading.outcome,
-                }
+                self._refresh_account(account_id, account)
+            except Exception:
+                # One account's unusable settings never hide every other reading.
+                with self._lock:
+                    self._cache.pop(account_id, None)
         with self._lock:
             self._cache = {key: value for key, value in self._cache.items() if key in accounts}
 
-    def snapshot(self, account_id, stream=None):
-        """Select display evidence without changing the cache or durable stream."""
-        provider = self.accounts().get(account_id, {}).get("provider")
+    def _refresh_account(self, account_id, account):
+        provider = account.get("provider")
         support = subscription_support(provider)
-        if not support.stream and support.poll is None:
+        if support.poll is None:
+            return
+        fetch = support.poll if self.fetchers is None else self.fetchers.get(provider)
+        if fetch is None:
+            return
+        checked_at = self.clock()
+        try:
+            reading = fetch(account["auth_file"])
+        except Exception as exc:
+            reading = unavailable(exc)
+        with self._lock:
+            previous = self._cache.get(account_id, {})
+            if reading.outcome in ("stream_only", "unsupported_auth"):
+                self._cache[account_id] = {
+                    "polled": False,
+                    "windows": [],
+                    "poll_outcome": reading.outcome,
+                }
+                return
+            error = reading.reason
+            self._cache[account_id] = {
+                "polled": True,
+                "source": support.poll_source,
+                "checked_at": checked_at,
+                "observed_at": previous.get("observed_at") if error else self.clock(),
+                "windows": previous.get("windows", [])
+                if error
+                else [dict(window) for window in reading.windows],
+                "error": error,
+                "poll_outcome": reading.outcome,
+            }
+
+    def snapshot(self, account_id, stream=None, *, provider=None):
+        """Select display evidence without changing the cache or durable stream.
+
+        A caller that already holds the account's provider passes it, so one
+        snapshot neither rereads every account nor fails on another's settings.
+        An unknown provider reads as unsupported rather than raising.
+        """
+        if provider is None:
+            provider = self.accounts().get(account_id, {}).get("provider")
+        try:
+            support = subscription_support(provider)
+        except ValueError:
+            support = None
+        if support is None or (not support.stream and support.poll is None):
             return {
                 "state": "unsupported",
                 "windows": [],

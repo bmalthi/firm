@@ -334,7 +334,7 @@ def test_build_prompt_preserves_hire_mandate_and_bounds_contextual_mandates(tmp_
     with runtime.store.read() as db:
         config = runtime.accounts.config(db)
         analyst_row = runtime.store.role(db, analyst["employee_id"])
-        prompt = json.loads(levels.build_prompt(db, runtime.store, analyst_row, config)[0])
+        prompt = json.loads(levels.build_prompt(db, runtime.store, analyst_row, config))
 
     assert prompt["hire"]["mandate"] == hire_mandate
     assert len(prompt["hiring_manager"]["mandate"]) == 8000
@@ -360,7 +360,7 @@ def test_build_prompt_describes_only_a_current_temporary_appointment(system):
         with runtime.store.read() as db:
             config = runtime.accounts.config(db)
             row = runtime.store.role(db, hired["employee_id"])
-            return json.loads(levels.build_prompt(db, runtime.store, row, config)[0])["hire"]
+            return json.loads(levels.build_prompt(db, runtime.store, row, config))["hire"]
 
     temporary = hire_terms()
     assert temporary["employment"] == "temporary"
@@ -392,8 +392,8 @@ def test_build_prompt_reports_omitted_peers_and_stable_earliest_order(system):
     with runtime.store.read() as db:
         config = runtime.accounts.config(db)
         role_row = runtime.store.role(db, analyst["employee_id"])
-        first = json.loads(levels.build_prompt(db, runtime.store, role_row, config)[0])
-        second = json.loads(levels.build_prompt(db, runtime.store, role_row, config)[0])
+        first = json.loads(levels.build_prompt(db, runtime.store, role_row, config))
+        second = json.loads(levels.build_prompt(db, runtime.store, role_row, config))
 
     peers = first["existing_reports_of_hiring_manager"]
     assert first == second
@@ -649,10 +649,15 @@ def test_explicit_fixed_hiring_takes_the_default_profile(tmp_path):
     [
         ('{"model_class": "high", "effort": "xhigh", "reason": "Novel work."}', ("high", "xhigh")),
         ('Sure.\n```json\n{"model_class":"low","effort":"low"}\n```', ("low", "low")),
+        # A quoted example first, then the answer: each object is read on its own.
+        ('Format: {"a": 1}. Answer: {"model_class":"medium","effort":"low"}', ("medium", "low")),
+        # Braces in prose after the answer do not swallow it.
+        ('{"model_class":"high","effort":"high"} (see {notes})', ("high", "high")),
+        ('{"outer": {"x": 1}, "model_class": "low", "effort": "medium"}', ("low", "medium")),
     ],
 )
-def test_parse_choice_accepts_a_json_object_with_surrounding_text(text, expected):
-    assert levels.parse_choice(text)[:2] == expected
+def test_extract_json_object_finds_the_answer_in_surrounding_text(text, expected):
+    assert levels.parse_level(levels._extract_json_object(text))[:2] == expected
 
 
 @pytest.mark.parametrize(
@@ -663,11 +668,12 @@ def test_parse_choice_accepts_a_json_object_with_surrounding_text(text, expected
         '{"model_class": "high", "effort": "max"}',
         '{"model_class": "high", "effort": "high", "reason": null}',
         "[1]",
+        "{not json}",
     ],
 )
-def test_parse_choice_rejects_unusable_replies(text):
+def test_unusable_chooser_replies_are_rejected(text):
     with pytest.raises(ValueError):
-        levels.parse_choice(text)
+        levels.parse_level(levels._extract_json_object(text))
 
 
 def test_isolated_staffing_turn_carries_instructions_kind_and_reservation(system):
@@ -803,10 +809,9 @@ def test_chooser_input_has_only_descriptions_of_chooser_entries(system):
 
     runtime, _ = system
     with runtime.store.read() as db:
-        payload, revision = levels.build_prompt(db, runtime.store, role(runtime, "founder"),
-                                                runtime.accounts.config(db), level=False)
+        payload = levels.build_prompt(db, runtime.store, role(runtime, "founder"),
+                                      runtime.accounts.config(db), level=False)
     value = json.loads(payload)
-    assert revision == 0
     assert "levels_available" not in value
     assert value["guidance_catalog"] == guidance.chooser_entries()
     assert not set(guidance.ORG_CHART_SCOPES) & {e["id"] for e in value["guidance_catalog"]}
@@ -1303,3 +1308,172 @@ def test_single_transaction_settlement_rolls_back_both_decisions_on_second_write
     assert record(runtime, employee)["attempts"] == 0
     assert guide_record(runtime, employee)["state"] == "pending"
     assert guide_record(runtime, employee)["attempts"] == 0
+
+
+class ChooserRunner:
+    """An isolated runner whose every staffing turn answers at once."""
+
+    def __init__(self):
+        self.requests = []
+
+    def start(self, request):
+        self.requests.append(request)
+        return request
+
+    def wait(self, handle, timeout):
+        return SummaryOutput(json.dumps(guidance_reply()))
+
+    def stop(self, handle):
+        return True
+
+
+def isolated_hires(runtime, count):
+    runtime.owner.set_guidance(OWNER, "founder", "firm-leader", [], "founder-guidance")
+    runtime.summary_service.provider = ChooserRunner()
+    runtime.start()
+    return [
+        runtime.lifecycle.hire("founder", f"w{i}", "Work.", request_id=f"h{i}")["employee_id"]
+        for i in range(count)
+    ]
+
+
+def test_assessments_are_paced_to_free_slots_without_charging_the_rest(system):
+    runtime, _ = system
+    hires = isolated_hires(runtime, 6)
+    slots = runtime.summary_service._slots
+    for _ in range(2):
+        assert slots.acquire(blocking=False)
+    try:
+        assessed = runtime.levels.tick(background=False)
+        assert len(assessed) == 2
+        assert [record(runtime, e)["state"] for e in assessed] == ["chosen", "chosen"]
+        waiting = [e for e in hires if e not in assessed]
+        assert all(
+            (record(runtime, e)["state"], record(runtime, e)["attempts"]) == ("pending", 0)
+            for e in waiting
+        )
+        for _ in range(2):
+            assert slots.acquire(blocking=False)
+        assert runtime.levels.tick(background=False) == []
+    finally:
+        for _ in range(4):
+            slots.release()
+    assert sorted(runtime.levels.tick(background=False)) == sorted(waiting)
+    assert {record(runtime, e)["state"] for e in hires} == {"chosen"}
+    assert all(record(runtime, e)["attempts"] == 1 for e in hires)
+
+
+def test_slot_contention_defers_uncharged_then_a_stranded_hire_falls_back(
+    system, monkeypatch
+):
+    runtime, now = system
+    (employee,) = isolated_hires(runtime, 1)
+    calls = []
+
+    def contended(*args, **kwargs):
+        calls.append(now[0])
+        return {"status": "unavailable", "reason": "slot_busy"}
+
+    monkeypatch.setattr(runtime.summary_service, "run_isolated", contended)
+    assert runtime.levels.tick(background=False) == [employee]
+    assert (record(runtime, employee)["state"], record(runtime, employee)["attempts"]) == (
+        "pending", 0,
+    )
+    # Deferred, not retried on every tick.
+    assert runtime.levels.tick(background=False) == []
+    now[0] += levels.CHOOSER_BUSY_RETRY_SECONDS
+    assert runtime.levels.tick(background=False) == [employee]
+    assert record(runtime, employee)["attempts"] == 0
+    assert len(calls) == 2
+    now[0] = calls[0] + levels.MAX_CHOOSER_PENDING_SECONDS
+    assert runtime.levels.tick(background=False) == [employee]
+    decision = record(runtime, employee)
+    assert (decision["state"], decision["attempts"], decision["reason"]) == (
+        "defaulted", 1, "slot_busy",
+    )
+    assert guide_record(runtime, employee)["state"] == "defaulted"
+    assert runtime.levels._busy_since == runtime.levels._busy_until == {}
+
+
+def test_a_restart_begins_slot_waits_afresh(system, monkeypatch):
+    runtime, now = system
+    (employee,) = isolated_hires(runtime, 1)
+    monkeypatch.setattr(
+        runtime.summary_service,
+        "run_isolated",
+        lambda *args, **kwargs: {"status": "unavailable", "reason": "slot_busy"},
+    )
+    assert runtime.levels.tick(background=False) == [employee]
+    assert employee in runtime.levels._busy_since
+    runtime.levels.close()
+    runtime.levels.open()
+    assert runtime.levels._busy_since == runtime.levels._busy_until == {}
+    # The wait before the restart is not counted against the fresh budget.
+    now[0] += levels.MAX_CHOOSER_PENDING_SECONDS
+    assert runtime.levels.tick(background=False) == [employee]
+    assert record(runtime, employee)["state"] == "pending"
+
+
+def test_a_hire_held_back_by_full_slots_still_falls_back_after_the_cap(system):
+    runtime, now = system
+    (employee,) = isolated_hires(runtime, 1)
+    slots = runtime.summary_service._slots
+    for _ in range(4):
+        assert slots.acquire(blocking=False)
+    try:
+        assert runtime.levels.tick(background=False) == []
+        now[0] += levels.MAX_CHOOSER_PENDING_SECONDS
+        assert runtime.levels.tick(background=False) == [employee]
+    finally:
+        for _ in range(4):
+            slots.release()
+    decision = record(runtime, employee)
+    assert (decision["state"], decision["reason"]) == ("defaulted", "slot_busy")
+    assert runtime.summary_service.provider.requests == []
+
+
+def test_a_refused_account_reservation_is_charged_and_defaults(system, monkeypatch):
+    runtime, now = system
+    (employee,) = isolated_hires(runtime, 1)
+    monkeypatch.setattr(runtime.accounts, "reserve_staffing", lambda db, run_id: None)
+    for attempt in range(1, levels.MAX_ATTEMPTS + 1):
+        assert runtime.levels.tick(background=False) == [employee]
+        current = record(runtime, employee)
+        assert (current["attempts"], current["reason"]) == (attempt, "busy")
+        if current["retry_at"] is not None:
+            now[0] = current["retry_at"]
+    assert current["state"] == "defaulted"
+
+
+def test_an_idle_tick_takes_no_write_lock(system, monkeypatch):
+    runtime, _ = system
+    runtime.owner.set_guidance(OWNER, "founder", "firm-leader", [], "founder-guidance")
+    runtime.start()
+
+    def refused():
+        raise AssertionError("an idle tick opened a write transaction")
+
+    monkeypatch.setattr(runtime.store, "transaction", refused)
+    assert runtime.levels.tick() == []
+    assert runtime.levels.tick(background=False) == []
+
+
+def test_a_thread_that_fails_to_start_leaks_no_other_reservation(system, monkeypatch):
+    runtime, _ = system
+    hires = isolated_hires(runtime, 3)
+    started = []
+
+    class Thread:
+        def __init__(self, *, target, args, **_):
+            self.employee_id = args[0]
+
+        def start(self):
+            if started:
+                raise RuntimeError("can't start new thread")
+            started.append(self.employee_id)
+
+    monkeypatch.setattr(levels.threading, "Thread", Thread)
+    with pytest.raises(RuntimeError, match="new thread"):
+        runtime.levels.tick()
+    assert runtime.levels._inflight == set(started)
+    assert len(started) == 1 and started[0] in hires

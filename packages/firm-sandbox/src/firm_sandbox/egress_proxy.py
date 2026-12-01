@@ -38,14 +38,17 @@ from .packet_policy import host_ipv4
 
 LOGGER = logging.getLogger(__name__)
 
-# Shipped with the sandbox and always allowed; a firm adds names under [network]
-# allow_hosts and the owner grants more at run time. Sorted within each purpose.
-BASELINE_HOSTS = tuple(sorted({
+# Shipped with the sandbox and allowed in enforce mode; a firm adds names under
+# [network] allow_hosts and the owner grants more at run time. Two tranches: the model
+# providers every role needs to run at all, and the developer tooling a firm may drop.
+PROVIDER_BASELINE_HOSTS = tuple(sorted({
     # Model providers: Claude Code and Codex, whose web search runs provider-side.
     "*.anthropic.com", "*.claude.com", "*.openai.com", "chatgpt.com", "*.chatgpt.com",
     # AGY subscription: access-token identity, inference and client/model services.
     # OAuth renewal stays on the host; avatar and telemetry hosts are unnecessary.
     "www.googleapis.com", "daily-cloudcode-pa.googleapis.com",
+}))
+TOOLING_BASELINE_HOSTS = tuple(sorted({
     # GitHub: git over HTTPS, the API, release downloads and raw content.
     "github.com", "*.github.com", "*.githubusercontent.com",
     # Language registries and uv's installer bootstrap plus its redirect download host.
@@ -59,6 +62,7 @@ BASELINE_HOSTS = tuple(sorted({
     # downloads that mac-image-apply's simulator runtimes need.
     "*.apple.com", "*.cdn-apple.com", "formulae.brew.sh",
 }))
+BASELINE_HOSTS = tuple(sorted(set(PROVIDER_BASELINE_HOSTS) | set(TOOLING_BASELINE_HOSTS)))
 
 UNKNOWN = "unknown"
 PORTS = {"https": 443, "http": 80}
@@ -74,8 +78,10 @@ HOSTS_CHECK = 1.0
 MAX_CONNECTIONS = 512
 LOG_LIMIT = 10 * 1024 * 1024
 SUMMARY_KEYS = 512
-# Connection-scoped headers a proxy consumes; the origin gets its own Host and Connection.
-CONSUMED = {"proxy-authorization", "proxy-connection", "connection", "keep-alive", "host"}
+# Connection-scoped headers a proxy consumes (RFC 9110 section 7.6.1), as is every
+# Proxy-* header and any the client's Connection names; the origin gets its own Host and
+# Connection. Expect stays: 100-continue goes end to end through a forwarding proxy.
+HOP_BY_HOP = {"connection", "keep-alive", "host", "te", "trailer", "upgrade"}
 
 
 def read_hosts(path: Path) -> tuple[str, ...]:
@@ -104,12 +110,18 @@ def token(key: bytes, identity: str) -> str:
 
 
 def public_address(address: str, local_addresses=host_ipv4) -> bool:
-    """A global IPv4 unicast address that is none of this host's own."""
+    """A global IPv4 unicast address that is none of this host's own.
+
+    Egress is IPv4 only, so no IPv6 spelling of an address (mapped, NAT64, 6to4, Teredo)
+    can stand in for a private one.
+    """
     try:
         target = ipaddress.IPv4Address(address)
     except ValueError:
         return False
-    return target.is_global and not target.is_multicast and target.packed not in local_addresses()
+    special = (target.is_multicast or target.is_private or target.is_reserved
+               or target.is_loopback or target.is_link_local or target.is_unspecified)
+    return target.is_global and not special and target.packed not in local_addresses()
 
 
 async def resolve(host: str, port: int) -> list[str]:
@@ -192,26 +204,41 @@ async def connect_public(addresses, port, opener):
 
 
 def literal(host: str) -> bool:
-    """Any spelling of an address rather than a name, including ``127.1``."""
+    """Any spelling of an address rather than a name: ``127.1``, ``0x7f.1``, ``1.1.1.0x1``.
+
+    The resolver would read every form ``inet_aton`` accepts as that address.
+    """
     try:
         ipaddress.ip_address(host)
         return True
     except ValueError:
+        pass
+    try:
+        socket.inet_aton(host)
+        return True
+    except (OSError, ValueError):
         return host.rsplit(".", 1)[-1].isdigit()
 
 
 TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+TARGET = re.compile(r"[\x21-\x7e]+")  # visible ASCII: urlsplit would drop a tab silently
+CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")  # in a field value; HTAB is allowed
+VERSIONS = ("HTTP/1.0", "HTTP/1.1")
 TLS_RECORD = 16384 + 256  # the largest TLS record a peer may send, with its expansion
 HELLO_LIMIT = 64 * 1024
+MAX_HELLO_RECORDS = 16
+HELLO_RAW_LIMIT = HELLO_LIMIT + MAX_HELLO_RECORDS * 5  # the hello and its record headers
 
 
 def parse_head(head: bytes):
-    """Request line and headers; a bare CR or LF anywhere is refused, never reinterpreted."""
+    """Request line and headers, read strictly: a bare CR or LF, a control character, or
+    anything else the origin could read differently, is refused, never reinterpreted."""
     lines = head.decode("latin-1").split("\r\n")
     if any("\r" in line or "\n" in line for line in lines):
         raise ValueError("Bare CR or LF in the request head")
     parts = lines[0].split(" ")
-    if len(parts) != 3 or not parts[2].startswith("HTTP/1."):
+    if (len(parts) != 3 or not TOKEN.fullmatch(parts[0]) or not TARGET.fullmatch(parts[1])
+            or parts[2] not in VERSIONS):
         raise ValueError("Malformed request line")
     headers = []
     for line in lines[1:]:
@@ -220,8 +247,27 @@ def parse_head(head: bytes):
         name, separator, value = line.partition(":")
         if not separator or not TOKEN.fullmatch(name):
             raise ValueError("Malformed header")
-        headers.append((name, value.strip()))
+        value = value.strip(" \t")  # Only optional whitespace, never other characters.
+        if CONTROL.search(value):
+            raise ValueError("Control character in a header value")
+        headers.append((name, value))
     return parts[0], parts[1], parts[2], headers
+
+
+def end_to_end(headers):
+    """The headers an origin gets: hop-by-hop ones, every ``Proxy-*`` header and any the
+    client's ``Connection`` names are removed. ``Content-Length`` stays whatever names it,
+    since it frames the one body forwarded."""
+    nominated = {
+        option.strip(" \t").lower()
+        for name, value in headers if name.lower() == "connection"
+        for option in value.split(",")
+    } - {"content-length"}
+    return [
+        (name, value) for name, value in headers
+        if not ((lower := name.lower()) in HOP_BY_HOP or lower in nominated
+                or lower.startswith("proxy-"))
+    ]
 
 
 def body_length(headers) -> int:
@@ -247,16 +293,21 @@ class NotTLS(ValueError):
 async def client_hello(reader) -> tuple[bytes, str | None]:
     """The records that carry the client's ClientHello, and the host name it asks for.
 
-    A ClientHello may span records; at most ``HELLO_LIMIT`` bytes of it are read.
+    A ClientHello may span records: at most ``MAX_HELLO_RECORDS`` of them, holding at
+    most ``HELLO_LIMIT`` bytes of it, each read once.
     """
-    raw, handshake = b"", b""
-    while True:
+    raw, handshake = bytearray(), bytearray()
+    for _ in range(MAX_HELLO_RECORDS):
         header = await reader.readexactly(5)
         length = int.from_bytes(header[3:5], "big")
-        if header[0] != 22 or header[1] != 3 or not 0 < length <= TLS_RECORD:
+        if header[0] != 22 or not tls_version(header[1:3]) or not 0 < length <= TLS_RECORD:
             raise NotTLS("Not a TLS handshake record")
+        if len(raw) + len(header) + length > HELLO_RAW_LIMIT:
+            raise NotTLS("ClientHello too large")
         body = await reader.readexactly(length)
-        raw, handshake = raw + header + body, handshake + body
+        raw += header
+        raw += body
+        handshake += body
         if len(handshake) >= 4:
             if handshake[0] != 1:
                 raise NotTLS("The first handshake message is not a ClientHello")
@@ -264,7 +315,13 @@ async def client_hello(reader) -> tuple[bytes, str | None]:
             if needed > HELLO_LIMIT:
                 raise NotTLS("ClientHello too large")
             if len(handshake) >= needed:
-                return raw, server_name(handshake[4:needed])
+                return bytes(raw), server_name(bytes(handshake[4:needed]))
+    raise NotTLS("ClientHello spread over too many records")
+
+
+def tls_version(version: bytes) -> bool:
+    """SSL 3.0 to TLS 1.3's (3, 4), as record layers and ClientHellos may name them."""
+    return version[0] == 3 and version[1] <= 4
 
 
 class _Fields:
@@ -302,7 +359,9 @@ def server_name(hello: bytes) -> str | None:
     raises ``NotTLS``: the proxy and the origin must never parse different names.
     """
     fields = _Fields(hello)
-    fields.take(2 + 32)  # client_version, random
+    if not tls_version(fields.take(2)):  # client_version
+        raise NotTLS("Not a TLS ClientHello version")
+    fields.take(32)  # random
     fields.vector(1)  # session_id
     fields.vector(2)  # cipher_suites
     fields.vector(1)  # compression_methods
@@ -326,7 +385,7 @@ def server_name(hello: bytes) -> str | None:
             if name_type != 0 or found is not None:
                 raise NotTLS("server_name holds something other than one host name")
             try:
-                found = name.take(len(name.data)).decode("ascii").lower().rstrip(".")
+                found = name.take(len(name.data)).decode("ascii").lower().removesuffix(".")
             except UnicodeDecodeError as exc:
                 raise NotTLS("A server name that is not ASCII") from exc
             if not found:
@@ -357,7 +416,7 @@ def parse_target(method: str, target: str):
         if method == "CONNECT":
             raise ValueError("CONNECT takes host:port")
         port = PORTS["http"]
-    host = (parts.hostname or "").rstrip(".")
+    host = (parts.hostname or "").removesuffix(".")  # One root dot, never more.
     if not host:
         raise ValueError("Missing host")
     return scheme, host, port, path
@@ -423,12 +482,130 @@ class RequestLog:
             pass  # Observation failure must not break or refuse a request.
 
 
+def _bounded_host(host: str) -> str:
+    """``host`` as records keep it: a valid name whole, anything else cut to the longest a
+    name can be (253) with every character outside visible ASCII masked.
+
+    A request names whatever host it likes, credentials or not; kept whole, a few long
+    ones would outgrow every reader of the summary.
+    """
+    return re.sub(r"[^\x21-\x7e]", "?", host[:253])
+
+
+class FairTable:
+    """At most ``capacity`` rows, shared max-min fairly between partitions; O(1) per call.
+
+    Any partition may fill every free slot. Once full, a new row takes the least recently
+    used row of the largest partition in the most expendable tier present (the highest
+    ``tier`` number), or its own partition's when that is the largest. A row never
+    displaces one in a more important tier; it is refused instead.
+    """
+
+    def __init__(self, capacity: int):
+        if capacity < 1:
+            raise ValueError("A table needs room for at least one row")
+        self.capacity = capacity
+        self._rows = {}  # key -> value
+        self._place = {}  # key -> partition
+        self._members = {}  # partition -> {key: None}, least recently used first
+        self._tier = {}  # partition -> tier
+        self._sizes = {}  # tier -> {size: {partition: None}}
+        self._largest = {}  # tier -> the size of its largest partition
+        self._tier_rows = {}  # tier -> rows in it
+
+    def __len__(self) -> int:
+        return len(self._rows)
+
+    def get(self, key):
+        return self._rows.get(key)
+
+    def values(self):
+        return self._rows.values()
+
+    def size(self, partition) -> int:
+        return len(self._members.get(partition, ()))
+
+    def oldest(self, partition):
+        """The partition's least recently used key."""
+        return next(iter(self._members[partition]))
+
+    def touch(self, key) -> None:
+        """Mark ``key`` as just used."""
+        members = self._members[self._place[key]]
+        del members[key]
+        members[key] = None
+
+    def add(self, key, value, partition, tier=0):
+        """Insert a new ``key``: ``(added, displaced)``, ``displaced`` the value given up
+        to make room, if any."""
+        displaced = None
+        if len(self._rows) >= self.capacity:
+            victim = self._victim(partition, tier)
+            if victim is None:
+                return False, None
+            displaced = self.remove(victim)
+        self._insert(key, value, partition, tier)
+        return True, displaced
+
+    def remove(self, key):
+        partition, value = self._place.pop(key), self._rows.pop(key)
+        members, tier = self._members[partition], self._tier[partition]
+        del members[key]
+        self._resized(partition, tier, len(members) + 1, len(members))
+        self._tier_rows[tier] -= 1
+        if not members:
+            del self._members[partition], self._tier[partition]
+        return value
+
+    def move(self, key, partition, tier=0) -> None:
+        """Put ``key`` in another partition, as just used; the table's size is unchanged."""
+        self._insert(key, self.remove(key), partition, tier)
+
+    def _insert(self, key, value, partition, tier):
+        members = self._members.setdefault(partition, {})
+        self._tier[partition] = tier
+        members[key] = None
+        self._rows[key], self._place[key] = value, partition
+        self._resized(partition, tier, len(members) - 1, len(members))
+        self._tier_rows[tier] = self._tier_rows.get(tier, 0) + 1
+
+    def _victim(self, partition, tier):
+        expendable = max(level for level, rows in self._tier_rows.items() if rows)
+        if expendable < tier:
+            return None
+        largest = self._largest[expendable]
+        if expendable == tier and self.size(partition) >= largest:
+            return self.oldest(partition)
+        return self.oldest(next(iter(self._sizes[expendable][largest])))
+
+    def _resized(self, partition, tier, old, new):
+        """Keep each tier's partitions grouped by size; sizes change by one at a time."""
+        sizes = self._sizes.setdefault(tier, {})
+        if old:
+            group = sizes[old]
+            del group[partition]
+            if not group:
+                del sizes[old]
+        if new:
+            sizes.setdefault(new, {})[partition] = None
+        largest = self._largest.get(tier, 0)
+        if new > largest or (old == largest and old not in sizes):
+            self._largest[tier] = new
+
+
 class Summary:
-    """Requests, denials and bytes by (role, host), bounded like the filter's traffic table."""
+    """Requests, denials and bytes by (role, host), within ``capacity`` rows.
+
+    Roles share the rows max-min fairly: one role alone may fill them all, and a role
+    with fewer rows takes the least recently seen row of the role with the most. Requests
+    without valid credentials share a small lane of their own, so they can never crowd
+    the roles out.
+    """
 
     def __init__(self, capacity=SUMMARY_KEYS):
         self.capacity = capacity
-        self.rows = {}
+        self.unknown_lane = min(32, max(1, capacity // 16))
+        self.rows = FairTable(capacity)
         self.overflow = 0
         self.started = time.time()
         self.lock = threading.Lock()
@@ -436,17 +613,22 @@ class Summary:
     def request(self, role: str, host: str, allowed: bool, listed: bool) -> None:
         """One request; ``listed`` says whether enforce mode would admit its host, which
         observe mode's ``allowed`` does not."""
+        key = (role, _bounded_host(host))
         with self.lock:
-            row = self.rows.get((role, host))
+            row = self.rows.get(key)
             if row is None:
-                if len(self.rows) >= self.capacity:
-                    self.overflow += 1
-                    return
-                row = self.rows[(role, host)] = {
-                    "role": role, "host": host, "listed": listed, "requests": 0,
+                if role == UNKNOWN and self.rows.size(UNKNOWN) >= self.unknown_lane:
+                    self.overflow += self.rows.remove(self.rows.oldest(UNKNOWN))["requests"]
+                row = {
+                    "role": role, "host": key[1], "listed": listed, "requests": 0,
                     "denied": 0, "unlisted": 0, "bytes_up": 0, "bytes_down": 0,
                     "last_seen": 0.0,
                 }
+                _, displaced = self.rows.add(key, row, role)
+                if displaced is not None:
+                    self.overflow += displaced["requests"]
+            else:
+                self.rows.touch(key)
             row["requests"] += 1
             row["denied"] += not allowed
             row["unlisted"] += not listed
@@ -454,9 +636,11 @@ class Summary:
             row["last_seen"] = time.time()
 
     def transfer(self, role: str, host: str, up: int, down: int) -> None:
+        key = (role, _bounded_host(host))
         with self.lock:
-            row = self.rows.get((role, host))
+            row = self.rows.get(key)
             if row is not None:
+                self.rows.touch(key)
                 row["bytes_up"] += up
                 row["bytes_down"] += down
                 row["last_seen"] = time.time()
@@ -466,7 +650,7 @@ class Summary:
             return {
                 "observed_at": time.time(),
                 "since": self.started,
-                # Requests from (role, host) pairs past the capacity, counted but not shown.
+                # Requests of (role, host) rows given up to make room: counted, not shown.
                 "overflow": self.overflow,
                 "entries": [dict(row) for row in self.rows.values()],
             }
@@ -477,14 +661,17 @@ class EgressProxy:
     (the Linux VM); with ``role`` every request is that role's (the Mac).
 
     ``mode`` ``observe`` allows every host and still logs and summarizes; port, address
-    and credential checks hold in both modes. ``resolver``, ``acceptable`` and ``opener``
-    are the network seams tests replace.
+    and credential checks hold in both modes. ``baseline`` is the shipped list enforce
+    mode starts from: ``PROVIDER_BASELINE_HOSTS`` alone for a firm without the tooling
+    tranche. ``resolver``, ``acceptable`` and ``opener`` are the network seams tests
+    replace.
     """
 
     def __init__(
         self, *, port, log: RequestLog, mode="observe", allow_hosts=(), key=None, role=None,
         hosts_path=None, address="127.0.0.1", resolver=resolve,
         acceptable=public_address, opener=asyncio.open_connection, idle=IDLE_TIMEOUT,
+        baseline=BASELINE_HOSTS,
     ):
         if mode not in EGRESS_MODES:
             raise ValueError(f"Unknown egress mode: {mode}")
@@ -492,7 +679,7 @@ class EgressProxy:
             raise ValueError("The proxy needs a key for role credentials, or one fixed role")
         self.address, self.port, self.mode = address, port, mode
         self.key, self.role, self.log = key, role, log
-        self.configured = BASELINE_HOSTS + tuple(allow_hosts)
+        self.configured = tuple(baseline) + tuple(allow_hosts)
         self.granted = ()
         self.resolver, self.acceptable, self.opener = resolver, acceptable, opener
         self.idle = idle
@@ -604,6 +791,8 @@ class EgressProxy:
                 for task in tasks:
                     task.cancel()
                 loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+                # Transports the cancelled tasks closed finish closing on the next pass.
+                loop.run_until_complete(asyncio.sleep(0))
                 loop.close()
 
         self._thread = threading.Thread(target=run, name="egress-proxy", daemon=True)
@@ -702,7 +891,7 @@ class EgressProxy:
             return
         self.refresh()
         record = {
-            "time": datetime.now(UTC).isoformat(), "role": UNKNOWN, "host": host,
+            "time": datetime.now(UTC).isoformat(), "role": UNKNOWN, "host": _bounded_host(host),
             "port": port, "allowed": False, "listed": self.listed(host), "bytes_up": 0,
             "bytes_down": 0, "reason": None,
         }
@@ -725,7 +914,9 @@ class EgressProxy:
         try:
             hostname(host)
         except ValueError:
-            return await self._deny(writer, record, 400, "bad_host", f"Invalid host: {host}")
+            return await self._deny(
+                writer, record, 400, "bad_host", f"Invalid host: {record['host']}"
+            )
         if not self.allowed(host):
             return await self._deny(
                 writer, record, 403, "not_allowed", f"Host not allowed by the firm: {host}"
@@ -805,7 +996,13 @@ class EgressProxy:
         finally:
             self._relays.pop(task, None)
             if upstream_writer is not None:
-                upstream_writer.close()
+                # The exchange is over, so bytes the origin never took are dropped: a
+                # graceful close would hold the socket open until an origin that stopped
+                # reading reads again, which it may never do.
+                if upstream_writer.transport.get_write_buffer_size():
+                    upstream_writer.transport.abort()
+                else:
+                    upstream_writer.close()
             if not logged:
                 if not counted:
                     self.summary.request(role, host, record["allowed"], record["listed"])
@@ -824,7 +1021,7 @@ class EgressProxy:
         authority = host if port == PORTS["http"] else f"{host}:{port}"
         lines = [
             request_line, f"Host: {authority}",
-            *(f"{name}: {value}" for name, value in headers if name.lower() not in CONSUMED),
+            *(f"{name}: {value}" for name, value in end_to_end(headers)),
             "Connection: close",
         ]
         head = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
@@ -859,7 +1056,8 @@ class EgressProxy:
                 activity[0] = loop.time()
             return True
         except TimeoutError:
-            record["reason"] = "idle"
+            if record["reason"] is None:  # A revocation or cutoff keeps its own reason.
+                record["reason"] = "idle"
             return False
         except OSError:
             if record["reason"] is None:
@@ -883,7 +1081,7 @@ class EgressProxy:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             if up is not None and up.done() and not down.done() and up.result():
                 await asyncio.wait({down, watch}, return_when=asyncio.FIRST_COMPLETED)
-            if watch.done() and not down.done():
+            if watch.done() and not down.done() and record["reason"] is None:
                 record["reason"] = "idle"
         finally:
             for task in tasks:

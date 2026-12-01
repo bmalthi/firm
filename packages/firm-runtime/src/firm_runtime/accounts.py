@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from .errors import FirmError
 from .prompt_resources import render
-from .provider_contract import auth_repair, incident_code
+from .provider_contract import MAX_RETRY_AFTER_SECONDS, auth_repair, incident_code
 from .provider_definitions import (
     PROVIDER_DEFINITIONS,
     effective_model,
@@ -292,13 +292,33 @@ class Accounts:
         ).fetchone()
         return dict(row) if row else None
 
-    def _incident(self, db, scope, dependency):
+    def active_incident(self, db, scope, dependency):
+        """The dependency's open hold, resolving one that has already expired."""
+        return self._incident(db, scope, dependency)
+
+    def refresh_quota_threshold(self, db, account_id, account):
+        """Store a freshly crossed subscription threshold as its timed account hold."""
+        return self._refresh_quota_threshold(db, account_id, account)
+
+    def account_usage(self, db, account_id):
+        """Configured slots the account's live roles and guest LLM CLI runs now take."""
+        return self._usage(db, account_id)
+
+    def is_low_quota(self, db, account_id, account) -> bool:
+        """Whether a current reading puts the account below its fresh-work threshold."""
+        return self._low_quota(db, account_id, account)
+
+    def _incident(self, db, scope, dependency, *, write=True, now=None):
+        """The dependency's open hold; with ``write`` an expired one is also resolved."""
         row = db.execute(
             "SELECT * FROM execution_incidents WHERE scope=? AND dependency=? "
             "AND resolved_at IS NULL",
             (scope, dependency),
         ).fetchone()
-        if row and row["until_at"] is not None and row["until_at"] <= self.store.clock():
+        now = self.store.clock() if now is None else now
+        if row and row["until_at"] is not None and row["until_at"] <= now:
+            if not write:
+                return None
             db.execute(
                 "UPDATE execution_incidents SET resolved_at=?,resolved_by='expired' "
                 "WHERE incident_id=?",
@@ -354,7 +374,7 @@ class Accounts:
         )
         self._notify_block(db, role, incident)
 
-    def _usage(self, db, account_id):
+    def _usage(self, db, account_id, *, now=None):
         """Live roles plus guest LLM CLIs, borrowing one slot per same-account caller.
 
         After caller exit every unresolved CLI run holds a slot. A cross-account
@@ -366,7 +386,7 @@ class Accounts:
             "WHERE b.account_id=? AND a.state IN ('admitted','running')",
             (account_id,),
         ).fetchone()[0]
-        now = self.store.clock()
+        now = self.store.clock() if now is None else now
         llm_runs = db.execute(
             "SELECT COALESCE(SUM(n-borrowed),0) FROM ("
             "SELECT COUNT(*) AS n, CASE WHEN a.state IN ('admitted','running') "
@@ -480,36 +500,63 @@ class Accounts:
             "effort": settings["effort"],
         }
 
-    def _eligible(self, db, profile_name, account_id, account, *, capacity=True):
-        self._refresh_quota_threshold(db, account_id, account)
-        for scope, key in (("profile", profile_name), ("account", account_id)):
-            incident = self._incident(db, scope, key)
-            if incident:
-                return False
-        return not (capacity and self._usage(db, account_id) >= account["max_active"])
+    def _eligible(
+        self, db, profile_name, account_id, account, *, capacity=True, write=True, now=None
+    ):
+        # Both holds are looked up so admission resolves expiry on each, as before.
+        account_held = self._account_held(db, account_id, account, write=write, now=now)
+        profile_held = (
+            self._incident(db, "profile", profile_name, write=write, now=now) is not None
+        )
+        if account_held or profile_held:
+            return False
+        return not (
+            capacity and self._usage(db, account_id, now=now) >= account["max_active"]
+        )
 
-    def _refresh_quota_threshold(self, db, account_id, account):
+    def _account_held(self, db, account_id, account, *, write=True, now=None):
+        """Whether the account has an open hold, counting a freshly crossed threshold.
+
+        With ``write`` the crossed threshold is first stored as its timed hold; without
+        it nothing is stored and the hold admission would open counts as open.
+        """
+        if write:
+            self._refresh_quota_threshold(db, account_id, account, now=now)
+        elif self._crossed_threshold_reset(db, account_id, account, now=now) is not None:
+            return True
+        return self._incident(db, "account", account_id, write=write, now=now) is not None
+
+    def _refresh_quota_threshold(self, db, account_id, account, *, now=None):
         """Materialize a fresh crossed subscription threshold as a timed account hold."""
-        threshold = account.get("stop_admitting_at")
-        if threshold is None:
+        if account.get("stop_admitting_at") is None:
             return None
-        current = self._incident(db, "account", account_id)
+        current = self._incident(db, "account", account_id, now=now)
         if current and (current["kind"] != "quota" or current["until_at"] is None):
             # Unknown provider refusals and non-quota holds require owner intervention.
             return current
+        reset = self._crossed_threshold_reset(db, account_id, account, now=now)
+        if reset is None:
+            return current
+        return self.hold(db, "account", account_id, "quota", reset)
+
+    def _crossed_threshold_reset(self, db, account_id, account, *, now=None):
+        """The latest reset among fresh subscription windows past ``stop_admitting_at``."""
+        threshold = account.get("stop_admitting_at")
+        if threshold is None:
+            return None
         row = db.execute(
             "SELECT windows_json,observed_at FROM subscription_readings WHERE account_id=?",
             (account_id,),
         ).fetchone()
-        now = self.store.clock()
+        now = self.store.clock() if now is None else now
         if row is None or row["observed_at"] + SUBSCRIPTION_READING_FRESH_SECONDS <= now:
-            return current
+            return None
         try:
             windows = json.loads(row["windows_json"])
         except (TypeError, json.JSONDecodeError):
-            return current
+            return None
         if not isinstance(windows, list):
-            return current
+            return None
         crossed = []
         for window in windows:
             if not isinstance(window, dict):
@@ -527,25 +574,39 @@ class Accounts:
                 and math.isfinite(reset)
                 and reset > now
             ):
-                crossed.append(reset)
-        if not crossed:
-            return current
-        return self.hold(db, "account", account_id, "quota", max(crossed))
+                # A forged far-future reset still holds the account no longer than
+                # a provider's own retry-after may.
+                crossed.append(min(reset, now + MAX_RETRY_AFTER_SECONDS))
+        return max(crossed) if crossed else None
 
-    def _low_quota(self, db, account_id, account) -> bool:
+    def _low_quota(self, db, account_id, account, *, now=None) -> bool:
         """A recent reading below the account's threshold. Fresh work takes such an
         account only when it has nowhere else to go, so a sole option runs to empty."""
         reading = db.execute(
             "SELECT * FROM account_observations WHERE account_id=?", (account_id,)
         ).fetchone()
+        now = self.store.clock() if now is None else now
         return bool(
             reading
             and reading["remaining_fraction"] is not None
-            and reading["observed_at"] + reading["valid_for"] > self.store.clock()
+            and reading["observed_at"] + reading["valid_for"] > now
             and reading["remaining_fraction"] < account.get("min_fresh_fraction", 0.1)
         )
 
     def select(self, db, role):
+        return self._route(db, role, write=True)
+
+    def is_role_blocked(self, db, role) -> bool:
+        """Whether admission would find no route for the role now, without changing state.
+
+        This answers what ``select`` would, by the same path, but stores nothing: no
+        selection, hold, expiry, pin or notice. It works inside a read snapshot. A firm
+        without named accounts never blocks a role on them.
+        """
+        return self.enabled(db) and self._route(db, role, write=False) is None
+
+    def _route(self, db, role, *, write):
+        """The route admission would use, or None. Only ``write`` records holds and notices."""
         config = self.config(db)
         accounts, profiles = config["accounts"], config["profiles"]
         dependency = db.execute(
@@ -554,38 +615,49 @@ class Accounts:
             (role["employee_id"],),
         ).fetchone()
         if dependency:
-            incident = self._incident(db, dependency["scope"], dependency["dependency"])
+            incident = self._incident(
+                db, dependency["scope"], dependency["dependency"], write=write
+            )
             if incident and incident["incident_id"] == dependency["incident_id"]:
-                self._notify_block(db, role, incident)
+                if write:
+                    self._notify_block(db, role, incident)
                 return None
         retained = self.binding(db, role["session_id"]) if role["session_id"] else None
         if retained:
             account = accounts.get(retained["account_id"])
             if not account or account["provider"] != retained["provider"]:
-                incident_id = self.hold(db, "account", retained["account_id"], "config")
-                self._pin_role(db, role, incident_id)
+                if write:
+                    incident_id = self.hold(db, "account", retained["account_id"], "config")
+                    self._pin_role(db, role, incident_id)
                 return None
             # A retained conversation keeps its account whatever that account's slot
             # limit now says; only holds stop it. Limits steer fresh conversations.
             if self._eligible(
-                db, retained["profile"], retained["account_id"], account, capacity=False
+                db,
+                retained["profile"],
+                retained["account_id"],
+                account,
+                capacity=False,
+                write=write,
             ):
                 return retained
-            for scope, key in (
-                ("profile", retained["profile"]),
-                ("account", retained["account_id"]),
-            ):
-                incident = self._incident(db, scope, key)
-                if incident:
-                    self._notify_block(db, role, incident)
+            if write:
+                for scope, key in (
+                    ("profile", retained["profile"]),
+                    ("account", retained["account_id"]),
+                ):
+                    incident = self._incident(db, scope, key)
+                    if incident:
+                        self._notify_block(db, role, incident)
             return None
         primary = role["execution_profile"]
         if primary not in profiles:
-            incident_id = self.hold(db, "profile", primary, "config")
-            self._pin_role(db, role, incident_id)
+            if write:
+                incident_id = self.hold(db, "profile", primary, "config")
+                self._pin_role(db, role, incident_id)
             return None
-        selected = self._select_fresh(db, config, primary, effort=role["effort"])
-        if selected is not None:
+        selected = self._select_fresh(db, config, primary, effort=role["effort"], write=write)
+        if selected is not None or not write:
             return selected
         for name in [primary, *profiles[primary].get("alternates", [])]:
             for scope, key in [
@@ -597,7 +669,7 @@ class Accounts:
                     self._notify_block(db, role, incident)
         return None
 
-    def _select_fresh(self, db, config, primary, *, effort=None, capacity=True):
+    def _select_fresh(self, db, config, primary, *, effort=None, capacity=True, write=True):
         """Send a fresh conversation where there is most room.
 
         Only explicitly configured routes participate. An account whose recent quota
@@ -611,17 +683,24 @@ class Accounts:
         inside the reserving transaction so concurrent admissions see each other.
         Eligibility still needs a free slot now.
         `capacity=False` selects for an isolated run, which takes no slot.
+        `write=False` stores nothing and treats a crossed threshold as its hold.
+        Both passes read one clock value, so a hold that expires between them cannot
+        make an account eligible whose provider the load pass gave no slots.
         """
         accounts, profiles = config["accounts"], config["profiles"]
-        for account_id, account in accounts.items():
-            self._refresh_quota_threshold(db, account_id, account)
+        now = self.store.clock()
+        held = {
+            account_id
+            for account_id, account in accounts.items()
+            if self._account_held(db, account_id, account, write=write, now=now)
+        }
         load = {
             account_id: self._conversations(db, account_id) + self._isolated(db, account_id)
             for account_id in accounts
         }
         provider_load, provider_slots = {}, {}
         for account_id, account in accounts.items():
-            if self._incident(db, "account", account_id):
+            if account_id in held:
                 continue  # a held account offers its provider no room
             provider = account["provider"]
             provider_load[provider] = provider_load.get(provider, 0) + load[account_id]
@@ -631,11 +710,13 @@ class Accounts:
             profile = profiles[name]
             for account_id in profile["accounts"]:
                 account = accounts[account_id]
-                if self._eligible(db, name, account_id, account, capacity=capacity):
+                if self._eligible(
+                    db, name, account_id, account, capacity=capacity, write=write, now=now
+                ):
                     provider = profile["provider"]
                     candidates.append(
                         (
-                            self._low_quota(db, account_id, account),
+                            self._low_quota(db, account_id, account, now=now),
                             provider_load[provider] / provider_slots[provider],
                             load[account_id] / account["max_active"],
                             index,

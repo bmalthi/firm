@@ -6,7 +6,6 @@ import inspect
 import os
 from collections.abc import Callable
 from functools import wraps
-from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ImageContent, TextContent, ToolAnnotations
@@ -68,15 +67,24 @@ TOOL_DESCRIPTIONS = {
 }
 
 
+def registered_tools(server: FastMCP) -> list:
+    """The registered tool definitions, in registration order."""
+    return server._tool_manager.list_tools()
+
+
+def _forbid_extra_arguments(server: FastMCP, name: str) -> None:
+    """FastMCP otherwise silently drops unknown arguments and offers no public switch.
+
+    Fail closed so a guessed actor/resource selector is never mistaken for an
+    accepted choice; the advertised schema then says ``additionalProperties: false``.
+    """
+    registered = server._tool_manager.get_tool(name)
+    registered.fn_metadata.arg_model.model_config["extra"] = "forbid"
+    registered.fn_metadata.arg_model.model_rebuild(force=True)
+    registered.parameters = registered.fn_metadata.arg_model.model_json_schema()
+
+
 def _rendered(method, name):
-    if inspect.iscoroutinefunction(method):
-
-        @wraps(method)
-        async def async_call(*args, **kwargs):
-            return render_tool_result(name, await method(*args, **kwargs))
-
-        return async_call
-
     @wraps(method)
     def call(*args, **kwargs):
         try:
@@ -99,6 +107,9 @@ def register_tools(server: FastMCP, runtime: Runtime, token: str | Callable[[], 
     """Register role-only tools, resolving dynamic HTTP credentials at call time."""
 
     signature_facade = runtime.tools("")
+    # Clients run in bypass mode, so this hint never suppresses an approval. ``peek``
+    # does advance the offered-mail watermark, but that is monotonic and idempotent:
+    # repeating it changes nothing a role or the owner can observe.
     readonly = {
         "peek",
         "get_role",
@@ -113,6 +124,9 @@ def register_tools(server: FastMCP, runtime: Runtime, token: str | Callable[[], 
     }
     for name, description in TOOL_DESCRIPTIONS.items():
         signature_method = getattr(signature_facade, name)
+        if inspect.iscoroutinefunction(signature_method):
+            # Every tool runs in a worker thread below; an async tool would need its own path.
+            raise TypeError(f"role tool {name} must be synchronous")
 
         if callable(token):
 
@@ -121,24 +135,15 @@ def register_tools(server: FastMCP, runtime: Runtime, token: str | Callable[[], 
                 return getattr(runtime.tools(token()), _name)(*args, **kwargs)
 
             method = invoke
-            if inspect.iscoroutinefunction(signature_method):
-
-                @wraps(signature_method)
-                async def async_invoke(*args, _name=name, **kwargs):
-                    return await getattr(runtime.tools(token()), _name)(*args, **kwargs)
-
-                method = async_invoke
         else:
             method = getattr(runtime.tools(token), name)
 
         rendered = _rendered(method, name)
-        if not inspect.iscoroutinefunction(rendered):
 
-            @wraps(rendered)
-            async def threaded(*args, _fn=rendered, **kwargs):
-                return await asyncio.to_thread(_fn, *args, **kwargs)
+        @wraps(rendered)
+        async def threaded(*args, _fn=rendered, **kwargs):
+            return await asyncio.to_thread(_fn, *args, **kwargs)
 
-            rendered = threaded
         server.tool(
             name=name,
             description=description,
@@ -180,13 +185,8 @@ def register_tools(server: FastMCP, runtime: Runtime, token: str | Callable[[], 
                 },
             ),
             structured_output=False,
-        )(rendered)
-        # FastMCP otherwise silently drops unknown arguments. Fail closed so a
-        # guessed actor/resource selector is never mistaken for an accepted choice.
-        registered = server._tool_manager.get_tool(name)
-        registered.fn_metadata.arg_model.model_config["extra"] = "forbid"
-        registered.fn_metadata.arg_model.model_rebuild(force=True)
-        registered.parameters = registered.fn_metadata.arg_model.model_json_schema()
+        )(threaded)
+        _forbid_extra_arguments(server, name)
 
 
 def build_server(runtime: Runtime, token: str) -> FastMCP:
@@ -202,12 +202,11 @@ def main():
     token = os.environ.get("FIRM_ACTIVATION_TOKEN")
     if not token:
         parser.error("FIRM_ACTIVATION_TOKEN is required")
-    from firm_sandbox.firm_paths import validate_firm_directories
-
     try:
-        validate_firm_directories(Path(args.database).absolute().parent.parent)
+        # Store checks directory ownership before it creates or opens anything.
+        store = Store(args.database)
     except (OSError, ValueError, RuntimeError) as exc:
         parser.error(str(exc))
-    runtime = Runtime(Store(args.database))
+    runtime = Runtime(store)
     runtime.authenticate(token)
     build_server(runtime, token).run(transport="stdio")

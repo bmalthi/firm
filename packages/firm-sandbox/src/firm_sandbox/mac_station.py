@@ -32,7 +32,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .guest_control import lifecycle, private_directory, read_record, save
-from .mac_vm import PYTHON
+from .mac_vm import PYTHON, RELAY_MASTER
 from .models import firm_identifier, identifier, role_address
 
 MAX_REQUEST = 64 * 1024
@@ -251,7 +251,8 @@ def station_locks(locks, stations, *, skip_busy=False):
     another holder's station alone. A passed-over station is not recorded as held, so
     anything inside that touches it takes its ordinary guard and refuses there.
     """
-    path = Path(locks).absolute()
+    # Resolved, so a firm reached through a link and directly holds one key per lock.
+    path = Path(locks).resolve()
     numbers = tuple(sorted({station_number(station) for station in stations}))
     held = _HELD_STATION_LOCKS.get()
     acquired, busy = [], []
@@ -435,7 +436,7 @@ class MacStation:
         self.vm = vm
         self.station = station_number(station)
         self.revoke = revoke
-        self.root = Path(vm.root).absolute() / "stations" / str(self.station)
+        self.root = Path(vm.root).resolve() / "stations" / str(self.station)
         self.firm_locks = vm.firm_locks
         self.firm_id = firm_identifier(vm.settings.firm_id)
         self.relay_seconds = relay_seconds
@@ -491,10 +492,16 @@ class MacStation:
     def status(self):
         held = self._held
         records = self._records()
+        record = None
         if held is not None:
             record = held["record"]
-        else:
-            record = read_record(records[-1]) if records else None
+        elif records:
+            # Read without the station lock, which another process's lease may hold: a
+            # record its release removed after the listing is simply gone.
+            try:
+                record = read_record(records[-1])
+            except FileNotFoundError:
+                records = self._records()
         return {
             "configured": True,
             "station": self.station,
@@ -628,6 +635,10 @@ class MacStation:
             if not path.is_file():
                 return {"status": "ok", "lease_id": lease_id, "gone": True}
             descriptor = station_lock(self.firm_locks, self.station)
+            # Another process may have released it between the check and the lock.
+            if not path.is_file():
+                os.close(descriptor)
+                return {"status": "ok", "lease_id": lease_id, "gone": True}
         else:
             descriptor = held["lock"]
         try:
@@ -870,11 +881,13 @@ class MacStation:
         if not self.vm.network.ready() or not self.vm._running():
             raise RuntimeError("Start the isolated VM before recovering its Mac station")
         marker = self.root / DIRTY_MARKER
-        records = self._records()
-        if not _verified_dirty_marker(marker) and not records:
-            return {"status": "ok", "clean": True, "recovered": False}
+        # Locked first: what is recovered is what the lock's holder left, not what a
+        # release in another process removed after it was listed.
         descriptor = station_lock(self.firm_locks, self.station)
         try:
+            records = self._records()
+            if not _verified_dirty_marker(marker) and not records:
+                return {"status": "ok", "clean": True, "recovered": False}
             if not records:
                 return {
                     "status": "ok",
@@ -1041,10 +1054,14 @@ class MacStation:
         return connection
 
     def probe(self):
-        """A status-only relay for owner checks; the caller holds the station lock."""
+        """A status-only relay for owner checks; the caller holds the station lock.
+
+        An owner check is often a CLI process that exits right after it, and nothing then
+        closes a master it started: one it starts lasts a minute past its last channel.
+        """
         return self._relay(
             self._binding({"role_id": "owner-probe", "lease_id": "owner-probe"}),
-            recovery_only=True,
+            recovery_only=True, persist="60",
         )
 
     @lifecycle()
@@ -1063,7 +1080,7 @@ class MacStation:
         with station_locks(self.firm_locks, (self.station,)):
             return self._station_rpc("station-awake-status")
 
-    def _relay(self, binding, *, recovery_only=False):
+    def _relay(self, binding, *, recovery_only=False, persist="yes"):
         # ssh.config is in the Mac's runtime: whichever VM that holds gets the relay.
         self.vm.paths.verify_runtime()
         argv = [
@@ -1077,9 +1094,11 @@ class MacStation:
             # guest's ssh port has hung for twenty seconds at a time after bursts of
             # short connections, with the guest's sshd never seeing it. The master lives
             # in the Mac's runtime, owner-only; a relay's deadline ends its channel.
+            # Every station shares it, so a release leaves it open and MacVM closes it
+            # when the guest stops.
             "-oControlMaster=auto",
-            f"-oControlPath={self.vm.socket_root / 'relay.sock'}",
-            "-oControlPersist=yes",
+            f"-oControlPath={self.vm.socket_root / RELAY_MASTER}",
+            f"-oControlPersist={persist}",
             "-oConnectTimeout=20",
             "-oServerAliveInterval=5",
             "-oServerAliveCountMax=6",

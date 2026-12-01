@@ -12,12 +12,13 @@ testpaths = ["packages/firm-runtime/tests", "packages/firm-sandbox/tests"]
 markers = [
     "integration: requires a dedicated VM and built image",
     "darwin: requires macOS filesystem or process facilities",
+    "slow: long-running synthetic scale benchmark or stress test",
 ]
 
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-src = ["packages/firm-runtime/src"]
+src = ["packages/firm-runtime/src", "packages/firm-sandbox/src"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]

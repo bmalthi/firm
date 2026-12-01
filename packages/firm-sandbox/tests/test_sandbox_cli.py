@@ -566,3 +566,46 @@ def test_cli_refuses_durable_symlink_before_constructing_sandbox(tmp_path, monke
         cli.main()
     assert "owner-controlled" in capsys.readouterr().err
     assert not list(external.iterdir())
+
+
+@pytest.mark.parametrize("action", ["init", "up", "down"])
+def test_cli_expands_a_home_relative_configuration(tmp_path, monkeypatch, capsys, action):
+    firm = tmp_path / "firm"
+    firm.mkdir()
+    (firm / "sandbox.toml").write_text('[firm]\nid = "test-firm"\n')
+    monkeypatch.setenv("HOME", str(tmp_path))
+    seen = []
+
+    class Box:
+        def __init__(self, config):
+            seen.append(config.root)
+
+        def up(self):
+            return {}
+
+        down = up
+
+    monkeypatch.setattr(cli, "Sandbox", Box)
+    monkeypatch.setattr(sys, "argv", ["firm-sandbox", "--config", "~/firm/sandbox.toml", action])
+    cli.main()
+    root = json.loads(capsys.readouterr().out)["directory"] if action == "init" else seen[0]
+    assert Path(root) == firm.resolve()
+
+
+@pytest.mark.parametrize("action", ["init", "up"])
+def test_cli_checks_the_directory_a_linked_configuration_resolves_to(
+    tmp_path, monkeypatch, capsys, action
+):
+    firm, shared = tmp_path / "firm", tmp_path / "shared"
+    firm.mkdir()
+    shared.mkdir()
+    shared.chmod(0o777)  # Anyone could replace the records beside the real file.
+    (shared / "sandbox.toml").write_text('[firm]\nid = "test-firm"\n')
+    (firm / "sandbox.toml").symlink_to(shared / "sandbox.toml")
+    monkeypatch.setattr(cli, "Sandbox", lambda _: pytest.fail("Sandbox constructed"))
+    monkeypatch.setattr(sys, "argv", ["firm-sandbox", "--config", str(firm / "sandbox.toml"),
+                                      action])
+    with pytest.raises(SystemExit):
+        cli.main()
+    assert "owner-controlled" in capsys.readouterr().err
+    assert not (shared / "durable").exists()

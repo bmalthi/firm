@@ -12,7 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .commands import VMStateError
-from .egress_proxy import BASELINE_HOSTS
+from .egress_proxy import BASELINE_HOSTS, PROVIDER_BASELINE_HOSTS
 from .events import Events
 from .file_grants import TREE
 from .firm_paths import validate_firm_directories
@@ -24,7 +24,15 @@ from .guest_control import (
     read_record,
     save,
 )
-from .host_network import hosts_file, read_hosts, write_hosts
+from .host_network import (
+    hosts_file,
+    locations,
+    read_egress,
+    read_hosts,
+    write_egress,
+    write_hosts,
+)
+from .host_paths import atomic_write_bytes
 from .identity import ensure_runtime_id, load_runtime_id
 from .linux_vm import LinuxVM
 from .locking import lifecycle_locked, locked
@@ -83,6 +91,7 @@ class Sandbox:
                 disk_gib=config.disk_gib,
                 egress_mode=config.egress_mode,
                 allow_hosts=config.allow_hosts,
+                tooling_hosts=config.tooling_hosts,
             )
         )
         self.mac = (
@@ -95,6 +104,7 @@ class Sandbox:
                     memory_gib=config.mac_memory_gib,
                     egress_mode=config.egress_mode,
                     allow_hosts=config.allow_hosts,
+                    tooling_hosts=config.tooling_hosts,
                 ),
                 Path(config.mac_image) if config.mac_image is not None else None,
             )
@@ -237,6 +247,7 @@ class Sandbox:
                 result = self.linux.up(checkpoint=self._check_admission)
                 self._check_admission()
                 if self.mac is not None:
+                    self._sync_mac_network_policy()
                     self.mac.up(checkpoint=self._check_admission)
                     self._check_admission()
                     result = {**result, "mac": self._ensure_mac_sessions(leased=leased)}
@@ -259,6 +270,21 @@ class Sandbox:
                 with self._launch_condition:
                     self._pending_boots -= 1
                     self._launch_condition.notify_all()
+
+    def _sync_mac_network_policy(self):
+        """Give the Mac the Linux VM's granted hosts and egress switch before it boots.
+
+        Every change goes to both VMs, but a Mac added or replaced since keeps older files,
+        or none, and would boot with other grants or with egress the owner cut off.
+        """
+        linux = locations(self.linux.root, self.linux.socket_root)
+        mac = locations(self.mac.root, self.mac.socket_root)
+        hosts = read_hosts(linux["hosts"])
+        if read_hosts(mac["hosts"]) != hosts:
+            write_hosts(mac["hosts"], hosts)
+        egress = read_egress(linux["egress"])
+        if read_egress(mac["egress"]) != egress:
+            write_egress(mac["egress"], egress)
 
     def down(self, *, expected_runs=None, force=False):
         if force:
@@ -297,10 +323,12 @@ class Sandbox:
 
     def _power_off_resources(self):
         errors = []
+        # The Linux VM goes down before the file server stops: a wedged guest call may
+        # hold the file server's lock, and powering the guest off is what releases it.
         actions = [
             *(vm.force_down for vm in ([self.mac] if self.mac else [])),
-            self.file_server.stop,
             self.linux.force_down,
+            self.file_server.stop,
             self._close_runtime_tunnel,
         ]
         for action in actions:
@@ -361,8 +389,8 @@ class Sandbox:
             return {"running": False}
 
     def _close_runtime_tunnel(self):
+        record = self.linux.root / "runtime-mcp.json"
         if self._runtime_tunnel is None:
-            record = self.linux.root / "runtime-mcp.json"
             if not record.exists():
                 return
             from .tunnel import runtime_tunnel
@@ -371,6 +399,8 @@ class Sandbox:
             self._runtime_tunnel = runtime_tunnel(self.linux, port)
         self._runtime_tunnel.close()
         self._runtime_tunnel = None
+        # Closed for good: a later shutdown must not rebuild a tunnel from its old port.
+        record.unlink(missing_ok=True)
 
     def _vms(self):
         """The firm's VMs by machine name: ``linux`` and optionally ``mac``."""
@@ -430,16 +460,25 @@ class Sandbox:
         """Where the shared trees live and how the owner mounts them."""
         return {"storage": "linux-vm", **self.file_server.owner_access()}
 
-    def _active_network_policy(self, live: bool) -> tuple[str, tuple[str, ...]]:
-        """Return the running filter's boot-time policy when available; fail closed if corrupt."""
+    def _active_network_policy(self, live: bool) -> tuple[str, tuple[str, ...], bool]:
+        """The running filter's boot-time mode, configured hosts and tooling tranche when
+        available, else the configuration's; fail closed if the record is corrupt."""
         path = self.linux.root / "scratch" / "network.json"
         if not live or not path.exists():
-            return self.config.egress_mode, self.config.allow_hosts
+            return self.config.egress_mode, self.config.allow_hosts, self.config.tooling_hosts
         try:
             record = read_record(path)
-            if not isinstance(record, dict) or record.get("mode") not in {"enforce", "observe"}:
+            if (
+                not isinstance(record, dict)
+                or record.get("mode") not in {"enforce", "observe"}
+                or type(record.get("tooling_hosts", True)) is not bool
+            ):
                 raise ValueError("invalid network configuration record")
-            return record["mode"], host_entries(record.get("allow_hosts", ()))
+            return (
+                record["mode"],
+                host_entries(record.get("allow_hosts", ())),
+                record.get("tooling_hosts", True),
+            )
         except (OSError, ValueError, TypeError) as exc:
             raise RuntimeError("Live VM network policy record is unreadable") from exc
 
@@ -469,11 +508,12 @@ class Sandbox:
                 "traffic": traffic,
             }
         live = bool(vms.get("linux", {}).get("traffic", {}).get("live"))
-        mode, allow_hosts = self._active_network_policy(live)
+        mode, allow_hosts, tooling = self._active_network_policy(live)
         return {
             "enabled": all(row["enabled"] for row in vms.values()),
             "mode": mode,
-            "allowed_hosts": self.allowed_hosts(allow_hosts=allow_hosts),
+            "tooling_hosts": tooling,
+            "allowed_hosts": self.allowed_hosts(allow_hosts=allow_hosts, tooling_hosts=tooling),
             "egress": {
                 "live": all(row["egress"]["live"] for row in vms.values()),
                 "entries": [
@@ -489,20 +529,25 @@ class Sandbox:
         """The owner's run-time grants, as the Linux VM's ``hosts.json`` holds them."""
         return list(read_hosts(hosts_file(self.linux.root)))
 
-    def allowed_hosts(self, *, allow_hosts: tuple[str, ...] | None = None):
+    def allowed_hosts(
+        self, *, allow_hosts: tuple[str, ...] | None = None, tooling_hosts: bool | None = None,
+    ):
         """The effective allowlist, each entry once with the first source that holds it:
-        ``baseline`` (shipped), ``config`` (``[network] allow_hosts``) or ``granted``."""
-        if allow_hosts is None:
+        ``baseline`` (shipped; the model providers alone under ``tooling_hosts = false``),
+        ``config`` (``[network] allow_hosts``) or ``granted``."""
+        if allow_hosts is None or tooling_hosts is None:
             live = False
             if hasattr(self.linux.network, "traffic"):
                 try:
                     live = bool(self.linux.network.traffic().get("live"))
                 except RuntimeError:
                     live = False
-            _, allow_hosts = self._active_network_policy(live)
+            _, active_hosts, active_tooling = self._active_network_policy(live)
+            allow_hosts = active_hosts if allow_hosts is None else allow_hosts
+            tooling_hosts = active_tooling if tooling_hosts is None else tooling_hosts
         rows, seen = [], set()
         for source, entries in (
-            ("baseline", BASELINE_HOSTS),
+            ("baseline", BASELINE_HOSTS if tooling_hosts else PROVIDER_BASELINE_HOSTS),
             ("config", allow_hosts),
             ("granted", self.granted_hosts()),
         ):
@@ -588,10 +633,7 @@ class Sandbox:
             if content is None:
                 path.unlink(missing_ok=True)
             else:
-                temporary = path.with_name(f".{path.name}.restore")
-                temporary.write_bytes(content)
-                temporary.chmod(0o600)
-                temporary.replace(path)
+                atomic_write_bytes(path, content)
         except OSError as exc:
             LOGGER.warning("Granted hosts file was not restored on a VM: %s", exc)
             return False
@@ -1046,9 +1088,11 @@ class Sandbox:
         """
         self._require_retained()
         if not boot:
-            if not self.linux._running():
-                raise RuntimeError("The Linux VM is stopped, and this export may not boot it")
-            return self.linux.export(destination, root=TREE, homes=homes)
+            # Shared: runs go on beside the copy, but no stop lands between check and copy.
+            with lifecycle_locked(self.firm_locks):
+                if not self.linux._running():
+                    raise RuntimeError("The Linux VM is stopped, and this export may not boot it")
+                return self.linux.export(destination, root=TREE, homes=homes)
         with lifecycle_locked(self.firm_locks, exclusive=True):
             # An unfinished first boot has no role data to export.
             if self.linux._state().get("ready") is not True:
@@ -1062,6 +1106,12 @@ class Sandbox:
             finally:
                 if started:
                     self.linux.down()
+
+    def _configured_mac_image(self) -> Path:
+        """The image a Mac replacement clones; a retained Mac outlives its ``[mac]`` table."""
+        if self.config.mac_image is None:
+            raise ValueError("Name the Mac station image in [mac] image before replacing the Mac")
+        return Path(self.config.mac_image).resolve()
 
     def _require_retained(self):
         if (self.config.durable / DISCARDED).exists():
@@ -1094,7 +1144,7 @@ class Sandbox:
         with self._station_locks():
             stations = [self.mac_station(n) for n in self.mac.stations] if self.mac else []
             if self.mac is not None:
-                image = Path(self.config.mac_image).resolve()
+                image = self._configured_mac_image()
                 self.mac._image_base(image)
             self.down()
             if self.mac is not None:
@@ -1120,7 +1170,7 @@ class Sandbox:
         if state != "stopped":
             raise RuntimeError(f"Stop the firm before adopting a new Mac image; state is {state}")
         with self._station_locks():
-            image = Path(self.config.mac_image).resolve()
+            image = self._configured_mac_image()
             self.mac._image_base(image)
             stations = [self.mac_station(n) for n in self.mac.stations]
             for station in stations:

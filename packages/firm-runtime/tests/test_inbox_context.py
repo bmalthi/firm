@@ -149,11 +149,12 @@ def test_fresh_session_does_not_relabel_previous_pressure_or_window(tmp_path):
     fresh = start(runtime)
     assert fresh.session_id != actor.session_id
     context = runtime.tools(fresh.token).peek()["context"]["self"]["context"]
-    assert context["state"] == "stale"
-    assert context["stale_reason"] == "no_current_work_period_measurement"
-    assert context["observed_tokens"] == 11_000
-    assert context["window_tokens"] == 12_000
-    assert context["window_source"] == "provider_window"
+    # The previous session's pressure says nothing about the fresh one.
+    assert context["state"] == "unknown" and context["level"] == "unknown"
+    assert "stale_reason" not in context
+    assert context["observed_tokens"] is None
+    assert context["window_tokens"] is None
+    assert context["window_source"] == "unknown"
     runtime.record_usage(fresh.activation_id, usage(500, native_window=24_000))
     context = runtime.tools(fresh.token).peek()["context"]["self"]["context"]
     assert context["state"] == "measured"

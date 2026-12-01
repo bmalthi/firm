@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from . import analysis_history
 from .accounts import CREDENTIALS_DIR
-from .errors import FirmError
+from .errors import AuthError, FirmError
 from .prompt_resources import render
 from .requests import AskOwner, GrantNow, Unrecorded, record_github
 from .store import OWNER
@@ -648,6 +648,7 @@ class GitHubAccess:
         """
         employee_id, activation_id = actor["employee_id"], actor["activation_id"]
         payload = {"name": name, "purpose": purpose}
+        live = self.runtime.require_live_activation
         with self.requesting:
             try:
                 with self.store.transaction() as db:
@@ -657,18 +658,22 @@ class GitHubAccess:
             except _Fresh:
                 pass
             with self.store.read() as db:
+                live(db, activation_id, employee_id)
                 github, app = self._state(db)
                 firm_id = self.store.firm(db)["firm_id"]
             try:
                 if github is None:
                     raise GitHubRefused("github_not_configured")
-                repository = self._create(github, app, firm_id, name, purpose)
+                repository = self._create(
+                    github, app, firm_id, name, purpose, actor=(activation_id, employee_id)
+                )
             except (GitHubRefused, GitHubUnavailable) as exc:
                 code = exc.code if isinstance(exc, GitHubRefused) else "github_unavailable"
                 if code in {"github_auto_create_off", "github_limit_reached"}:
                     # The name was validated before the policy refused it.
                     wanted = f"{github['organization']}/{firm_id}-{name}".casefold()
                     with self.store.transaction() as db:
+                        live(db, activation_id, employee_id)
                         return self.store.request(
                             db, employee_id, request_id, "create_repository", payload,
                             lambda: self.runtime.requests.ask_owner(
@@ -680,17 +685,28 @@ class GitHubAccess:
                 if code == "github_unavailable":
                     return result
                 with self.store.transaction() as db:
+                    live(db, activation_id, employee_id)
                     return self.store.request(
                         db, employee_id, request_id, "create_repository", payload,
                         lambda: result,
                     )
             with self.store.transaction() as db:
-                return self.store.request(
-                    db, employee_id, request_id, "create_repository", payload,
-                    lambda: self._grant(db, actor, repository, purpose, created=True),
-                )
+                try:
+                    live(db, activation_id, employee_id)
+                except AuthError as exc:
+                    # GitHub made it already: keep it the firm's, but give no one access.
+                    self._record_created(db, repository, employee_id, activation_id, purpose)
+                    stale = exc
+                else:
+                    return self.store.request(
+                        db, employee_id, request_id, "create_repository", payload,
+                        lambda: self._grant(db, actor, repository, purpose, created=True),
+                    )
+            raise stale
 
-    def _create(self, github, app, firm_id, name, purpose):
+    def _create(self, github, app, firm_id, name, purpose, *, actor):
+        """Check policy, then make the repository while ``actor`` (activation, employee)
+        is still live."""
         full = f"{firm_id}-{name}"
         if not isinstance(name, str) or not name or not CREATED_NAME.fullmatch(full):
             raise FirmError(
@@ -704,6 +720,7 @@ class GitHubAccess:
         organization = github["organization"]
         repository = f"{organization}/{full}".casefold()
         with self.store.read() as db:
+            self.runtime.require_live_activation(db, *actor)
             if db.execute(
                 "SELECT 1 FROM github_repositories WHERE repository=?", (repository,)
             ).fetchone():
@@ -753,19 +770,24 @@ class GitHubAccess:
             _revoke(token)
         return repository
 
+    def _record_created(self, db, repository, employee_id, activation_id, purpose):
+        """Record a repository GitHub made as the firm's; any role may then ask for it."""
+        now = self.store.clock()
+        db.execute(
+            "INSERT INTO github_repositories VALUES(?,?,?,?)",
+            (repository, employee_id, purpose, now),
+        )
+        analysis_history.record(
+            db, now, "github.repository_created", employee_id, activation_id,
+            repository=repository,
+        )
+
     def _give(self, db, employee_id, activation_id, repository, source, purpose=None):
         """Write access for a role at its address; ``purpose`` records a repository just created."""
         now = self.store.clock()
         address = self.store.role(db, employee_id)["address"]
         if purpose is not None:
-            db.execute(
-                "INSERT INTO github_repositories VALUES(?,?,?,?)",
-                (repository, employee_id, purpose, now),
-            )
-            analysis_history.record(
-                db, now, "github.repository_created", employee_id, activation_id,
-                repository=repository,
-            )
+            self._record_created(db, repository, employee_id, activation_id, purpose)
         db.execute(
             "INSERT INTO github_grants VALUES(?,?,'write',?,?) "
             "ON CONFLICT(repository,address) DO UPDATE SET access='write'",
@@ -907,15 +929,7 @@ class GitHubAccess:
                 else:
                     # The role was retired meanwhile; the firm still made the repository, so
                     # it is recorded as the firm's and any role can ask for it.
-                    now = self.store.clock()
-                    db.execute(
-                        "INSERT INTO github_repositories VALUES(?,?,?,?)",
-                        (repository, row["employee_id"], purpose, now),
-                    )
-                    analysis_history.record(
-                        db, now, "github.repository_created", row["employee_id"], None,
-                        repository=repository,
-                    )
+                    self._record_created(db, repository, row["employee_id"], None, purpose)
             if status != "pending":
                 raise FirmError(
                     f"created {repository}, but request {row['request_id']} is already "
@@ -993,16 +1007,24 @@ class GitHubAccess:
                     "ON CONFLICT(repository,address) DO UPDATE SET access='write',source='owner'",
                     (repository, scope, now),
                 )
-            # Every open request whose role now holds the access it asked for.
-            satisfied = [
-                row
-                for row in self._open(db, repository)
-                if db.execute(
+            # Every open request whose role now holds the access it asked for. A repository
+            # the firm created is any unrevoked role's on asking, but issue() reads only
+            # grants, so a role that never held one is given it here.
+            created = db.execute(
+                "SELECT 1 FROM github_repositories WHERE repository=?", (repository,)
+            ).fetchone()
+            satisfied = []
+            for row in self._open(db, repository):
+                if repository in revoked_for(db, row["address"]):
+                    continue
+                if not db.execute(
                     "SELECT 1 FROM github_grants WHERE repository=? AND address=?",
                     (repository, row["address"]),
-                ).fetchone()
-                and repository not in revoked_for(db, row["address"])
-            ]
+                ).fetchone():
+                    if not created:
+                        continue
+                    self._give(db, row["employee_id"], None, repository, "owner")
+                satisfied.append(row)
             answered = self.runtime.requests.answer(db, satisfied, "granted", decided_by="owner")
         return {
             "resource": repository,

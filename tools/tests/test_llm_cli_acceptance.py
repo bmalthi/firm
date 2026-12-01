@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
 from firm_sandbox import RunSpec
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "acceptance"))

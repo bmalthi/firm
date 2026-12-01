@@ -41,7 +41,13 @@ from .commands import Commands, lima_status, mac_sudo_command, parse_lima_list
 from .guest_control import lifecycle, private_directory, save
 from .host_paths import TEMP_PARENT, _move_durably, _owned_directory, remove_directory
 from .mac_station import ASSETS, DIRTY_MARKER, station_locks
-from .mac_vm import CONTROL_USER, PYTHON
+from .mac_vm import (
+    CONTROL_USER,
+    ENROLLMENT_CREDENTIALS,
+    PYTHON,
+    copy_image_file,
+    copy_private_file,
+)
 from .release import image_identity
 
 INSTANCE = "base"
@@ -792,7 +798,7 @@ def apply_recipe(vm, recipe: Recipe) -> dict[str, Any]:
                 vm._shell(
                     "/bin/zsh",
                     "-c",
-                    mac_sudo_command(PYTHON, remote, *arguments),
+                    mac_sudo_command(PYTHON, "-I", remote, *arguments),
                     timeout=SIMULATOR_TIMEOUT,
                 )
         finally:
@@ -888,7 +894,7 @@ def seal_enrolled_image(sandbox, destination: Path, recipe: Recipe):
             vm._shell(
                 "/bin/zsh",
                 "-c",
-                mac_sudo_command(PYTHON, remote, "--no-install-running"),
+                mac_sudo_command(PYTHON, "-I", remote, "--no-install-running"),
                 timeout=60,
             )
             # Read as the control account, and before the seal script changes anything.
@@ -906,7 +912,7 @@ def seal_enrolled_image(sandbox, destination: Path, recipe: Recipe):
                     "stations": recipe.stations,
                 }
             )
-            command = mac_sudo_command(PYTHON, remote, seal_recipe)
+            command = mac_sudo_command(PYTHON, "-I", remote, seal_recipe)
             result = vm._shell("/bin/zsh", "-c", command, timeout=660)
             checked = json.loads(result.stdout)
         finally:
@@ -933,13 +939,12 @@ def seal_enrolled_image(sandbox, destination: Path, recipe: Recipe):
             ):
                 source = vm.instance / name
                 _regular_source(source)
-                vm.commands.run(["/bin/cp", "-c", str(source), str(base / name)], timeout=600)
+                copy_image_file(vm.commands, source, base / name)
                 (base / name).chmod(0o600)
             for name in ("user", "user.pub"):
                 source = vm.home / "_config" / name
                 _regular_source(source)
-                shutil.copyfile(source, keys / name)
-                (keys / name).chmod(0o600)
+                copy_private_file(source, keys / name)
             # Confirm Lima can recognize the result as a stopped base before making
             # it eligible for MacVM._image_base and normal runtime cloning.
             commands = Commands({**vm.commands.env, "LIMA_HOME": str(home)})
@@ -970,10 +975,13 @@ def seal_enrolled_image(sandbox, destination: Path, recipe: Recipe):
                 },
             }
             save(destination / "image.json", manifest)
-            return manifest
         except BaseException:
             remove_directory(destination.parent, destination.name)
             raise
+        # The console turns are over and every clone rotates firmvm's password at first
+        # boot, so the enrollment's typed passwords have no further use on this host.
+        (vm.root / ENROLLMENT_CREDENTIALS).unlink(missing_ok=True)
+        return manifest
 
 
 def _regular_source(path):

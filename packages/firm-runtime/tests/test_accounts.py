@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from firm_runtime import accounts, owner
-from firm_runtime.errors import FirmError
+from firm_runtime.errors import AuthError, FirmError, InvalidLlmTokenError
 from firm_runtime.prompt_resources import render
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import ORDINARY_PRIORITY, OWNER, Store
@@ -462,6 +462,25 @@ def test_empty_subscription_clears_reading_and_preserves_existing_timed_hold(sys
         assert incident["kind"] == "quota" and incident["until_at"] == 1200
     now[0] = 1200
     assert runtime.accounts.status()["incidents"] == []
+
+
+def test_far_future_subscription_reset_is_capped_like_retry_after(system):
+    runtime, now = system
+    config = configuration()
+    config["accounts"]["a"]["stop_admitting_at"] = 0.8
+    runtime.owner.configure(OWNER, config)
+    window = {"window": "five_hour", "used_percent": 99, "resets_at": 253402300799.0}
+    with runtime.store.transaction() as db:
+        db.execute(
+            "INSERT INTO subscription_readings VALUES(?,?,?)",
+            ("a", json.dumps([window]), now[0]),
+        )
+        account = runtime.accounts.config(db)["accounts"]["a"]
+        cap = now[0] + accounts.MAX_RETRY_AFTER_SECONDS
+        assert runtime.accounts._crossed_threshold_reset(db, "a", account) == cap
+        runtime.accounts._refresh_quota_threshold(db, "a", account)
+        incident = runtime.accounts._incident(db, "account", "a")
+        assert incident["kind"] == "quota" and incident["until_at"] == cap
 
 
 def test_new_crossed_window_extends_a_timed_quota_hold(system):
@@ -946,6 +965,118 @@ def test_immediate_retry_does_not_clear_dependency_holds(system, kind):
     assert incident in {item["incident_id"] for item in runtime.accounts.status()["incidents"]}
 
 
+def test_invalid_llm_token_error_is_an_auth_error():
+    assert issubclass(AuthError, FirmError)
+    assert issubclass(InvalidLlmTokenError, AuthError)
+    assert issubclass(InvalidLlmTokenError, FirmError)
+
+
+BLOCKING_TABLES = (
+    "execution_incidents",
+    "incident_roles",
+    "role_dependencies",
+    "execution_bindings",
+    "messages",
+)
+
+
+def blocking_rows(runtime):
+    with runtime.store.read() as db:
+        return {
+            table: [tuple(row) for row in db.execute(f"SELECT * FROM {table}")]
+            for table in BLOCKING_TABLES
+        }
+
+
+def role_blocked(runtime, employee="founder"):
+    """Ask inside a read snapshot, which refuses any write."""
+    with runtime.store.read() as db:
+        return runtime.accounts.is_role_blocked(db, runtime.store.role(db, employee))
+
+
+def select_blocks(runtime, employee="founder"):
+    with runtime.store.transaction() as db:
+        return runtime.accounts.select(db, runtime.store.role(db, employee)) is None
+
+
+def test_is_role_blocked_reads_fresh_routes_without_writing(system):
+    runtime, now = system
+    assert role_blocked(runtime) is False
+    runtime.accounts.pause(OWNER, "account", "a", "quota", now[0] + 10)
+    runtime.accounts.pause(OWNER, "account", "b", "auth")
+    assert role_blocked(runtime) is False  # the alternate profile still has a route
+    runtime.accounts.pause(OWNER, "profile", "alternate", "outage", now[0] + 10)
+    before = blocking_rows(runtime)
+    assert role_blocked(runtime) is True
+    assert blocking_rows(runtime) == before
+    assert select_blocks(runtime) is True
+    now[0] += 10
+    before = blocking_rows(runtime)
+    # Expired holds no longer block, yet only admission records their expiry.
+    assert role_blocked(runtime) is False
+    assert blocking_rows(runtime) == before
+    assert select_blocks(runtime) is False
+
+
+def test_is_role_blocked_matches_select_for_retained_and_removed_accounts(system):
+    runtime, _ = system
+    invocation = start(runtime)
+    runtime.finish(invocation.activation_id)
+    incident = runtime.accounts.pause(OWNER, "account", "a", "outage")["incident_id"]
+    before = blocking_rows(runtime)
+    # The retained conversation waits on its own account though "b" is free.
+    assert role_blocked(runtime) is True
+    assert blocking_rows(runtime) == before
+    assert select_blocks(runtime) is True
+    runtime.accounts.clear(OWNER, incident)
+    assert role_blocked(runtime) is False
+    config = configuration()
+    del config["accounts"]["a"]
+    config["profiles"]["primary"]["accounts"] = ["b"]
+    runtime.owner.configure(OWNER, config)
+    before = blocking_rows(runtime)
+    assert role_blocked(runtime) is True
+    assert blocking_rows(runtime) == before  # admission would open and pin a config hold
+    assert select_blocks(runtime) is True
+    assert [(i["dependency"], i["kind"]) for i in runtime.accounts.status()["incidents"]] == [
+        ("a", "config")
+    ]
+    assert role_blocked(runtime) is True  # the pinned hold blocks by itself
+
+
+def test_is_role_blocked_counts_a_crossed_threshold_before_its_hold_exists(system):
+    runtime, now = system
+    runtime.accounts.record_subscription(
+        "c", [{"window": "five_hour", "used_percent": 90, "resets_at": now[0] + 100}]
+    )
+    config = configuration()
+    for account in config["accounts"].values():
+        account["stop_admitting_at"] = 0.8
+    runtime.owner.configure(OWNER, config)
+    runtime.accounts.pause(OWNER, "account", "a", "auth")
+    runtime.accounts.pause(OWNER, "account", "b", "auth")
+    before = blocking_rows(runtime)
+    assert role_blocked(runtime) is True
+    assert blocking_rows(runtime) == before
+    assert select_blocks(runtime) is True
+    assert {i["dependency"]: i["kind"] for i in runtime.accounts.status()["incidents"]} == {
+        "a": "auth",
+        "b": "auth",
+        "c": "quota",
+    }
+
+
+def test_is_role_blocked_is_false_without_named_accounts(tmp_path):
+    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
+    runtime.lifecycle.initialize(
+        "test",
+        "Build useful things.",
+        {"max_active": 2, "staffing": False, "founder_profile": "default",
+         "profiles": {"default": {}}},
+    )
+    assert role_blocked(runtime) is False
+
+
 @pytest.mark.parametrize("code,remedy", [
     ("oauth_org_not_allowed", "organization does not allow subscription access"),
     ("account_on_hold", "provider has put this account on hold"),
@@ -1292,3 +1423,44 @@ def test_role_dependency_is_deleted_on_expiry_and_supersession(system):
             "SELECT 1 FROM role_dependencies WHERE incident_id=?", (held,)
         ).fetchone()
     assert first.employee_id == "founder"
+
+
+def test_fresh_selection_reads_one_clock_for_holds_and_eligibility(tmp_path):
+    # Every clock read advances time, so holds that expire mid-selection would make the
+    # load pass and the eligibility pass disagree about the codex accounts.
+    now, ticking = [1000.0], [False]
+
+    def clock():
+        if ticking[0]:
+            now[0] += 1.0
+        return now[0]
+
+    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=clock))
+    runtime.lifecycle.initialize("test", "Build useful things.", configuration())
+    runtime.start()
+    with runtime.store.transaction() as db:
+        for account_id in ("a", "b"):
+            runtime.accounts.hold(db, "account", account_id, "quota", until=now[0] + 3.5)
+    founder = role(runtime)
+    with runtime.store.transaction() as db:
+        ticking[0] = True
+        try:
+            selected = runtime.accounts.select(db, founder)
+        finally:
+            ticking[0] = False
+    assert (selected["profile"], selected["account_id"]) == ("alternate", "c")
+
+
+def test_public_account_helpers_match_admission(system):
+    runtime, now = system
+    with runtime.store.transaction() as db:
+        hold = runtime.accounts.hold(db, "account", "a", "quota", until=now[0] + 10)
+        assert runtime.accounts.active_incident(db, "account", "a")["incident_id"] == hold
+        assert runtime.accounts.refresh_quota_threshold(
+            db, "a", {"provider": "codex", "max_active": 1}
+        ) is None
+        assert runtime.accounts.account_usage(db, "a") == 0
+        assert runtime.accounts.is_low_quota(db, "a", {"min_fresh_fraction": 0.1}) is False
+    now[0] += 11
+    with runtime.store.transaction() as db:
+        assert runtime.accounts.active_incident(db, "account", "a") is None

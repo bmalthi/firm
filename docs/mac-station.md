@@ -122,14 +122,19 @@ only, no forwarding of any kind, a TTY, `AuthorizedKeysFile /etc/ssh/firm-lease-
 and `ForceCommand /usr/local/libexec/firm-lease-shell`. The wrapper sets `PATH` to
 `/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/opt/homebrew/sbin` (a login shell's
 `path_helper` then puts the system's `/etc/paths` entries first and keeps Homebrew after
-them). It runs a login shell for an empty `SSH_ORIGINAL_COMMAND`; otherwise it appends
-the command with a timestamp to the station's root-owned
+them). It runs a login shell for an empty `SSH_ORIGINAL_COMMAND`, logging
+`[interactive]`; otherwise it appends the command with a timestamp, on one line with
+any carriage return or newline written as `\r` or `\n`, to the station's root-owned
 `/var/log/firm-station/firmstation<n>/commands.log` and runs it through `/bin/zsh -lc`.
+sshd runs the wrapper as the station account, so the log grants that account append:
+it is the lease's own operational record, not evidence the lease could not have shaped.
+Below the 5 GiB lease floor it warns of low disk space, only when stderr is a terminal.
 The block also sets `PermitUserRC no`, and lease shells never read zsh startup files
 from a station home: the installer puts a block at the top of `/etc/zshenv` that, for
 any member of `firmstations`, points `ZDOTDIR` at the root-owned
 `/usr/local/libexec/firm-lease-zsh`, whose `.zprofile` keeps Homebrew after the system
-directories and whose `.zshrc` keeps history in `~/.zsh_history`. It has to be
+directories and whose `.zshrc` writes history to `~/.zsh_history`, which release
+removes with the other shell history files, so no lease reads another's. It has to be
 `/etc/zshenv` because sshd starts even the `ForceCommand` through the account's
 `zsh -c`, which reads `.zshenv` before the wrapper runs. The system's own `/etc/zprofile`
 and `/etc/zshrc` still run. A `~/.zshenv`, `~/.zprofile`, `~/.zshrc` or `~/.ssh/rc` a
@@ -263,17 +268,20 @@ installed with the helper. From a lease it accepts exactly one argument, `iOS`,
 in `/Applications` through `xcode-select` under a fixed environment, checks that
 `xcodebuild` and every directory above it up to the `.app` bundle is no symlink, is
 owned by root or `firmvm` (the build copies Xcode as `firmvm`) and is writable by no
-group or other, and runs `xcodebuild -downloadPlatform <platform>`; it passes nothing
-else through. One install runs at a time in a Mac, whichever station asked: it holds a
-lock while the download lives, a second caller is told one is still running, and it
-stops a download that passes 110 minutes. The drop-in `/etc/sudoers.d/firm-station`
-(mode 440) grants each station account `NOPASSWD` for the installer with each platform
-spelled out, states `env_reset` (sudo's default, so the caller's environment is
-dropped) and needs no TTY, so it works over a lease's SSH commands. The installer runs
-as root and the runtime mounts through the system's `simdiskimaged`, so neither is a
-station process the release checks count; the runtime stays installed afterwards, for
-every station. Any other command or argument, including `sudo -n true`, is refused. It
-is the route to a system-wide install of the image's current platform, not the only
+group or other, by its mode or by an ACL, and runs `xcodebuild -downloadPlatform
+<platform>`; it passes nothing else through. One install runs at a time in a Mac,
+whichever station asked: it holds a lock while the download lives, a second caller is
+told one is still running, and it stops a download that passes 110 minutes. The lock
+also records which account asked, so a station's release stops an install that station
+left running (detached from its session, say) and leaves another station's alone. The
+drop-in `/etc/sudoers.d/firm-station` (mode 440) grants each station account
+`NOPASSWD` for the installer with each platform spelled out, states `env_reset` (sudo's
+default, so the caller's environment is dropped) and needs no TTY, so it works over a
+lease's SSH commands. The installer runs as root and the runtime mounts through the
+system's `simdiskimaged`, so neither is a station process; release finds a running
+install through the lock instead, and the runtime stays installed afterwards, for every
+station. Any other command or argument, including `sudo -n true`, is refused. It is the
+route to a system-wide install of the image's current platform, not the only
 route to a runtime: a lease shell can run the selected Xcode's own `xcodebuild` with no
 privilege, and `-downloadPlatform iOS -buildVersion 26.0` resolves an older runtime and
 downloads it without an Apple ID.

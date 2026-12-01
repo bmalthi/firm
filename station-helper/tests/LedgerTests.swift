@@ -120,6 +120,55 @@ func app(_ pid: pid_t, _ executable: String, started: UInt64) -> ProcessIdentity
     try reloaded.clearAfterVerifiedCleanup(processes: [app(101, one + "/One", started: 99)])
     precondition(reloaded.isClean && !FileManager.default.fileExists(atPath: marker(socket).path))
 
+    // A connection's tracked app is matched as a kernel process, even after an exec, and
+    // a live process whose executable path is gone round-trips with no executable.
+    let unlinked = ProcessIdentity(pid: 300, uid: 502, executable: nil, startSeconds: 9,
+      startMicroseconds: 7)
+    let identities = try LeaseLedger(socketPath: socket)
+    try identities.beginLaunch(directory: one)
+    try identities.identifyLaunch(unlinked)
+    try identities.record(unlinked)
+    let stored = try JSONSerialization.jsonObject(with: Data(contentsOf: marker(socket)))
+      as! [String: Any]
+    precondition(((stored["apps"] as! [[String: Any]])[0]["executable"]) is NSNull)
+    let reread = try LeaseLedger(socketPath: socket)
+    precondition(reread.isClean == false && reread.apps == [unlinked])
+    let execed = ProcessIdentity(pid: 300, uid: 502, executable: one + "/Other", startSeconds: 9,
+      startMicroseconds: 7)
+    precondition(reread.entries(excluding: [execed]).isEmpty)
+    precondition(reread.entries() == ["pid 300 (executable path unavailable)"])
+    precondition(reread.remaining(in: [execed]).count == 1)
+    // Written owner-only, whatever the umask.
+    var info = stat()
+    precondition(lstat(marker(socket).path, &info) == 0 && (info.st_mode & 0o777) == 0o600)
+    try reread.clearAfterVerifiedCleanup(processes: [])
+    precondition(reread.isClean)
+
+    // A failed write changes nothing: memory keeps matching what a restart would read.
+    precondition(chmod(root.path, 0o500) == 0)
+    let readOnly = try LeaseLedger(socketPath: socket)
+    expectThrows({ try readOnly.beginLaunch(directory: one) }, "an unwritable ledger refuses")
+    precondition(chmod(root.path, 0o700) == 0)
+    precondition(readOnly.isClean && readOnly.launching == nil)
+    precondition(!FileManager.default.fileExists(atPath: marker(socket).path))
+    let leftovers = try FileManager.default.contentsOfDirectory(atPath: root.path)
+    precondition(leftovers.isEmpty, "a failed write left \(leftovers)")
+
+    // The ledger is never read through a link, and a write replaces the link itself.
+    let target = root.appendingPathComponent("target.json")
+    let targetBytes = try JSONSerialization.data(withJSONObject: ["apps": []])
+    try targetBytes.write(to: target)
+    let writer = try LeaseLedger(socketPath: socket)
+    precondition(symlink(target.path, marker(socket).path) == 0)
+    let linked = try LeaseLedger(socketPath: socket)
+    precondition(!linked.isClean && linked.entries().count == 1)
+    try writer.beginLaunch(directory: one)
+    let targetAfter = try Data(contentsOf: target)
+    precondition(targetAfter == targetBytes)
+    precondition(lstat(marker(socket).path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG)
+    try writer.abandonLaunch(processes: [])
+    try FileManager.default.removeItem(at: target)
+
     // A ledger the helper cannot read never clears.
     try Data("{\"state\":\"launching\"}".utf8).write(to: marker(socket))
     let unreadable = try LeaseLedger(socketPath: socket)
@@ -127,6 +176,7 @@ func app(_ pid: pid_t, _ executable: String, started: UInt64) -> ProcessIdentity
     expectThrows({ try unreadable.beginLaunch(directory: one) }, "unreadable blocks launch")
     expectThrows({ try unreadable.clearAfterVerifiedCleanup(processes: []) },
       "unreadable never clears")
+    expectThrows({ try unreadable.abandonLaunch(processes: []) }, "unreadable never abandons")
 
     // An invalid pending-launch value is corruption, not the absence of a launch.
     // Treating it as nil would let cleanup erase evidence the helper cannot interpret.
@@ -138,6 +188,13 @@ func app(_ pid: pid_t, _ executable: String, started: UInt64) -> ProcessIdentity
       expectThrows({ try invalidLaunch.clearAfterVerifiedCleanup(processes: []) },
         "an invalid launch marker never clears")
     }
+    let wrongExecutable = try JSONSerialization.data(withJSONObject: [
+      "apps": [["pid": 5, "uid": 502, "executable": 17, "start_seconds": 1,
+        "start_microseconds": 0]],
+    ])
+    try wrongExecutable.write(to: marker(socket))
+    let wrongType = try LeaseLedger(socketPath: socket)
+    precondition(!wrongType.isClean)
     print("Ledger tests passed")
   }
 }

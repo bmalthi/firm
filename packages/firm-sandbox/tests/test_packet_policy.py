@@ -5,6 +5,7 @@ import sys
 
 import pytest
 
+from firm_sandbox.network_observation import Traffic
 from firm_sandbox.packet_policy import BROADCAST, GATEWAY_MAC, PacketPolicy, host_ipv4
 
 MAC = bytes.fromhex("525555abcdef")
@@ -46,10 +47,10 @@ def packet(
     return destination_mac + source_mac + b"\x08\x00" + header + body
 
 
-def dhcp(*, response=False, gateway="192.168.5.2", address="192.168.5.1"):
+def dhcp(*, response=False, gateway="192.168.5.2", address="192.168.5.1", mac=MAC, op=None):
     body = bytearray(240)
-    body[:3] = bytes([2 if response else 1, 1, 6])
-    body[28:34] = MAC
+    body[:3] = bytes([op or (2 if response else 1), 1, 6])
+    body[28:34] = mac
     if response:
         body[16:20] = ipaddress.IPv4Address(address).packed
     return packet(
@@ -59,9 +60,26 @@ def dhcp(*, response=False, gateway="192.168.5.2", address="192.168.5.1"):
         sport=67 if response else 68,
         dport=68 if response else 67,
         payload=body,
-        source_mac=GATEWAY_MAC if response else MAC,
+        source_mac=GATEWAY_MAC if response else mac,
         destination_mac=BROADCAST,
     )
+
+
+def arp(*, op=1, sha=MAC, spa="192.168.5.1", tpa="192.168.5.2", source_mac=MAC,
+        destination_mac=BROADCAST):
+    body = (b"\x00\x01\x08\x00\x06\x04" + op.to_bytes(2, "big") + sha
+            + ipaddress.IPv4Address(spa).packed + bytes(6) + ipaddress.IPv4Address(tpa).packed)
+    return destination_mac + source_mac + b"\x08\x06" + body
+
+
+def ssh_from_host(port):
+    return packet("192.168.5.2", "192.168.5.1", sport=port, dport=22,
+                  source_mac=GATEWAY_MAC, destination_mac=MAC)
+
+
+def ssh_reply(port, flags=0x10):
+    frame = packet(destination="192.168.5.2", sport=22, dport=port)
+    return frame[:47] + bytes([flags]) + frame[48:]
 
 
 PROXY = {"destination": "192.168.5.2", "dport": 8765}
@@ -244,17 +262,196 @@ def test_cutoff_blocks_the_proxy_but_keeps_control(policy):
     assert policy.outbound(packet(**PROXY))
 
 
-def test_traffic_metadata_is_bounded_and_contains_no_payload():
-    from firm_sandbox.network_observation import Traffic
+@pytest.mark.parametrize("frame", [
+    arp(),  # Who has the gateway?
+    arp(op=2, tpa="192.168.5.2", destination_mac=GATEWAY_MAC),  # The answer to the gateway.
+    # RFC 5227: the probe for its own lease, and the announcement of it.
+    arp(spa="0.0.0.0", tpa="192.168.5.1"),
+    arp(spa="192.168.5.1", tpa="192.168.5.1"),
+], ids=["request", "reply", "self-probe", "self-announcement"])
+def test_arp_on_the_gateway_link_is_allowed_including_rfc5227_self_checks(policy, frame):
+    assert policy.outbound(frame)
 
+
+@pytest.mark.parametrize("frame", [
+    arp(spa="192.168.5.2", tpa="192.168.5.2"),  # Gratuitous ARP claiming the gateway.
+    arp(op=2, spa="192.168.5.2", destination_mac=GATEWAY_MAC),
+    arp(spa="192.168.5.9", tpa="192.168.5.9"),  # Claiming another address on the subnet.
+    arp(spa="192.168.5.9"),
+    arp(tpa="192.168.5.7"),  # Looking for a neighbour rather than the gateway.
+    arp(tpa="8.8.8.8"),
+    arp(sha=b"\x02" * 6),  # Sender hardware address that is not the NIC's.
+    arp(source_mac=b"\x02" * 6, sha=b"\x02" * 6),
+    arp(destination_mac=b"\x02" * 6),  # Unicast to anyone but the gateway.
+    arp(op=3),
+    arp()[:41],
+    arp()[:14] + b"\x00\x06" + arp()[16:],  # Not Ethernet hardware.
+    arp()[:16] + b"\x86\xdd" + arp()[18:],  # Not IPv4.
+], ids=["gateway-gratuitous", "gateway-reply", "foreign-gratuitous", "foreign-request",
+        "neighbour", "public", "sender-hardware", "other-nic", "unicast", "rarp", "truncated",
+        "hardware-type", "protocol-type"])
+def test_spoofed_or_foreign_arp_is_refused(policy, frame):
+    assert not policy.outbound(frame)
+
+
+def test_no_arp_leaves_before_the_nic_is_bound():
+    assert not PacketPolicy(8765).outbound(arp(spa="0.0.0.0", tpa="192.168.5.2"))
+
+
+def test_inbound_arp_comes_only_from_the_gateway_to_this_nic(policy):
+    reply = dict(op=2, sha=GATEWAY_MAC, spa="192.168.5.2", tpa="192.168.5.1",
+                 source_mac=GATEWAY_MAC, destination_mac=MAC)
+    assert policy.inbound(arp(**reply))
+    assert policy.inbound(arp(**{**reply, "destination_mac": BROADCAST}))
+    assert not policy.inbound(arp(**{**reply, "source_mac": b"\x02" * 6}))
+    assert not policy.inbound(arp(**{**reply, "destination_mac": b"\x02" * 6}))
+    assert not policy.inbound(arp(**reply)[:41])
+
+
+def test_dhcp_binds_one_real_nic_and_takes_only_its_own_boot_reply():
+    policy = PacketPolicy(8765)
+    other = bytes.fromhex("525555000001")
+    assert not policy.outbound(dhcp(mac=bytes(6)))  # The all-zero hardware address.
+    assert not policy.outbound(dhcp(mac=b"\x01" + MAC[1:]))  # A multicast one.
+    assert policy.outbound(dhcp())
+    assert not policy.outbound(dhcp(mac=other))  # A second NIC cannot bind.
+    assert not policy.inbound(dhcp(response=True, op=1))  # A BOOTREQUEST, not a reply.
+    assert not policy.inbound(dhcp(response=True, mac=other))  # For another client.
+    assert not policy.inbound(dhcp(response=True, gateway="192.168.5.3"))
+    for address in ("192.168.5.0", "192.168.5.2", "192.168.5.255", "192.168.6.1"):
+        assert not policy.inbound(dhcp(response=True, address=address)), address
+    assert policy.address is None
+    assert policy.inbound(dhcp(response=True))
+    assert policy.address == ipaddress.IPv4Address("192.168.5.1").packed
+
+
+def test_ssh_grants_live_on_host_frames_alone_and_stay_bounded(policy, monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr("firm_sandbox.packet_policy.time.monotonic", lambda: now[0])
+    assert policy.inbound(ssh_from_host(50000))
+    assert policy.outbound(ssh_reply(50000))
+    assert policy.outbound(ssh_reply(50000, flags=0x04))  # A reset ends it cleanly.
+    assert not policy.outbound(ssh_reply(50000, flags=0x02))  # A SYN cannot borrow it.
+    # The guest's own replies do not keep a grant alive...
+    for _ in range(2):
+        now[0] += 100
+        assert policy.outbound(ssh_reply(50000))
+    now[0] += 100
+    assert not policy.outbound(ssh_reply(50000))
+    # ...the host's frames do.
+    assert policy.inbound(ssh_from_host(50000))
+    assert policy.outbound(ssh_reply(50000))
+    # A new host connection past the bound displaces the least recently active grant.
+    for port in range(50001, 50129):
+        assert policy.inbound(ssh_from_host(port))
+    assert len(policy.ssh_replies) == 128
+    assert not policy.outbound(ssh_reply(50000)) and policy.outbound(ssh_reply(50128))
+    assert policy.inbound(ssh_from_host(50001))  # Now the most recently active.
+    assert policy.inbound(ssh_from_host(60000))
+    assert policy.outbound(ssh_reply(50001)) and not policy.outbound(ssh_reply(50002))
+
+
+def checksummed(frame):
+    """``frame`` with its IPv4 header checksum recomputed."""
+    header = frame[14:24] + b"\0\0" + frame[26:34]
+    checksum = sum(struct.unpack("!10H", header))
+    while checksum >> 16:
+        checksum = (checksum & 65535) + (checksum >> 16)
+    return frame[:24] + struct.pack("!H", checksum ^ 65535) + frame[26:]
+
+
+def test_transport_headers_must_fit_inside_their_ip_payload(policy):
+    proxy = packet(**PROXY)
+    assert policy.outbound(proxy + bytes(10))  # Ethernet padding past the IP length.
+    assert not policy.outbound(proxy[:-1])  # Shorter than its IP length.
+    for offset in (0x00, 0x40, 0x60):  # TCP data offset under 20 bytes, or past the payload.
+        assert not policy.outbound(proxy[:46] + bytes([offset]) + proxy[47:]), offset
+    # An IP length that leaves no room for the TCP header, with a valid checksum.
+    short = checksummed(proxy[:16] + struct.pack("!H", 36) + proxy[18:])
+    assert not policy.outbound(short)
+    discover = dhcp()
+    for length in (7, len(discover) - 34 + 1, len(discover) - 34 - 1):
+        assert not PacketPolicy(8765).outbound(
+            discover[:38] + struct.pack("!H", length) + discover[40:]
+        ), length
+
+
+def destinations(traffic):
+    return {
+        (row["address"], row["port"], row["protocol"]): row
+        for row in traffic.snapshot()["destinations"]
+    }
+
+
+def test_traffic_metadata_is_bounded_and_contains_no_payload():
     traffic = Traffic(capacity=1)
     first = packet(destination="8.8.8.8", payload=b"private-content")
+    second = packet(destination="1.1.1.1")
     traffic.observe(first, True)
     traffic.observe(first, False)
-    traffic.observe(packet(destination="1.1.1.1"), True)
+    # Another allowed address takes the one row; a refused one cannot displace it.
+    traffic.observe(second, True)
+    traffic.observe(packet(destination="9.9.9.9"), False)
     result = traffic.snapshot()
-    assert len(result["destinations"]) == 1
-    assert result["destinations"][0]["allowed_bytes"] == len(first)
-    assert result["blocked_bytes"] == len(first)
-    assert result["overflow_bytes"] > 0
+    assert [(row["address"], row["allowed_bytes"]) for row in result["destinations"]] == [
+        ("1.1.1.1", len(second)),
+    ]
+    assert result["allowed_bytes"] == len(first) + len(second)
+    assert result["blocked_bytes"] == len(first) + len(packet(destination="9.9.9.9"))
+    # Every byte is in a row or counted as given up.
+    assert result["overflow_bytes"] == result["allowed_bytes"] + result["blocked_bytes"] - len(
+        second
+    )
     assert "private-content" not in str(result)
+
+
+def test_only_allowed_management_ssh_is_left_out_of_traffic():
+    traffic = Traffic()
+    ssh = dict(source="192.168.5.1", destination="192.168.5.2", sport=22, dport=50000)
+    traffic.observe(packet(**ssh), True)
+    assert destinations(traffic) == {}
+    # A refused frame from port 22, TCP or UDP, is an attempt like any other.
+    traffic.observe(packet(**ssh), False)
+    traffic.observe(packet(**ssh, protocol=17, payload=b"x"), False)
+    assert set(destinations(traffic)) == {
+        ("192.168.5.2", 50000, "tcp"), ("192.168.5.2", 50000, "udp"),
+    }
+
+
+def test_refused_floods_never_displace_allowed_rows_or_starve_other_addresses():
+    traffic = Traffic(capacity=8)
+    traffic.observe(packet(**PROXY), True)
+    for port in range(1, 101):  # A port scan of the gateway...
+        traffic.observe(packet(destination="192.168.5.2", dport=port), False)
+    traffic.observe(packet(destination="8.8.8.8"), False)  # ...still leaves room for another.
+    traffic.observe(packet(destination="224.0.0.251", protocol=17, dport=5353, payload=b"q"),
+                    False)  # Chatter never displaces a refused unicast row.
+    for port in range(101, 150):
+        traffic.observe(packet(destination="192.168.5.2", dport=port), False)
+    rows = destinations(traffic)
+    assert len(rows) == 8
+    assert ("192.168.5.2", 8765, "tcp") in rows and ("8.8.8.8", 443, "tcp") in rows
+    assert {port for address, port, _ in rows if address == "192.168.5.2"} == {
+        8765, *range(144, 150),
+    }
+    result = traffic.snapshot()
+    shown = sum(row["allowed_bytes"] + row["blocked_bytes"] for row in rows.values())
+    assert shown + result["overflow_bytes"] == result["allowed_bytes"] + result["blocked_bytes"]
+
+
+def test_chatter_goes_first_and_a_destination_once_allowed_ranks_as_allowed():
+    traffic = Traffic(capacity=2)
+    traffic.observe(packet(destination="255.255.255.255", protocol=17, dport=137,
+                           payload=b"x"), False)
+    traffic.observe(packet(destination="192.168.5.255", protocol=17, dport=138,
+                           payload=b"x"), False)
+    traffic.observe(packet(**PROXY), False)  # Egress was off.
+    assert set(destinations(traffic)) == {
+        ("192.168.5.255", 138, "udp"), ("192.168.5.2", 8765, "tcp"),
+    }
+    traffic.observe(packet(**PROXY), True)  # Egress is back.
+    traffic.observe(packet(destination="9.9.9.9"), False)
+    traffic.observe(packet(destination="8.8.8.8"), False)
+    rows = destinations(traffic)
+    assert set(rows) == {("192.168.5.2", 8765, "tcp"), ("8.8.8.8", 443, "tcp")}
+    assert rows["192.168.5.2", 8765, "tcp"]["blocked_bytes"] > 0

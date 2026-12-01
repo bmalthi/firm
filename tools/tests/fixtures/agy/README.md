@@ -10,7 +10,7 @@ parser options describe multi-turn streams or an expected conversation ID.
 Captures omit response prose, tool arguments, real native identifiers and credentials.
 Synthetic fixtures do not establish live provider acceptance. Captured streams retain
 the original model IDs and CLI version/date; they are historical protocol evidence,
-not evidence that the current Hydrogen default has passed live acceptance.
+not evidence that the current Neon/Hydrogen defaults have passed live acceptance.
 
 `captured_search_role.json` and `captured_search_task.json` record AGY 1.5.3
 subscription search on 2026-11-08, with `search_web` added to the declared tools.

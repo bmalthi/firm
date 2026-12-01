@@ -27,6 +27,7 @@ from acceptance_common import (
     station_status,
     write_json,
 )
+
 from firm_sandbox import Config, Sandbox
 
 ROLE = "pointer-probe"

@@ -56,6 +56,17 @@ def test_an_ambiguous_or_absent_holder_leaves_the_host_numbers_unknown(tmp_path,
         assert resources.vm_process(vm) == resources.UNKNOWN_PROCESS
 
 
+def test_an_unknown_reading_is_a_copy_the_caller_may_change(tmp_path, monkeypatch):
+    vm = instance(tmp_path, "linux")
+    monkeypatch.setattr(
+        resources.subprocess, "run", lambda argv, **kwargs: SimpleNamespace(stdout="")
+    )
+    reading = resources.vm_process(vm)
+    reading["host_cpu_usec"] = 1
+    assert resources.vm_process(vm) == {"host_footprint_bytes": None, "host_cpu_usec": None}
+    assert resources.UNKNOWN_PROCESS["host_cpu_usec"] is None
+
+
 def test_the_running_process_reports_its_own_footprint_and_cpu_time():
     usage = resources.process_usage(os.getpid())
     assert usage["host_footprint_bytes"] > 0

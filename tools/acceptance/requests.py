@@ -474,11 +474,10 @@ def main():
     if database.exists():
         parser.error(f"{database} exists; this check creates the runtime database itself and "
                      "needs a fresh disposable firm")
-    from firm_sandbox import Config, Sandbox
-    from firm_sandbox.firm_paths import validate_firm_directories
-
     from firm_runtime.runtime import Runtime
     from firm_runtime.store import Store
+    from firm_sandbox import Config, Sandbox
+    from firm_sandbox.firm_paths import validate_firm_directories
 
     validate_firm_directories(args.root)
     box = Sandbox(Config.load(args.root / "sandbox.toml"))

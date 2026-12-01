@@ -5,7 +5,6 @@ from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import pytest
-from firm_sandbox import Layout
 from test_agy_credentials import account
 
 from firm_runtime.agy_provider import AgyProvider
@@ -18,6 +17,7 @@ from firm_runtime.provider_support import _orientation, render_invocation, stand
 from firm_runtime.role_output import render_tool_result
 from firm_runtime.runtime import Invocation, Runtime
 from firm_runtime.store import OWNER, Store
+from firm_sandbox import Layout
 
 SOURCE = "  Exact {body} ${notes} $money {{mandate}}\n\nIndented:\n  next\n"
 CONFIG = {

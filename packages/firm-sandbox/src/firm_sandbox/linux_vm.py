@@ -7,16 +7,17 @@ directory is mounted into the guest.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import shutil
 import signal
-import stat
 import subprocess
 import tarfile
 import tempfile
+import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,6 +28,7 @@ from . import linux_base
 from .commands import Commands, VMStateError, lima_status, parse_lima_list, resize_instance
 from .guest_control import GuestControl, lifecycle, private_directory, read_record, save
 from .host_network import HostNetwork
+from .host_paths import UnsafePrivateFile, atomic_write_bytes, atomic_write_text, read_private_text
 from .lima_paths import lima_paths
 from .models import VMSettings
 from .release import release_identifier
@@ -46,6 +48,8 @@ GUEST_DEPENDENCIES = (
     "setfacl",
     "smbpasswd",
     "smbd",
+    "smbstatus",
+    "setpriv",
     "newuidmap",
     "newgidmap",
     "dbus-run-session",
@@ -87,13 +91,35 @@ QUIET_CONTROLLER_SUDO = (
 )
 
 
+EXPORT_EXIT_TIMEOUT = 60  # After the stream ends, the guest controller only exits.
+EXPORT_BOUNDARY_INTERVAL = 5.0
+
+
+class _BoundaryStream:
+    """The export's tar stream, read only while the VM's network boundary holds.
+
+    An export can run for minutes beside working roles; once the filter is lost the
+    copy stops rather than finishing from a guest whose boundary is gone.
+    """
+
+    def __init__(self, stream, network):
+        self.stream, self.network = stream, network
+        self.checked = time.monotonic()
+
+    def read(self, size=-1):
+        if time.monotonic() - self.checked >= EXPORT_BOUNDARY_INTERVAL:
+            if not self.network.ready():
+                raise RuntimeError("VM network boundary was lost during the export")
+            self.checked = time.monotonic()
+        return self.stream.read(size)
+
+
 def _validate_image(path: Path) -> dict:
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-        raise ValueError("Linux VM image must be an owner-controlled regular file")
     try:
-        config = yaml.safe_load(path.read_text())
-    except (OSError, yaml.YAMLError) as exc:
+        config = yaml.safe_load(read_private_text(path))
+    except UnsafePrivateFile:
+        raise ValueError("Linux VM image must be an owner-controlled regular file") from None
+    except (OSError, ValueError, yaml.YAMLError) as exc:
         raise ValueError("Unable to read the Linux VM image configuration") from exc
     if not isinstance(config, dict):
         raise ValueError("Linux VM image must contain a mapping")
@@ -166,6 +192,7 @@ class LinuxVM(GuestControl):
             socket_root=self.paths.runtime,
             subnet=self.subnet,
             verify=self.paths.verify_runtime,
+            tooling_hosts=settings.tooling_hosts,
         )
 
     def _lima(self, *args: str, **kwargs):
@@ -223,18 +250,14 @@ class LinuxVM(GuestControl):
     def _prepare_network_definition(self) -> None:
         """Make Lima's user-v2 gateway match this VM's filtered usernet."""
         path = self.paths.home / "_config" / "networks.yaml"
-        if path.is_symlink():
-            raise ValueError("Lima network definition must not be a symlink")
-        if path.exists():
-            info = path.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-                raise ValueError("Unsafe Lima network definition")
-            try:
-                config = yaml.safe_load(path.read_text())
-            except (OSError, yaml.YAMLError) as exc:
-                raise ValueError("Invalid Lima network definition") from exc
-        else:
+        try:
+            config = yaml.safe_load(read_private_text(path))
+        except FileNotFoundError:
             config = {}
+        except UnsafePrivateFile:
+            raise ValueError("Unsafe Lima network definition") from None
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            raise ValueError("Invalid Lima network definition") from exc
         if not isinstance(config, dict):
             raise ValueError("Invalid Lima network definition")
         networks = config.setdefault("networks", {})
@@ -251,10 +274,7 @@ class LinuxVM(GuestControl):
             }
         )
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        temporary = path.with_suffix(".new")
-        temporary.write_text(yaml.safe_dump(config, sort_keys=False))
-        temporary.chmod(0o600)
-        temporary.replace(path)
+        atomic_write_text(path, yaml.safe_dump(config, sort_keys=False))
 
     def _prepare(self, *, checkpoint=lambda: None) -> None:
         private_directory(self.root)
@@ -424,12 +444,7 @@ sync
             )
             if not result.stdout:
                 return "its guest logs could not be copied to the host"
-            temporary = self.provision_log.with_suffix(".new")
-            temporary.unlink(missing_ok=True)
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(result.stdout)
-            temporary.replace(self.provision_log)
+            atomic_write_bytes(self.provision_log, result.stdout)
         except (OSError, RuntimeError, subprocess.SubprocessError):
             return "its guest logs could not be copied to the host"
         return f"its guest logs are in {self.provision_log}"
@@ -606,6 +621,8 @@ sync
         """
         if not self.network.ready():
             raise RuntimeError("VM network boundary is unavailable; stop the VM")
+        # Launched directly, not through _lima, so check the runtime it acts on here.
+        self.paths.verify_runtime()
         refused = []
 
         def data(member, path):
@@ -638,19 +655,24 @@ sync
                 start_new_session=True,
             )
             unreadable = None
+            stream = _BoundaryStream(process.stdout, self.network)
             try:
                 try:
-                    with tarfile.open(fileobj=process.stdout, mode="r|") as archive:
+                    with tarfile.open(fileobj=stream, mode="r|") as archive:
                         archive.extractall(destination, filter=data)
-                    while process.stdout.read(65536):
+                    while stream.read(65536):
                         pass  # the archive's trailing record padding
                 except tarfile.ReadError as exc:
                     unreadable = exc  # the guest's exit status explains a broken stream
-                code = process.wait()
+                try:
+                    code = process.wait(timeout=EXPORT_EXIT_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError("Guest export did not exit after its stream") from None
             finally:
                 process.stdout.close()
                 if process.poll() is None:
-                    os.killpg(process.pid, signal.SIGKILL)
+                    with contextlib.suppress(ProcessLookupError):  # It exited meanwhile.
+                        os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
             if code or unreadable:
                 diagnostics.seek(0)

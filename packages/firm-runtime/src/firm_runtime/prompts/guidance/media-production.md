@@ -16,5 +16,5 @@ fit together as a coherent set.
   pieces made in separate steps look like one work.
 - When producing variants or multi-resolution exports, generate them from one master source or script so edits do not
   drift across sizes.
-- Put heavy intermediate renders, raw takes and scratch conversions in `~/scratch`, remove unneeded intermediates when
-  done, and save only the clean final assets and reproducible source files on the firm drive.
+- Put heavy intermediate renders, raw takes and scratch conversions in your `scratch` directory, remove unneeded
+  intermediates when done, and save only the clean final assets and reproducible source files on the firm drive.

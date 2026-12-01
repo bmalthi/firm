@@ -112,7 +112,17 @@ def generated_files(directory: Path, provider: str, mandate: str) -> dict[Path, 
         raise FirmError("choose Codex, Claude or experimental AGY")
     if not isinstance(mandate, str) or not mandate.strip():
         raise FirmError("the first task must not be empty")
-    firm_id = Path(directory).name.lower()
+    from .lifecycle import FIRM_ID
+
+    # The directory names the firm. Firm IDs are lowercase, so case is folded, but any
+    # other character the ID cannot hold is refused here rather than at `firm init`.
+    name = Path(directory).name
+    firm_id = name.lower()
+    if len(firm_id) > 64 or FIRM_ID.fullmatch(firm_id) is None:
+        raise FirmError(
+            f"the firm directory name {name!r} cannot be used as a firm ID: use at most 64 "
+            "letters and digits, separated by single hyphens or underscores"
+        )
     account = f"{provider}-personal"
     settings = PROVIDER_DEFINITIONS[provider].onboarding
     firm_toml = (
@@ -278,7 +288,8 @@ def _run_claude_setup_token(
     else:
         if process.stdout is not None:
             process.stdout.close()
-    return returncode, tokens[0] if len(tokens) == 1 else None
+    # The same token may be printed more than once; two different tokens are ambiguous.
+    return returncode, tokens[0] if len(set(tokens)) == 1 else None
 
 
 def login_provider(
@@ -449,15 +460,20 @@ def _login_agy(account, *, target_credentials_path=None, force_login=False):
     command, _ = _provider_command("agy")
     print(
         "Experimental AGY uses your subscription login in a dedicated host profile. "
-        "Credit overages are disabled. Quota and context telemetry are unavailable; "
+        "Credit overages are disabled. Subscription quota is not reported; "
         "Workspace instructions can be read and implicit native tools are not fully isolated.",
         file=sys.stderr,
     )
     if not force_login and _private_credential_exists(target):
         from .credential_store import guest_credentials
 
-        guest_credentials("agy", read_private_credential(target, "AGY"))
-        return target
+        try:
+            guest_credentials("agy", read_private_credential(target, "AGY"))
+        except ProviderSetupError:
+            # An unusable saved login is replaced by signing in again, as for other providers.
+            pass
+        else:
+            return target
     # Native login state may be needed by models; retain the whole dedicated profile.
     # Like other providers, interactive login never holds the renewal lock.
     process = None

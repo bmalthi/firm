@@ -385,8 +385,6 @@ def render_tool_result(name: str, result: dict) -> str:
         ]
     elif name == "fire":
         lines = [render("results", "retired", person=person(result))]
-        if result.get("mail"):
-            lines.extend(_details(result["mail"]))
     elif name in {"renew_temporary", "promote"}:
         if result["kind"] == "durable":
             lines = [render("results", "permanent_appointment", employee_id=result["employee_id"])]

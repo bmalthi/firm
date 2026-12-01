@@ -127,16 +127,6 @@ func processUID(_ pid: pid_t) -> uid_t? {
   return bytes == Int32(MemoryLayout<proc_bsdinfo>.size) ? info.pbi_uid : nil
 }
 
-func requireTarget(_ pid: pid_t, config: Configuration) throws -> NSRunningApplication {
-  try requireStationSession(config)
-  guard processUID(pid) == getuid(), let app = NSRunningApplication(processIdentifier: pid),
-    !app.isTerminated
-  else {
-    throw HelperError.invalid("target PID is not a live application in this desktop session")
-  }
-  return app
-}
-
 func primitive(_ value: CFTypeRef?, limit: Int = 512) -> Any? {
   guard let value else { return nil }
   if let string = value as? String { return String(string.prefix(limit)) }
@@ -184,30 +174,6 @@ func systemPrompts() -> [String] {
   }.sorted()
 }
 
-final class HandleStore {
-  struct Entry {
-    let pid: pid_t
-    let element: AXUIElement
-    let created: Date
-  }
-  private var values: [String: Entry] = [:]
-  func put(_ element: AXUIElement, pid: pid_t) -> String {
-    values = values.filter { Date().timeIntervalSince($0.value.created) < 300 }
-    let handle = UUID().uuidString.lowercased()
-    values[handle] = Entry(pid: pid, element: element, created: Date())
-    return handle
-  }
-  func get(_ handle: String, pid: pid_t) throws -> AXUIElement {
-    guard let entry = values[handle], entry.pid == pid,
-      Date().timeIntervalSince(entry.created) < 300
-    else {
-      throw HelperError.invalid("unknown, expired, or PID-mismatched element handle")
-    }
-    return entry.element
-  }
-  func clear() { values.removeAll() }
-}
-
 @MainActor
 final class StationHelper {
   struct TrackedApplication {
@@ -224,6 +190,7 @@ final class StationHelper {
   let config: Configuration
   let handles = HandleStore()
   let ledger: LeaseLedger
+  let runtime: StationRuntime
   private var tracked: [pid_t: TrackedApplication] = [:]
   /// Directly spawned apps, retained only so Foundation reaps them when they exit.
   private var children: [pid_t: Process] = [:]
@@ -236,9 +203,10 @@ final class StationHelper {
     kAXPressAction as String, kAXConfirmAction as String,
     kAXCancelAction as String, kAXShowMenuAction as String,
   ]
-  init(config: Configuration, ledger: LeaseLedger) {
+  init(config: Configuration, ledger: LeaseLedger, runtime: StationRuntime? = nil) {
     self.config = config
     self.ledger = ledger
+    self.runtime = runtime ?? .live
   }
 
   /// Prepares the helper for a new connection. A connection that ended left the lease's
@@ -270,6 +238,9 @@ final class StationHelper {
     if !state.accessibility { missing.append("Accessibility permission is missing") }
     if !state.screenCapture { missing.append("Screen Recording permission is missing") }
     if !state.eventPosting { missing.append("event-posting permission is missing") }
+    // Applications a failed release left running, then what the ledger alone still names.
+    // While a lease is bound its applications are its own, not an issue.
+    if lease == nil, let issue = heldLeaseIssue { missing.append(issue) }
     if let issue = leftoverIssue { missing.append(issue) }
     let clean = tracked.isEmpty && ledger.isClean
     return [
@@ -287,7 +258,7 @@ final class StationHelper {
   private var heldLeaseIssue: String? {
     guard !tracked.isEmpty else { return nil }
     return "another lease's applications are still open ("
-      + tracked.values.map { "pid \($0.pid) \($0.identity.executable)" }.sorted()
+      + tracked.values.map { "pid \($0.pid) \($0.identity.executableDescription)" }.sorted()
         .joined(separator: ", ")
       + "); its release or an owner recovery ends them"
   }
@@ -303,11 +274,16 @@ final class StationHelper {
   }
 
   private func trackedTarget(_ pid: pid_t) throws -> NSRunningApplication {
-    let app = try requireTarget(pid, config: config)
+    try runtime.requireSession(config)
+    guard processUID(pid) == getuid(), let app = NSRunningApplication(processIdentifier: pid),
+      !app.isTerminated
+    else {
+      throw HelperError.invalid("target PID is not a live application in this desktop session")
+    }
     guard let tracked = tracked[pid] else {
       throw HelperError.invalid("target PID \(pid) is not tracked by this station lease")
     }
-    guard let current = ProcessIdentity.read(pid) else {
+    guard let current = runtime.identify(pid) else {
       throw HelperError.invalid("target PID \(pid) has an unreadable current process identity")
     }
     guard current.isSameProcess(as: tracked.identity) else {
@@ -318,10 +294,10 @@ final class StationHelper {
     }
     if !isBundleExecutable(current.executable, in: tracked.executableDirectory) {
       guard tracked.executableCode?.matches(pid: pid) == true,
-        ProcessIdentity.read(pid)?.isSameProcess(as: tracked.identity) == true
+        runtime.identify(pid)?.isSameProcess(as: tracked.identity) == true
       else {
         throw HelperError.invalid(
-          "target PID \(pid) executable \(current.executable) is outside its launched bundle "
+          "target PID \(pid) executable \(current.executableDescription) is outside its launched bundle "
             + "directory \(tracked.executableDirectory) and does not match its original signed code")
       }
     }
@@ -329,18 +305,19 @@ final class StationHelper {
   }
 
   private func activateTarget(_ pid: pid_t) async throws {
-    try requireStationSession(config)
+    try runtime.requireSession(config)
     let target = try trackedTarget(pid)
     if target.isActive { return }
     guard target.activationPolicy != .prohibited, target.activate(options: []) else {
       throw HelperError.operation("target application could not request activation")
     }
-    let deadline = Date().addingTimeInterval(5)
+    let clock = ContinuousClock()
+    let deadline = clock.now + .seconds(5)
     while true {
       try Task.checkCancellation()
-      try requireStationSession(config)
+      try runtime.requireSession(config)
       if (try trackedTarget(pid)).isActive { return }
-      guard Date() < deadline else {
+      guard clock.now < deadline else {
         throw HelperError.operation("target application did not become active in the desktop session")
       }
       try await Task.sleep(for: .milliseconds(50))
@@ -352,7 +329,7 @@ final class StationHelper {
   /// a different binding is refused while that lease still has applications open, and
   /// otherwise replaces it.
   func bindLease(_ requested: LeaseBinding) throws -> [String: Any] {
-    try requireStationSession(config)
+    try runtime.requireSession(config)
     if let current = lease, current.binding == requested {
       // Recheck the station account's directories, as each launch does.
       guard try LaunchPolicy.load(binding: requested) == current.policy else {
@@ -369,7 +346,7 @@ final class StationHelper {
   }
 
   func launch(path: String, mode: AppLaunchMode) async throws -> [String: Any] {
-    try requireStationSession(config)
+    try runtime.requireSession(config)
     guard let policy = lease?.policy else {
       throw HelperError.unavailable("owner must bind a lease before launching apps")
     }
@@ -404,9 +381,16 @@ final class StationHelper {
     let executableCode = ExecutableCode(path: mainExecutable)
     let baseline = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
     // Refusing a running app also makes every station process running one of this
-    // bundle's executables, from here until verified release, part of this launch.
-    if try ProcessIdentity.all(uid: getuid())
+    // bundle's executables, from here until verified release, part of this launch. A
+    // tracked launch of this bundle counts while its process lives, even once it has
+    // relocated its code or its executable path has become unreadable.
+    let trackedRunning = tracked.values.contains {
+      $0.executableDirectory == executables
+        && runtime.identify($0.pid)?.isSameProcess(as: $0.identity) == true
+    }
+    let stationRunning = try runtime.stationProcesses()
       .contains(where: { isBundleExecutable($0.executable, in: executables) })
+    if trackedRunning || stationRunning
       || bundle.bundleIdentifier.map({
         NSRunningApplication.runningApplications(withBundleIdentifier: $0).contains {
           !$0.isTerminated
@@ -419,9 +403,9 @@ final class StationHelper {
     // First launch can initialize app caches before registering (Blender takes over five
     // seconds in a fresh VM). Leave time for failure cleanup within the station relay's
     // 30-second request deadline.
-    let deadline = Date().addingTimeInterval(20)
-    let app: NSRunningApplication
-    let identity: ProcessIdentity
+    let clock = ContinuousClock()
+    let deadline = clock.now + .seconds(20)
+    let outcome: (app: NSRunningApplication, pid: pid_t)
     let reply = LaunchReply()
     let throughLaunchServices = mode == .launchServices
     var launchedIdentity: ProcessIdentity?
@@ -431,8 +415,7 @@ final class StationHelper {
         // Normal macOS launch: the application is responsible for its own protected
         // data. Inheriting the helper's identity makes Chrome's profile inaccessible.
         pid = try await reply.open(
-          url, configuration: openConfiguration(policy), seconds: deadline.timeIntervalSinceNow
-        )
+          url, configuration: openConfiguration(policy), timeout: deadline - clock.now)
       } else {
         // A direct child keeps the policy's environment, and TCC treats the helper as its
         // responsible process, so it inherits the helper's Network Volumes grant.
@@ -454,22 +437,19 @@ final class StationHelper {
       guard !baseline.contains(pid) else {
         throw HelperError.operation("launch returned pre-existing PID \(pid)")
       }
-      let identityClock = ContinuousClock()
-      let identityDeadline =
-        identityClock.now
-        + .milliseconds(min(1_000, max(1, Int(deadline.timeIntervalSinceNow * 1_000))))
+      let identityDeadline = min(clock.now + .seconds(1), deadline)
       var launched: ProcessIdentity?
       repeat {
         try Task.checkCancellation()
-        try requireStationSession(config)
-        if let found = ProcessIdentity.read(pid) {
+        try runtime.requireSession(config)
+        if let found = runtime.identify(pid) {
           launched = found
           break
         }
         guard processUID(pid) == getuid() else {
           throw HelperError.operation("launch PID \(pid) exited or left the station account")
         }
-        guard identityClock.now < identityDeadline else { break }
+        guard clock.now < identityDeadline else { break }
         try await Task.sleep(for: .milliseconds(25))
       } while true
       guard let launched else {
@@ -485,10 +465,10 @@ final class StationHelper {
       try ledger.identifyLaunch(launched)
       var verified: (NSRunningApplication, ProcessIdentity)?
       var lastRegistrationState = "identity unavailable"
-      while Date() < deadline {
+      while clock.now < deadline {
         try Task.checkCancellation()
-        try requireStationSession(config)
-        if let current = ProcessIdentity.read(pid) {
+        try runtime.requireSession(config)
+        if let current = runtime.identify(pid) {
           guard current.isSameProcess(as: launched) else {
             throw HelperError.operation("launch PID \(pid) changed identity before GUI registration")
           }
@@ -497,7 +477,7 @@ final class StationHelper {
             || executableCode?.matches(pid: pid) == true
           let candidate = NSRunningApplication(processIdentifier: pid)
           lastRegistrationState =
-            "executable \(current.executable), code_authorized=\(authorized), "
+            "executable \(current.executableDescription), code_authorized=\(authorized), "
             + "registered=\(candidate != nil), terminated="
             + (candidate.map { String($0.isTerminated) } ?? "unavailable")
             + ", activation_policy="
@@ -509,7 +489,7 @@ final class StationHelper {
           // and activatable AppKit registration define a usable target.
           if authorized, let candidate, !candidate.isTerminated,
             candidate.activationPolicy != .prohibited,
-            ProcessIdentity.read(pid)?.isSameProcess(as: launched) == true
+            runtime.identify(pid)?.isSameProcess(as: launched) == true
           {
             verified = (candidate, current)
             break
@@ -529,8 +509,21 @@ final class StationHelper {
           "launch PID \(pid) did not register a live application from the requested bundle; "
             + "last observed: \(lastRegistrationState)")
       }
-      (app, identity) = verified
+      let (candidate, identity) = verified
+      // Tracked first, since activation acts only on a tracked target; recorded last, so
+      // the launch counts as done only once nothing else can fail. Until then the
+      // pending entry names this process and a failure below stops it.
+      tracked[pid] = TrackedApplication(
+        pid: pid, identity: identity, executableDirectory: executables,
+        executableCode: executableCode)
+      // A direct launch bypasses LaunchServices activation. AppKit custom views can discard
+      // left mouse events while their application is inactive.
+      try await activateTarget(pid)
+      try runtime.requireSession(config)
+      try ledger.record(identity)
+      outcome = (candidate, pid)
     } catch {
+      if let pid = launchedIdentity?.pid { tracked[pid] = nil }
       // Without LaunchServices' answer the app may still start; its entry stays for
       // release to verify.
       await stopFailedLaunch(
@@ -538,18 +531,9 @@ final class StationHelper {
         keepEntry: throughLaunchServices && !reply.answered)
       throw error
     }
-    let pid = identity.pid
-    tracked[pid] = TrackedApplication(
-      pid: pid, identity: identity, executableDirectory: executables,
-      executableCode: executableCode)
-    try ledger.record(identity)
-    // A direct launch bypasses LaunchServices activation. AppKit custom views can discard
-    // left mouse events while their application is inactive.
-    try await activateTarget(pid)
-    try requireStationSession(config)
     return [
-      "pid": Int(pid), "bundle_id": app.bundleIdentifier as Any, "path": url.path,
-      "launch_mode": mode.rawValue,
+      "pid": Int(outcome.pid), "bundle_id": outcome.app.bundleIdentifier as Any,
+      "path": url.path, "launch_mode": mode.rawValue,
     ]
   }
 
@@ -560,27 +544,44 @@ final class StationHelper {
     _ executables: String, identity: ProcessIdentity?, keepEntry: Bool
   ) async {
     func survivors() throws -> [ProcessIdentity] {
-      try ProcessIdentity.all(uid: getuid())
+      try runtime.stationProcesses()
         .filter { process in
           isBundleExecutable(process.executable, in: executables)
             || identity.map { process.isSameProcess(as: $0) } == true
         }
     }
-    for signal in [SIGTERM, SIGKILL] {
-      guard let found = try? survivors() else { return }
-      for survivor in found where ProcessIdentity.read(survivor.pid) == survivor {
-        _ = kill(survivor.pid, signal)
-      }
-      // The request may already be cancelled; wait regardless.
-      for _ in 0..<10 {
-        guard let remaining = try? survivors() else { return }
-        if remaining.isEmpty { break }
-        await Task.detached { try? await Task.sleep(for: .milliseconds(100)) }.value
-      }
+    let stopped = await stopProcesses(survivors, patience: .seconds(1)) {
+      runtime.signal($0, SIGTERM)
     }
-    if !keepEntry, let processes = try? ProcessIdentity.all(uid: getuid()) {
+    if stopped != nil, !keepEntry, let processes = try? runtime.stationProcesses() {
       try? ledger.abandonLaunch(processes: processes)
     }
+  }
+
+  /// Stops what `remaining` lists: `ask` first, then SIGKILL, waiting up to `patience`
+  /// after each round. Cleanup outlives its request, so the waits ignore cancellation. A
+  /// process is re-read before each signal, so a pid reused since the listing is never
+  /// signalled. Returns what still runs, or nil when the processes could not be listed.
+  private func stopProcesses(
+    _ remaining: () throws -> [ProcessIdentity], patience: Duration, ask: (pid_t) -> Void
+  ) async -> [ProcessIdentity]? {
+    let poll = Duration.milliseconds(100)
+    for round in 0..<2 {
+      guard let found = try? remaining() else { return nil }
+      if found.isEmpty { return [] }
+      for process in found
+      where runtime.identify(process.pid)?.isSameProcess(as: process) == true {
+        if round == 0 { ask(process.pid) } else { runtime.signal(process.pid, SIGKILL) }
+      }
+      var waited = Duration.zero
+      while waited < patience {
+        guard let left = try? remaining() else { return nil }
+        if left.isEmpty { return [] }
+        await runtime.sleepUninterrupted(poll)
+        waited += poll
+      }
+    }
+    return try? remaining()
   }
 
   /// A new instance with the policy's variables, no arguments and no user prompts. launchd
@@ -599,7 +600,7 @@ final class StationHelper {
   }
 
   func listApps() throws -> [String: Any] {
-    try requireStationSession(config)
+    try runtime.requireSession(config)
     let apps = tracked.values.compactMap { item -> [String: Any]? in
       guard let app = try? trackedTarget(item.pid) else { return nil }
       return [
@@ -611,7 +612,7 @@ final class StationHelper {
   }
 
   func listWindows(pid: pid_t?) async throws -> [String: Any] {
-    try requireStationSession(config)
+    try runtime.requireSession(config)
     if let pid { _ = try trackedTarget(pid) }
     guard CGPreflightScreenCaptureAccess() else {
       throw HelperError.unavailable("Screen Recording permission is missing")
@@ -620,26 +621,60 @@ final class StationHelper {
       false, onScreenWindowsOnly: false)
     let windows = content.windows.compactMap { window -> [String: Any]? in
       guard let app = window.owningApplication, pid == nil || app.processID == pid,
+        let geometry = windowGeometry(window.frame),
         (try? trackedTarget(app.processID)) != nil
       else { return nil }
-      return [
+      return geometry.merging([
         "window_id": Int(window.windowID), "pid": Int(app.processID),
         "title": String((window.title ?? "").prefix(512)),
-        "bundle_id": app.bundleIdentifier, "x": Int(window.frame.origin.x),
-        "y": Int(window.frame.origin.y),
-        "width": Int(window.frame.width), "height": Int(window.frame.height),
-      ]
+        "bundle_id": app.bundleIdentifier,
+      ]) { _, new in new }
     }
     return ["windows": windows]
   }
 
-  func inspect(pid: pid_t, depth: Int, maximum: Int, handle: String? = nil) throws -> [String: Any] {
+  /// A finished accessibility walk: the tree, and the handles it named for the store.
+  struct AXWalk {
+    let tree: [String: Any]
+    let handles: [(handle: String, element: AXUIElement)]
+    let count: Int
+    let truncated: Bool
+    let truncationReasons: [String]
+  }
+
+  func inspect(pid: pid_t, depth: Int, maximum: Int, handle: String? = nil) async throws
+    -> [String: Any]
+  {
     _ = try trackedTarget(pid)
     guard AXIsProcessTrusted() else {
       throw HelperError.unavailable("Accessibility permission is missing")
     }
     let rootElement = try handle.map { try handles.get($0, pid: pid) }
       ?? AXUIElementCreateApplication(pid)
+    let walk = try await Self.walkAXTree(rootElement, depth: depth, maximum: maximum)
+    // The walk ran off the main actor; the target must still be the tracked process.
+    _ = try trackedTarget(pid)
+    handles.putBatch(walk.handles, pid: pid)
+    return [
+      "pid": Int(pid), "count": walk.count, "truncated": walk.truncated,
+      "truncation_reasons": walk.truncationReasons, "tree": walk.tree,
+    ]
+  }
+
+  /// Reads an accessibility tree away from the main actor. Each AX call is synchronous
+  /// IPC into the target, and a walk can take its whole three-second budget; on the main
+  /// actor it would hold up cancellation and every other helper event meanwhile. As a
+  /// nonisolated async function it runs on the global executor, and it names the
+  /// handles it hands out for the caller to store.
+  nonisolated static func walkAXTree(_ rootElement: AXUIElement, depth: Int, maximum: Int)
+    async throws -> AXWalk
+  {
+    var named: [(handle: String, element: AXUIElement)] = []
+    func name(_ element: AXUIElement) -> String {
+      let handle = HandleStore.makeHandle()
+      named.append((handle, element))
+      return handle
+    }
     let clock = ContinuousClock()
     let deadline = clock.now + .seconds(3)
     var budget = InspectionBudget(maximumElements: maximum) { clock.now >= deadline }
@@ -675,9 +710,8 @@ final class StationHelper {
     func visit(_ element: AXUIElement, level: Int) throws -> [String: Any]? {
       try Task.checkCancellation()
       guard budget.beginElement() else { return nil }
-      let handle = handles.put(element, pid: pid)
       var node: [String: Any] = [
-        "handle": handle, "role": "", "title": NSNull(), "identifier": NSNull(),
+        "handle": name(element), "role": "", "title": NSNull(), "identifier": NSNull(),
       ]
 
       if try canInspect(element) {
@@ -791,14 +825,12 @@ final class StationHelper {
     } else {
       budget.includeRootSkeleton()
       root = [
-        "handle": handles.put(rootElement, pid: pid), "role": "", "title": NSNull(),
-        "identifier": NSNull(),
+        "handle": name(rootElement), "role": "", "title": NSNull(), "identifier": NSNull(),
       ]
     }
-    return [
-      "pid": Int(pid), "count": budget.count, "truncated": budget.truncated,
-      "truncation_reasons": budget.reasonNames, "tree": root,
-    ]
+    return AXWalk(
+      tree: root, handles: named, count: budget.count, truncated: budget.truncated,
+      truncationReasons: budget.reasonNames)
   }
 
   func action(pid: pid_t, handle: String, action: String) throws -> [String: Any] {
@@ -842,19 +874,39 @@ final class StationHelper {
     guard CGPreflightPostEventAccess() else {
       throw HelperError.unavailable("event-posting permission is missing")
     }
+    // Typing is input like any other: it gets the request's input budget, measured from
+    // the first key, rather than running on past the relay's deadline.
+    let clock = ContinuousClock()
+    let deadline = clock.now + .milliseconds(maximumIntentMilliseconds)
+    var typed = 0
     for character in text {
-      var units = Array(String(character).utf16)
-      for down in [true, false] {
-        _ = try trackedTarget(pid)
-        guard let event = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: down)
-        else {
-          throw HelperError.operation("could not create keyboard event")
-        }
-        event.flags = []
-        event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
-        event.postToPid(pid)
-        try await Task.sleep(for: .milliseconds(1))
+      guard clock.now < deadline else {
+        throw HelperError.operation(
+          "typing reached the \(maximumIntentMilliseconds / 1000)-second input budget after "
+            + "\(typed) of \(text.count) characters; type the rest in another request")
       }
+      for chunk in keyboardChunks(character) {
+        var units = chunk
+        for down in [true, false] {
+          _ = try trackedTarget(pid)
+          guard
+            let event = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: down)
+          else {
+            throw HelperError.operation("could not create keyboard event")
+          }
+          event.flags = []
+          event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+          event.postToPid(pid)
+          // Cancellation may stop typing only between keys: a posted key-down always
+          // gets its key-up, or applications that track key state see the key held.
+          if down {
+            try? await Task.sleep(for: .milliseconds(1))
+          } else {
+            try await Task.sleep(for: .milliseconds(1))
+          }
+        }
+      }
+      typed += 1
     }
     return ["pid": Int(pid), "bytes": text.utf8.count]
   }
@@ -910,8 +962,9 @@ final class StationHelper {
       }
     }
     for (key, flag) in keys {
+      // A press that fails to post never joins the flags the releases carry.
+      try postModifier(key, down: true, flags: flags.union(flag))
       flags.formUnion(flag)
-      try postModifier(key, down: true, flags: flags)
       pressed.append((key, flag))
     }
     return try await body(flags)
@@ -955,8 +1008,7 @@ final class StationHelper {
   /// conversion lands it on that window.
   private func postMouse(
     _ type: CGEventType, point: CGPoint, window: SCWindow, pid: pid_t,
-    button: CGMouseButton = .left, clickCount: Int64 = 1, flags: CGEventFlags = [],
-    releasing: Bool = false
+    clickCount: Int64 = 1, flags: CGEventFlags = [], releasing: Bool = false
   ) throws {
     if !releasing { try Task.checkCancellation() }
     _ = try trackedTarget(pid)
@@ -987,10 +1039,11 @@ final class StationHelper {
     pid: pid_t, windowID: CGWindowID, point: CGPoint, button: String, modifiers: [String],
     hold: Int
   ) async throws -> [String: Any] {
-    let types: (down: CGEventType, up: CGEventType, button: CGMouseButton)
+    // The event type names the button.
+    let types: (down: CGEventType, up: CGEventType)
     switch button {
-    case "left": types = (.leftMouseDown, .leftMouseUp, .left)
-    case "right": types = (.rightMouseDown, .rightMouseUp, .right)
+    case "left": types = (.leftMouseDown, .leftMouseUp)
+    case "right": types = (.rightMouseDown, .rightMouseUp)
     default: throw HelperError.invalid("button must be left or right")
     }
     let window = try await targetWindow(pid: pid, windowID: windowID)
@@ -1001,12 +1054,10 @@ final class StationHelper {
       // their button events do not carry coordinates into the application model.
       try postMouse(.mouseMoved, point: point, window: window, pid: pid, flags: flags)
       try await withPressedInput {
-        try postMouse(
-          types.down, point: point, window: window, pid: pid, button: types.button, flags: flags)
+        try postMouse(types.down, point: point, window: window, pid: pid, flags: flags)
       } release: {
         try postMouse(
-          types.up, point: point, window: window, pid: pid, button: types.button, flags: flags,
-          releasing: true)
+          types.up, point: point, window: window, pid: pid, flags: flags, releasing: true)
       } body: {
         if hold > 0 { try await Task.sleep(for: .milliseconds(hold)) }
       }
@@ -1165,74 +1216,80 @@ final class StationHelper {
 
   /// Releases the lease binding: the applications it tracks are closed, and the ledger is
   /// cleared once nothing it names still runs. What only the ledger names — an earlier
-  /// helper process's work — is verified gone, never terminated.
+  /// helper process's work — is verified gone, never terminated. Once begun, a release
+  /// runs to its end even if its request is cancelled.
   func release() async throws -> [String: Any] {
     handles.clear()
     lease = nil
     generation = UUID().uuidString.lowercased()
-    let pending = Array(tracked.values)
-    func alive() -> [TrackedApplication] {
-      pending.filter { ProcessIdentity.read($0.pid)?.isSameProcess(as: $0.identity) == true }
+    let pending = tracked.values.map(\.identity)
+    func alive() -> [ProcessIdentity] {
+      pending.filter { runtime.identify($0.pid)?.isSameProcess(as: $0) == true }
     }
-    for item in alive() { _ = NSRunningApplication(processIdentifier: item.pid)?.terminate() }
-    for _ in 0..<20 where !alive().isEmpty { try await Task.sleep(for: .milliseconds(100)) }
-    for item in alive() { _ = kill(item.pid, SIGKILL) }
-    for _ in 0..<20 where !alive().isEmpty { try await Task.sleep(for: .milliseconds(100)) }
-    guard alive().isEmpty else {
-      throw HelperError.operation("tracked application did not terminate")
+    let survivors = await stopProcesses(alive, patience: .seconds(2)) { pid in
+      // AppKit asks the application to quit; one AppKit no longer lists gets SIGTERM.
+      if !runtime.terminateApplication(pid) { runtime.signal(pid, SIGTERM) }
+    } ?? alive()
+    // Forget what has stopped, so only real survivors keep blocking a new binding.
+    tracked = tracked.filter { _, item in
+      survivors.contains { $0.isSameProcess(as: item.identity) }
     }
-    tracked.removeAll()
+    guard survivors.isEmpty else {
+      throw HelperError.operation(
+        "tracked application did not terminate: "
+          + survivors.map { "pid \($0.pid)" }.joined(separator: ", "))
+    }
     children = children.filter { $0.value.isRunning }
     // Also verifies what an earlier connection or helper process left in the ledger.
-    try ledger.clearAfterVerifiedCleanup(processes: ProcessIdentity.all(uid: getuid()))
+    try ledger.clearAfterVerifiedCleanup(processes: runtime.stationProcesses())
     return ["clean": true]
   }
+
+  #if TESTING
+  /// Tracks `identity` as a completed launch would, without launching an application.
+  func trackForTesting(_ identity: ProcessIdentity, executableDirectory: String) {
+    tracked[identity.pid] = TrackedApplication(
+      pid: identity.pid, identity: identity, executableDirectory: executableDirectory,
+      executableCode: nil)
+  }
+  #endif
 }
 
-/// One LaunchServices launch bounded by a deadline; records whether LaunchServices answered.
-final class LaunchReply: @unchecked Sendable {
-  private let lock = NSLock()
-  private var continuation: CheckedContinuation<pid_t, Error>?
-  private var launchServicesAnswered = false
+extension StationHelper: StationHelperServing {}
 
-  var answered: Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return launchServicesAnswered
-  }
+/// The most UTF-16 units one keyboard event carries: CGEvent keeps only the first 20 of
+/// a Unicode string and silently drops the rest.
+let keyboardEventUnits = 20
 
-  func open(_ url: URL, configuration: NSWorkspace.OpenConfiguration, seconds: TimeInterval)
-    async throws -> pid_t
-  {
-    try await withCheckedThrowingContinuation { continuation in
-      lock.lock()
-      self.continuation = continuation
-      lock.unlock()
-      NSWorkspace.shared.openApplication(at: url, configuration: configuration) { app, error in
-        // Snapshot before the async hop: the application's live PID property can
-        // change as a trampoline execs its sibling or the application exits.
-        self.finish(
-          answered: true,
-          app.map { .success($0.processIdentifier) }
-            ?? .failure(HelperError.operation(
-              "LaunchServices could not launch the application: "
-                + (error.map { String(describing: $0) } ?? "no application returned"))))
-      }
-      DispatchQueue.global().asyncAfter(deadline: .now() + max(seconds, 0)) {
-        self.finish(answered: false, .failure(HelperError.operation(
-          "LaunchServices did not launch the application before its deadline")))
-      }
+/// `character`'s UTF-16 units in pieces one keyboard event carries whole. Most characters
+/// are one piece; a longer cluster, such as an emoji sequence or a stack of combining
+/// marks, breaks between Unicode scalars, never inside a surrogate pair.
+func keyboardChunks(_ character: Character, limit: Int = keyboardEventUnits) -> [[UniChar]] {
+  var chunks: [[UniChar]] = []
+  var current: [UniChar] = []
+  for scalar in character.unicodeScalars {
+    let units = Array(String(scalar).utf16)
+    if !current.isEmpty, current.count + units.count > limit {
+      chunks.append(current)
+      current = []
     }
+    current += units
   }
+  if !current.isEmpty { chunks.append(current) }
+  return chunks
+}
 
-  private func finish(answered: Bool, _ result: Result<pid_t, Error>) {
-    lock.lock()
-    let pending = continuation
-    continuation = nil
-    if answered { launchServicesAnswered = true }
-    lock.unlock()
-    pending?.resume(with: result)
-  }
+/// A window frame in whole points, or nil for one with no usable geometry. ScreenCaptureKit
+/// can report `CGRect.null`, whose origin is infinite, and converting a non-finite or
+/// out-of-range coordinate to Int traps.
+func windowGeometry(_ frame: CGRect) -> [String: Any]? {
+  let values = [frame.origin.x, frame.origin.y, frame.size.width, frame.size.height]
+  guard !frame.isNull, values.allSatisfy({ $0.isFinite && abs($0) <= CGFloat(Int32.max) })
+  else { return nil }
+  return [
+    "x": Int(frame.origin.x), "y": Int(frame.origin.y),
+    "width": Int(frame.width), "height": Int(frame.height),
+  ]
 }
 
 func png(_ image: CGImage) -> Data? {

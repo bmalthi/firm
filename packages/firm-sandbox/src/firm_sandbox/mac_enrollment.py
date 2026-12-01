@@ -20,7 +20,7 @@ from uuid import uuid4
 from .commands import mac_sudo_command
 from .guest_control import lifecycle, save
 from .mac_station import ASSETS, DIRTY_MARKER, awake_settled, station_locks
-from .mac_vm import CONTROL_USER, PYTHON
+from .mac_vm import CONTROL_USER, ENROLLMENT_CREDENTIALS, PYTHON
 
 PREPARE_TIMEOUT = 1860
 INSTALL_TIMEOUT = 660
@@ -265,7 +265,7 @@ print(json.dumps(reply))
         "/bin/zsh", "-c", mac_sudo_command(PYTHON, "-I", "-c", script, *arguments), timeout=30
     )
     reply = json.loads(result.stdout)
-    destination = vm.root / "enrollment-credentials.txt"
+    destination = vm.root / ENROLLMENT_CREDENTIALS
     text = (f"Administrator username: {CONTROL_USER}\n"
             f"Administrator password: {reply['administrator']}\n")
     if station is not None:
@@ -283,6 +283,12 @@ print(json.dumps(reply))
         finally:
             temporary.unlink(missing_ok=True)
     return {"credentials_file": str(destination), "administrator": CONTROL_USER}
+
+
+def _forget_credentials(vm):
+    """Remove the console credentials file once enrollment needs no one at the console."""
+    (vm.root / ENROLLMENT_CREDENTIALS).unlink(missing_ok=True)
+    return {"administrator": CONTROL_USER}
 
 
 def _awake(vm, station):
@@ -398,7 +404,6 @@ def prepare(vm, app: Path, recipe):
         # rule needs no password.
         if vm._state().get("ready"):
             vm._rpc("settle-credentials", timeout=400)
-        credentials = _control_credentials(vm)
         saved_progress = vm._state().get("enrollment_progress")
         prepared = None
         if not vm.stations:
@@ -447,7 +452,7 @@ def prepare(vm, app: Path, recipe):
             # Complete means su was closed then; seal reads the policy itself, so a later
             # change to the file (a macOS update) is caught where the image is made.
             return {
-                **credentials,
+                **_forget_credentials(vm),
                 "stations": list(vm.stations),
                 "automatic_login": CONTROL_USER,
                 "complete": True,
@@ -470,6 +475,11 @@ def prepare(vm, app: Path, recipe):
                 phase = "complete" if su["su_closed"] else "console"
                 progress = {**progress, "phase": phase, "su_closed": su["su_closed"]}
                 save(vm.record, {**vm._state(), "enrollment_progress": progress})
+                # Closing su again may need the administrator at the console; once it is
+                # closed, nobody types a password into this Mac again.
+                credentials = (
+                    _forget_credentials(vm) if su["su_closed"] else _control_credentials(vm)
+                )
                 return {
                     **credentials,
                     "stations": list(vm.stations),

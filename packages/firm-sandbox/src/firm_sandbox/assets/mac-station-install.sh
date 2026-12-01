@@ -84,6 +84,15 @@ signature=$(/usr/bin/codesign -dv "$source_app" 2>&1)
 if printf '%s' "$signature" | /usr/bin/grep -q 'Signature=adhoc'; then
   [ "$mode" = development ] || { echo 'Enrolled images require persistent signing.' >&2; exit 2; }
 fi
+# An install interrupted between its renames leaves the staged copy behind, or the
+# previous helper moved aside with nothing in its place: undo that before staging.
+[ ! -L "$pending" ]
+[ ! -L "$backup" ]
+[ ! -L "$app" ]
+[ ! -e "$pending" ] || /bin/rm -rf "$pending"
+if [ -e "$backup" ]; then
+  if [ -e "$app" ]; then /bin/rm -rf "$backup"; else /bin/mv "$backup" "$app"; fi
+fi
 if [ "$mode" = update ] && [ -d "$app" ]; then
   old_requirement=$(/usr/bin/codesign -d -r- "$app" 2>&1 | /usr/bin/sed -n '/^designated => /p')
   new_requirement=$(/usr/bin/codesign -d -r- "$source_app" 2>&1 | /usr/bin/sed -n '/^designated => /p')
@@ -93,16 +102,12 @@ if [ "$mode" = update ] && [ -d "$app" ]; then
 fi
 # Never erase a dirty marker during an update or quietly kill tracked apps.
 for number in {1..$station_count}; do
-  /usr/bin/sudo -n -u "#$(($number + 501))" /bin/test ! -e \
-    "$socket_root/firmstation$number/.firm-station-helper-ledger.json" || {
+  ledger="$socket_root/firmstation$number/.firm-station-helper-ledger.json"
+  # test -e follows a link: a dangling one at the ledger's name counts as a ledger too.
+  /usr/bin/sudo -n -u "#$(($number + 501))" /bin/test ! -e "$ledger" -a ! -L "$ledger" || {
     echo 'A station helper has an unfinished application ledger; release it or replace the firm.' >&2; exit 2
   }
 done
-[ ! -e "$pending" ]
-[ ! -L "$pending" ]
-[ ! -e "$backup" ]
-[ ! -L "$backup" ]
-[ ! -L "$app" ]
 [ ! -L "$socket_root" ]
 [ ! -L "$agent" ]
 /usr/bin/ditto "$source_app" "$pending"
@@ -192,27 +197,38 @@ done
 /bin/cat > /usr/local/libexec/firm-lease-shell <<'SHELL'
 #!/bin/sh
 # ForceCommand for the leased station account: log the command, then run it.
+# sshd runs this as the station account, which is why commands.log grants that account
+# append: the log is the lease's own record of what it ran, handed to the host at
+# release as operational telemetry, not evidence the lease could not have shaped.
 # Only lease sessions find the station's Homebrew, after the system directories.
 PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/opt/homebrew/sbin
 export PATH
 user=$(/usr/bin/id -un)
 /usr/sbin/dseditgroup -o checkmember -m "$user" firmstations | /usr/bin/grep -q '^yes ' || exit 2
 cd "$HOME/scratch" || exit 2
+log="/var/log/firm-station/$user/commands.log"
+now=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
+# Below the lease admission floor (5 GiB), and only to a terminal: what a command
+# prints stays exactly its own.
 free_kib=$(/bin/df -k . | /usr/bin/awk 'END {print $4}')
-if [ "$free_kib" -lt 20971520 ]; then
+if [ -t 2 ] && [ "$free_kib" -lt 5242880 ]; then
   printf 'Mac disk space is low: %s KiB free; save work to the drive.\n' "$free_kib" >&2
 fi
 if [ -z "${SSH_ORIGINAL_COMMAND:-}" ]; then
+  printf '%s [interactive]\n' "$now" >> "$log" || exit 2
   exec /bin/zsh -l
 fi
-printf '%s %s\n' "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$SSH_ORIGINAL_COMMAND" \
-  >> "/var/log/firm-station/$user/commands.log" || exit 2
+# One line per command: a carriage return or newline in it is written as \r or \n.
+logged=$(printf '%s' "$SSH_ORIGINAL_COMMAND" | /usr/bin/awk -v ORS='\\n' '{ gsub(/\r/, "\\r"); print }')
+printf '%s %s\n' "$now" "${logged%\\n}" >> "$log" || exit 2
 exec /bin/zsh -lc "$SSH_ORIGINAL_COMMAND"
 SHELL
 /usr/sbin/chown root:wheel /usr/local/libexec/firm-lease-shell
 /bin/chmod 755 /usr/local/libexec/firm-lease-shell
 # The station account's zsh never reads startup files from its home, which every
-# lease shares and can write, so one lease cannot plant code that runs in the next.
+# lease shares and can write, so a ~/.zshrc one lease leaves never runs in the next.
+# That is startup hygiene, not isolation: Homebrew and the home's programs are shared
+# and writable, and a later lease that runs one runs what an earlier lease left.
 # sshd starts even the ForceCommand through the account's zsh (zsh -c), so the
 # redirect is made in /etc/zshenv, the only file zsh reads before the home's: it
 # points ZDOTDIR at a root-owned directory whose files set PATH and history.
@@ -230,7 +246,7 @@ ZSHRC
 /usr/sbin/chown root:wheel /usr/local/libexec/firm-lease-zsh/.zprofile /usr/local/libexec/firm-lease-zsh/.zshrc
 /bin/chmod 644 /usr/local/libexec/firm-lease-zsh/.zprofile /usr/local/libexec/firm-lease-zsh/.zshrc
 /usr/local/firm/bin/python3 -I - <<'PY'
-import os, re
+import os, re, tempfile
 from pathlib import Path
 path = Path('/etc/zshenv')
 block = """# firm-lease begin
@@ -245,9 +261,20 @@ if path.is_symlink():
     raise SystemExit('/etc/zshenv must not be a symlink')
 text = path.read_text() if path.exists() else ''
 text = re.sub(r'# firm-lease begin\n.*?# firm-lease end\n', '', text, flags=re.S)
-path.write_text(block + text)
-os.chown(path, 0, 0)
-os.chmod(path, 0o644)
+# Whole or not at all: every login shell on the Mac reads this file first.
+descriptor, draft = tempfile.mkstemp(dir=path.parent, prefix='.zshenv.', suffix='.firm-new')
+try:
+    with os.fdopen(descriptor, 'w') as stream:
+        stream.write(block + text)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.chown(draft, 0, 0)
+    os.chmod(draft, 0o644)
+    os.replace(draft, path)
+except BaseException:
+    if os.path.lexists(draft):
+        os.unlink(draft)
+    raise
 PY
 # The station account's only sudo: one simulator platform at a time, with the image's
 # Xcode. The drop-in is validated before it takes effect and must then be the rule
@@ -319,8 +346,8 @@ for number in range(1, int(sys.argv[1]) + 1):
 PY
 # The block goes at the end of sshd_config: a Match block in an included file
 # would swallow the main file's later global directives.
-/usr/local/firm/bin/python3 - <<'PY'
-import re
+/usr/local/firm/bin/python3 -I - <<'PY'
+import os, re, stat, subprocess, tempfile
 from pathlib import Path
 path = Path('/etc/ssh/sshd_config')
 block = """# firm-lease begin
@@ -338,10 +365,30 @@ Match Group firmstations
     ForceCommand /usr/local/libexec/firm-lease-shell
 # firm-lease end
 """
+if path.is_symlink():
+    raise SystemExit('/etc/ssh/sshd_config must not be a symlink')
+original = path.stat()
 text = re.sub(r'# firm-lease begin\n.*?# firm-lease end\n', '', path.read_text(), flags=re.S)
 if not text.endswith('\n'):
     text += '\n'
-path.write_text(text + block)
+# A configuration sshd refuses would lock everyone out of the Mac, the host included:
+# the new one is checked whole before it replaces the one in use.
+descriptor, draft = tempfile.mkstemp(dir=path.parent, prefix='.sshd_config.', suffix='.firm-new')
+try:
+    with os.fdopen(descriptor, 'w') as stream:
+        stream.write(text + block)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.chown(draft, original.st_uid, original.st_gid)
+    os.chmod(draft, stat.S_IMODE(original.st_mode))
+    checked = subprocess.run(['/usr/sbin/sshd', '-t', '-f', draft], capture_output=True, text=True)
+    if checked.returncode:
+        raise SystemExit('sshd refuses the lease block: ' + checked.stderr.strip())
+    os.replace(draft, path)
+except BaseException:
+    if os.path.lexists(draft):
+        os.unlink(draft)
+    raise
 PY
 /usr/sbin/sshd -t
 if /usr/sbin/dseditgroup -o read com.apple.access_ssh >/dev/null 2>&1; then

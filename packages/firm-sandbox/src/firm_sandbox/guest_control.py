@@ -8,7 +8,6 @@ import logging
 import os
 import select
 import signal
-import stat
 import subprocess
 import tempfile
 import time
@@ -16,6 +15,7 @@ from functools import wraps
 from pathlib import Path
 
 from .host_network import Boundary
+from .host_paths import UnsafePrivateFile, atomic_write_json, read_private_json
 from .locking import lifecycle_locked
 
 MAX_FILE = 8 * 1024 * 1024
@@ -67,22 +67,14 @@ def private_directory(path: Path):
 
 
 def read_record(path: Path):
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-        raise ValueError(f"Unsafe VM record: {path}")
-    if info.st_size > 1024 * 1024:
-        raise ValueError("VM record too large")
-    return json.loads(path.read_text())
+    try:
+        return read_private_json(path)
+    except UnsafePrivateFile as exc:
+        raise ValueError(f"Unsafe VM record: {exc}") from None
 
 
 def save(path: Path, value):
-    temporary = path.with_suffix(".new")
-    with temporary.open("w") as stream:
-        json.dump(value, stream, indent=2)
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.chmod(0o600)
-    temporary.replace(path)
+    atomic_write_json(path, value, indent=2)
 
 
 def control_request(vm, controller_argv, operation, *, timeout=120, **payload):

@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib.util
+import json
 import os
 import shutil
 import signal
@@ -237,8 +238,68 @@ def test_a_relayed_signal_stops_the_download_instead_of_orphaning_it(
     finally:
         supervisor.kill()
         supervisor.wait()
+        supervisor.stderr.close()
     assert _gone(pid_file)
     os.close(installer.install_lock(lock))  # and the lock went with the supervisor
+
+
+def _detached_install(tmp_path, sudo_uid):
+    """A real install as a station's detached sudo would leave it: lock held, download running."""
+    pid_file, lock = tmp_path / "pid", str(tmp_path / "install.lock")
+    harness = (
+        "import importlib.util, sys; "
+        f"spec = importlib.util.spec_from_file_location('installer', {str(ASSET)!r}); "
+        "module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); "
+        f"module.install_lock.__defaults__ = ({lock!r},); "
+        f"raise SystemExit(module.install([sys.executable, '-c', "
+        f"{SLEEPER.format(path=str(pid_file))!r}]))"
+    )
+    supervisor = subprocess.Popen(
+        [sys.executable, "-c", harness], stderr=subprocess.DEVNULL,
+        env={**os.environ, "SUDO_UID": str(sudo_uid)},
+    )
+    _wait_for(pid_file)
+    return supervisor, pid_file, lock
+
+
+def test_the_lock_says_who_started_the_install_and_a_release_stops_only_its_own(
+    installer, tmp_path, monkeypatch
+):
+    from firm_sandbox import mac_vm_guest as guest
+
+    supervisor, pid_file, lock = _detached_install(tmp_path, 502)
+    monkeypatch.setattr(guest, "PLATFORM_INSTALL_LOCK", Path(lock))
+    try:
+        expires = time.monotonic() + 10
+        while (record := json.loads(Path(lock).read_text() or "{}")).get("pgid") is None:
+            assert time.monotonic() < expires, "the download's group was never recorded"
+            time.sleep(0.05)
+        download = int(pid_file.read_text())
+        assert record == {"pid": supervisor.pid, "pgid": download, "sudo_uid": 502}
+        # Another station's release, or the control account's, leaves it alone.
+        assert guest.station_platform_install({"uid": 503}) is None
+        installer_found = guest.station_platform_install({"uid": 502})
+        assert installer_found == {"pid": supervisor.pid, "pgid": download}
+        guest.reap_platform_install(installer_found, time.monotonic() + 20)
+        assert supervisor.wait(timeout=20) == 1
+        assert guest.station_platform_install({"uid": 502}) is None
+    finally:
+        supervisor.kill()
+        supervisor.wait()
+    assert _gone(pid_file)
+
+
+def test_an_install_the_control_account_started_belongs_to_no_station(installer, tmp_path):
+    descriptor = installer.install_lock(str(tmp_path / "install.lock"))
+    try:
+        installer.record_install(descriptor, 4242, environ={"SUDO_UID": "501"})
+        assert json.loads((tmp_path / "install.lock").read_text()) == {
+            "pid": os.getpid(), "pgid": 4242, "sudo_uid": 501,
+        }
+        installer.record_install(descriptor, environ={})
+        assert json.loads((tmp_path / "install.lock").read_text())["sudo_uid"] is None
+    finally:
+        os.close(descriptor)
 
 
 def test_every_signal_sudo_relays_is_handled(installer):
@@ -283,7 +344,7 @@ XCODE_CHAIN = [
 @pytest.mark.parametrize("fault", [
     None, "outside", "relative", "nested", "symlinked", "missing", "link", "owner", "writable",
     "world-writable", "parent-owner", "parent-writable", "parent-link", "parent-file",
-    "developer-writable", "app-owner", "app-writable", "app-link", "root-owned",
+    "developer-writable", "app-owner", "app-writable", "app-link", "root-owned", "acl",
 ])
 def test_xcodebuild_and_every_component_up_to_the_app_must_be_trusted(
     installer, monkeypatch, fault
@@ -344,6 +405,10 @@ def test_xcodebuild_and_every_component_up_to_the_app_must_be_trusted(
 
     monkeypatch.setattr(installer.os, "lstat", lstat)
     monkeypatch.setattr(installer.os.path, "realpath", real["realpath"])
+    # A 0755 directory an ACL lets a group write is as writable as a 0775 one.
+    monkeypatch.setattr(installer, "has_write_acl", lambda path: (
+        fault == "acl" and path == XCODE + "/usr/bin"
+    ))
     if fault in (None, "root-owned"):
         assert installer.xcodebuild(selected + "\n") == XCODE + "/usr/bin/xcodebuild"
         assert visited == XCODE_CHAIN
@@ -394,6 +459,9 @@ def test_seal_pins_the_bytes_the_installer_writes(installer, seal):
 
 @pytest.mark.parametrize("fault", [
     None, "none", "file", "directory", "app", "world", "symlink", "symlinked-app", "other-app",
+    pytest.param("acl", marks=pytest.mark.skipif(sys.platform != "darwin", reason="macOS ACL")),
+    pytest.param("deny-acl",
+                 marks=pytest.mark.skipif(sys.platform != "darwin", reason="macOS ACL")),
 ])
 def test_seal_refuses_an_xcode_with_a_group_or_world_writable_entry(
     seal, tmp_path, monkeypatch, fault
@@ -428,11 +496,20 @@ def test_seal_refuses_an_xcode_with_a_group_or_world_writable_entry(
         (applications / "Xcode.app").symlink_to(tmp_path)
     elif fault == "other-app":
         other.chmod(0o777)
-    if fault in (None, "none", "symlink", "symlinked-app", "other-app"):
-        seal.verify_xcode_permissions()
-    else:
-        with pytest.raises(SystemExit, match="group- or world-writable entry"):
+    elif fault in ("acl", "deny-acl"):
+        # 0755 throughout, but an ACL entry can still let a group change xcodebuild; an
+        # "everyone deny delete", as macOS puts on its own directories, grants nothing.
+        entry = "group:staff allow write" if fault == "acl" else "everyone deny delete"
+        subprocess.run(["/bin/chmod", "+a", entry, str(tool)], check=True)
+    try:
+        if fault in (None, "none", "symlink", "symlinked-app", "other-app", "deny-acl"):
             seal.verify_xcode_permissions()
+        else:
+            with pytest.raises(SystemExit, match="group- or world-writable entry"):
+                seal.verify_xcode_permissions()
+    finally:
+        if fault in ("acl", "deny-acl"):
+            subprocess.run(["/bin/chmod", "-N", str(tool)], check=True)
     assert "verify_xcode_permissions()" in (ASSETS / "mac-station-seal.py").read_text()
 
 

@@ -3,7 +3,6 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from firm_sandbox import Layout
 from test_agy_credentials import account
 from test_codex_provider import invocation
 
@@ -11,7 +10,6 @@ from firm_runtime import agy_launch
 from firm_runtime.agy_provider import (
     AgyProvider,
     native_model_id,
-    parse_failed_tool_calls,
     parse_result,
     parse_summary,
     parse_tool_calls,
@@ -22,6 +20,7 @@ from firm_runtime.prompt_records import record_inputs
 from firm_runtime.provider_contract import ProviderSetupError, RoleLaunchRequest
 from firm_runtime.provider_support import render_invocation, standing, summary_instructions
 from firm_runtime.summaries import SummaryLaunch
+from firm_sandbox import Layout
 
 FIXTURES = Path(__file__).resolve().parents[3] / "tools/tests/fixtures/agy"
 
@@ -616,7 +615,6 @@ def test_tool_errors_do_not_fail_activation(firm):
     logs = encode(events)
     expected_name = "mcp__firm__peek" if firm else name
     assert parse_tool_calls(logs) == {expected_name: 1}
-    assert parse_failed_tool_calls(logs) == {expected_name: 1}
     result = parse_result(logs, 0)
     assert result.success
 
@@ -938,3 +936,121 @@ def test_role_mcp_timeout_is_a_json_integer(monkeypatch, configured, written):
     assert server["timeoutSeconds"] == written
     assert type(server["timeoutSeconds"]) is int
     assert f'"timeoutSeconds": {written}' in json.dumps(server)
+
+
+GUEST_ENVIRONMENT = {
+    "PATH": "/usr/bin",
+    "SHELL": "/bin/bash",
+    "HTTPS_PROXY": "http://proxy",
+    "XDG_RUNTIME_DIR": "/run/user/1",
+    "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1/bus",
+    "DOCKER_HOST": "unix:///run/user/1/docker.sock",
+    "DOCKER_CONFIG": "/home/role/.docker",
+    "FIRM_CREDENTIALS_DIR": "/run/firm/credentials",
+    "FIRM_GITHUB_URL": "http://firm/github/token",
+    "GIT_AUTHOR_NAME": "role",
+    "GIT_COMMITTER_EMAIL": "role@example.invalid",
+    "GIT_CONFIG_COUNT": "1",
+    "FIRM_ACTIVATION_TOKEN": "admission-secret",
+    "FIRM_SUMMARY_TOKEN": "summary-secret",
+    "GEMINI_API_KEY": "cloud-secret",
+}
+
+
+@pytest.mark.parametrize("mode", ["role", "tool_free"])
+def test_guest_environment_keeps_role_tooling_only_for_roles(monkeypatch, tmp_path, mode):
+    for key, value in GUEST_ENVIRONMENT.items():
+        monkeypatch.setenv(key, value)
+    env = agy_launch._environment(tmp_path, mode)
+    for key in ("PATH", "SHELL", "HTTPS_PROXY", "XDG_RUNTIME_DIR"):
+        assert env[key] == GUEST_ENVIRONMENT[key]
+    role_only = (
+        "DBUS_SESSION_BUS_ADDRESS", "DOCKER_HOST", "DOCKER_CONFIG", "FIRM_CREDENTIALS_DIR",
+        "FIRM_GITHUB_URL", "GIT_AUTHOR_NAME", "GIT_COMMITTER_EMAIL", "GIT_CONFIG_COUNT",
+    )
+    for key in role_only:
+        # The summary's credentials directory holds its summary token, never role tools.
+        assert (env.get(key) == GUEST_ENVIRONMENT[key]) is (mode == "role"), key
+    assert not {"FIRM_ACTIVATION_TOKEN", "FIRM_SUMMARY_TOKEN", "GEMINI_API_KEY"} & env.keys()
+
+
+def test_launcher_runs_the_native_child_with_its_mode_environment(monkeypatch, tmp_path):
+    import io
+
+    seen = {}
+
+    class Process:
+        pid = 1
+        stdout = io.BytesIO(b"")
+
+        def wait(self, timeout=None):
+            return 0
+
+    def popen(command, *, env, **_kwargs):
+        seen.update(env)
+        return Process()
+
+    monkeypatch.setenv("FIRM_GITHUB_URL", "http://firm/github/token")
+    monkeypatch.setattr(agy_launch.subprocess, "Popen", popen)
+    monkeypatch.setattr(agy_launch.os, "killpg", lambda *_: None)
+    assert agy_launch._run(["/synthetic/agy", "--print="], tmp_path, "tool_free") == 0
+    assert "FIRM_GITHUB_URL" not in seen
+
+
+def test_invalid_launch_inputs_are_setup_errors_never_raw_value_errors(tmp_path):
+    credential = account(tmp_path, expiry=4102444800)
+    with pytest.raises(ProviderSetupError) as executable:
+        AgyProvider(model="gemini-4-neon", effort="high", auth_file=credential,
+                    executable="x" * 200)
+    assert (executable.value.category, executable.value.code) == ("config", "invalid_executable")
+    adapter = AgyProvider(model="gemini-4-neon", effort="high", auth_file=credential)
+    with pytest.raises(ProviderSetupError) as session:
+        adapter._spec(
+            role_id="r", run_id="run", session_id="not-a-uuid", mode="tool_free",
+            layout=Layout(), model=adapter.model, effort=adapter.effort, instructions="x",
+            prompt="x", start_url="http://firm/summary/start", token="t",
+        )
+    assert (session.value.category, session.value.code) == ("config", "invalid_invocation")
+    for call, url in (
+        (invocation(context={"employee_id": "no-address"}), "http://firm/mcp"),
+        (invocation(), "ftp://firm/mcp"),
+    ):
+        with pytest.raises(ProviderSetupError) as caught:
+            adapter.build_spec(
+                RoleLaunchRequest(
+                    invocation=call, role_id="r", run_id="run", mcp_url=url,
+                    provider_session_id=None, offered_tools=("peek",),
+                ),
+                layout=Layout(),
+            )
+        assert (caught.value.category, caught.value.code) == ("config", "invalid_invocation")
+
+
+def test_parser_api_matches_the_other_providers():
+    from firm_runtime import claude_provider, codex_provider
+
+    api = {"parse_result", "parse_usage", "parse_tool_calls", "parse_summary",
+           "parse_subscription"}
+    for adapter in (AgyProvider, claude_provider.ClaudeProvider, codex_provider.CodexProvider):
+        assert {name for name in dir(adapter) if name.startswith("parse_")} == api
+
+
+def test_specs_stage_the_guest_helper(tmp_path):
+    from firm_runtime import guest_support
+
+    credential = account(tmp_path, expiry=4102444800)
+    adapter = AgyProvider(model="gemini-4-neon", effort="high", auth_file=credential)
+    spec = adapter._spec(
+        role_id="r", run_id="run", session_id=str(uuid4()), mode="tool_free",
+        layout=Layout(), model=adapter.model, effort=adapter.effort, instructions="x",
+        prompt="x", start_url="http://firm/summary/start", token="t",
+    )
+    assert spec.secrets["guest-support"] == Path(guest_support.__file__).read_bytes()
+
+
+def test_print_timeout_reports_unreadable_expiry_as_value_error(tmp_path):
+    path = tmp_path / "auth"
+    for document in ({"token": {"expiry": 7}}, {"token": []}, [], {"other": 1}):
+        path.write_text(json.dumps(document))
+        with pytest.raises(ValueError):
+            agy_launch._print_timeout(path)

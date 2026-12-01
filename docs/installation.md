@@ -113,7 +113,7 @@ Write three files inside `"$FIRM_DIR"`:
      provider = "codex"
      max_active = 4
      ```
-   * **Single-model account override:** Automatic staffing (`gpt-6.1-terra` / `gpt-6.2-sol` / `gpt-6.2-astra` for Codex; `sonnet` / `opus` / `fable` for Claude), correspondence `[summary]`, and `[llm]` guest CLI calls each have their own default models. If the user's account only has access to a single model (`<MODEL>`), pin all three in `firm.toml`:
+   * **Single-model account override:** Automatic staffing (`gpt-6.1-terra` / `gpt-6.2-sol` / `gpt-6.2-astra` for Codex; `sonnet` / `opus` / `fable` for Claude; `gemini-4-hydrogen` / `gemini-4-neon` / `gemini-4-neon` for AGY), correspondence `[summary]`, and `[llm]` guest CLI calls each have their own default models. If the user's account only has access to a single model (`<MODEL>`), pin all three in `firm.toml`:
      ```toml
      max_active = 2
      staffing = false
@@ -218,7 +218,7 @@ Every guest VM's network interfaces are locked down at the host boundary: there 
 * **Web Search works out of the box:** Provider-native web search (`web_search` in Codex, `WebSearch` in Claude Code, and `search_web` in AGY roles and guest CLI runs) is enabled by default and executes on the provider's servers over the pre-allowed provider API hosts. Firm denies AGY's native page fetch (`read_url`); AGY tool-free runs do not enable search.
 * **Default mode (`egress = "observe"`):** Allows all public HTTP/HTTPS hosts while blocking private/loopback/LAN ranges and logging per-role traffic. Observe is the default because the baseline already includes GitHub, PyPI, npm and Docker Hub, which can receive data, so hostname allowlisting offers little protection while blocking legitimate sites.
 * **Stricter opt-in (`egress = "enforce"`):** Allows the built-in baseline, `[network] allow_hosts`, and owner-granted hosts:
-  * **Providers & Web Search:** `*.anthropic.com`, `*.claude.com`, `*.openai.com`, `chatgpt.com`, `*.chatgpt.com`
+  * **Providers & Web Search:** `*.anthropic.com`, `*.claude.com`, `*.openai.com`, `chatgpt.com`, `*.chatgpt.com`, and for AGY `www.googleapis.com`, `daily-cloudcode-pa.googleapis.com`
   * **GitHub & Containers:** `github.com`, `*.github.com`, `*.githubusercontent.com`, `ghcr.io`, `*.docker.com`, `*.docker.io`
   * **Package Registries & OS Mirrors:** `pypi.org`, `files.pythonhosted.org`, `astral.sh`, `releases.astral.sh`, `registry.npmjs.org`, `nodejs.org`, `*.ubuntu.com`, `*.debian.org`, `formulae.brew.sh`, `*.apple.com`, `*.cdn-apple.com`
   * Unlisted third-party domains return HTTP `403`. When a role needs an unlisted host for `curl`, `WebFetch`, or an SDK call, it calls `request_access(kind="network_host", resource="...", purpose="...")`, which creates a pending **Owner Request** you can grant in the console or via `firm requests DIRECTORY grant <id>` / `firm network DIRECTORY allow <host>`.

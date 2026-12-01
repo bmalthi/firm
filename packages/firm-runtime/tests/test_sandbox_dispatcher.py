@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from firm_sandbox import Layout, Organization, Run, RunSpec
 from runtime_test_support import FakeProvider, FakeSandbox
 
 from firm_runtime.errors import FirmError
@@ -17,9 +16,14 @@ from firm_runtime.provider_contract import (
     SubscriptionObservation,
 )
 from firm_runtime.runtime import Runtime
-from firm_runtime.sandbox_dispatcher import SandboxDispatcher, _offered_catalog
+from firm_runtime.sandbox_dispatcher import (
+    SandboxDispatcher,
+    _MappingProviderPool,
+    _offered_catalog,
+)
 from firm_runtime.store import OWNER, Store
 from firm_runtime.workspaces import grants_for, sandbox_role_id, sandbox_run_id
+from firm_sandbox import Layout, Organization, Run, RunSpec
 
 
 @pytest.fixture
@@ -1160,6 +1164,28 @@ def test_recent_activity_does_not_prevent_owner_hard_stop(system):
             result = runtime._activation(db, invocation.activation_id)
         assert result["state"] == "interrupted"
         assert result["failure_category"] == "owner_stop"
+
+
+def test_firm_stopping_keeps_a_timeout_already_claimed(system):
+    runtime, box, _ = system
+    with host(system) as dispatcher:
+        dispatcher.start()
+        invocation = launch(dispatcher, runtime)
+        with runtime.store.transaction() as db:
+            db.execute(
+                "UPDATE sandbox_runs SET stop_cause='timeout' WHERE activation_id=?",
+                (invocation.activation_id,),
+            )
+        # Reconciliation that sees the firm stopping does not rewrite the claimed cause.
+        runtime.stop(force=True)
+        dispatcher.reconcile()
+        with runtime.store.read() as db:
+            row = db.execute(
+                "SELECT stop_cause FROM sandbox_runs WHERE activation_id=?",
+                (invocation.activation_id,),
+            ).fetchone()
+        assert row["stop_cause"] == "timeout"
+        assert len(box.stops) == 1
 
 
 def test_activity_refreshes_only_the_calling_role(system):
@@ -2780,3 +2806,138 @@ def test_renewal_after_expiry_selection_skips_disposal(system, monkeypatch):
         assert box.disposals == [] and box.retirements == []
         with runtime.store.read() as db:
             assert runtime._activation(db, analyst.activation_id)["cleaned_up_at"] is None
+
+
+def _hooks(runtime):
+    return {
+        "provision_role": runtime.lifecycle.provision_role,
+        "layout_for": runtime.lifecycle.layout_for,
+        "discovery": runtime.discovery.files,
+        "messaging": runtime.messaging.files,
+        "hosts": runtime.hosts.sandbox,
+        "summaries": runtime.summary_service.provider,
+    }
+
+
+def test_closing_the_host_restores_every_runtime_hook_and_offline_hiring(system):
+    runtime, box, provider = system
+    before = _hooks(runtime)
+    runner = SimpleNamespace(close=lambda: None, pending_launches=set)
+    with SandboxDispatcher(
+        runtime,
+        box,
+        _MappingProviderPool(runtime, {"codex": provider}, summary_runner=runner),
+        mcp_url="http://127.0.0.1:9000/mcp",
+    ) as dispatcher:
+        during = _hooks(runtime)
+        assert all(during[name] is not before[name] for name in before)
+        assert during["summaries"] is runner
+    after = _hooks(runtime)
+    assert all(after[name] is before[name] for name in before)
+    assert dispatcher._pool is None and dispatcher._summary_runner is None
+    assert dispatcher._subscription_events == {} and dispatcher._hooks == []
+    # The offline default layout is back, so hiring works with no host open.
+    hired = runtime.lifecycle.hire("founder", "offline", "Work", request_id="offline")
+    assert hired["employee_id"]
+
+
+def test_a_failed_open_restores_hooks_and_releases_pool_and_locks(system, monkeypatch):
+    from firm_runtime import sandbox_dispatcher
+
+    runtime, box, provider = system
+    before = _hooks(runtime)
+
+    def broken(_runtime):
+        raise RuntimeError("catalog unavailable")
+
+    monkeypatch.setattr(sandbox_dispatcher, "role_tool_catalog", broken)
+    failing = host(system)
+    with pytest.raises(RuntimeError, match="catalog unavailable"):
+        failing.__enter__()
+    assert _hooks(runtime) == before
+    assert failing._pool is None and failing._locks == [] and failing._hooks == []
+    monkeypatch.undo()
+    with host(system) as dispatcher:
+        dispatcher.start()
+        launch(dispatcher, runtime)
+
+
+def test_a_failed_launch_record_on_a_managed_role_holds_no_shared_dependency(
+    system, monkeypatch, caplog
+):
+    from firm_runtime import sandbox_dispatcher
+
+    runtime, box, _ = system
+    with_account(runtime)
+
+    def full_disk(*args, **kwargs):
+        raise OSError("No space left on device: /secret/path")
+
+    monkeypatch.setattr(sandbox_dispatcher, "record_inputs", full_disk)
+    with host(system) as dispatcher:
+        dispatcher.start()
+        assert dispatcher.tick() == []
+        assert runtime.accounts.status()["incidents"] == []
+        assert runtime.status()["state"] == "running"
+        (activation,) = activations(runtime)
+        assert (activation["state"], activation["failure_category"]) == (
+            "interrupted", "transient",
+        )
+        with runtime.store.read() as db:
+            assert runtime.store.role(db, "founder")["attempt_count"] == 1
+    assert "OSError" in caplog.text and "/secret/path" not in caplog.text
+
+
+def test_activation_gate_settlement_keeps_a_stop_cause_claimed_since_the_snapshot(system):
+    runtime, box, provider = system
+    provider.parse_result = lambda *_: SimpleNamespace(
+        provider_session_id=None,
+        success=False,
+        error=SimpleNamespace(kind="activation_gate", category="unknown"),
+    )
+    with host(system) as dispatcher:
+        dispatcher.start()
+        (invocation,) = dispatcher.tick()
+        for future in dispatcher._launches.values():
+            future.result(timeout=2)
+        dispatcher.tick()
+        runtime.stop()
+        (row,) = dispatcher._records(active_only=True)
+        assert (row["state"], row["stop_cause"]) == ("admitted", None)
+        with runtime.store.transaction() as db:
+            db.execute(
+                "UPDATE sandbox_runs SET stop_cause='timeout' WHERE activation_id=?",
+                (invocation.activation_id,),
+            )
+        settled = []
+        dispatcher._finish_run = lambda row, *args, **kwargs: settled.append(row["stop_cause"])
+        run, info = box.inventory()[row["run_id"]]
+        dispatcher._finish_exited_run(row, run, info, b"gate closed")
+        assert settled == ["timeout"]
+        with runtime.store.read() as db:
+            assert db.execute(
+                "SELECT stop_cause FROM sandbox_runs WHERE activation_id=?",
+                (invocation.activation_id,),
+            ).fetchone()[0] == "timeout"
+
+
+def test_failed_launch_calls_are_logged_and_reconciled_once_per_tick(system, caplog):
+    runtime, box, _ = system
+    runtime.lifecycle.hire("founder", "analyst", "Work", request_id="analyst")
+    box.start_error_after_create = True
+    with host(system) as dispatcher:
+        dispatcher.start()
+        launched = dispatcher.tick()
+        assert len(launched) == 2
+        for future in dispatcher._launches.values():
+            with pytest.raises(OSError):
+                future.result(timeout=2)
+        calls = []
+        reconcile = dispatcher.reconcile
+        dispatcher.reconcile = lambda: calls.append(1) or reconcile()
+        dispatcher.tick()
+        assert calls == [1]
+        assert caplog.text.count("Sandbox launch call for") == 2
+        assert len(runtime.status()["active"]) == 2
+        dispatcher.stop(force=True)
+        dispatcher.tick()

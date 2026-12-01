@@ -1,15 +1,16 @@
 import errno
+import json
 import os
 import signal
 import socket
+import threading
 import time as wall_time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from firm_sandbox import Config, Layout
-from firm_sandbox.file_server import FileServer, local_runner
+from linux_guest_sim import local_runner
 
 import firm_runtime.sandbox_dispatcher as sandbox_dispatcher
 from firm_runtime import foreground
@@ -24,6 +25,8 @@ from firm_runtime.hosting import LocalServer
 from firm_runtime.notify import OwnerNotifier
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store
+from firm_sandbox import Config, Layout
+from firm_sandbox.file_server import FileServer
 
 
 def test_stop_cancels_a_pending_resume_request():
@@ -550,6 +553,111 @@ def test_signal_after_start_closes_a_waiting_host_once_firm_is_stopped(
     assert "closing the host after the signal" in capsys.readouterr().out
 
 
+def test_a_signal_while_waiting_for_resume_closes_without_waiting_again(
+    tmp_path, monkeypatch, capsys
+):
+    runtime = _runtime(tmp_path)
+    config = _sandbox_config(tmp_path)
+    handlers = {}
+
+    def install(sig, handler):
+        handlers[sig] = handler
+        return None
+
+    monkeypatch.setattr(foreground.signal, "signal", install)
+    tick = foreground.SandboxDispatcher.tick
+    armed = []
+
+    def stop_once(dispatcher):
+        if runtime.status()["state"] == "running":
+            runtime.stop()
+        result = tick(dispatcher)
+        armed.append(runtime.status()["state"] == "stopped")
+        return result
+
+    monkeypatch.setattr(foreground.SandboxDispatcher, "tick", stop_once)
+    status = runtime.status
+    stopped_reads = []
+
+    def signal_before_the_wait():
+        value = status()
+        if any(armed) and value["state"] == "stopped":
+            stopped_reads.append(True)
+            # The first read closes the pass; the next opens the pass that would wait.
+            if len(stopped_reads) == 2:
+                handlers[signal.SIGTERM](signal.SIGTERM, None)
+        return value
+
+    monkeypatch.setattr(runtime, "status", signal_before_the_wait)
+    consumed = []
+
+    def wait(control, timeout=1.0):
+        consumed.append(True)
+        return False, False
+
+    monkeypatch.setattr(foreground.HostControl, "consume", wait)
+    _serve(monkeypatch, runtime, config, wait_for_resume=True)
+    assert consumed == []
+    assert "closing the host after the signal" in capsys.readouterr().out
+
+
+def test_unconfirmed_vm_shutdown_after_failed_start_paces_the_loop(tmp_path, monkeypatch):
+    runtime = _runtime(tmp_path)
+    config = _sandbox_config(tmp_path)
+    monkeypatch.setattr(foreground.Config, "load", lambda path: config)
+    monkeypatch.setattr(foreground, "Sandbox", Box)
+    monkeypatch.setattr(foreground, "LocalServer", Server)
+    monkeypatch.setattr(
+        foreground, "OwnerNotifier", lambda: OwnerNotifier(runner=lambda argv: None)
+    )
+    sleeps = []
+    monkeypatch.setattr(foreground, "time", SimpleNamespace(sleep=sleeps.append))
+    monkeypatch.setattr(sandbox_dispatcher, "ingest_public_profiles", lambda *args, **kwargs: None)
+    monkeypatch.setattr(foreground.AnalysisObserver, "resources", lambda self: None)
+
+    def fail_start(dispatcher):
+        dispatcher.sandbox.up()
+        dispatcher._infrastructure_state("unknown")
+        raise RuntimeError("Linux VM provisioning failed")
+
+    monkeypatch.setattr(sandbox_dispatcher.SandboxDispatcher, "start", fail_start)
+    original_stop = sandbox_dispatcher.SandboxDispatcher.stop
+    forced = []
+
+    def count_stop(dispatcher, force=False):
+        forced.append(runtime.status()["state"])
+        return original_stop(dispatcher, force=force)
+
+    monkeypatch.setattr(sandbox_dispatcher.SandboxDispatcher, "stop", count_stop)
+    original_tick = sandbox_dispatcher.SandboxDispatcher.tick
+    passes = []
+
+    def unconfirmed_shutdown(dispatcher):
+        passes.append(runtime.status()["state"])
+        assert len(passes) < 50, "the host loop is spinning"
+        if len(passes) < 4:
+            # The firm is stopped, but the VM's shutdown has not been confirmed yet.
+            if runtime.status()["state"] == "stopping":
+                original_tick(dispatcher)
+            dispatcher._infrastructure_state("unknown")
+            return None
+        return original_tick(dispatcher)
+
+    monkeypatch.setattr(sandbox_dispatcher.SandboxDispatcher, "tick", unconfirmed_shutdown)
+    waits = []
+
+    def close_when_confirmed(control, timeout=1.0):
+        waits.append(True)
+        return False, True
+
+    monkeypatch.setattr(foreground.HostControl, "consume", close_when_confirmed)
+    foreground.serve(runtime, sandbox_config=config.root / "sandbox.toml", wait_for_resume=True)
+    assert waits == [True]
+    # Every pass that did not wait for the owner slept instead of spinning.
+    assert len(sleeps) >= len(passes) - 1
+    assert "stopping" not in forced[1:]
+
+
 @pytest.mark.parametrize("mismatch", ["directory", "id"])
 def test_wrong_firm_configuration_is_refused_before_sandbox_creation(
     tmp_path, monkeypatch, mismatch
@@ -703,7 +811,7 @@ def test_console_reconnect_probe_rejects_a_stale_or_different_http_service(tmp_p
         seen["cookie"] = request.headers["Cookie"]
         raise urllib.error.HTTPError(request.full_url, 401, "unauthorized", {}, None)
 
-    monkeypatch.setattr(foreground.urllib.request, "urlopen", stale)
+    _patch_opener(monkeypatch, stale)
     assert foreground._console_alive(record, durable) is False
     assert seen["cookie"] == f"firm_owner_console_127.0.0.1_8766={'B' * 43}"
 
@@ -724,18 +832,97 @@ def test_console_reconnect_probe_rejects_a_stale_or_different_http_service(tmp_p
                 {"principal": "owner", "firm_id": self.firm_id, "console_scope": self.scope}
             ).encode()
 
-    monkeypatch.setattr(
-        foreground.urllib.request,
-        "urlopen",
-        lambda request, timeout: Response("other-firm", "wrong-scope"),
-    )
+    _patch_opener(monkeypatch, lambda request, timeout: Response("other-firm", "wrong-scope"))
     assert foreground._console_alive(record, durable) is False
-    monkeypatch.setattr(
-        foreground.urllib.request,
-        "urlopen",
-        lambda request, timeout: Response("expected-firm", record["console_scope"]),
+    _patch_opener(
+        monkeypatch, lambda request, timeout: Response("expected-firm", record["console_scope"])
     )
     assert foreground._console_alive(record, durable) is True
+
+
+def _patch_opener(monkeypatch, open_request):
+    """Replace the redirect-refusing console opener with a canned response."""
+
+    def build_opener(*handlers):
+        assert foreground._NoRedirect in handlers
+        return SimpleNamespace(open=open_request)
+
+    monkeypatch.setattr(foreground.urllib.request, "build_opener", build_opener)
+
+
+def test_console_probe_does_not_follow_a_redirect_with_the_owner_cookie(tmp_path):
+    import http.server
+
+    from firm_runtime.console import console_scope
+
+    durable = tmp_path / "durable"
+    durable.mkdir()
+    key_file = durable / "console-key"
+    key_file.write_text("D" * 43, encoding="ascii")
+    key_file.chmod(0o600)
+    cookies = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            cookies.append((self.path, self.headers.get("Cookie")))
+            if self.path == "/api/session":
+                self.send_response(302)
+                self.send_header("Location", "/elsewhere")
+                self.end_headers()
+                return
+            body = json.dumps({"principal": "owner"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            return None
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        record = {
+            "pid": os.getpid(),
+            "mcp_port": 8765,
+            "console_port": port,
+            "firm_id": "expected-firm",
+            "console_scope": console_scope(durable / "firm.sqlite3", "expected-firm"),
+        }
+        assert foreground._console_read(record, durable, "/api/session") is None
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert [path for path, _ in cookies] == ["/api/session"]
+
+
+def test_private_reads_refuse_links_shared_modes_and_malformed_keys(tmp_path):
+    durable = tmp_path / "durable"
+    durable.mkdir()
+    record = durable / foreground.HOST_RECORD
+    value = {
+        "pid": 1, "mcp_port": 1, "console_port": 2, "firm_id": "f", "console_scope": "s",
+    }
+    record.write_text(json.dumps(value))
+    record.chmod(0o600)
+    assert foreground._read_host_record(record) == value
+    record.chmod(0o644)
+    assert foreground._read_host_record(record) is None
+    record.chmod(0o600)
+    linked = durable / "linked.json"
+    linked.symlink_to(record)
+    assert foreground._read_host_record(linked) is None
+
+    key_file = durable / "console-key"
+    key_file.write_text("short", encoding="ascii")
+    key_file.chmod(0o600)
+    assert foreground._read_console_key(durable) is None
+    key_file.write_text("E" * 43 + "\n", encoding="ascii")
+    assert foreground._read_console_key(durable) == "E" * 43
+    key_file.chmod(0o640)
+    assert foreground._read_console_key(durable) is None
 
 
 def test_cloned_firm_record_cannot_reconnect_to_the_source_console(tmp_path, monkeypatch):
@@ -758,11 +945,7 @@ def test_cloned_firm_record_cannot_reconnect_to_the_source_console(tmp_path, mon
         "console_scope": console_scope(source / "durable" / "firm.sqlite3", "same-firm-id"),
     }
     contacted = []
-    monkeypatch.setattr(
-        foreground.urllib.request,
-        "urlopen",
-        lambda request, timeout: contacted.append(request) or None,
-    )
+    _patch_opener(monkeypatch, lambda request, timeout: contacted.append(request) or None)
     assert foreground._console_alive(record, clone / "durable") is False
     assert contacted == []
 

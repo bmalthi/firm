@@ -4,14 +4,6 @@ import json
 import threading
 
 import pytest
-from firm_sandbox.mac_station import (
-    HelperNotReady,
-    StationBusy,
-    StationDiskFull,
-    StationNeedsRecovery,
-    StationNotEnrolled,
-    StationSessionNotReady,
-)
 from runtime_test_support import mail_to, rows
 
 from firm_runtime.errors import FirmError
@@ -20,6 +12,14 @@ from firm_runtime.prompt_resources import prompt, render
 from firm_runtime.role_output import render_tool_result
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store
+from firm_sandbox.mac_station import (
+    HelperNotReady,
+    StationBusy,
+    StationDiskFull,
+    StationNeedsRecovery,
+    StationNotEnrolled,
+    StationSessionNotReady,
+)
 
 LEASE = {
     "ssh_host": "127.0.0.1",
@@ -943,6 +943,90 @@ def test_releasing_with_a_request_in_flight_does_not_block_the_other_station(env
     assert not in_flight.is_alive() and not releasing.is_alive()
     assert macs.station(1).record is None and macs.station(2).record is not None
     assert macs.calls.count(("release", first["lease_id"])) == 1
+
+
+def test_a_desktop_call_during_its_leases_release_never_reconnects(one_mac, monkeypatch):
+    runtime, founder, macs = one_mac
+    tools = runtime.tools(founder.token)
+    tools.mac_acquire()
+    tools.desktop_status()
+    entered, hold = threading.Event(), threading.Event()
+    release = macs.release
+
+    def slow_release(lease_id):
+        entered.set()
+        hold.wait(timeout=5)
+        return release(lease_id)
+
+    monkeypatch.setattr(runtime.mac, "_release_station", slow_release)
+    releasing = threading.Thread(target=tools.mac_release)
+    releasing.start()
+    try:
+        assert entered.wait(timeout=5), "the station's release is in flight"
+        # Its relay is already closed; a call now must not open one under the release.
+        with pytest.raises(FirmError, match="Mac lease ended"):
+            tools.desktop_status()
+    finally:
+        hold.set()
+        releasing.join(timeout=5)
+    assert not releasing.is_alive()
+    assert len(macs.helpers) == 1 and macs.helpers[0].closed
+    assert runtime.mac.connections == {}
+
+
+def test_a_relay_connected_as_the_mac_detaches_is_closed_not_kept(environment, monkeypatch):
+    runtime, founder, macs = environment
+    tools = runtime.tools(founder.token)
+    tools.mac_acquire()
+    connect = macs.connect
+
+    def detached_meanwhile(lease_id):
+        helper = connect(lease_id)
+        runtime.mac.close()  # the firm stops while the relay is being connected
+        return helper
+
+    monkeypatch.setattr(runtime.mac, "_connect", detached_meanwhile)
+    with pytest.raises(FirmError, match="Mac lease ended"):
+        tools.desktop_status()
+    assert macs.helpers[0].closed and runtime.mac.connections == {}
+
+
+def test_an_owner_request_is_not_opened_for_a_work_period_that_ended(one_mac):
+    runtime, founder, macs = one_mac
+    macs.acquire_error = StationNotEnrolled("The Mac has no station account")
+    macs.acquire_hold = threading.Event()
+    outcome = []
+
+    def acquire():
+        try:
+            runtime.tools(founder.token).mac_acquire()
+        except BaseException as exc:
+            outcome.append(exc)
+
+    acquiring = threading.Thread(target=acquire)
+    acquiring.start()
+    try:
+        assert macs.acquire_entered.wait(timeout=5)
+        runtime.finish(founder.activation_id)
+    finally:
+        macs.acquire_hold.set()
+        acquiring.join(timeout=5)
+    assert len(outcome) == 1 and isinstance(outcome[0], FirmError)
+    assert "does not authorize" in str(outcome[0])
+    assert mac_requests(runtime) == []
+
+
+def test_recovery_and_drain_ask_nothing_of_a_detached_mac(one_mac, monkeypatch):
+    runtime, founder, macs = one_mac
+    macs.release_result = {"clean": False, "checks": {}, "errors": ["sweep failed"]}
+    runtime.tools(founder.token).mac_acquire()
+    runtime.tools(founder.token).mac_release()
+    assert leases(runtime)[0]["outcome"] == "release_failed"
+    runtime.mac.close()
+    monkeypatch.setattr(macs, "status", lambda: pytest.fail("asked a detached Mac"))
+    runtime.mac._notice_recovery()
+    runtime.mac.drain()
+    assert leases(runtime)[0]["outcome"] == "release_failed"
 
 
 def test_capture_is_saved_to_the_holders_workspace_and_a_failed_save_keeps_the_image(

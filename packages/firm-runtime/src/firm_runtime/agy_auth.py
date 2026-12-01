@@ -149,7 +149,12 @@ def prepare_profile(auth_file):
         target = home / relative
         document = {}
         if target.exists() or target.is_symlink():
-            document = json.loads(read_private_credential(target, "AGY settings"))
+            try:
+                document = json.loads(read_private_credential(target, "AGY settings"))
+            except ProviderSetupError:
+                raise
+            except (ValueError, RecursionError):
+                raise failure("credential_profile_settings_changed") from None
             if not isinstance(document, dict):
                 raise failure("credential_profile_settings_changed")
         # Native models rewrites this file; own only billing keys, preserving native settings.
@@ -199,6 +204,9 @@ def read_native(auth_file):
     try:
         document = json.loads(raw)
         access_projection(document)
+    except ProviderSetupError:
+        # A complete document that is not a valid token stays an authentication failure.
+        raise
     except (ValueError, TypeError, RecursionError):
         raise failure("credential_read_unavailable", transient=True) from None
     return raw, document
@@ -246,6 +254,8 @@ def renew(auth_file, *, executable=None):
         if _wait_native(process) != 0:
             raise failure("credential_refresh_unavailable", transient=True)
         return read_native(auth_file)[1]
+    except ProviderSetupError:
+        raise
     except (OSError, ValueError, subprocess.SubprocessError):
         raise failure("credential_refresh_unavailable", transient=True) from None
     finally:
@@ -274,6 +284,8 @@ def restore_expiry(auth_file, *, replace):
             if not replace(raw, restored):
                 raise failure("credential_refresh_conflict", transient=True)
         backup.unlink()
+    except ProviderSetupError:
+        raise
     except (OSError, ValueError, KeyError, TypeError):
         raise failure("credential_restore_unavailable", transient=True) from None
 
@@ -357,7 +369,9 @@ def snapshot(files, force, *, margin, clock, refresh):
                     continue
                 # Native CLI has no structured HTTP rejection; do not infer from prose.
                 if exc.category == "transient":
-                    if current["expires_at"] > clock() + 300:
+                    # A forced renewal replaces a token the provider refused: never
+                    # hand that same token back because it still looks fresh.
+                    if not force and current["expires_at"] > clock() + 300:
                         return current
                     if current["expires_at"] <= clock():
                         raise credential_failure("credential_refresh_rejected") from None

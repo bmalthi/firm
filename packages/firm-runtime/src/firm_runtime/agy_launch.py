@@ -11,114 +11,31 @@ import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
-import urllib.request
 from contextlib import ExitStack
-from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
-# Declared tools are not a security boundary: strict scoped permissions also apply.
-NATIVE_TOOLS = [
-    "view_file",
-    "list_dir",
-    "grep_search",
-    "find_by_name",
-    "run_command",
-    "command_status",
-    "write_to_file",
-    "replace_file_content",
-    "multi_replace_file_content",
-    "search_web",
-    "generate_image",
-]
-NATIVE_INVENTORY = [
-    "ask_custom_permission",
-    "ask_permission",
-    "ask_question",
-    "browser_click_element",
-    "browser_drag_pixel_to_pixel",
-    "browser_get_dom",
-    "browser_get_network_request",
-    "browser_input",
-    "browser_list_network_requests",
-    "browser_mouse_down",
-    "browser_mouse_up",
-    "browser_move_mouse",
-    "browser_press_key",
-    "browser_refresh_page",
-    "browser_resize_window",
-    "browser_scroll",
-    "browser_scroll_dom",
-    "browser_select_option",
-    "browser_subagent",
-    "call_mcp_tool",
-    "capture_browser_console_logs",
-    "capture_browser_screenshot",
-    "click_browser_pixel",
-    "command_status",
-    "define_subagent",
-    "delete_knowledge",
-    "execute_browser_javascript",
-    "find_by_name",
-    "finish",
-    "generate_image",
-    "grep_search",
-    "invoke_subagent",
-    "list_browser_pages",
-    "list_dir",
-    "list_permissions",
-    "list_plugin_accounts",
-    "list_resources",
-    "manage_inbox",
-    "manage_subagents",
-    "manage_task",
-    "multi_replace_file_content",
-    "notebook_edit",
-    "notebook_execution",
-    "open_browser_url",
-    "read_browser_page",
-    "read_resource",
-    "read_url_content",
-    "replace_file_content",
-    "run_command",
-    "run_workflow",
-    "schedule",
-    "search_marketplace",
-    "search_web",
-    "sed_file",
-    "send_command_input",
-    "send_message",
-    "view_file",
-    "wait",
-    "wait_5_seconds",
-    "write_to_file",
-]
+try:  # The host imports this module; the sandbox runs it beside its staged helper.
+    from . import guest_support
+except ImportError:
+    guest_support = SimpleNamespace(
+        **runpy.run_path(str(Path(__file__).with_name("guest-support")))
+    )
+
+NATIVE_TOOLS = guest_support.AGY_NATIVE_TOOLS
+NATIVE_INVENTORY = guest_support.AGY_NATIVE_INVENTORY
 MODE_TOOLS = {"role": NATIVE_TOOLS, "tool_free": []}
-STARTUP_MARGIN = 300
+STARTUP_MARGIN = guest_support.AGY_STARTUP_MARGIN
 MAX_EVENT_BYTES = 1024 * 1024
-NATIVE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+NATIVE_ID = guest_support.AGY_NATIVE_ID
 
 
 def _settings(mode):
-    denied = ["read_url(*)", "execute_url(*)"]
-    if mode != "role":
-        denied.append("mcp(*)")
-    if mode == "tool_free":
-        denied += [f"{name}(*)" for name in sorted(set(NATIVE_INVENTORY) | {
-            "command", "read_file", "write_file",
-        })]
-    # Native strict approvals deny task reads; roles use VM/UID isolation,
-    # like Codex/Claude, with the policy verified against AGY 1.5.3.
-    return {
-        "useG1Credits": False,
-        "toolPermission": "strict" if mode == "tool_free" else "always-proceed",
-        "agentMode": "accept-edits",
-        "permissions": {"deny": denied},
-    }
+    return guest_support.agy_settings(mode)
 
 
 def _absolute(name):
@@ -129,27 +46,12 @@ def _absolute(name):
 
 
 def _directory(path):
-    try:
-        details = path.lstat()
-    except FileNotFoundError:
-        path.mkdir(mode=0o700)
-        return
-    if not stat.S_ISDIR(details.st_mode):
-        raise ValueError("AGY state must be a real directory")
-    path.chmod(0o700)
+    guest_support.safe_directory(path)
 
 
 def _write(path, content):
     """Replace only ordinary Firm settings, never follow a role-created link."""
-    if path.is_symlink() or (path.exists() and not path.is_file()):
-        raise ValueError("invalid AGY settings path")
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".firm-agy-")
-    try:
-        with os.fdopen(fd, "w") as output:
-            output.write(content)
-        os.replace(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    guest_support.write_atomic(path, content.encode())
 
 
 def _mode_tools(mode):
@@ -259,79 +161,23 @@ def _prepare_home(mode):
 
 
 def _print_timeout(auth):
-    value = json.loads(auth.read_bytes())
-    expiry = datetime.fromisoformat(value["token"]["expiry"].replace("Z", "+00:00"))
-    if expiry.tzinfo is None:
-        raise ValueError("AGY token expiry requires timezone")
     # Native reads credentials once: yield before expiry poisons the conversation.
     # The dispatcher separately owns the activity-extended inactivity deadline.
-    timeout = math.floor(expiry.timestamp() - time.time() - STARTUP_MARGIN - 1)
-    if timeout < 1:
-        raise ValueError("AGY token has insufficient startup headroom")
-    return ["--print-timeout", f"{timeout}s"]
+    return ["--print-timeout", f"{guest_support.agy_print_timeout(auth)}s"]
 
 
 def _event(kind, code=None):
-    event = {"type": "firm.launch_failed", "kind": kind}
-    if code is not None:
-        event["code"] = code
-    print(json.dumps(event), flush=True)
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
+    guest_support.emit_launch_failed(kind, code)
 
 
 def _begin_activation(url, token):
-    if not url or not token:
-        _event("activation_gate")
-        return False
-    request = urllib.request.Request(
-        url, data=b"", method="POST", headers={"Authorization": f"Bearer {token}"}
-    )
-    try:
-        with urllib.request.build_opener(_NoRedirect).open(request, timeout=10) as response:
-            if response.status == 200:
-                return True
-            _event("activation_gate", f"http_{response.status}")
-    except urllib.error.HTTPError as exc:
-        _event("activation_gate", f"http_{exc.code}")
-    except (OSError, urllib.error.URLError):
-        _event("activation_gate", "connection")
-    return False
+    return guest_support.begin_gate(url, token)
 
 
-def _environment(home):
-    # Preserve guest networking and ordinary identity, not role admission secrets,
-    # API keys or provider endpoint overrides. The token file selects subscription.
-    result = {
-        key: os.environ[key]
-        for key in (
-            "PATH",
-            "USER",
-            "LOGNAME",
-            "LANG",
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "NO_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "no_proxy",
-            "SSL_CERT_FILE",
-            "SSL_CERT_DIR",
-            # The role's own Playwright cache, which links the base image's browsers.
-            "PLAYWRIGHT_BROWSERS_PATH",
-            "PLAYWRIGHT_SKIP_BROWSER_GC",
-        )
-        if key in os.environ
-    }
-    result.update(HOME=str(home), AGY_CLI_DISABLE_AUTO_UPDATE="true")
-    for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR"):
-        path = home / key.lower()
-        _directory(path)
-        result[key] = str(path)
-    return result
+def _environment(home, mode="role"):
+    # Preserve guest networking, identity and (for roles) git, Docker and the session
+    # bus; never role admission secrets, API keys or provider endpoint overrides.
+    return guest_support.agy_environment(home, os.environ, mode)
 
 
 def _relay(stream, expected, failed):
@@ -362,7 +208,7 @@ def _relay(stream, expected, failed):
         failed.set()
 
 
-def _run(command, home):
+def _run(command, home, mode="role"):
     expected = os.environ.get("FIRM_AGY_NATIVE_ID", "")
     if expected:
         print(
@@ -370,7 +216,7 @@ def _run(command, home):
             flush=True,
         )
     process = subprocess.Popen(
-        command, env=_environment(home), start_new_session=True, stdout=subprocess.PIPE,
+        command, env=_environment(home, mode), start_new_session=True, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL
     )
     failed = threading.Event()
@@ -474,7 +320,7 @@ def main():
             except (KeyError, ValueError, OSError):
                 _event("launcher_setup", "token_headroom")
                 return 72
-            return _run(command, home)
+            return _run(command, home, mode)
     except (KeyError, OSError, ValueError, TypeError, urllib.error.URLError):
         _event("launcher_setup", "settings_invalid")
         return 71

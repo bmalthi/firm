@@ -413,6 +413,37 @@ def test_fire_refuses_live_descendants_retires_mail_and_preserves_execution(serv
     assert "session_id" not in historical
 
 
+def test_fire_cancels_pending_reminders_and_drains_running_work(services):
+    store, _, lifecycle, _ = services
+    report = lifecycle.hire(FOUNDER_ID, "api", "Own the API.", "light", request_id="report")
+    employee_id = report["employee_id"]
+    with store.transaction() as db:
+        db.execute(
+            """INSERT INTO activations(
+                   activation_id,employee_id,session_id,state,token_hash,wake_snapshot,
+                   context_json,created_at,started_at
+               ) VALUES('running-report',?,'session','running','hash','[]','{}',100,100)""",
+            (employee_id,),
+        )
+        for number, state in ((1, "pending"), (2, "released"), (3, "pending")):
+            db.execute(
+                "INSERT INTO reminders(reminder_id,employee_id,due_at,note,state,created_at) "
+                "VALUES(?,?,?,?,?,100)",
+                (f"r{number}", employee_id, 200 + number, "Later", state),
+            )
+    lifecycle.fire(FOUNDER_ID, employee_id, reason="Done", request_id="fire")
+    with store.read() as db:
+        states = dict(db.execute("SELECT reminder_id,state FROM reminders").fetchall())
+        resolved = db.execute(
+            "SELECT resolved_at FROM reminders WHERE reminder_id='r1'"
+        ).fetchone()[0]
+    assert states == {"r1": "cancelled", "r2": "released", "r3": "cancelled"}
+    assert resolved == 100.0
+    assert scalar(
+        store, "SELECT state FROM activations WHERE activation_id='running-report'"
+    ) == "running"
+
+
 def test_public_role_read_requires_active_actor_and_hides_runtime_configuration(services):
     _, _, lifecycle, _ = services
     hired = lifecycle.hire(

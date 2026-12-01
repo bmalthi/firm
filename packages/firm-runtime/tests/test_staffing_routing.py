@@ -173,9 +173,10 @@ def test_staffing_waits_when_all_accounts_are_held_and_after_stop(system):
     with runtime.store.transaction() as db:
         for account in ("c1", "c2", "a1", "a2"):
             runtime.accounts.hold(db, "account", account, "quota")
-    assert reserve(runtime) is None
+    # Held accounts refuse the reservation itself, not a stateless slot.
+    assert reserve(runtime) == "busy"
     runtime.stop()
-    assert reserve(runtime) is None
+    assert reserve(runtime) == "busy"
 
 
 def test_running_staffing_spreads_by_load_and_finished_runs_leave_no_trace(system):

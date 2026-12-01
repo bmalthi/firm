@@ -17,13 +17,23 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class CredentialMirror:
-    def __init__(self, path, *, url=None, token=None, interval=30):
+    """Keep a guest access credential current.
+
+    ``env`` receives a refreshed Claude setup token instead of ``os.environ``, so a
+    caller building a child environment never mutates its own process. With
+    ``start_polling=False`` entering only fetches once; the caller starts polling
+    with ``start_polling()`` after it has spawned its child from a single thread.
+    """
+
+    def __init__(self, path, *, url=None, token=None, interval=30, env=None, start_polling=True):
         self.path = Path(path)
         self.url = url or os.environ["FIRM_CREDENTIALS_URL"]
         self.token = (
             token or os.environ.get("FIRM_SUMMARY_TOKEN") or os.environ["FIRM_ACTIVATION_TOKEN"]
         )
         self.interval = interval
+        self.env = os.environ if env is None else env
+        self.poll_on_enter = start_polling
         self.stop = threading.Event()
         self.thread = None
 
@@ -38,7 +48,7 @@ class CredentialMirror:
         snapshot = json.loads(raw)
         if snapshot["kind"] == "oauth-token":
             # Explicit long-lived tokens have no renewal credential.
-            os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = snapshot["data"]
+            self.env["CLAUDE_CODE_OAUTH_TOKEN"] = snapshot["data"]
             return
         if snapshot["kind"] == "agy-access":
             # Separate native file delivery, never Claude's environment token path.
@@ -83,9 +93,14 @@ class CredentialMirror:
             )
             print(json.dumps({"type": "error", "error": {"code": code}}), flush=True)
             raise MirrorUnavailable from None
-        self.thread = threading.Thread(target=self._poll, daemon=True)
-        self.thread.start()
+        if self.poll_on_enter:
+            self.start_polling()
         return self
+
+    def start_polling(self):
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._poll, daemon=True)
+            self.thread.start()
 
     def __exit__(self, *args):
         self.stop.set()

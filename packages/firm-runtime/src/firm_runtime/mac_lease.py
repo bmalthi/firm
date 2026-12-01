@@ -174,8 +174,9 @@ class MacLease:
     acquire or release in flight is named in ``self._settling`` (the activation for an
     acquire, the lease for a release), and a second caller for the same one waits on
     ``self._settled`` rather than starting another. Each lease has its own lock in
-    ``self.relays`` serializing its relay I/O; a relay lock is only ever taken while
-    already holding ``self.lock`` or holding nothing.
+    ``self.relays`` serializing its relay I/O. The order is relay lock, then
+    ``self.lock``: a relay lock is taken holding nothing, and ``self.lock`` may be taken
+    briefly under it (to read or change ``self.connections``), never the reverse.
 
     The Mac is also an owner-request kind: an acquire only the owner can unblock opens a
     ``mac_station`` request for resource ``mac``, and the owner's grant or a recovery the
@@ -206,6 +207,8 @@ class MacLease:
 
     def close(self):
         with self.lock:
+            # After this no relay connects again (``_brokered`` checks it under the
+            # relay lock), so the connections listed here are the last ones.
             self.attached = False
             open_leases = list(self.connections)
         for lease_id in open_leases:
@@ -333,10 +336,10 @@ class MacLease:
 
     # ---- role operations ----------------------------------------------------------
 
-    def _granted(self, lease_id):
+    def _granted(self, holder):
         return {
             "status": "granted",
-            **self._endpoint(lease_id),
+            **self._endpoint(holder),
             "message": prompt("mac-acquired.md"),
         }
 
@@ -357,7 +360,7 @@ class MacLease:
                             checks=public_result(json.loads(own["checks_json"] or "{}")),
                         )
                     if own["lease_id"] in self.leases:
-                        return self._granted(own["lease_id"])
+                        return self._granted(self.leases[own["lease_id"]])
                     # The row outlived the relay's memory of the lease; the Mac is still
                     # held and the caller cannot be given its endpoint back.
                     return self._busy(employee_id, aid)
@@ -429,7 +432,9 @@ class MacLease:
             except BaseException:
                 self._release(holder)
                 raise
-            return self._granted(lease["lease_id"])
+            # From this call's own record: a concurrent housekeeping release may already
+            # have dropped the lease from self.leases.
+            return self._granted(holder)
         finally:
             self._done(aid)
 
@@ -437,8 +442,13 @@ class MacLease:
         """Only the owner can lift this refusal: open the role's request and say so.
 
         A denial does not stand: the Mac's state changes, so the next refusal asks afresh.
+        The sandbox's acquire was slow, so the work period is checked again where the
+        request is opened: one that ended meanwhile asks the owner nothing.
         """
         with self.runtime.store.transaction() as db:
+            self.runtime.require_live_activation(
+                db, actor["activation_id"], actor["employee_id"]
+            )
             answer = self.runtime.requests.ask_owner(
                 db, actor, self.name, "mac", render("notices", f"{cause}_purpose"), cause,
                 standing=False,
@@ -477,10 +487,11 @@ class MacLease:
         if result.get("clean") is not True and result.get("gone") is not True:
             LOGGER.warning("Unrecorded Mac lease %s was not released cleanly", lease_id)
 
-    def _endpoint(self, lease_id):
+    @staticmethod
+    def _endpoint(holder):
         return {
             key: value
-            for key, value in self.leases[lease_id].items()
+            for key, value in holder.items()
             if key not in {"activation_id", "employee_id"}
         }
 
@@ -619,9 +630,13 @@ class MacLease:
                 "SELECT 1 FROM mac_leases WHERE outcome='release_failed'"
             ).fetchone() is None:
                 return  # refresh runs every tick; ask the stations only when it matters
+        with self.lock:
+            probe = self._status if self.attached else None
+        if probe is None:
+            return
         clean = {
             entry["station"]
-            for entry in self._status().get("stations", [])
+            for entry in probe().get("stations", [])
             if not entry.get("dirty") and not entry.get("held")
         }
         if not clean:
@@ -681,6 +696,7 @@ class MacLease:
         with self.lock:
             if not self.attached:
                 return
+            probe = self._status
             with self.runtime.store.read() as db:
                 holders = self._holders(db)
         unclean = False
@@ -689,9 +705,7 @@ class MacLease:
             if result.get("clean") is not True and result.get("gone") is not True:
                 self._settle_failed(holder)
                 unclean = True
-        if unclean or any(
-            entry.get("dirty") for entry in self._status().get("stations", [])
-        ):
+        if unclean or any(entry.get("dirty") for entry in probe().get("stations", [])):
             raise FirmError(UNCLEAN)
 
     def _relay(self, lease_id):
@@ -700,9 +714,31 @@ class MacLease:
             return self.relays.setdefault(lease_id, threading.Lock())
 
     def _close_connection(self, lease_id):
-        connection = self.connections.pop(lease_id, None)
+        """Close the lease's relay connection; the caller holds its relay lock."""
+        with self.lock:
+            connection = self.connections.pop(lease_id, None)
         if connection is not None:
             connection.close()
+
+    def _reconnect(self, lease_id):
+        """A new relay connection for the lease, or None once the Mac is detached.
+
+        The caller holds the lease's relay lock. A release in flight takes that lock
+        before it closes the connection, so one is never opened under its feet.
+        """
+        with self.lock:
+            if not self.attached or lease_id in self._settling:
+                return None
+            connect = self._connect
+        connection = connect(lease_id)
+        with self.lock:
+            # close() lists the connections after detaching: one added before that is
+            # closed by it, and one connected after it is never kept.
+            if self.attached and lease_id not in self._settling:
+                self.connections[lease_id] = connection
+                return connection
+        connection.close()
+        return None
 
     # ---- brokered desktop operations -------------------------------------------------
 
@@ -774,12 +810,15 @@ class MacLease:
                 own = self._own(db, lease["activation_id"])
             if own is None or own["lease_id"] != lease_id:
                 raise FirmError("Mac lease ended")
-            connection = self.connections.get(lease_id)
+            with self.lock:
+                connection = self.connections.get(lease_id)
             if connection is None or not connection.usable():
                 # The relay deadline is per connection; the lease is untouched, and the
                 # new connection adopts the lease binding with its open applications.
                 self._close_connection(lease_id)
-                connection = self.connections[lease_id] = self._connect(lease_id)
+                connection = self._reconnect(lease_id)
+                if connection is None:
+                    raise FirmError("Mac lease ended")
             try:
                 result = connection.request(op, **arguments)
             except ValueError as exc:

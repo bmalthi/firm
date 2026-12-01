@@ -10,10 +10,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from firm_sandbox import Config, RunSpec
 
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import Store
+from firm_sandbox import Config, RunSpec
 
 AUTH_PATH = "/PRIVATE/AGY-PROFILE/home/.gemini/antigravity-cli/antigravity-oauth-token"
 

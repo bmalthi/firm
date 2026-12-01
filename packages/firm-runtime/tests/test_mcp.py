@@ -3,7 +3,6 @@ import json
 import os
 import sys
 
-from firm_sandbox.file_server import FileServer
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -11,29 +10,46 @@ from firm_runtime import mcp_server
 from firm_runtime.mcp_server import build_server
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store
+from firm_sandbox.file_server import FileServer
 
 
-def test_stdio_server_checks_directory_ownership_before_opening_store(
-    tmp_path, monkeypatch, capsys
-):
-    database = tmp_path / "firm" / "durable" / "firm.sqlite3"
-    database.parent.parent.mkdir(mode=0o700)
-    database.parent.symlink_to(tmp_path / "external")
+def _refused_store(database, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["firm-role-tools", str(database)])
     monkeypatch.setenv("FIRM_ACTIVATION_TOKEN", "synthetic-token")
     monkeypatch.setattr(
         mcp_server,
-        "Store",
-        lambda _path: (_ for _ in ()).throw(AssertionError("Store opened before guard")),
+        "Runtime",
+        lambda _store: (_ for _ in ()).throw(AssertionError("unsafe store was opened")),
     )
     try:
         mcp_server.main()
     except SystemExit as exc:
         assert exc.code == 2
     else:
-        raise AssertionError("unsafe durable directory was accepted")
+        raise AssertionError("unsafe directory was accepted")
     assert "owner-controlled" in capsys.readouterr().err
     assert not database.exists()
+
+
+def test_stdio_server_refuses_a_redirected_durable_directory_before_writing(
+    tmp_path, monkeypatch, capsys
+):
+    database = tmp_path / "firm" / "durable" / "firm.sqlite3"
+    database.parent.parent.mkdir(mode=0o700)
+    (tmp_path / "external").mkdir(mode=0o700)
+    database.parent.symlink_to(tmp_path / "external")
+    _refused_store(database, monkeypatch, capsys)
+    assert not any((tmp_path / "external").iterdir())
+
+
+def test_stdio_server_checks_a_standalone_database_directory_like_store(
+    tmp_path, monkeypatch, capsys
+):
+    # Outside durable/, the database's own directory is the firm root.
+    standalone = tmp_path / "standalone"
+    standalone.mkdir()
+    standalone.chmod(0o777)
+    _refused_store(standalone / "firm.sqlite3", monkeypatch, capsys)
 
 
 def test_mcp_stdio_authentication_and_real_tool_call(tmp_path, monkeypatch):

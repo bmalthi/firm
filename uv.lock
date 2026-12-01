@@ -251,20 +251,8 @@ dependencies = [
     { name = "pyyaml" },
 ]
 
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-    { name = "ruff" },
-]
-
 [package.metadata]
 requires-dist = [{ name = "pyyaml", specifier = ">=6,<7" }]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest", specifier = ">=9,<10" },
-    { name = "ruff", specifier = ">=0.16,<1" },
-]
 
 [[package]]
 name = "h11"

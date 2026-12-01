@@ -24,6 +24,8 @@ from .summaries import (
 from .workspaces import sandbox_role_id
 
 MAX_BODY_BYTES = 16 * 1024
+MAX_SUBJECT_CHARS = 80
+MAX_NOTICE_TITLE_CHARS = 512
 MAX_PARTICIPANTS = 50
 MAX_ATTACHMENTS = 10
 MAX_PEEK_BYTES = LIST_RESULT_BYTES - CONTROL_RESERVE_BYTES
@@ -145,13 +147,16 @@ class Messaging:
         self.files = None
 
     def notify_owner(self, db: sqlite3.Connection, title: str, body: str, *, key) -> None:
-        """Nudge the owner unless the firm's `[owner] notifications` turns it off."""
-        if self.notifier is None:
+        """Nudge the owner unless `[owner] notifications` is off, once the change commits."""
+        notifier = self.notifier
+        if notifier is None:
             return
         firm = self.store.firm(db)
         enabled = json.loads(firm["config_json"]).get("owner", {}).get("notifications", True)
-        self.notifier.notify_owner(
-            f"{firm['firm_id']}: {title}", body, key=key, enabled=enabled
+        if not enabled:
+            return
+        self.store.after_commit(
+            lambda: notifier.notify_owner(f"{firm['firm_id']}: {title}", body, key=key)
         )
 
     # ----------------------------------------------------------------- sending
@@ -159,6 +164,7 @@ class Messaging:
     def send(
         self, actor_id: str, to_action: list[str], to_fyi: list[str], body: str, *,
         subject: str | None = None, attachments: list | None = None, request_id: str,
+        report_replay: bool = False,
     ) -> dict:
         payload = {"to_action": to_action, "to_fyi": to_fyi, "body": body,
                    "subject": subject, "attachments": attachments}
@@ -168,6 +174,7 @@ class Messaging:
                 db, actor_id, request_id, "send", payload,
                 lambda: self._send_lists(db, actor_id, to_action, to_fyi, body,
                                         subject, attachments),
+                report_replay=report_replay,
             )
 
     def _send_lists(self, db, actor_id, to_action, to_fyi, body, subject, attachments):
@@ -246,7 +253,12 @@ class Messaging:
             or not regarding["id"]
         ):
             raise FirmError("regarding must name an incident or request")
-        self._validate_content(body, subject)
+        # A notice title is the first line of its body, not a thread subject, so it may
+        # name a long host or repository; the composed body is checked once by _send.
+        if not isinstance(subject, str) or not 0 < len(subject) <= MAX_NOTICE_TITLE_CHARS:
+            raise FirmError(f"a notice title must contain 1–{MAX_NOTICE_TITLE_CHARS} characters")
+        if not isinstance(body, str) or not body:
+            raise FirmError("message body must be a nonempty string")
         return self._send(
             db,
             OPERATIONS,
@@ -263,7 +275,7 @@ class Messaging:
 
     def reply(
         self, actor_id: str, message_id: str, action: list[str], body: str, *,
-        attachments: list | None = None, request_id: str,
+        attachments: list | None = None, request_id: str, report_replay: bool = False,
     ) -> dict:
         payload = {"message_id": message_id, "action": action, "body": body,
                    "attachments": attachments}
@@ -272,7 +284,29 @@ class Messaging:
             return self.store.request(
                 db, actor_id, request_id, "reply", payload,
                 lambda: self._reply(db, actor_id, message_id, action, body, attachments),
+                report_replay=report_replay,
             )
+
+    def send_as_owner(self, db, recipients, body, *, subject=None, attachments=None,
+                      action_recipients=None) -> dict:
+        """The owner's send in the caller's transaction; a sole recipient is asked to act."""
+        intended = self._intended_recipients(db, recipients)
+        actions = action_recipients
+        if actions is None:
+            actions = recipients if len(intended) == 1 else []
+        keys = self._normalize_actions(db, actions, intended)
+        return self._send(db, OWNER, recipients, body, subject,
+                          attachments=attachments, action_keys=keys)
+
+    def reply_as_owner(self, db, message_id, body, *, attachments=None,
+                       action_recipients=None) -> dict:
+        """The owner's reply in the caller's transaction; a sole other participant acts."""
+        _, _, audience = self._thread(db, OWNER, message_id)
+        others = [p for p in audience if p["employee_id"] != OWNER]
+        actions = action_recipients
+        if actions is None:
+            actions = [p["employee_id"] for p in others] if len(others) == 1 else []
+        return self._reply(db, OWNER, message_id, actions, body, attachments)
 
     def _thread(self, db, actor_id, message_id):
         source = self._message_row(db, message_id)
@@ -294,6 +328,7 @@ class Messaging:
         self, actor_id: str, message_id: str, add: list[str], action: list[str],
         summarize: bool, body: str, *,
         request_id: str, session_id: str | None = None, activation_id: str | None = None,
+        report_replay: bool = False,
     ) -> dict:
         if not isinstance(summarize, bool):
             raise FirmError("summarize must be true or false")
@@ -305,7 +340,7 @@ class Messaging:
                 self._activation(db, actor_id, activation_id)
             prior = self.store.replay(db, actor_id, request_id, "introduce", payload)
             if prior is not None:
-                return prior
+                return {**prior, "replayed": True} if report_replay else prior
             source, thread, audience, failed = self._introduction(db, actor_id, message_id, add)
             self._normalize_actions(db, action, [p for p in audience
                                                  if p["employee_id"] != actor_id])
@@ -321,9 +356,11 @@ class Messaging:
             self.store.require_actor(db, actor_id)
             if activation_id is not None:
                 self._activation(db, actor_id, activation_id)
+            # A concurrent identical call may have committed while the summary ran.
             return self.store.request(
                 db, actor_id, request_id, "introduce", payload,
                 lambda: self._introduce(db, actor_id, message_id, add, action, body, summary),
+                report_replay=report_replay,
             )
 
     def _introduction(self, db, actor_id, message_id, add):
@@ -389,12 +426,14 @@ class Messaging:
     ) -> tuple[str, bool]:
         """Reuse only the no-subject conversation; named sends always create a thread."""
         key = _audience_key(audience)
-        row = db.execute(
-            "SELECT conversation_id FROM conversations WHERE audience_key=? AND subject IS NULL",
-            (key,),
-        ).fetchone()
-        if subject is None and row is not None:
-            return row["conversation_id"], False
+        if subject is None:
+            row = db.execute(
+                "SELECT conversation_id FROM conversations "
+                "WHERE audience_key=? AND subject IS NULL",
+                (key,),
+            ).fetchone()
+            if row is not None:
+                return row["conversation_id"], False
         sequence = db.execute(
             "SELECT COALESCE(MAX(sequence),0)+1 FROM conversations"
         ).fetchone()[0]
@@ -420,11 +459,12 @@ class Messaging:
             (employee_id, sequence),
         ).fetchall()
 
-    def peek(self, actor_id: str, *, activation_id: str | None = None) -> dict:
+    def peek(self, actor_id: str, *, activation_id: str | None = None,
+             allow_admitted: bool = False) -> dict:
         with self.store.transaction() as db:
             self.store.require_actor(db, actor_id)
             if activation_id is not None:
-                self._activation(db, actor_id, activation_id)
+                self._activation(db, actor_id, activation_id, allow_admitted=allow_admitted)
             rows = self._pending_rows(db, actor_id)
             observed = db.execute(
                 "SELECT COALESCE(MAX(sequence),0) FROM message_sequence"
@@ -665,20 +705,15 @@ class Messaging:
             ),
         )
 
-    @staticmethod
-    def _activation(db: sqlite3.Connection, actor_id: str, activation_id: str) -> sqlite3.Row:
-        activation = db.execute(
-            "SELECT employee_id,session_id,state "
-            "FROM activations WHERE activation_id=?",
-            (activation_id,),
-        ).fetchone()
-        if (
-            activation is None
-            or activation["employee_id"] != actor_id
-            or activation["state"] not in {"admitted", "running"}
-        ):
-            raise FirmError("activation does not authorize this inbox operation")
-        return activation
+    def _activation(
+        self, db: sqlite3.Connection, actor_id: str, activation_id: str, *,
+        allow_admitted: bool = False,
+    ) -> dict:
+        """Re-check the caller's work period in this transaction; only admission's peek
+        may use an activation that has not started."""
+        return self.store.live_activation(
+            db, activation_id, actor_id, allow_admitted=allow_admitted
+        )
 
     # ---------------------------------------------------------------- lookup
 
@@ -1120,8 +1155,10 @@ class Messaging:
             raise FirmError("message body must be a nonempty string")
         if len(body.encode("utf-8")) > MAX_BODY_BYTES:
             raise FirmError(f"message body exceeds {MAX_BODY_BYTES} UTF-8 bytes")
-        if subject is not None and (not isinstance(subject, str) or not 0 < len(subject) <= 80):
-            raise FirmError("a supplied subject must contain 1–80 characters")
+        if subject is not None and (
+            not isinstance(subject, str) or not 0 < len(subject) <= MAX_SUBJECT_CHARS
+        ):
+            raise FirmError(f"a supplied subject must contain 1–{MAX_SUBJECT_CHARS} characters")
 
     @staticmethod
     def _validate_recipients(recipients: list[str], *, allow_empty: bool = False) -> list[str]:

@@ -229,7 +229,8 @@ writes `durable/mac/enrollment-credentials.txt` (mode 600) with the administrato
 password and the console station's, both eight digits for this turn only, because the
 VM window takes no pasted text. Open the file locally when the guest asks for a
 password; the values are never printed. When the turn ends, that station's password is
-made 48 characters again.
+made 48 characters again. Once su is closed and no turn is left, `mac-prepare` removes
+the file, and a successful seal removes it again.
 
 ### Console turns
 

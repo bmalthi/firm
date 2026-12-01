@@ -8,9 +8,11 @@ import os
 import shlex
 import sqlite3
 import subprocess
+from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from typing import Protocol
 
 from firm_sandbox import Run, Sandbox
 
@@ -22,7 +24,7 @@ from .provider_support import activation_url
 from .public_profiles import ingest_public_profiles
 from .runtime import Runtime
 from .store import encoded
-from .summaries import summary_role_id
+from .summaries import SandboxSummaryRunner, summary_role_id
 from .workspaces import (
     ensure_runtime_role,
     grants_for,
@@ -47,20 +49,79 @@ def _offered_catalog(catalog: list[dict], capabilities: dict) -> list[dict]:
     ]
 
 
+class ProviderPool(Protocol):
+    """Where the dispatcher gets provider adapters; production passes ``Providers``."""
+
+    def preflight(self) -> dict:
+        """Check local credentials, pausing what is broken; report the failures."""
+        ...
+
+    def for_session(self, session_id: str) -> ExecutionProvider: ...
+
+    def summary_runner(self, sandbox: Sandbox, *, mcp_url: str) -> SandboxSummaryRunner | None:
+        """The runner for no-authority summary and staffing turns, if this pool has one."""
+        ...
+
+
+class _MappingProviderPool:
+    """Adapters keyed by execution profile, for controlled hosts and tests.
+
+    It has no local credentials to check, and runs isolated turns only through a
+    runner it is given.
+    """
+
+    def __init__(
+        self,
+        runtime: Runtime,
+        providers: Mapping[str, ExecutionProvider],
+        *,
+        summary_runner: SandboxSummaryRunner | None = None,
+    ):
+        self.runtime, self.providers = runtime, dict(providers)
+        self._summary_runner = summary_runner
+
+    def preflight(self) -> dict:
+        return {"checked_accounts": [], "failures": []}
+
+    def for_session(self, session_id: str) -> ExecutionProvider:
+        # The same profile the launch chose: the bound one, else the role's own.
+        with self.runtime.store.read() as db:
+            binding = self.runtime.accounts.binding(db, session_id)
+            row = db.execute(
+                "SELECT r.execution_profile FROM activations a JOIN roles r USING(employee_id) "
+                "WHERE a.session_id=? ORDER BY a.rowid DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        profile = binding["profile"] if binding else row and row["execution_profile"]
+        provider = self.providers.get(profile)
+        if provider is None:
+            raise FirmError("execution profile needed for reconciliation is not configured")
+        return provider
+
+    def summary_runner(self, sandbox: Sandbox, *, mcp_url: str) -> SandboxSummaryRunner | None:
+        return self._summary_runner
+
+
 class SandboxDispatcher:
     def __init__(
         self,
         runtime: Runtime,
         sandbox: Sandbox,
-        providers: dict,
+        providers: ProviderPool | Mapping[str, ExecutionProvider],
         *,
         mcp_url: str,
         execution_timeout: float = DEFAULT_IDLE_TIMEOUT,
     ):
         if not math.isfinite(execution_timeout) or execution_timeout <= 0:
             raise FirmError("execution inactivity timeout must be finite and positive")
-        self.runtime, self.sandbox, self.providers = runtime, sandbox, providers
+        if isinstance(providers, Mapping):
+            providers = _MappingProviderPool(runtime, providers)
+        self.runtime, self.sandbox = runtime, sandbox
+        self.providers: ProviderPool = providers
         self.mcp_url, self.execution_timeout = mcp_url, execution_timeout
+        # Runtime collaborators pointed at this sandbox while the host is open, as
+        # (owner, attribute, previous value, installed value), restored on release.
+        self._hooks: list[tuple[object, str, object, object]] = []
         self._locks = []
         self._launches: dict[str, Future] = {}
         # Last streamed allowance event recorded per activation; a quiet run must
@@ -73,7 +134,6 @@ class SandboxDispatcher:
         self._retired = set()
         self._retire_not_before = {}
         self._summary_runner = None
-        self._provision_role = None
         self._next_journal_sweep = 0
         self._preflight_failures: frozenset[tuple[str, str, str]] | None = None
         # A tick whose probe failed recorded "unknown"; the next healthy one restores it.
@@ -125,18 +185,23 @@ class SandboxDispatcher:
             self._pool = ThreadPoolExecutor(
                 max_workers=config["max_active"], thread_name_prefix="firm-launch"
             )
-            self._provision_role = lambda employee_id: provision_runtime_role(
-                self.runtime.store,
-                self.sandbox.config.root,
-                employee_id,
-                files=self.sandbox.file_server,
+            self._install(
+                "lifecycle",
+                "provision_role",
+                lambda employee_id: provision_runtime_role(
+                    self.runtime.store,
+                    self.sandbox.config.root,
+                    employee_id,
+                    files=self.sandbox.file_server,
+                ),
             )
-            self.runtime.lifecycle.provision_role = self._provision_role
-            self.runtime.discovery.files = self.sandbox.file_server
-            self.runtime.messaging.files = self.sandbox.file_server
-            self.runtime.hosts.sandbox = self.sandbox
-            self.runtime.lifecycle.layout_for = lambda employee_id: self.sandbox.layout(
-                sandbox_role_id(employee_id)
+            self._install("discovery", "files", self.sandbox.file_server)
+            self._install("messaging", "files", self.sandbox.file_server)
+            self._install("hosts", "sandbox", self.sandbox)
+            self._install(
+                "lifecycle",
+                "layout_for",
+                lambda employee_id: self.sandbox.layout(sandbox_role_id(employee_id)),
             )
             self._tool_catalog = role_tool_catalog(self.runtime)
             self.runtime.mac.open(
@@ -152,17 +217,29 @@ class SandboxDispatcher:
                     )
                 ),
             )
-            if hasattr(self.providers, "summary_runner"):
-                # Context summaries share this already-running sandbox host; they
-                # do not admit a role, boot another VM, or receive role authority.
-                self._summary_runner = self.providers.summary_runner(
-                    self.sandbox, mcp_url=self.mcp_url
-                )
-                self.runtime.summary_service.provider = self._summary_runner
+            # Context summaries share this already-running sandbox host; they
+            # do not admit a role, boot another VM, or receive role authority.
+            self._summary_runner = self.providers.summary_runner(
+                self.sandbox, mcp_url=self.mcp_url
+            )
+            if self._summary_runner is not None:
+                self._install("summary_service", "provider", self._summary_runner)
             return self
         except BaseException:
             self._release()
             raise
+
+    def _install(self, owner: str, name: str, value) -> None:
+        target = getattr(self.runtime, owner)
+        self._hooks.append((target, name, getattr(target, name), value))
+        setattr(target, name, value)
+
+    def _restore_hooks(self) -> None:
+        """Put back what each hook held before this host, unless something replaced ours."""
+        while self._hooks:
+            target, name, previous, installed = self._hooks.pop()
+            if getattr(target, name) is installed:
+                setattr(target, name, previous)
 
     def _validate_binding(self, db, existing, root: str, firm_id: str, identity: str) -> None:
         if (existing["sandbox_firm_id"], existing["sandbox_identity"]) != (firm_id, identity):
@@ -233,8 +310,7 @@ class SandboxDispatcher:
         self._require_open()
         if self._launches or (self._summary_runner and self._summary_runner.pending_launches()):
             raise FirmError("finish pending launch calls before restarting the firm VMs")
-        if hasattr(self.providers, "preflight"):
-            self._preflight()
+        self._preflight()
         with self.runtime.store.transaction() as db:
             if self.runtime.store.firm(db)["state"] in {"draining", "stopping"}:
                 raise FirmError("finish stopping current execution before starting")
@@ -508,12 +584,7 @@ class SandboxDispatcher:
         self._forget_log(row["activation_id"])
 
     def _provider(self, row) -> ExecutionProvider:
-        if hasattr(self.providers, "for_session"):
-            return self.providers.for_session(row["session_id"])
-        provider = self.providers.get(row["execution_profile"])
-        if provider is None:
-            raise FirmError("execution profile needed for reconciliation is not configured")
-        return provider
+        return self.providers.for_session(row["session_id"])
 
     def _remember_session(self, row, parsed):
         native = parsed.provider_session_id
@@ -722,7 +793,6 @@ class SandboxDispatcher:
                 check_provider_session=True,
                 discard_session=(self._provider(row).name == "agy" and kind == "result_error"),
             )
-        self._subscription_events.pop(row["activation_id"], None)
         self._forget_log(row["activation_id"])
 
     def _poll_run(self, row, run, info):
@@ -786,16 +856,20 @@ class SandboxDispatcher:
                 "SELECT deadline,stop_cause FROM sandbox_runs WHERE activation_id=?",
                 (row["activation_id"],),
             ).fetchone()
+            # A cause already claimed (a timeout, a host restart) is kept: a later
+            # owner stop does not rewrite why the run was stopped.
             cause = current["stop_cause"]
-            if self.runtime.store.firm(db)["state"] == "stopping":
-                cause = "owner_stop"
-            elif cause is None and now >= current["deadline"]:
-                cause = "timeout"
-            if cause:
-                db.execute(
-                    "UPDATE sandbox_runs SET stop_cause=? WHERE activation_id=?",
-                    (cause, row["activation_id"]),
-                )
+            if cause is None:
+                if self.runtime.store.firm(db)["state"] == "stopping":
+                    cause = "owner_stop"
+                elif now >= current["deadline"]:
+                    cause = "timeout"
+                if cause:
+                    db.execute(
+                        "UPDATE sandbox_runs SET stop_cause=? "
+                        "WHERE activation_id=? AND stop_cause IS NULL",
+                        (cause, row["activation_id"]),
+                    )
         if cause:
             info = self.sandbox.stop(run)
             if info["running"]:
@@ -820,11 +894,18 @@ class SandboxDispatcher:
             # Other exits during drain remain genuine provider/host failures.
             if error is not None and error.kind == "activation_gate":
                 with self.runtime.store.transaction() as db:
+                    # A cause claimed since this tick's snapshot (a timeout, a restart)
+                    # stands; only an unclaimed run becomes an owner stop.
                     db.execute(
-                        "UPDATE sandbox_runs SET stop_cause='owner_stop' WHERE activation_id=?",
+                        "UPDATE sandbox_runs SET stop_cause='owner_stop' "
+                        "WHERE activation_id=? AND stop_cause IS NULL",
                         (row["activation_id"],),
                     )
-                row = {**row, "stop_cause": "owner_stop"}
+                    cause = db.execute(
+                        "SELECT stop_cause FROM sandbox_runs WHERE activation_id=?",
+                        (row["activation_id"],),
+                    ).fetchone()[0]
+                row = {**row, "stop_cause": cause}
         self._finish_run(row, run, info, parsed=parsed, logs=logs)
 
     def _hard_stop(self):
@@ -1035,14 +1116,19 @@ class SandboxDispatcher:
             del self._launches[aid]
             try:
                 run = future.result()
-            except Exception:
+            except Exception as exc:
                 # A failed sandbox call does not establish that creation/launch failed.
-                # Reconcile the deterministic run ID against a healthy engine before settling.
-                self.reconcile()
+                # The reconciliation below settles the deterministic run ID against a
+                # healthy engine. Only the kind is logged: the message may carry secrets.
+                LOGGER.warning(
+                    "Sandbox launch call for %s failed (%s); reconciling its run",
+                    aid,
+                    type(exc).__name__,
+                )
             else:
                 self._save_run(aid, run)
+        # Reconciliation also sweeps expired guest LLM runs before anything else.
         inventory = self.reconcile()
-        self._sweep_expired_llm_runs()
         # After reconciliation has ended this tick's exited activations: free their
         # Mac lease before a graceful drain or the next admission.
         self.runtime.mac.refresh()
@@ -1072,8 +1158,7 @@ class SandboxDispatcher:
         if state["state"] != "running":
             return []
         self._clean_idle_roles(inventory)
-        if hasattr(self.providers, "preflight"):
-            self._preflight()
+        self._preflight()
         # Pending hire levels run as isolated turns off this thread; admission
         # skips those roles until a decision or the fallback is recorded.
         self.runtime.levels.tick()
@@ -1111,9 +1196,7 @@ class SandboxDispatcher:
                 profile = binding["profile"] if binding else role["execution_profile"]
                 if session and session["execution_profile"] != profile:
                     raise FirmError("retained conversation cannot silently change providers")
-                adapter = self._provider(
-                    {"execution_profile": profile, "session_id": invocation.session_id}
-                )
+                adapter = self.providers.for_session(invocation.session_id)
                 spec = adapter.build_spec(
                     RoleLaunchRequest(
                         invocation=invocation,
@@ -1170,11 +1253,25 @@ class SandboxDispatcher:
                 with self.runtime.store.read() as db:
                     managed = self.runtime.accounts.binding(db, invocation.session_id) is not None
                 if managed:
-                    category = getattr(exc, "category", "config")
-                    if category not in {"auth", "config", "transient"}:
-                        category = "config"
-                    # A setup error's code is Firm's own bounded token, never provider text.
-                    code = exc.code if isinstance(exc, ProviderSetupError) else None
+                    if isinstance(exc, ProviderSetupError):
+                        # A setup error's code is Firm's own bounded token, never provider
+                        # text; its category says which shared dependency needs repair.
+                        code = exc.code
+                        category = (
+                            exc.category
+                            if exc.category in {"auth", "config", "transient"}
+                            else "config"
+                        )
+                    else:
+                        # Anything else (a full disk, a failed input record) says nothing
+                        # about a shared account or profile, so it holds none: the role
+                        # retries within its own bounded budget. Only the kind is logged.
+                        LOGGER.warning(
+                            "Launch setup for %s failed (%s); the role will retry",
+                            invocation.activation_id,
+                            type(exc).__name__,
+                        )
+                        code, category = None, "transient"
                     self.runtime.finish(
                         invocation.activation_id,
                         "interrupted",
@@ -1233,20 +1330,23 @@ class SandboxDispatcher:
         return self.runtime.stop(force)
 
     def _release(self):
+        # Pending launch calls settle before anything they were issued is revoked.
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+            self._pool = None
         self.runtime.mac.close()
         # The token endpoint closes with this host; nothing it issued should outlive it.
         self.runtime.github.revoke_all()
-        if self._provision_role is not None:
-            if self.runtime.lifecycle.provision_role is self._provision_role:
-                self.runtime.lifecycle.provision_role = None
-                self.runtime.discovery.files = None
-            self._provision_role = None
+        # Offline hiring and messaging return to what they used before this host.
+        self._restore_hooks()
+        self._summary_runner = None
         for handle in reversed(self._locks):
             fcntl.flock(handle, fcntl.LOCK_UN)
             handle.close()
         self._locks.clear()
         # A reopened dispatcher must not retain another activation's buffered output.
         self._logs.clear()
+        self._subscription_events.clear()
 
     def __exit__(self, exc_type, exc, traceback):
         try:
@@ -1255,8 +1355,5 @@ class SandboxDispatcher:
             if self._summary_runner:
                 self._summary_runner.close()
             self.runtime.levels.close(wait=True)
-            if self._pool is not None:
-                self._pool.shutdown(wait=True)
-                self._pool = None
         finally:
             self._release()

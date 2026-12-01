@@ -111,6 +111,12 @@ class ScanAndSnapshots(unittest.TestCase):
         self.assertEqual(tests_only["groups"]["tests"]["code"], 1)
         self.assertEqual(tests_only["groups"]["source"]["files"], 0)
 
+    def test_icloud_nosync_virtualenv_is_excluded(self):
+        self.write("app.py", "pass\n")
+        self.write("venv.nosync/lib/site.py", "invalid python!")
+        paths = [entry["path"] for entry in loc.report(self.root, [], [])["files"]]
+        self.assertEqual(paths, ["app.py"])
+
     def test_nested_gitignore_and_untracked_files(self):
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         self.write(".gitignore", "ignored.py\n")

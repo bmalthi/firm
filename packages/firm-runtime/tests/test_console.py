@@ -628,17 +628,10 @@ def test_console_message_send_and_reply_replay_the_same_service_request(tmp_path
         result = sent.json()
         replay = _post(client, "/api/messages/send", payload)
         assert replay.json() == result
-        receipt = client.get(
+        # The browser retries with the same key instead of polling for a receipt.
+        assert client.get(
             "/api/messages/operation", params={"operation": "send", "operation_id": "op-send-1"}
-        )
-        assert receipt.json() == {"status": "recorded", "result": result}
-        assert (
-            client.get(
-                "/api/messages/operation",
-                params={"operation": "reply", "operation_id": "op-send-1"},
-            ).status_code
-            == 409
-        )
+        ).status_code == 404
         assert (
             runtime.messaging.read(analyst, result["message_id"])["messages"][0]["body"]
             == payload["body"]
@@ -917,8 +910,10 @@ def test_console_message_limit_counts_utf8_bytes_for_send_and_reply(tmp_path, ac
 
 
 def test_console_browses_bounded_files_as_attachments_without_starting_a_vm(tmp_path):
+    from linux_guest_sim import local_runner
+
     from firm_sandbox import Config, Organization
-    from firm_sandbox.file_server import FileServer, local_runner
+    from firm_sandbox.file_server import FileServer
 
     runtime, _, _, _ = _system(tmp_path)
     root = tmp_path / "guest-tree"
@@ -985,10 +980,11 @@ def test_console_browses_bounded_files_as_attachments_without_starting_a_vm(tmp_
 
 
 def _file_console(tmp_path):
-    from firm_sandbox import Config, Organization
-    from firm_sandbox.file_server import FileServer, local_runner
+    from linux_guest_sim import local_runner
 
     from firm_runtime.workspaces import sandbox_role_id
+    from firm_sandbox import Config, Organization
+    from firm_sandbox.file_server import FileServer
 
     runtime, founder, analyst, _ = _system(tmp_path)
     root = tmp_path / "guest-tree"
@@ -1077,11 +1073,125 @@ def test_console_text_preview_escapes_markup_and_enforces_size_and_type(tmp_path
     assert unsupported.status_code == 415
 
 
+def test_console_preview_frames_same_origin_and_head_checks_size_without_reading(
+    tmp_path, monkeypatch
+):
+    _, _, _, app, root, server = _file_console(tmp_path)
+    work = "org/founder/analyst/work"
+    (root / work / "notes.md").write_text("# Notes")
+    (root / work / "too-big.md").write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+    (root / work / "folder.md").mkdir()
+    with _login(app) as client:
+        preview = client.get("/api/files/preview", params={"path": work, "name": "notes.md"})
+        refused = client.get("/api/files/preview", params={"path": work, "name": "missing.md"})
+        folder = client.get("/api/files/preview", params={"path": work, "name": "folder.md"})
+        page = client.get("/")
+
+        def unexpected_read(*args, **kwargs):
+            raise AssertionError("a preview preflight must not transfer the file")
+
+        monkeypatch.setattr(server, "browse_read", unexpected_read)
+        heads = {
+            name: client.head("/api/files/preview", params={"path": work, "name": name})
+            for name in ("notes.md", "too-big.md", "missing.md", "folder.md", "image.png")
+        }
+        traversal = client.head(
+            "/api/files/preview", params={"path": work, "name": "../notes.md"}
+        )
+    assert preview.status_code == 200
+    assert preview.headers["x-frame-options"] == "SAMEORIGIN"
+    assert refused.headers["x-frame-options"] == "DENY"
+    assert folder.status_code == 415
+    assert page.headers["x-frame-options"] == "DENY"
+    assert heads["notes.md"].status_code == 200 and heads["notes.md"].content == b""
+    assert heads["notes.md"].headers["x-frame-options"] == "SAMEORIGIN"
+    assert heads["too-big.md"].status_code == 413
+    assert heads["missing.md"].status_code == 404
+    assert heads["folder.md"].status_code == 415
+    assert heads["image.png"].status_code == 415
+    assert traversal.status_code == 400
+
+
+def test_console_routes_keep_sqlite_off_the_event_loop(tmp_path, monkeypatch):
+    import asyncio
+    from contextlib import contextmanager
+
+    runtime, _, _, _ = _system(tmp_path)
+
+    class Control:
+        def startup_error(self):
+            return None
+
+        def request_start(self):
+            return None
+
+        def request_close(self):
+            return None
+
+        def stop(self, force=False):
+            return {"status": "stopping"}
+
+    app = build_console_app(runtime, allowed_host=HOST, control=Control())
+    on_loop = []
+
+    def guard(name, original):
+        @contextmanager
+        def guarded():
+            try:
+                asyncio.get_running_loop()
+                on_loop.append(name)
+            except RuntimeError:
+                pass  # A worker thread: no event loop to block.
+            with original() as db:
+                yield db
+
+        return guarded
+
+    for name in ("read", "transaction"):
+        monkeypatch.setattr(runtime.store, name, guard(name, getattr(runtime.store, name)))
+    with _login(app) as client:
+        assert client.get("/api/session").status_code == 200
+        assert client.get("/api/control/status").status_code == 200
+        assert client.get("/api/snapshot").status_code == 200
+        for action in ("resume", "close", "stop"):
+            response = _post(client, f"/api/control/{action}", {"operation_id": f"op-{action}"})
+            assert response.status_code in {200, 202}, response.text
+    assert on_loop == []
+
+
+def test_console_without_an_execution_host_row_reads_stopped_and_allows_resume(tmp_path):
+    runtime, _, _, _ = _system(tmp_path)
+    started = []
+
+    class Control:
+        def startup_error(self):
+            return None
+
+        def request_start(self):
+            started.append(True)
+
+        def request_close(self):
+            raise AssertionError("close is not expected")
+
+        def stop(self, force=False):
+            raise AssertionError("stop is not expected")
+
+    with runtime.store.read() as db:
+        assert db.execute("SELECT COUNT(*) FROM execution_host").fetchone()[0] == 0
+    app = build_console_app(runtime, allowed_host=HOST, control=Control())
+    with _login(app) as client:
+        status = client.get("/api/control/status").json()
+        resumed = _post(client, "/api/control/resume", {"operation_id": "op-resume"})
+    assert status["infrastructure_state"] == "stopped"
+    assert status["can_resume"] is True and status["can_close"] is True
+    assert resumed.status_code == 202 and resumed.json() == {"status": "starting"}
+    assert started == [True]
+
+
 @pytest.mark.parametrize("archived", [False, True])
 def test_nested_attachment_round_trip_uses_real_guest_validation(tmp_path, archived):
-    from firm_sandbox import Layout, Organization
-
     from firm_runtime.workspaces import sandbox_role_id
+    from firm_sandbox import Layout, Organization
 
     runtime, founder, analyst, app, root, server = _file_console(tmp_path)
     analyst_role = sandbox_role_id(analyst)
@@ -1119,9 +1229,8 @@ def test_nested_attachment_round_trip_uses_real_guest_validation(tmp_path, archi
 
 
 def test_console_results_lists_owner_deliveries_by_message_then_attachment(tmp_path):
-    from firm_sandbox.models import Layout
-
     from firm_runtime.workspaces import sandbox_role_id
+    from firm_sandbox.models import Layout
 
     runtime, founder, analyst, app, _, _ = _file_console(tmp_path)
     drive = Layout.for_role(sandbox_role_id(analyst)).drive
@@ -1175,9 +1284,8 @@ def test_console_results_lists_owner_deliveries_by_message_then_attachment(tmp_p
 
 
 def test_console_owner_replies_with_reattachment_and_replays_receipt(tmp_path):
-    from firm_sandbox.models import Layout
-
     from firm_runtime.workspaces import sandbox_role_id
+    from firm_sandbox.models import Layout
 
     runtime, _, analyst, app, _, _ = _file_console(tmp_path)
     drive = Layout.for_role(sandbox_role_id(analyst)).drive

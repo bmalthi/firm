@@ -369,5 +369,86 @@ def test_agy_selection_discloses_experimental_subscription_limits(tmp_path, caps
     text = capsys.readouterr().err
     assert "experimental" in text.lower()
     assert "subscription" in text and "overages are disabled" in text
-    assert "Quota and context are unavailable" in text
+    # AGY reports context; only its subscription quota is missing.
+    assert "Subscription quota is not reported" in text
+    assert "context" not in text.lower()
     assert "implicit native tools are not fully isolated" in text
+
+
+@pytest.mark.parametrize(
+    ("choice", "provider"),
+    [
+        ("1", "codex"), ("Codex", "codex"), ("CODEX", "codex"), (" codex ", "codex"),
+        ("2", "claude"), ("CLAUDE", "claude"), ("Claude code", "claude"),
+        ("3", "agy"), ("AGY", "agy"),
+    ],
+)
+def test_provider_choice_is_case_insensitive(choice, provider):
+    from firm_runtime.cli import _choose_provider
+
+    assert _choose_provider(input_fn=lambda _: choice) == provider
+
+
+@pytest.mark.parametrize("name", ["My Firm", "firm.v2", "a--b", "x" * 65, "café"])
+def test_a_directory_that_cannot_name_a_firm_is_refused_before_any_file(tmp_path, name):
+    firm = tmp_path / name
+    with pytest.raises(FirmError, match="cannot be used as a firm ID"):
+        onboarding.create_firm_files(firm, "codex", "Do work")
+    assert not firm.exists() or not list(firm.iterdir())
+
+
+def test_an_uppercase_directory_name_folds_to_a_lowercase_firm_id(tmp_path):
+    import tomllib
+
+    firm = tmp_path / "Weekly-Planner"
+    onboarding.create_firm_files(firm, "codex", "Do work")
+    assert tomllib.loads((firm / "sandbox.toml").read_text())["firm"]["id"] == "weekly-planner"
+
+
+def test_a_repeated_setup_token_is_one_token_but_two_tokens_are_ambiguous(monkeypatch, capsys):
+    first, second = "sk-ant-oat01-first-token", "sk-ant-oat01-second-token"
+
+    def run(output):
+        monkeypatch.setattr(
+            onboarding.subprocess, "Popen",
+            lambda command, **kwargs: SimpleNamespace(stdout=io.BytesIO(output), wait=lambda: 0),
+        )
+        return onboarding._run_claude_setup_token(["claude"], environment={}, cwd=Path("."))
+
+    assert run(f"{first}\nagain: {first}\n".encode()) == (0, first)
+    assert run(f"{first}\n{second}\n".encode()) == (0, None)
+    assert first not in capsys.readouterr().err
+
+
+def test_an_unusable_saved_agy_login_signs_in_again(tmp_path, monkeypatch):
+    from firm_runtime import agy_auth, credential_store
+    from firm_runtime.provider_contract import ProviderSetupError
+
+    target = tmp_path / "agy" / "credentials.json"
+    target.parent.mkdir(mode=0o700)
+    target.write_text("{}")
+    target.chmod(0o600)
+    monkeypatch.setattr(agy_auth, "prepare_profile", lambda path: tmp_path / "agy")
+    monkeypatch.setattr(agy_auth, "environment", lambda home: {})
+    monkeypatch.setattr(agy_auth, "host_argv", lambda argv, executable: [executable, *argv])
+    monkeypatch.setattr(onboarding, "_provider_command", lambda provider: (["agy"], "agy"))
+
+    def unusable(provider, raw):
+        raise ProviderSetupError(category="auth", code="credential_invalid", message="expired")
+
+    monkeypatch.setattr(credential_store, "guest_credentials", unusable)
+    logins = []
+
+    def login(command, **kwargs):
+        logins.append(command)
+        return SimpleNamespace(wait=lambda: 0)
+
+    monkeypatch.setattr(onboarding.subprocess, "Popen", login)
+    saved = []
+    monkeypatch.setattr(
+        credential_store.CredentialStore, "save", lambda store, raw: saved.append(raw)
+    )
+    assert onboarding.login_provider("agy", "agy-personal", target_credentials_path=target) == (
+        target
+    )
+    assert len(logins) == 1 and saved == [b"{}"]

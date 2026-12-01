@@ -17,6 +17,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ("firm-runtime", "firm-sandbox")
+FINDER_METADATA = ".DS_Store"
+
+
+def _is_package_file(path: Path) -> bool:
+    return (
+        path.is_file()
+        and "__pycache__" not in path.parts
+        and path.suffix != ".pyc"
+        and path.name != FINDER_METADATA
+    )
+
+
+def _finder_metadata(paths) -> list[str]:
+    return sorted(path for path in paths if FINDER_METADATA in path.split("/"))
 
 
 def packaged_assets() -> dict[str, tuple[str, ...]]:
@@ -27,17 +41,14 @@ def packaged_assets() -> dict[str, tuple[str, ...]]:
             path.relative_to(runtime.parent).as_posix()
             for folder in (runtime / "prompts", runtime / "web_console", runtime / "resources")
             for path in sorted(folder.rglob("*"))
-            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+            if _is_package_file(path)
         ),
         "firm-sandbox": tuple(
             path.relative_to(sandbox.parent).as_posix()
             for path in sorted((sandbox / "assets").rglob("*"))
-            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+            if _is_package_file(path)
         ),
     }
-
-
-ASSETS = packaged_assets()
 
 
 def package_source_files(name: str, *, root: Path | None = None) -> dict[str, bytes]:
@@ -47,7 +58,7 @@ def package_source_files(name: str, *, root: Path | None = None) -> dict[str, by
     return {
         path.relative_to(source).as_posix(): path.read_bytes()
         for path in sorted(source.rglob("*"))
-        if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+        if _is_package_file(path)
     }
 
 
@@ -108,6 +119,8 @@ def verify_wheel(path: Path, name: str, expected_version: str) -> dict:
     metadata, raw_metadata, members = metadata_from_wheel(path)
     if any("__pycache__" in member.split("/") or member.endswith(".pyc") for member in members):
         raise RuntimeError(f"{path} contains generated Python bytecode")
+    if finder_metadata := _finder_metadata(members):
+        raise RuntimeError(f"{path} contains Finder metadata: {', '.join(finder_metadata)}")
     if metadata.get("Name", "").lower().replace("_", "-") != name:
         raise RuntimeError(f"{path} has unexpected package name {metadata.get('Name')!r}")
     if metadata.get("Version") != expected_version:
@@ -118,6 +131,11 @@ def verify_wheel(path: Path, name: str, expected_version: str) -> dict:
         raise RuntimeError(f"{path} is missing the Apache-2.0 SPDX license expression")
     if metadata.get("Requires-Python") != ">=3.12":
         raise RuntimeError(f"{path} has unexpected Python compatibility metadata")
+    if metadata.get("Description-Content-Type") != "text/markdown":
+        raise RuntimeError(f"{path} is missing the Markdown README description metadata")
+    readme = (ROOT / "packages" / name / "README.md").read_text(encoding="utf-8")
+    if metadata.get_payload() != readme:
+        raise RuntimeError(f"{path} has a stale or missing README description")
     project_urls = metadata.get_all("Project-URL") or []
     if not any(
         value.startswith("Source, https://github.com/bmalthi/firm") for value in project_urls
@@ -172,35 +190,47 @@ def verify_wheel(path: Path, name: str, expected_version: str) -> dict:
 
 
 def verify_sdist(path: Path, name: str, expected_version: str, *, rebuild: bool) -> dict:
+    assets = packaged_assets()
     with tarfile.open(path, "r:gz") as archive:
-        members = {member.name.split("/", 1)[-1] for member in archive.getmembers()}
-        source_assets = {f"src/{path}" for path in ASSETS[name]}
+        entries = archive.getmembers()
+        if finder_metadata := _finder_metadata(member.name for member in entries):
+            raise RuntimeError(f"{path} contains Finder metadata: {', '.join(finder_metadata)}")
+        members = {member.name.split("/", 1)[-1] for member in entries}
+        source_assets = {f"src/{path}" for path in assets[name]}
         required = {"LICENSE", "NOTICE", "README.md", "pyproject.toml"} | source_assets
         if not required <= members:
             missing = sorted(required - members)
             raise RuntimeError(f"{path} is missing packaged files: {', '.join(missing)}")
+
+        def read(member: tarfile.TarInfo) -> bytes:
+            handle = archive.extractfile(member)
+            if handle is None:
+                raise RuntimeError(f"{path} member {member.name} is not a regular file")
+            return handle.read()
+
+        top_level = {
+            parts[1]: member
+            for member in entries
+            if len(parts := member.name.split("/")) == 2 and member.isfile()
+        }
         for filename in ("LICENSE", "NOTICE"):
-            member = next(name for name in archive.getnames() if name.split("/")[-1] == filename)
-            if archive.extractfile(member).read() != (ROOT / filename).read_bytes():
+            member = top_level.get(filename)
+            if member is None:
+                raise RuntimeError(f"{path} is missing its top-level {filename}")
+            if read(member) != (ROOT / filename).read_bytes():
                 raise RuntimeError(f"{path} has a stale or different {filename}")
         package = ROOT / "packages" / name
-        project_files = {
-            member.name.split("/", 1)[-1]: archive.extractfile(member).read()
-            for member in archive.getmembers()
-            if member.isfile()
-        }
+        project_files = {filename: read(member) for filename, member in top_level.items()}
         verify_project_files(path, project_files, package)
         module = name.replace("-", "_")
         source_prefix = f"src/{module}/"
         source_files = {
-            relative.removeprefix(source_prefix): archive.extractfile(member).read()
-            for member in archive.getmembers()
+            relative.removeprefix(source_prefix): read(member)
+            for member in entries
             if member.isfile()
             and (relative := member.name.split("/", 1)[-1]).startswith(source_prefix)
         }
         verify_source_files(path, package_source_files(name), source_files)
-        if name == "firm-sandbox" and "README.md" not in members:
-            raise RuntimeError(f"{path} is missing the sandbox README")
         report = {
             "file": str(path.relative_to(ROOT)),
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
@@ -298,10 +328,11 @@ def smoke_install(wheels: list[Path], versions: dict[str, str], temporary: Path)
         cwd=temporary,
         env=env,
     )
+    assets = packaged_assets()
     resource_checks = []
     for package, paths in (
-        ("firm_runtime", ASSETS["firm-runtime"]),
-        ("firm_sandbox", ASSETS["firm-sandbox"]),
+        ("firm_runtime", assets["firm-runtime"]),
+        ("firm_sandbox", assets["firm-sandbox"]),
     ):
         resource_checks.extend(
             f"assert resources.files({package!r}).joinpath("
@@ -428,7 +459,7 @@ def smoke_install(wheels: list[Path], versions: dict[str, str], temporary: Path)
     return {
         "installed": versions,
         "cli_help": ["firm", "firm-sandbox"],
-        "resources": list(ASSETS["firm-runtime"] + ASSETS["firm-sandbox"]),
+        "resources": list(assets["firm-runtime"] + assets["firm-sandbox"]),
         "offline_workflow": {
             "commands": ["firm init", "firm check", "firm analyze"],
             "firm_id": firm_directory.name,
@@ -463,8 +494,10 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError(f"Package versions differ: {versions}")
     if f"firm-sandbox=={versions['firm-sandbox']}" not in runtime["project"]["dependencies"]:
         raise RuntimeError("Runtime dependency must pin the matching sandbox release exactly")
-    if args.tag and args.tag.removeprefix("v") != versions["firm-runtime"]:
-        raise RuntimeError(f"Tag {args.tag!r} does not match release {versions['firm-runtime']}")
+    if args.tag is not None and args.tag != f"v{versions['firm-runtime']}":
+        raise RuntimeError(
+            f"Tag {args.tag!r} does not match release v{versions['firm-runtime']}"
+        )
     if not args.no_build:
         run(["uv", "build", "--all-packages"], cwd=ROOT)
     artifacts = {}
@@ -474,7 +507,7 @@ def main(argv: list[str] | None = None) -> int:
         "package_version_equality": "passed",
         "runtime_sandbox_pin": "passed",
     }
-    if args.tag:
+    if args.tag is not None:
         checks["tag_matches_release"] = "passed"
     distribution = ROOT / "dist"
     distribution.mkdir(exist_ok=True)

@@ -123,17 +123,20 @@ subjectKeyIdentifier = hash
         (root / "identity.json").write_text(json.dumps(result, indent=2) + "\n")
         return result
     finally:
-        # security create-keychain may add its new file to the user's search list.
-        # Signing always supplies --keychain, so preserve the previous list.
-        after = shlex.split(run("/usr/bin/security", "list-keychains", "-d", "user").decode())
-        if after != before:
-            run("/usr/bin/security", "list-keychains", "-d", "user", "-s", *before)
-        # Keep the only private key in the dedicated keychain, not PEM or P12.
+        # Keep the only private key in the dedicated keychain, not PEM or P12. This comes
+        # first: nothing that can fail runs while unencrypted key material is on disk.
         key.unlink(missing_ok=True)
         archive.unlink(missing_ok=True)
-        for path in root.iterdir():
-            if stat.S_ISREG(path.lstat().st_mode):
-                path.chmod(0o600)
+        try:
+            for path in root.iterdir():
+                if stat.S_ISREG(path.lstat().st_mode):
+                    path.chmod(0o600)
+        finally:
+            # security create-keychain may add its new file to the user's search list.
+            # Signing always supplies --keychain, so preserve the previous list.
+            after = shlex.split(run("/usr/bin/security", "list-keychains", "-d", "user").decode())
+            if after != before:
+                run("/usr/bin/security", "list-keychains", "-d", "user", "-s", *before)
 
 
 if __name__ == "__main__":

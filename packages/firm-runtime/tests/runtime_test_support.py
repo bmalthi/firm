@@ -10,15 +10,16 @@ import time
 from types import SimpleNamespace
 from uuid import uuid4
 
-from firm_sandbox import Config, Layout, Run, RunSpec
-from firm_sandbox.file_server import FileServer, local_runner
-from firm_sandbox.models import host_entries
+from linux_guest_sim import local_runner
 
 from firm_runtime.notify import OwnerNotifier
 from firm_runtime.provider_contract import ProviderUsage
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import Store
 from firm_runtime.summaries import select_context
+from firm_sandbox import Config, Layout, Run, RunSpec
+from firm_sandbox.file_server import FileServer
+from firm_sandbox.models import host_entries
 
 
 class FakeSandbox:

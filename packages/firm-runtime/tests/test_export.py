@@ -319,13 +319,17 @@ def test_discard_vms_verifies_a_missing_or_empty_drive(firm, monkeypatch, capsys
         exports.verify(export)
 
 
-def test_export_manifest_without_drive_field_still_verifies(firm, monkeypatch, capsys):
+@pytest.mark.parametrize("drive_missing", [None, 0, "false"])
+def test_export_manifest_requires_a_boolean_drive_field(firm, monkeypatch, capsys, drive_missing):
     invoke(monkeypatch, capsys, "export", firm)
     path = firm / "export" / exports.MANIFEST
     manifest = json.loads(path.read_text())
     assert manifest.pop("drive_missing") is False
+    if drive_missing is not None:
+        manifest["drive_missing"] = drive_missing
     path.write_text(json.dumps(manifest))
-    assert exports.verify(firm / "export")["drive_missing"] is False
+    with pytest.raises(FirmError, match="no readable export manifest"):
+        exports.verify(firm / "export")
 
 
 def test_discard_rerun_refuses_an_export_from_another_firm(firm, monkeypatch, capsys):

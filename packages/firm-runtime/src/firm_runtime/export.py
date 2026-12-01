@@ -104,8 +104,7 @@ def verify(directory: Path, *, expected_firm_id: str | None = None) -> dict:
             or not all(isinstance(path, str) for path in recorded)
             or not isinstance(manifest["firm_id"], str)
             or type(manifest["homes"]) is not bool
-            # Exports from before this field always held the drive.
-            or type(manifest.setdefault("drive_missing", False)) is not bool
+            or type(manifest["drive_missing"]) is not bool
         ):
             raise ValueError("invalid manifest fields")
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -188,7 +187,11 @@ def _swap(staging: Path, destination: Path) -> None:
     """Put the verified export in place in one rename; a previous export is then removed."""
     if os.path.lexists(destination):
         libc = ctypes.CDLL(None, use_errno=True)
-        if libc.renamex_np(os.fsencode(staging), os.fsencode(destination), RENAME_SWAP):
+        # int renamex_np(const char *from, const char *to, unsigned int flags)
+        renamex_np = libc.renamex_np
+        renamex_np.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+        renamex_np.restype = ctypes.c_int
+        if renamex_np(os.fsencode(staging), os.fsencode(destination), RENAME_SWAP):
             error = ctypes.get_errno()
             raise OSError(error, os.strerror(error), str(destination))
         shutil.rmtree(staging)

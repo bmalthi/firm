@@ -167,6 +167,35 @@ def test_claude_token_save_refuses_what_a_later_read_would_reject(tmp_path):
     assert store.snapshot(force=True)["data"] == "plain-token"
 
 
+def test_claude_save_keeps_the_precise_setup_code(tmp_path):
+    store = CredentialStore("claude", tmp_path / "token")
+    with pytest.raises(ProviderSetupError) as error:
+        store.save(b"t" * 5000)
+    assert (error.value.category, error.value.code) == ("auth", "credential_too_large")
+
+
+def test_refresh_keeps_setup_errors_raised_while_applying_the_response(monkeypatch):
+    class Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+    monkeypatch.setattr(
+        oauth_auth, "open_without_redirects",
+        lambda *_a, **_k: Response(json.dumps({"access_token": "a"}).encode()),
+    )
+
+    def precise(*_args):
+        raise credential_files.failure("credential_refresh_missing")
+
+    monkeypatch.setattr(oauth_auth.codex_auth, "apply_refresh", precise)
+    with pytest.raises(ProviderSetupError) as error:
+        refresh_credentials("codex", {"tokens": {"refresh_token": "r"}}, 1000)
+    assert error.value.code == "credential_refresh_missing"
+
+
 @pytest.mark.parametrize("provider", ["claude", "codex"])
 def test_missing_refresh_does_not_launch_renewal(tmp_path, provider):
     path = tmp_path / "auth.json"

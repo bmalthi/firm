@@ -39,9 +39,10 @@ from acceptance_common import (
     station_status,
     write_json,
 )
+from lease_cleanup import CONTENDER, ROLE
+
 from firm_sandbox import Config, Sandbox, guest_control
 from firm_sandbox.commands import mac_sudo_command
-from lease_cleanup import CONTENDER, ROLE
 
 # Forty thousand files in the station's caches, so that reclaim runs for seconds and its
 # connection dies while the guest is still deleting, not before the request arrived.

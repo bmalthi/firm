@@ -20,9 +20,10 @@ from .errors import ConfigurationError, FirmError
 from .levels import founder_execution, hire_execution, validate_staffing, with_staffing_defaults
 from .levels import register as register_level
 from .prompt_resources import render
+from .reminders import cancel_for_role
 from .requests import withdraw_role
 from .store import CONTROL_PRIORITY, OPERATIONS, OWNER, Store, encoded
-from .workspaces import sandbox_role_id
+from .workspaces import grants_for, sandbox_role_id
 
 FOUNDER_ID = "founder"
 MAX_REASON_BYTES = 8 * 1024
@@ -234,8 +235,6 @@ class Lifecycle:
                     # The chooser decides the level before the first work period.
                     register_level(db, employee_id, now)
                 role = self.store.role(db, employee_id)
-                from .workspaces import grants_for
-
                 analysis_history.role_changed(db, now, None, employee_id)
 
                 access = grants_for(
@@ -339,7 +338,11 @@ class Lifecycle:
         reason: str,
         request_id: str,
     ) -> dict:
-        """Retire one direct report while preserving its execution and drive workspace."""
+        """Retire one direct report while preserving its execution and drive workspace.
+
+        Retirement stops new admissions; a work period already running drains to its
+        normal finish, while pending reminders and requests end now.
+        """
         _require_reason(reason, required=True)
         payload = {"employee_id": employee_id, "reason": reason}
         with self.store.transaction() as db:
@@ -371,6 +374,7 @@ class Lifecycle:
                         (employee_id,),
                     )
                     db.execute("DELETE FROM execution_requests WHERE employee_id=?", (employee_id,))
+                    cancel_for_role(db, employee_id, self.store.clock())
                     self.messaging.retire(db, employee_id)
                     withdraw_role(db, self.store.clock(), employee_id)
                     analysis_history.role_changed(db, self.store.clock(), target, employee_id)

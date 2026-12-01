@@ -200,6 +200,17 @@ export function fileReplyMatches(file, messageId, attachments) {
     && file.path === attachments[0].path && file.name === attachments[0].name;
 }
 
+// A proxy error page or a cut-off body is not JSON; callers report the HTTP status instead.
+export async function parseJsonSafe(response) {
+  try { return await response.json(); } catch { return null; }
+}
+
+// Resubmitting the exact same request reuses its operation key, so the server replays its
+// recorded receipt instead of acting twice. Any change to the request is a new operation.
+export function operationFor(saved, body, fresh) {
+  return saved && JSON.stringify(saved.payloadJson) === JSON.stringify(body) ? saved.operation_id : fresh();
+}
+
 export function firmMenuLabel(state) {
   return `Firm: ${runtimeState(state).toLowerCase()}`;
 }
@@ -287,7 +298,7 @@ export function statusSentence(snapshot, connected = true) {
   })].join(" ");
 }
 export function subscriptionQuotaDetail(quota, formatTime = time, formatAge = age) {
-  if (quota.state === "unsupported") return "Subscription quota and context unavailable for experimental AGY.";
+  if (quota.state === "unsupported") return "Subscription quota is not reported for experimental AGY.";
   if (quota.unavailable_stream) {
     const stream = quota.unavailable_stream;
     return `Last recorded allowance · ${quota.source} · observed ${formatTime(quota.observed_at)} · ${formatAge(quota.observed_at)}${quota.checked_at != null ? ` · checked ${formatTime(quota.checked_at)}` : ""}. The latest execution stream contained no usable subscription allowance reading: ${stream.source} · observed ${formatTime(stream.observed_at)}.${quota.error ? " Latest refresh unavailable." : ""}`;

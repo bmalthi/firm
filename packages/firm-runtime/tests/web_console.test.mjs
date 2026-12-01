@@ -3,7 +3,7 @@ import test from "node:test";
 import {age, authCause, authLabel, authRecovery, bytes, clockTime, time, incidentTitle, vmState, runtimeState, decisionStatus, incidentStatus, inboxGroups, inboxWindow, machineName, needsYou, pageTitle, readinessPhrase, seconds, statusHeadline, statusSentence} from "../src/firm_runtime/web_console/format.js";
 import {buildRoleForest} from "../src/firm_runtime/web_console/role_tree.js";
 import {filePreviewable, fileFolder, fileDeliveries, resultHref, firmMenuLabel, fileReplyMatches} from "../src/firm_runtime/web_console/format.js";
-import {mailTitle, mailText, ownerMailState, subscriptionQuotaDetail} from "../src/firm_runtime/web_console/format.js";
+import {mailTitle, mailText, ownerMailState, subscriptionQuotaDetail, parseJsonSafe, operationFor} from "../src/firm_runtime/web_console/format.js";
 import {createSystem} from "../src/firm_runtime/web_console/system.js";
 
 test("empty execution allowance explains unavailability with its source and observation time", () => {
@@ -91,6 +91,72 @@ test("account freshness updates last recorded allowance age while retaining the 
   } finally {
     Date.now = originalNow;
   }
+});
+
+test("hidden System page keeps its ages current without rebuilding its records", async () => {
+  class Node {
+    constructor(tagName, className = "", text = "") {
+      this.tagName = tagName.toUpperCase(); this.className = className; this.textContent = text;
+      this.children = []; this.dataset = {};
+    }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = nodes; this.replaced = (this.replaced || 0) + 1; }
+    matches() { return false; }
+    querySelector() { return null; }
+    getAttribute() { return null; }
+  }
+  const element = (...args) => new Node(...args);
+  const roots = new Map();
+  const $ = (selector) => {
+    if (!roots.has(selector)) roots.set(selector, element("div"));
+    return roots.get(selector);
+  };
+  let label = "updated 1s ago";
+  const system = createSystem({
+    $, api: async () => ({}), element, number: String, time: String,
+    sourceText: () => label, technicalDetails: (text) => element("details", "technical-details", text),
+    syncChildren: (root, nodes) => root.replaceChildren(...nodes),
+  });
+  const snapshot = {
+    firm: {state: "running"}, infrastructure_state: "running", active: [], held: [], waiting_roles: 0,
+    accounts: {accounts: [], incidents: []},
+    drain_outcomes: [], failure_history: [], github: {repositories: [], grants: [], revocations: []},
+    usage: {sessions: []},
+  };
+  await system.update(snapshot, {aborted: true});
+  $("#route-system").hidden = true;
+  const health = $("#health-rows").replaced;
+  label = "Stale · updated 40s ago";
+  system.freshness();
+  assert.equal($("#system-age").textContent, label);
+  assert.equal($("#network-age").textContent, label);
+  assert.equal($("#health-rows").replaced, health);
+  $("#route-system").hidden = false;
+  system.freshness();
+  assert.equal($("#health-rows").replaced, health + 1);
+});
+
+test("an unreadable response body is null rather than an exception", async () => {
+  assert.deepEqual(await parseJsonSafe({json: async () => ({ok: 1})}), {ok: 1});
+  assert.equal(await parseJsonSafe({json: async () => { throw new SyntaxError("Unexpected token <"); }}), null);
+});
+
+test("only an unchanged resubmission reuses its operation key", () => {
+  let issued = 0;
+  const fresh = () => `op-${++issued}`;
+  const body = {request_id: "q1", action: "deny", reason: "Not now"};
+  assert.equal(operationFor(undefined, body, fresh), "op-1");
+  const saved = {operation_id: "op-1", payloadJson: body};
+  assert.equal(operationFor(saved, {...body}, fresh), "op-1");
+  // An edited denial reason is a new decision, never a replay of the old one.
+  assert.equal(operationFor(saved, {...body, reason: "Not this quarter"}, fresh), "op-2");
+  assert.equal(operationFor(saved, {...body, action: "grant", reason: undefined}, fresh), "op-3");
+});
+
+test("experimental AGY reports context while its subscription quota is not reported", () => {
+  const detail = subscriptionQuotaDetail({state: "unsupported"});
+  assert.match(detail, /quota is not reported for experimental AGY/);
+  assert.doesNotMatch(detail, /context/);
 });
 
 test("a follow-up draft belongs to its exact file and delivering message", () => {

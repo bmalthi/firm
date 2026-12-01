@@ -13,6 +13,7 @@ import json
 import os
 import re
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -20,13 +21,17 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import uvicorn
-from firm_sandbox import Config, Layout, Organization
-from firm_sandbox.file_server import FileServer, local_runner
 
 from firm_runtime.console import build_console_app
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store
 from firm_runtime.workspaces import sandbox_role_id
+from firm_sandbox import Config, Layout, Organization
+from firm_sandbox.file_server import FileServer
+
+# The guest's file steps run in the sandbox tests' simulation, which is not installed.
+sys.path.append(str(Path(__file__).resolve().parents[2] / "packages/firm-sandbox/tests"))
+from linux_guest_sim import local_runner  # noqa: E402
 
 
 class SyntheticControl:
@@ -749,8 +754,9 @@ def main(argv: list[str] | None = None) -> None:
                     "conversation": conversation_id,
                 }
 
-                # The server records a send, but the browser loses its response. Reload must
-                # reconcile the sessionStorage operation key instead of duplicating the send.
+                # The server records a send, but the browser loses its response. Submitting
+                # the unchanged draft again reuses its operation key, so the server replays
+                # the recorded send instead of duplicating it.
                 def lose_send_response(route):
                     # Playwright's API fetch omits browser-controlled Fetch Metadata.
                     recorded = route.fetch(
@@ -764,25 +770,25 @@ def main(argv: list[str] | None = None) -> None:
                     route.abort()
 
                 page.route("**/api/messages/send", lose_send_response)
-                page.route("**/api/messages/operation?**", lambda route: route.abort())
                 page.locator("#send-recipients").select_option(analyst)
                 page.locator("#send-body").fill("Receipt recovery probe")
                 page.locator("#send-form button[type=submit]").click()
                 expect(page.locator("#send-status")).to_contain_text(
-                    "Could not check the saved send"
+                    "submit it unchanged to retry safely"
                 )
-                assert page.evaluate(
-                    "Object.keys(sessionStorage).some(key => key.endsWith('firm-message:send'))"
-                )
+                expect(page.locator("#send-body")).to_have_value("Receipt recovery probe")
+                expect(page.locator("#new-message-draft")).to_be_visible()
                 page.unroute("**/api/messages/send")
-                page.unroute("**/api/messages/operation?**")
-                page.reload(wait_until="networkidle")
-                expect(page.locator("#send-status")).to_contain_text("already recorded as sent")
+                with page.expect_response(lambda r: r.url.endswith("/api/messages/send")) as retry:
+                    page.locator("#send-form button[type=submit]").click()
+                assert retry.value.status == 200, retry.value.text()
+                expect(page.locator("#send-status")).to_have_text("Sent.")
+                expect(page.locator("#new-message-draft")).to_be_hidden()
                 recovered = page.evaluate(
                     "async () => (await (await fetch('/api/messages?limit=100')).json()).messages"
                 )
                 assert sum(m["body"] == "Receipt recovery probe" for m in recovered) == 1
-                evidence["checks"]["composer_receipt_recovery_after_reload"] = {"passed": True}
+                evidence["checks"]["composer_retry_replays_recorded_send"] = {"passed": True}
 
                 navigate("overview")
                 expect(page.locator("#decision-list")).to_contain_text("synthetic/resource-1")

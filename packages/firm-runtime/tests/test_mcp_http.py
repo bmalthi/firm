@@ -317,7 +317,16 @@ def test_launch_gate_waiting_for_real_writer_keeps_http_loop_responsive(
             finally:
                 release.set()
                 response = await asyncio.wait_for(pending, timeout=2)
-            assert response.status_code == (401 if close_while_waiting else 200)
+            if not close_while_waiting:
+                assert response.status_code == 200
+            elif gate == "summary":
+                assert response.status_code == 401
+            else:
+                # Closed admission is a contract refusal, not a bad credential.
+                assert response.status_code == 400
+                assert response.json() == {
+                    "error": "invalid_request", "message": "firm admission is closed"
+                }
 
     try:
         asyncio.run(asyncio.wait_for(check(), timeout=8))
@@ -517,3 +526,196 @@ def test_sync_mcp_tool_does_not_block_concurrent_http_routes(tmp_path, monkeypat
                 assert not tool_result.isError
 
     asyncio.run(check())
+
+
+def _tools_list(client, token):
+    return client.post(
+        "/mcp",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Origin": BASE_URL,
+            "Accept": "application/json, text/event-stream",
+        },
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+    )
+
+
+def test_verify_token_offloads_off_event_loop(tmp_path, monkeypatch):
+    runtime, _, founder_run, _, _ = _runtime(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    original = runtime.authenticate
+
+    def gated(token):
+        entered.set()
+        assert release.wait(5)
+        return original(token)
+
+    monkeypatch.setattr(runtime, "authenticate", gated)
+    app = build_http_app(runtime, **ALLOWED)
+
+    async def check():
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as client:
+                pending = asyncio.create_task(_tools_list(client, founder_run.token))
+                try:
+                    assert await asyncio.to_thread(entered.wait, 2)
+                    # The loop still serves other requests while verification waits.
+                    other = await asyncio.wait_for(client.post("/activation/start"), timeout=1)
+                    assert other.status_code == 401
+                    assert not pending.done()
+                finally:
+                    release.set()
+                response = await asyncio.wait_for(pending, timeout=5)
+                assert response.status_code == 200
+
+    asyncio.run(asyncio.wait_for(check(), timeout=15))
+
+
+def test_credentials_auth_pause_offloads_under_write_lock(tmp_path, monkeypatch):
+    from firm_runtime.credential_store import CredentialStore
+    from firm_runtime.provider_contract import ProviderSetupError
+
+    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
+    runtime.lifecycle.initialize("test", "Work", {
+        "max_active": 1, "staffing": False, "founder_profile": "p",
+        "profiles": {
+            "p": {"provider": "claude", "model": "opus", "effort": "high", "accounts": ["a"]}
+        },
+        "accounts": {
+            "a": {"provider": "claude", "auth_file": str(tmp_path / "a"), "max_active": 1}
+        },
+    })
+    runtime.start()
+    invocation = runtime.admit()
+    runtime.mark_started(invocation.activation_id)
+
+    def refuse(store):
+        raise ProviderSetupError(category="auth", code="credential_refresh_rejected", message="x")
+
+    monkeypatch.setattr(CredentialStore, "snapshot", refuse)
+    pausing, held, release = (threading.Event() for _ in range(3))
+    original_pause = runtime.accounts.pause
+
+    def pause(*args, **kwargs):
+        pausing.set()
+        return original_pause(*args, **kwargs)
+
+    monkeypatch.setattr(runtime.accounts, "pause", pause)
+
+    def writer():
+        with runtime.store.transaction():
+            held.set()
+            release.wait(5)
+
+    app = build_http_app(runtime, **ALLOWED)
+
+    async def check():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as client:
+            thread = threading.Thread(target=writer)
+            thread.start()
+            try:
+                assert await asyncio.to_thread(held.wait, 2)
+                pending = asyncio.create_task(client.get(
+                    "/credentials",
+                    headers={"Authorization": f"Bearer {invocation.token}", "Origin": BASE_URL},
+                ))
+                assert await asyncio.to_thread(pausing.wait, 2)
+                # pause() is waiting on BEGIN IMMEDIATE in a worker thread, not the loop.
+                other = await asyncio.wait_for(client.post("/summary/start"), timeout=1)
+                assert other.status_code == 401
+                assert not pending.done()
+            finally:
+                release.set()
+                await asyncio.to_thread(thread.join, 5)
+            response = await asyncio.wait_for(pending, timeout=5)
+            assert response.status_code == 403
+            assert response.headers["cache-control"] == "no-store"
+
+    asyncio.run(asyncio.wait_for(check(), timeout=15))
+    (incident,) = runtime.accounts.status()["incidents"]
+    assert incident["code"] == "credential_refresh_rejected"
+
+
+def test_oversized_bearer_tokens_are_refused_without_a_lookup(tmp_path, monkeypatch):
+    runtime, _, founder_run, _, _ = _runtime(tmp_path)
+    looked_up = []
+    original = runtime.authenticate
+    monkeypatch.setattr(
+        runtime, "authenticate", lambda token: looked_up.append(token) or original(token)
+    )
+    oversized = "x" * 257
+    app = build_http_app(runtime, **ALLOWED)
+
+    async def check():
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as client:
+                assert (await _tools_list(client, oversized)).status_code == 401
+                headers = {"Authorization": f"Bearer {oversized}", "Origin": BASE_URL}
+                for method, path in (
+                    ("POST", "/activation/start"),
+                    ("POST", "/summary/start"),
+                    ("GET", "/credentials"),
+                    ("GET", "/github/token"),
+                    ("POST", "/llm/start"),
+                    ("POST", "/llm/heartbeat"),
+                    ("POST", "/llm/finish"),
+                ):
+                    response = await client.request(method, path, headers=headers, json={})
+                    assert response.status_code == 401, path
+                    assert response.headers["cache-control"] == "no-store"
+                assert (await _tools_list(client, founder_run.token)).status_code == 200
+
+    asyncio.run(asyncio.wait_for(check(), timeout=15))
+    assert oversized not in looked_up
+    assert looked_up
+
+
+@pytest.mark.parametrize(
+    "failure, status",
+    [
+        ("contract", 400),
+        ("auth", 401),
+    ],
+)
+def test_route_errors_are_classified_by_type_not_message(tmp_path, monkeypatch, failure, status):
+    from firm_runtime.errors import AuthError, FirmError
+
+    runtime, _, founder_run, _, _ = _runtime(tmp_path)
+
+    def fail(*_args, **_kwargs):
+        if failure == "contract":
+            raise FirmError("token budget for this provider is exhausted")
+        raise AuthError("lease expired")
+
+    for name in ("start", "heartbeat", "finish"):
+        monkeypatch.setattr(runtime.llm_service, name, fail)
+    monkeypatch.setattr(runtime, "begin_execution", fail)
+    monkeypatch.setattr(runtime.summary_service, "begin_execution", fail)
+    monkeypatch.setattr(runtime.summary_service, "resolve_credential_account", fail)
+    monkeypatch.setattr(runtime.github, "issue", fail)
+    app = build_http_app(runtime, **ALLOWED)
+
+    async def check():
+        transport = httpx.ASGITransport(app=app)
+        headers = {"Authorization": f"Bearer {founder_run.token}", "Origin": BASE_URL}
+        async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as client:
+            for method, path, body in (
+                ("POST", "/activation/start", None),
+                ("POST", "/summary/start", None),
+                ("GET", "/credentials", None),
+                ("GET", "/github/token", None),
+                ("POST", "/llm/start", {"provider": "claude"}),
+                ("POST", "/llm/heartbeat", {}),
+                ("POST", "/llm/finish", {}),
+            ):
+                response = await client.request(method, path, headers=headers, json=body)
+                assert response.status_code == status, path
+                if status == 400:
+                    assert response.json()["error"] == "invalid_request"
+                else:
+                    assert response.headers["www-authenticate"].startswith("Bearer")
+
+    asyncio.run(asyncio.wait_for(check(), timeout=15))

@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from firm_runtime import github
-from firm_runtime.errors import FirmError
+from firm_runtime.errors import AuthError, FirmError
 from firm_runtime.github import GitHubRefused, grants_for, validate_github
 from firm_runtime.requests import withdraw_role
 from firm_runtime.runtime import Runtime
@@ -627,6 +627,80 @@ def test_a_full_cap_opens_an_owner_request_that_creates_the_repository_when_gran
     assert ("github.repository_created", {"repository": "firmery/test-two"}) in events(runtime)
     # Its own call now finds the name taken.
     assert create(tools, "two-late", "two", "Second")["reason"] == "github_name_taken"
+
+
+def test_a_long_repository_name_is_announced_with_its_full_notice_title(
+    tmp_path, fake, key, clock
+):
+    runtime, founder = firm(tmp_path, clock, grants=[], auto_create=False)
+    name = "n" * 57
+    repository = f"firmery/test-{name}"
+    assert len(repository) == 70
+    pending = create(runtime.tools(founder.token), "long", name, "Long")
+    assert pending["status"] == "pending"
+    runtime.requests.grant(OWNER, pending["request_id"])
+    with runtime.store.read() as db:
+        assert db.execute(
+            "SELECT 1 FROM messages WHERE body LIKE ?", (f"Access granted: {repository}\n\n%",)
+        ).fetchone()
+
+
+def test_a_repository_made_after_its_caller_stopped_is_kept_but_granted_to_no_one(
+    tmp_path, fake, key, clock, monkeypatch
+):
+    runtime, founder = firm(tmp_path, clock, grants=[], auto_create=True)
+    make = runtime.github._make
+
+    def stopped_meanwhile(*args):
+        made = make(*args)
+        runtime.finish(founder.activation_id)
+        return made
+
+    monkeypatch.setattr(runtime.github, "_make", stopped_meanwhile)
+    with pytest.raises(AuthError):
+        create(runtime.tools(founder.token), "late", "late", "Late")
+    assert "test-late" in fake.repositories
+    with runtime.store.read() as db:
+        assert [tuple(row) for row in db.execute(
+            "SELECT repository,employee_id FROM github_repositories"
+        )] == [("firmery/test-late", founder.employee_id)]
+        assert db.execute("SELECT COUNT(*) FROM github_grants").fetchone()[0] == 0
+        assert db.execute(
+            "SELECT COUNT(*) FROM requests WHERE operation='create_repository'"
+        ).fetchone()[0] == 0
+
+
+def test_a_stopped_caller_never_reaches_github(tmp_path, fake, key, clock, monkeypatch):
+    runtime, founder = firm(tmp_path, clock, grants=[], auto_create=True)
+    tools = runtime.tools(founder.token)
+    original = runtime.github._create
+
+    def finished_first(*args, **kwargs):
+        runtime.finish(founder.activation_id)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(runtime.github, "_create", finished_first)
+    with pytest.raises(AuthError):
+        create(tools, "never", "never", "Never")
+    assert "test-never" not in fake.repositories
+
+
+def test_lifting_a_firm_wide_revocation_grants_a_role_that_never_held_the_repository(
+    tmp_path, fake, key, clock
+):
+    runtime, founder = firm(tmp_path, clock, grants=[], auto_create=True)
+    create(runtime.tools(founder.token), "make", "app", "App")
+    runtime.owner.revoke_github(OWNER, "firmery/test-app")
+    analyst = hire(runtime, founder, "analyst")
+    asked = ask(runtime.tools(analyst.token), "ask", "firmery/test-app")
+    assert (asked["status"], asked["cause"]) == ("pending", "github_owner_revoked")
+    lifted = runtime.owner.grant_github(OWNER, "firmery/test-app")
+    assert lifted["answered"] == [asked["request_id"]]
+    assert runtime.github.issue(analyst.token, "firmery/test-app")["access"] == "write"
+    with runtime.store.read() as db:
+        assert db.execute(
+            "SELECT source FROM github_grants WHERE address='founder/analyst'"
+        ).fetchone()[0] == "owner"
 
 
 def test_a_repository_created_after_its_request_ended_is_still_the_firms(

@@ -60,6 +60,32 @@ def test_image_policy_requires_linux_vz_usernet_without_mounts(image, tmp_path):
         linux_vm._validate_image(image)
 
 
+@pytest.mark.parametrize("unsafe", ["link", "writable"])
+def test_image_policy_reads_only_an_owner_controlled_file_never_a_link(image, tmp_path, unsafe):
+    path = image
+    if unsafe == "link":
+        path = tmp_path / "linked.yaml"
+        path.symlink_to(image)
+    else:
+        image.chmod(0o666)
+    with pytest.raises(ValueError, match="owner-controlled regular file"):
+        linux_vm._validate_image(path)
+
+
+def test_vm_root_resolves_its_parent_but_keeps_a_linked_leaf_refusable(tmp_path):
+    real = tmp_path / "real"
+    (real / "durable").mkdir(parents=True)
+    (tmp_path / "alias").symlink_to(real, target_is_directory=True)
+    assert settings(tmp_path / "alias" / "durable" / "linux", tmp_path).root == (
+        real.resolve() / "durable" / "linux"
+    )
+    (real / "durable" / "linux").symlink_to(tmp_path, target_is_directory=True)
+    linked = settings(real / "durable" / "linux", tmp_path)
+    assert linked.root.is_symlink()
+    with pytest.raises(ValueError, match="must not be a symlink"):
+        linux_vm.LinuxVM(linked, limactl="/usr/local/bin/limactl")
+
+
 
 
 def test_compatible_release_keeps_original_image_provenance(vm):
@@ -1090,6 +1116,56 @@ def test_export_requires_the_network_boundary(vm, monkeypatch, tmp_path):
     monkeypatch.setattr(vm.network, "ready", lambda: False)
     with pytest.raises(RuntimeError, match="boundary is unavailable"):
         vm.export(tmp_path, root="/srv/firm", homes=False)
+
+
+def test_export_verifies_the_runtime_it_launches_through(ready, monkeypatch, tmp_path):
+    def refused():
+        raise RuntimeError("runtime belongs to another firm")
+
+    monkeypatch.setattr(ready.paths, "verify_runtime", refused)
+    monkeypatch.setattr(linux_vm.subprocess, "Popen", lambda *a, **k: pytest.fail("launched"))
+    with pytest.raises(RuntimeError, match="another firm"):
+        ready.export(tmp_path, root="/srv/firm", homes=False)
+
+
+def test_export_stops_when_the_boundary_is_lost_mid_stream(ready, monkeypatch, tmp_path):
+    popen = guest_control.subprocess.Popen
+    monkeypatch.setattr(linux_vm, "EXPORT_BOUNDARY_INTERVAL", 0)
+    launched = []
+
+    def guest(argv, **kwargs):
+        launched.append(popen([sys.executable, "-c", GUEST_EXPORT], **kwargs))
+        return launched[-1]
+
+    monkeypatch.setattr(linux_vm.subprocess, "Popen", guest)
+    checks = iter([True, False])
+    monkeypatch.setattr(ready.network, "ready", lambda **_: next(checks, False))
+    with pytest.raises(RuntimeError, match="lost during the export"):
+        ready.export(tmp_path, root="/srv/firm", homes=True)
+    assert launched[0].poll() is not None  # The guest's stream is not left running.
+
+
+def test_export_bounds_the_guest_exit_and_tolerates_a_group_already_gone(
+    ready, monkeypatch, tmp_path
+):
+    popen = guest_control.subprocess.Popen
+    processes = []
+    script = GUEST_EXPORT + "\nimport os, time\nsys.stdout.flush()\nos.close(1)\ntime.sleep(30)\n"
+
+    def guest(argv, **kwargs):
+        processes.append(popen([sys.executable, "-c", script], **kwargs))
+        return processes[-1]
+
+    def gone(pid, sig):
+        os.kill(pid, sig)  # The real group ends, then the kill races a finished one.
+        raise ProcessLookupError(pid)
+
+    monkeypatch.setattr(linux_vm.subprocess, "Popen", guest)
+    monkeypatch.setattr(linux_vm, "EXPORT_EXIT_TIMEOUT", 0.5)
+    monkeypatch.setattr(linux_vm.os, "killpg", gone)
+    with pytest.raises(RuntimeError, match="did not exit after its stream"):
+        ready.export(tmp_path, root="/srv/firm", homes=True)
+    assert processes[0].poll() is not None
 
 
 # ---- long host paths -------------------------------------------------------------------

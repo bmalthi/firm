@@ -66,6 +66,19 @@ def _network(sandbox, mode):
     return sandbox.set_network_enabled(mode == "on")
 
 
+def _load_config(path: Path, *, validate: bool = True) -> Config:
+    """``sandbox.toml`` at ``path``, its firm directory checked before anything is read.
+
+    Both the directory as named and the one it resolves to: the firm's own records live
+    beside the resolved file, and a linked directory must not hide where they go.
+    """
+    path = path.expanduser()
+    if validate:
+        for directory in dict.fromkeys((path.absolute().parent, path.resolve().parent)):
+            validate_firm_directories(directory)
+    return Config.load(path)
+
+
 @contextmanager
 def _terminate_interrupts():
     """Unwind SIGTERM like Ctrl-C, so an image verb's cleanup runs before the process exits."""
@@ -225,8 +238,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         if args.action == "init":
-            config = Config.load(args.config)
-            validate_firm_directories(config.root)
+            config = _load_config(args.config)
             result = {"directory": str(config.root), "status": "initialized"}
             print(json.dumps(result, indent=2))
             return
@@ -237,9 +249,10 @@ def main() -> None:
                 )
             print(json.dumps(result, indent=2))
             return
-        if args.action not in {"down", "force-down"}:
-            validate_firm_directories(args.config.expanduser().absolute().parent)
-        sandbox = Sandbox(Config.load(args.config))
+        # A stop never waits on a directory check; everything else is refused first.
+        sandbox = Sandbox(
+            _load_config(args.config, validate=args.action not in {"down", "force-down"})
+        )
         if args.action in MAC_ACTIONS and sandbox.mac is None:
             raise RuntimeError(NO_MAC)
         result = None

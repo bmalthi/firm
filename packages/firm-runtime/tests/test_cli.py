@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -302,9 +303,8 @@ def test_check_refuses_durable_symlink_before_opening_external_database(tmp_path
 
 
 def test_check_reports_linux_base_age_only_for_a_firm_without_a_vm(tmp_path, monkeypatch):
-    from firm_sandbox import linux_base
-
     from firm_runtime.setup_check import _check_linux_base
+    from firm_sandbox import linux_base
 
     cache = tmp_path / "cache"
     cache.mkdir()
@@ -497,7 +497,9 @@ class _GuidedResume:
     questions. A prompt beyond the script ends the test.
     """
 
-    def __init__(self, tmp_path, monkeypatch, capsys, answers, *, second_profile=False):
+    def __init__(
+        self, tmp_path, monkeypatch, capsys, answers, *, second_profile=False, llm_account=False
+    ):
         import builtins
 
         import firm_runtime.cli as cli
@@ -525,6 +527,12 @@ class _GuidedResume:
                     f'auth_file = "{self.other_auth}"\n'
                     '\n[profiles.second]\nprovider = "codex"\nmodel = "gpt-6-luna"\n'
                     'effort = "medium"\naccounts = ["codex-other"]\n'
+                )
+            if llm_account:
+                # No profile names this account; only the `llm` CLIs run on it.
+                output.write(
+                    '\n[accounts.codex-other]\nprovider = "codex"\nmax_active = 1\n'
+                    f'auth_file = "{self.other_auth}"\n'
                 )
         _invoke(monkeypatch, capsys, "init", self.firm)
         self.runtime = Runtime(Store(self.firm / "durable" / "firm.sqlite3"))
@@ -713,6 +721,29 @@ def test_guided_resume_signs_in_every_routed_account_with_an_unusable_login(
     assert login["state_directory"] == guided.firm / ".setup-login" / "codex-other"
     assert "Account codex-other needs a Codex sign-in before the firm can start." in err
     assert guided.launched == [guided.firm]
+
+
+def test_guided_resume_signs_in_an_account_only_the_llm_clis_use(tmp_path, monkeypatch, capsys):
+    guided = _GuidedResume(tmp_path, monkeypatch, capsys, [], llm_account=True)
+    err = guided.start()
+    (login,) = guided.logins
+    assert login["account"] == "codex-other" and login["target_credentials_path"] == (
+        guided.other_auth
+    )
+    assert "Account codex-other needs a Codex sign-in before the firm can start." in err
+
+
+def test_provider_for_directory_follows_staffing_when_founder_profile_is_omitted(tmp_path):
+    from firm_runtime.cli import _provider_for_directory
+
+    (tmp_path / "firm.toml").write_text(
+        'max_active = 1\n[profiles.codex]\nprovider = "codex"\nmodel = "gpt-6.1-terra"\n'
+        'effort = "medium"\naccounts = ["codex-personal"]\n'
+        '[accounts.codex-personal]\nprovider = "codex"\nmax_active = 1\n'
+    )
+    provider, profile, account_id = _provider_for_directory(tmp_path)
+    assert (provider, account_id) == ("codex", "codex-personal")
+    assert profile["provider"] == "codex"
 
 
 def test_guided_resume_sign_in_failure_leaves_the_incident_and_does_not_start(
@@ -984,7 +1015,11 @@ def test_status_reports_host_startup_error_until_cleared(tmp_path, monkeypatch, 
             assert response.status_code == 200
             return Response(response.content)
 
-        monkeypatch.setattr(foreground.urllib.request, "urlopen", console_read)
+        def opener(*handlers):
+            assert foreground._NoRedirect in handlers
+            return SimpleNamespace(open=console_read)
+
+        monkeypatch.setattr(foreground.urllib.request, "build_opener", opener)
         assert "startup_error" not in _invoke(monkeypatch, capsys, "status", directory, *flags)
         for message in (
             "Firm startup failed: provisioning. The host is confirming VM shutdown before "
@@ -1002,7 +1037,9 @@ def test_status_reports_host_startup_error_until_cleared(tmp_path, monkeypatch, 
     def offline(request, timeout):
         raise OSError("host is unavailable")
 
-    monkeypatch.setattr(foreground.urllib.request, "urlopen", offline)
+    monkeypatch.setattr(
+        foreground.urllib.request, "build_opener", lambda *handlers: SimpleNamespace(open=offline)
+    )
     assert "startup_error" not in _invoke(monkeypatch, capsys, "status", directory, *flags)
 
 
@@ -1157,8 +1194,9 @@ def test_list_durable_size_ignores_symlinks(tmp_path, monkeypatch, capsys):
 def test_owner_network_command_controls_only_selected_vm(
     tmp_path, monkeypatch, capsys, mode, enabled
 ):
-    import firm_sandbox
     from runtime_test_support import FakeNetwork
+
+    import firm_sandbox
 
     directory = _init_firm(tmp_path, monkeypatch, capsys, "2026-09-14_network-probe")
     (directory / "sandbox.toml").write_text("")
@@ -1185,7 +1223,6 @@ def test_owner_network_command_controls_only_selected_vm(
 
 def test_owner_decides_requests_and_hosts_through_the_sandbox(tmp_path, monkeypatch, capsys):
     import firm_sandbox
-
     from firm_runtime.runtime import Runtime
     from firm_runtime.store import Store
 

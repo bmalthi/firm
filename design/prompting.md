@@ -64,7 +64,9 @@ Prompt resource files live in `packages/firm-runtime/src/firm_runtime/prompts/`:
 | `tools.json`, `results.json`, `references.json` | MCP tool schemas (gated at launch by configured `[mac]` and `[github]` capabilities), return-state explanations, and actionable error messages. |
 | `notices.json` | Templates for attributed Operations messages (bounces, request grants/denials, mandate updates). |
 | `runtime_summary.md`, `runtime_level-choice.md`, `runtime_llm.md` | Isolated infrastructure prompts for thread summarization (`read` with `summarize`, `introduce` with `summarize`), level and guidance selection (`[staffing]`), and guest LLM CLI sessions (`[llm]`). Never injected into role activations. |
-| `tracking.md` | Maintainer reference mapping how standing and activation prompt layers are ordered across the four activation occasions (not injected at runtime). |
+
+[Prompt assembly](prompt-assembly.md) maps how these standing and activation layers are
+ordered across the four activation occasions.
 
 The founder automatically receives `firm-leader`; every other role with non-retired direct reports receives
 `team-leader`, including when reports are paused or temporary appointments are exhausted. With staffing on,

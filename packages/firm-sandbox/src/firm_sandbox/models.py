@@ -116,6 +116,12 @@ def egress_mode(value) -> str:
     return value
 
 
+def tooling_choice(value) -> bool:
+    if type(value) is not bool:
+        raise ValueError("[network] tooling_hosts must be true or false")
+    return value
+
+
 def _absolute_image(value, label):
     if value is None:
         return
@@ -142,6 +148,9 @@ class Config:
     mac_memory_gib: int = 24
     egress_mode: str = "observe"
     allow_hosts: tuple[str, ...] = ()
+    # The developer tooling tranche of the proxy's baseline; false keeps the model
+    # providers only.
+    tooling_hosts: bool = True
 
     def __post_init__(self):
         object.__setattr__(self, "root", self.root.resolve())
@@ -157,6 +166,7 @@ class Config:
         _absolute_image(self.mac_image, "mac.image")
         egress_mode(self.egress_mode)
         object.__setattr__(self, "allow_hosts", host_entries(self.allow_hosts))
+        tooling_choice(self.tooling_hosts)
 
     @classmethod
     def load(cls, path: Path) -> Config:
@@ -165,7 +175,7 @@ class Config:
         sections = {
             "firm": {"id", "cpus", "memory_gib", "disk_gib"},
             "mac": {"image", "cpus", "memory_gib"},
-            "network": {"egress", "allow_hosts"},
+            "network": {"egress", "allow_hosts", "tooling_hosts"},
         }
         if set(raw) - set(sections):
             raise ValueError("Unknown configuration section")
@@ -192,6 +202,7 @@ class Config:
             mac_memory_gib=mac.get("memory_gib", 24),
             egress_mode=network.get("egress", "observe"),
             allow_hosts=network.get("allow_hosts", ()),
+            tooling_hosts=network.get("tooling_hosts", True),
         )
 
     @property
@@ -224,7 +235,8 @@ class VMSettings:
     record, its Lima disk, the saved egress decision, the granted hosts, the proxy key
     and its host network's reconstructible files. ``firm_locks`` is the firm's lock
     directory, where every lifecycle operation of the firm locks; a VM keeps no lock
-    of its own. ``egress_mode`` and ``allow_hosts`` are the firm's ``[network]``.
+    of its own. ``egress_mode``, ``allow_hosts`` and ``tooling_hosts`` are the firm's
+    ``[network]``.
     """
 
     root: Path
@@ -235,9 +247,13 @@ class VMSettings:
     disk_gib: int = 60
     egress_mode: str = "observe"
     allow_hosts: tuple[str, ...] = ()
+    tooling_hosts: bool = True
 
     def __post_init__(self):
-        object.__setattr__(self, "root", Path(self.root).absolute())
+        # The parent is resolved and the leaf is not: the drivers refuse a root that is
+        # itself a link, and a fully resolved path would hide one from them.
+        root = Path(self.root)
+        object.__setattr__(self, "root", root.parent.resolve() / root.name)
         object.__setattr__(self, "firm_locks", Path(self.firm_locks).absolute())
         firm_identifier(self.firm_id)
         if os.getuid() == 0:
@@ -246,6 +262,7 @@ class VMSettings:
             raise ValueError("VM resource values must be positive")
         egress_mode(self.egress_mode)
         object.__setattr__(self, "allow_hosts", host_entries(self.allow_hosts))
+        tooling_choice(self.tooling_hosts)
 
 
 @dataclass(frozen=True)

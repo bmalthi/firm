@@ -50,7 +50,7 @@ export function createSystem({$, api, element, number, time, sourceText, technic
       observation("Linux VM", vmState(snapshot.infrastructure_state), measured),
     ];
     if (snapshot.mac?.configured) {
-      rows.push(observation("Mac VM", snapshot.mac.state ? vmState(snapshot.mac.state) : `${snapshot.mac.stations.length} stations configured`, measured));
+      rows.push(observation("Mac VM", `${snapshot.mac.stations.length} stations configured`, measured));
       for (const station of snapshot.mac.stations || []) {
         const status = !station.enrolled ? "Not enrolled" : station.held
           ? `In use by ${name(station.holder, station.holder)} since ${time(station.since)}`
@@ -244,6 +244,11 @@ export function createSystem({$, api, element, number, time, sourceText, technic
       if (failed) throw failed.reason;
     },
     freshness() {
+      // The age labels are cheap and also shown on other pages; the System page's own
+      // records are rebuilt only while it is on screen, and update() catches up on return.
+      $("#system-age").textContent = sourceText("/api/snapshot");
+      $("#network-age").textContent = sourceText("/api/analysis/network");
+      if ($("#route-system").hidden) return;
       if (snapshot && renderedDay !== new Date().toDateString()) {
         renderedDay = new Date().toDateString();
         signatures.delete("accounts");
@@ -251,8 +256,6 @@ export function createSystem({$, api, element, number, time, sourceText, technic
         if (decisions) renderDecisions(decisions);
         if (incidents) renderIncidents(incidents);
       }
-      $("#system-age").textContent = sourceText("/api/snapshot");
-      $("#network-age").textContent = sourceText("/api/analysis/network");
       if (snapshot) renderAccounts();
       renderHealth();
     },

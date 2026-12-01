@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import shlex
 import subprocess
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 
 import yaml
+
+from .host_paths import atomic_write_text, read_private_text
 
 
 def resize_instance(instance: Path, cpus: int, memory_gib: int) -> None:
@@ -16,9 +18,9 @@ def resize_instance(instance: Path, cpus: int, memory_gib: int) -> None:
     policy; the caller owns the record that says what the VM was created with.
     """
     definition = instance / "lima.yaml"
-    config = yaml.safe_load(definition.read_text())
+    config = yaml.safe_load(read_private_text(definition))
     config.update(cpus=cpus, memory=f"{memory_gib}GiB")
-    definition.write_text(yaml.safe_dump(config, sort_keys=False))
+    atomic_write_text(definition, yaml.safe_dump(config, sort_keys=False))
 
 
 def mac_sudo_command(*argv: str) -> str:
@@ -101,26 +103,8 @@ class Commands:
         )
         if check and result.returncode:
             # Never include stdin or the complete command: both can contain credentials.
-            detail = (result.stderr or b"").decode(errors="replace").strip()
+            # Merged, the diagnostics are in stdout and stderr is None.
+            output = result.stdout if merge_output else result.stderr
+            detail = (output or b"").decode(errors="replace").strip()
             raise CommandError(f"{argv[0]} failed ({result.returncode}): {detail}")
         return result
-
-    def stream(self, argv: Sequence[str]) -> Iterator[bytes]:
-        """Yield merged output; closing the iterator also reaps the client process."""
-        process = subprocess.Popen(
-            list(argv), env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-        )
-        try:
-            while chunk := process.stdout.read1(65536):
-                yield chunk
-            if process.wait():
-                raise CommandError(f"{argv[0]} stream failed ({process.returncode})")
-        finally:
-            process.stdout.close()
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()

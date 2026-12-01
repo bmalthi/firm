@@ -70,6 +70,14 @@ def grants_for(store: Store, employee_id: str, layout: Layout) -> Grants:
     )
 
 
+def database_identity(db) -> str:
+    """The identity a file server binds its ledgers to: one per firm database."""
+    namespace = db.execute(
+        "SELECT value FROM runtime_secrets WHERE name='file_server_identity'"
+    ).fetchone()["value"]
+    return hashlib.sha256(namespace.encode()).hexdigest()
+
+
 def sandbox_config(sandbox_root: str | Path) -> Config:
     """Load the bound firm's sandbox configuration."""
     root = Path(sandbox_root)
@@ -96,11 +104,8 @@ def provision_runtime_role(
     with store.transaction() as db:
         actor = store.require_actor(db, employee_id)
         grant = organization_for(store, employee_id)
-        namespace = db.execute(
-            "SELECT value FROM runtime_secrets WHERE name='discovery_cursor'"
-        ).fetchone()["value"]
         try:
-            files.bind_identity(hashlib.sha256(namespace.encode()).hexdigest())
+            files.bind_identity(database_identity(db))
         except (ValueError, OSError) as exc:
             raise FirmError(f"workspace provisioning failed: {exc}") from exc
         role_id = sandbox_role_id(employee_id)
@@ -155,13 +160,8 @@ def ensure_runtime_role(store: Store, sandbox_root: str | Path, employee_id: str
         raise FirmError("the file server must belong to this sandbox")
     with store.read() as db:
         grant = organization_for(store, employee_id)
-        namespace = db.execute(
-            "SELECT value FROM runtime_secrets WHERE name='discovery_cursor'"
-        ).fetchone()["value"]
         path = files.ready_workspace(
-            sandbox_role_id(employee_id),
-            grant,
-            database_identity=hashlib.sha256(namespace.encode()).hexdigest(),
+            sandbox_role_id(employee_id), grant, database_identity=database_identity(db)
         )
     if path is not None:
         return path

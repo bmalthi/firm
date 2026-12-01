@@ -1,9 +1,10 @@
+import io
 import json
 import os
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from firm_sandbox import Layout
 
 from firm_runtime import codex_launch
 from firm_runtime.codex_provider import (
@@ -23,6 +24,7 @@ from firm_runtime.provider_contract import (
 from firm_runtime.provider_support import standing
 from firm_runtime.runtime import Invocation
 from firm_runtime.summaries import SummaryLaunch
+from firm_sandbox import Layout
 
 
 @pytest.fixture(autouse=True)
@@ -184,10 +186,10 @@ def test_builds_summary_spec_without_role_authority_or_tools(tmp_path):
 
 
 def test_summary_launcher_refuses_missing_or_denied_gate(monkeypatch):
-    assert codex_launch._begin_summary("", "token") is False
-    assert codex_launch._begin_summary("http://firm/summary/start", "") is False
+    assert codex_launch._begin_activation("", "token") is False
+    assert codex_launch._begin_activation("http://firm/summary/start", "") is False
     monkeypatch.setattr(codex_launch, "_prepare_home", lambda _session: None)
-    monkeypatch.setattr(codex_launch, "_begin_summary", lambda _url, _token: False)
+    monkeypatch.setattr(codex_launch, "_begin_activation", lambda _url, _token: False)
     launched = []
     monkeypatch.setattr(codex_launch, "_run", lambda *_args: launched.append(True) or 0)
     monkeypatch.setenv("FIRM_CODEX_ARGV", json.dumps(["codex", "exec"]))
@@ -555,7 +557,7 @@ def test_launcher_posts_empty_authenticated_gate_request(monkeypatch):
         seen["timeout"] = timeout
         return Response()
 
-    monkeypatch.setattr(codex_launch.urllib.request, "urlopen", open_request)
+    monkeypatch.setattr(codex_launch.guest_support, "open_without_redirects", open_request)
     assert codex_launch._begin_activation(
         "http://firm.local/activation/start", "activation-secret"
     )
@@ -987,9 +989,10 @@ def test_launcher_child_environment_uses_selected_credentials_for_both_paths(
     monkeypatch.setattr(codex_launch, "_begin_activation", lambda *_: True)
     seen = {}
 
-    def popen(command, *, env):
+    def popen(command, *, env, stdout):
+        assert stdout is codex_launch.subprocess.PIPE
         seen.update(env)
-        return SimpleNamespace(poll=lambda: 0, returncode=0)
+        return SimpleNamespace(poll=lambda: 0, returncode=0, stdout=io.BytesIO(b""))
 
     monkeypatch.setattr(codex_launch.subprocess, "Popen", popen)
     assert codex_launch.main() == 0
@@ -1018,3 +1021,77 @@ def test_codex_preserves_structured_error_before_generic_turn_failure():
     result = parse_result("\n".join(json.dumps(e) for e in events), 1)
     assert result.error.category == "auth"
     assert "private" not in repr(result)
+
+
+def test_launcher_never_interleaves_native_lines_with_rollout_telemetry(
+    tmp_path, monkeypatch, capsys
+):
+    from types import SimpleNamespace
+
+    # Native lines far larger than PIPE_BUF, written while rollout telemetry is emitted.
+    native = [
+        {"type": "thread.started", "thread_id": str(uuid4())},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "n" * 20_000}},
+        {"type": "turn.completed", "usage": {"input_tokens": 1}},
+    ]
+    rollout = tmp_path / "rollout.jsonl"
+    record = {
+        "type": "event_msg",
+        "payload": {"type": "token_count", "info": {"last_token_usage": {"total_tokens": 7}}},
+    }
+    polls = iter([None, None, 0])
+
+    def popen(command, *, env, stdout):
+        rollout.write_text("\n".join([json.dumps(record)] * 50) + "\n")
+        stream = io.BytesIO(b"".join(json.dumps(e).encode() + b"\n" for e in native))
+        return SimpleNamespace(
+            poll=lambda: next(polls, 0), returncode=0, stdout=stream, send_signal=lambda _: None
+        )
+
+    monkeypatch.setattr(codex_launch.subprocess, "Popen", popen)
+    monkeypatch.setattr(codex_launch.time, "sleep", lambda _: None)
+    assert codex_launch._run_process(["codex", "exec"], tmp_path) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == len(native) + 50
+    events = [json.loads(line) for line in lines]
+    assert sum(event.get("type") == "firm.telemetry" for event in events) == 50
+    assert parse_result("\n".join(lines), 0).final_text == "n" * 20_000
+
+
+def test_summary_spec_resolves_model_aliases_like_role_specs(tmp_path):
+    request = SummaryLaunch(
+        "summary-" + uuid4().hex[:32], "derive this", 30, provider="codex", model="terra",
+        effort="medium", start_url="http://firm/summary/start", start_token="secret",
+    )
+    command = json.loads(provider(tmp_path).build_summary_spec(request, Layout()).env[
+        "FIRM_CODEX_ARGV"
+    ])
+    assert command[command.index("--model") + 1] == "gpt-6.1-terra"
+
+
+def test_launcher_setup_failure_is_local_and_opens_no_shared_hold():
+    result = parse_result(
+        json.dumps({"type": "firm.launch_failed", "kind": "launcher_setup"}), 71
+    )
+    assert result.error.kind == "launcher_setup"
+    assert result.error.category == "unknown"
+
+
+def test_role_and_summary_specs_stage_the_guest_helper(tmp_path):
+    from firm_runtime import guest_support
+
+    adapter = provider(tmp_path)
+    role = adapter.build_spec(
+        RoleLaunchRequest(
+            invocation=invocation(), role_id="r", run_id="run", mcp_url="http://firm/mcp",
+            provider_session_id=None, offered_tools=tuple(TOOL_DESCRIPTIONS),
+        ),
+        layout=Layout(),
+    )
+    summary = adapter.build_summary_spec(
+        SummaryLaunch("s-" + uuid4().hex, "x", 30, provider="codex",
+                      start_url="http://firm/summary/start", start_token="t"),
+        Layout(),
+    )
+    for spec in (role, summary):
+        assert spec.secrets["guest-support"] == Path(guest_support.__file__).read_bytes()

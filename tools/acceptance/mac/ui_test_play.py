@@ -35,6 +35,7 @@ from acceptance_common import (
     station_after_release,
     station_preamble,
 )
+
 from firm_sandbox import Config, Sandbox
 
 ROLE = "ui-test-player"

@@ -24,6 +24,7 @@ from acceptance_common import (
     station_uid,
     write_json,
 )
+
 from firm_sandbox import Config, Sandbox
 from firm_sandbox.mac_station import VERIFY_RPC_TIMEOUT
 

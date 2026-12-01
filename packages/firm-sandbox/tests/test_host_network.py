@@ -1,3 +1,4 @@
+import array
 import base64
 import errno
 import json
@@ -16,6 +17,11 @@ from firm_sandbox.egress_proxy import token
 from firm_sandbox.host_network import (
     Boundary,
     HostNetwork,
+    _attach_nic,
+    _handle_control,
+    _Link,
+    _persist,
+    ask,
     create_proxy_key,
     forward,
     locations,
@@ -23,6 +29,7 @@ from firm_sandbox.host_network import (
     proxy_port,
     read_egress,
     read_hosts,
+    receive_fd,
     serve,
     write_egress,
     write_hosts,
@@ -92,6 +99,161 @@ def test_forward_counts_transport_drops_separately_from_policy(direction, reason
     )
     counts[direction]["truncated"] = 100
     assert traffic.snapshot()["dropped_frames"][direction]["truncated"] != 100
+
+
+def test_forward_outlives_a_wakeup_with_nothing_to_read_and_counts_no_drop(monkeypatch):
+    stop = threading.Event()
+    traffic = Traffic()
+    turns = []
+
+    class Empty:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def recvmsg(self, size):
+            raise BlockingIOError(errno.EAGAIN, "nothing to read")
+
+    guest = Empty()
+
+    def ready(*args):
+        turns.append(1)
+        if len(turns) == 2:
+            stop.set()
+        return [guest], [], []
+
+    monkeypatch.setattr("firm_sandbox.host_network.select.select", ready)
+    forward(guest, Empty(), Empty(), None, stop, traffic)
+    assert len(turns) == 2  # The first empty read did not end the link.
+    counts = traffic.snapshot()["dropped_frames"]
+    assert sum(sum(row.values()) for row in counts.values()) == 0
+
+
+def open_descriptors():
+    return set(os.listdir("/dev/fd"))
+
+
+def send_descriptor(connection, descriptor):
+    rights = array.array("i", [descriptor])
+    connection.sendmsg([b"\0"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)])
+
+
+@pytest.mark.parametrize("kind", ["pipe", "stream"])
+def test_a_descriptor_that_is_not_a_datagram_socket_is_refused_and_closed(kind):
+    before = open_descriptors()
+    lima, filter_side = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    if kind == "pipe":
+        first, second = os.pipe()
+    else:
+        first, second = (end.detach() for end in socket.socketpair())
+    send_descriptor(lima, first)
+    with pytest.raises(ValueError, match="Unix datagram socket"):
+        receive_fd(filter_side)
+    for descriptor in (first, second):
+        os.close(descriptor)
+    lima.close()
+    filter_side.close()
+    assert open_descriptors() == before
+
+
+def test_a_nic_whose_upstream_fails_closes_every_descriptor_it_held(tmp_path):
+    link = _Link(True)
+    before = open_descriptors()
+    lima, filter_side = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    vm, nic = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    send_descriptor(lima, nic.fileno())
+    with pytest.raises(OSError):
+        _attach_nic(
+            filter_side, link=link, upstream=tmp_path / "missing.sock", port=8765,
+            subnet="192.168.5.0/24", stop=threading.Event(), traffic=None,
+        )
+    for endpoint in (lima, filter_side, vm, nic):
+        endpoint.close()
+    assert open_descriptors() == before
+    assert link.worker is None and link.policy is None
+    link.worker = threading.Thread(target=lambda: None)
+    with pytest.raises(ValueError, match="second VM NIC"):
+        _attach_nic(
+            None, link=link, upstream=tmp_path / "missing.sock", port=8765,
+            subnet="192.168.5.0/24", stop=threading.Event(), traffic=None,
+        )
+
+
+class Caller:
+    """One control-socket client: sends ``command``, perhaps hangs up before the reply."""
+
+    def __init__(self, command, hang_up=False):
+        self.command, self.hang_up, self.reply = command, hang_up, None
+
+    def settimeout(self, timeout):
+        pass
+
+    def recv(self, size):
+        return self.command
+
+    def sendall(self, data):
+        if self.hang_up:
+            raise BrokenPipeError(errno.EPIPE, "caller went away")
+        self.reply = json.loads(data)
+
+
+class Proxy:
+    def __init__(self):
+        self.closed = 0
+
+    def close_relays(self):
+        self.closed += 1
+
+
+def control(caller, tmp_path, *, link=None, egress_path=None, stop=None):
+    _handle_control(
+        caller, link=link or _Link(True), proxy=Proxy(), traffic=None,
+        paths={"egress": egress_path or tmp_path / "egress.json"},
+        status={"policy": "p"}, persist=lambda: None, stop=stop or threading.Event(),
+    )
+    return caller.reply
+
+
+def test_stop_stops_the_filter_even_when_its_caller_hung_up(tmp_path):
+    stop = threading.Event()
+    assert control(Caller(b"stop", hang_up=True), tmp_path, stop=stop) is None
+    assert stop.is_set()
+    # Any other caller that hangs up costs only its own answer.
+    stop = threading.Event()
+    control(Caller(b"status", hang_up=True), tmp_path, stop=stop)
+    assert not stop.is_set()
+
+
+def test_egress_on_that_cannot_be_saved_is_refused_but_egress_off_always_applies(tmp_path):
+    (tmp_path / "file").write_text("")
+    unsaved = tmp_path / "file" / "egress.json"
+    link = _Link(False)
+    reply = control(Caller(b"egress-on"), tmp_path, link=link, egress_path=unsaved)
+    assert reply["egress"] is False and link.egress is False
+    link = _Link(True)
+    proxy = Proxy()
+    caller = Caller(b"egress-off")
+    _handle_control(
+        caller, link=link, proxy=proxy, traffic=None, paths={"egress": unsaved},
+        status={"policy": "p"}, persist=lambda: None, stop=threading.Event(),
+    )
+    assert caller.reply["egress"] is False and link.egress is False
+    assert proxy.closed == 1
+    reply = control(Caller(b"egress-off"), tmp_path, link=link)
+    assert reply == {"policy": "p", "attached": False, "failed": False, "egress": False}
+    assert read_egress(tmp_path / "egress.json") is False
+
+
+def test_persisted_observations_are_owner_only_and_leave_nothing_behind(tmp_path):
+    path = tmp_path / "traffic.json"
+    _persist(path, {"allowed_bytes": 1})
+    _persist(path, {"allowed_bytes": 2})
+    assert json.loads(path.read_text()) == {"allowed_bytes": 2}
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert [entry.name for entry in tmp_path.iterdir()] == ["traffic.json"]
+    _persist(tmp_path / "missing" / "traffic.json", {})  # Best effort: never raises.
 
 
 def test_the_network_and_vm_settings_refuse_to_run_as_root(tmp_path, monkeypatch):
@@ -259,9 +421,26 @@ def test_network_configuration_carries_mode_exception_and_configured_hosts(tmp_p
         "proxy_port": network.proxy_port,
         "proxy_role": "mac",
         "mode": "observe",
+        "tooling_hosts": True,
         "allow_hosts": ["example.com"],
     }
     assert network.policy == policy_id("192.168.94.2", network.proxy_port, "observe")
+
+
+def test_dropping_the_tooling_tranche_is_a_different_policy(tmp_path):
+    reference = policy_id("192.168.5.2", 23456, "enforce")
+    assert policy_id("192.168.5.2", 23456, "enforce", tooling_hosts=True) == reference
+    assert policy_id("192.168.5.2", 23456, "enforce", tooling_hosts=False) != reference
+    providers = HostNetwork(
+        settings(tmp_path), FakeCommands(), socket_root=tmp_path / "runtime",
+        tooling_hosts=False,
+    )
+    assert providers.policy == policy_id(
+        providers.gateway, providers.proxy_port, "enforce", tooling_hosts=False,
+    )
+    with pytest.raises(ValueError, match="boolean"):
+        HostNetwork(settings(tmp_path), FakeCommands(), socket_root=tmp_path / "runtime",
+                    tooling_hosts="no")
 
 
 def test_network_rejects_non_private_or_non_slash24_subnet(tmp_path):
@@ -334,8 +513,6 @@ def test_hosts_reload_is_confirmed_only_by_the_list_the_proxy_now_holds(tmp_path
 def test_a_control_reply_is_bounded_by_its_whole_timeout(tmp_path):
     """A filter that accepts and never answers costs the caller its timeout, no more."""
     import time
-
-    from firm_sandbox.host_network import ask
 
     root = Path("/tmp").resolve() / f"hn-{uuid4().hex[:8]}"
     root.mkdir(mode=0o700)
@@ -447,12 +624,94 @@ def test_the_network_process_runs_the_proxy_and_answers_its_control_commands(liv
     assert [json.loads(line)["reason"] for line in lines] == ["not_allowed", "credentials"]
 
 
+def test_a_filter_without_the_tooling_tranche_refuses_tooling_hosts(live):
+    network = HostNetwork(
+        live.settings, live.commands, socket_root=live.socket_root, subnet=live.subnet,
+        tooling_hosts=False,
+    )
+    network.write_configuration()
+    network.start()  # Ready only once the filter reports this policy.
+    try:
+        assert network.ready(attached=False) and not live.ready(attached=False)
+        key = network.paths["key"].read_bytes()
+        authorization = base64.b64encode(f"analyst:{token(key, 'analyst')}".encode())
+        denied = proxied(network, b"CONNECT github.com:443 HTTP/1.1\r\n"
+                         b"Proxy-Authorization: Basic " + authorization + b"\r\n")
+        assert denied.startswith(b"HTTP/1.1 403")
+        assert b"Host not allowed by the firm: github.com" in denied
+    finally:
+        network.stop()
+
+
 def test_a_proxy_that_cannot_listen_stops_the_filter_with_it(live):
     network = live
     with socket.socket() as taken:
         taken.bind(("127.0.0.1", network.proxy_port))
         taken.listen()
-        with pytest.raises(RuntimeError, match="did not start"):
+        with pytest.raises(
+            RuntimeError,
+            match=f"did not start: another process holds its proxy port 127.0.0.1:"
+                  f"{network.proxy_port}; inspect",
+        ):
             network.start()
     assert not network.paths["control"].exists()
     assert "Egress proxy cannot listen" in network.paths["log"].read_text()
+
+
+def test_the_port_probe_explains_only_a_port_it_saw_taken(monkeypatch):
+    from firm_sandbox.host_network import _port_taken
+
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        assert _port_taken(port)
+    assert not _port_taken(port)
+
+    def unavailable(*args, **kwargs):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr("firm_sandbox.host_network.socket.socket", unavailable)
+    assert not _port_taken(port)  # A probe that cannot tell does not guess.
+
+
+def test_a_start_that_fails_for_another_reason_does_not_blame_the_port(live, monkeypatch):
+    network = live
+    monkeypatch.setattr("firm_sandbox.host_network._port_taken", lambda port: False)
+    network.paths["config"].write_text("{}")  # A filter that cannot read its settings.
+    with pytest.raises(RuntimeError, match=r"did not start; inspect"):
+        network.start()
+    assert not network.paths["control"].exists()
+
+
+def hand_over(path, descriptor=None):
+    """Lima's side of the BESS handshake: one byte, carrying ``descriptor`` if given."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(5)
+        connection.connect(str(path))
+        if descriptor is None:
+            connection.sendall(b"\0")
+        else:
+            send_descriptor(connection, descriptor)
+        try:
+            connection.recv(1)  # The filter is done with this connection.
+        except ConnectionResetError:
+            pass
+
+
+def test_the_filter_outlives_bad_handshakes_hung_up_callers_and_a_second_nic(live):
+    network = live
+    network.start()
+    hand_over(network.paths["fd"])  # No descriptor at all.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as caller:
+        caller.connect(str(network.paths["control"]))  # Hangs up without a command.
+    vm, nic = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    with vm, nic:
+        hand_over(network.paths["fd"], nic.fileno())
+        hand_over(network.paths["fd"], nic.fileno())
+        status = ask(network.paths["control"], b"status")
+    assert status["policy"] == network.policy and status["failed"] is False
+    assert network.boundary(attached=False) is Boundary.ENFORCED
+    log = network.paths["log"].read_text()
+    assert "Invalid BESS descriptor handshake" in log
+    assert "Refusing a second VM NIC" in log

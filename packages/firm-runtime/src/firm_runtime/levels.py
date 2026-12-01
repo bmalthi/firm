@@ -10,13 +10,17 @@ from __future__ import annotations
 
 import copy
 import json
-import re
 import threading
 from collections.abc import Callable
 from typing import Any
 
 from . import analysis_history, guidance
 from .errors import FirmError
+from .guidance import MAX_ATTEMPTS as MAX_ATTEMPTS
+from .guidance import MAX_CHOICE_REASON_CHARS as MAX_CHOICE_REASON_CHARS
+from .guidance import RETRY_DELAY_SECONDS as RETRY_DELAY_SECONDS
+from .guidance import TRUNCATION_MARKER as TRUNCATION_MARKER
+from .guidance import clip_text as _clip
 from .prompt_resources import render
 from .provider_definitions import PROVIDER_DEFINITIONS
 from .store import OWNER, encoded
@@ -26,10 +30,14 @@ CLASSES = ("low", "medium", "high")
 EFFORTS = ("low", "medium", "high", "xhigh")
 FOUNDER_LEVEL = ("high", "high")
 FALLBACK_LEVEL = ("medium", "high")
-MAX_ATTEMPTS = 3
-MAX_CHOICE_REASON_CHARS = 1000
-RETRY_DELAY_SECONDS = 60.0
 CHOOSER_TIMEOUT_SECONDS = 120.0
+# A chooser turn that found every isolated slot taken waits this long, uncharged,
+# before trying again; a decision pending longer than the cap stops waiting and
+# falls back, so a host whose slots never free up cannot strand a hire.
+CHOOSER_BUSY_RETRY_SECONDS = 5.0
+MAX_CHOOSER_PENDING_SECONDS = 600.0
+# Keys a chooser reply carries, used to pick its answer out of surrounding prose.
+_REPLY_KEYS = frozenset({"model_class", "effort", "scope_guidance", "functional_guidance"})
 MAX_STAFFING_PROMPT_BYTES = 256 * 1024
 # The hire's mandate is authoritative input and is passed through unchanged.
 # Only surrounding mandates are excerpts, so a verbose manager cannot crowd out
@@ -37,7 +45,6 @@ MAX_STAFFING_PROMPT_BYTES = 256 * 1024
 MAX_CONTEXT_CHARS = 8000
 MAX_EXCERPT_CHARS = 400
 MAX_REPORTS = 20
-TRUNCATION_MARKER = " [truncated]"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS hire_levels (
@@ -183,12 +190,6 @@ def level_of(role: dict, config: dict) -> dict:
     }
 
 
-def _clip(text: str, limit: int) -> str:
-    if len(text) <= limit:
-        return text
-    return text[: max(0, limit - len(TRUNCATION_MARKER))] + TRUNCATION_MARKER
-
-
 def _mandate_body(db, employee_id: str) -> str:
     row = db.execute(
         "SELECT body FROM mandates WHERE employee_id=? ORDER BY revision DESC LIMIT 1",
@@ -197,9 +198,7 @@ def _mandate_body(db, employee_id: str) -> str:
     return row["body"] if row else ""
 
 
-def build_prompt(
-    db, store, role: dict, config: dict, *, level=True, guides=True
-) -> tuple[str, int]:
+def build_prompt(db, store, role: dict, config: dict, *, level=True, guides=True) -> str:
     """Render the complete hire mandate with bounded surrounding context as JSON."""
     # A promoted appointment keeps its row with kind 'durable'.
     terms = db.execute(
@@ -266,27 +265,36 @@ def build_prompt(
         value["levels_available"] = {"model_class": list(CLASSES), "effort": list(EFFORTS)}
     if guides:
         value["guidance_catalog"] = guidance.chooser_entries()
-    revision = db.execute(
-        "SELECT MAX(revision) FROM mandates WHERE employee_id=?", (role["employee_id"],)
-    ).fetchone()[0]
-    return encoded(value), revision
+    return encoded(value)
 
 
-_OBJECT = re.compile(r"\{.*\}", re.DOTALL)
+def _extract_json_object(text: str) -> dict:
+    """The chooser's answer: the first JSON object naming a reply key, else the first object.
 
-
-def parse_choice(text: str) -> tuple[str, str, str]:
-    """Extract (model_class, effort, reason) from the chooser's reply."""
-    match = _OBJECT.search(text if isinstance(text, str) else "")
-    if match is None:
+    Models wrap the object in prose or a code fence and sometimes quote an example
+    first, so each ``{`` is decoded on its own rather than spanning first to last brace.
+    """
+    decoder = json.JSONDecoder()
+    first = None
+    index = text.find("{")
+    while index != -1:
+        try:
+            value, end = decoder.raw_decode(text, index)
+        except json.JSONDecodeError:
+            index = text.find("{", index + 1)
+            continue
+        if _REPLY_KEYS & value.keys():
+            return value
+        if first is None:
+            first = value
+        index = text.find("{", end)
+    if first is None:
         raise ValueError("chooser reply contains no JSON object")
-    try:
-        value = json.loads(match.group(0))
-    except json.JSONDecodeError as exc:
-        raise ValueError("chooser reply is not valid JSON") from exc
-    if not isinstance(value, dict):
-        raise ValueError("chooser reply must be a JSON object")
-    return parse_level(value)
+    return first
+
+
+class _ChooserBusy(Exception):
+    """Every isolated slot was taken: nothing was attempted, so nothing is charged."""
 
 
 def parse_level(value: dict) -> tuple[str, str, str]:
@@ -318,12 +326,18 @@ class Levels:
         self.chooser: Callable[[str], dict[str, Any]] | None = None
         self._inflight: set[str] = set()
         self._threads: set[threading.Thread] = set()
+        # Uncharged waits for an isolated slot: when each began, and when to try again.
+        self._busy_since: dict[str, float] = {}
+        self._busy_until: dict[str, float] = {}
         self._closed = False
         self._lock = threading.Lock()
 
     def open(self) -> None:
         with self._lock:
             self._closed = False
+            # Slot waits belong to one run of the firm; a restart begins them afresh.
+            self._busy_since.clear()
+            self._busy_until.clear()
 
     def close(self, *, wait: bool = False) -> None:
         with self._lock:
@@ -356,8 +370,39 @@ class Levels:
             and (record["retry_at"] is None or record["retry_at"] <= now)
         )
 
+    def _has_pending(self) -> bool:
+        with self.store.read() as db:
+            return self.store.firm(db)["state"] == "running" and db.execute(
+                "SELECT 1 FROM roles r WHERE r.employment='active' AND ("
+                "EXISTS(SELECT 1 FROM hire_levels h "
+                "WHERE h.employee_id=r.employee_id AND h.state='pending') OR "
+                "EXISTS(SELECT 1 FROM role_guidance g "
+                "WHERE g.employee_id=r.employee_id AND g.state='pending')) LIMIT 1"
+            ).fetchone() is not None
+
+    def _paced(self, candidates: list[str], now: float) -> list[str]:
+        """Start no more isolated turns than there are free slots.
+
+        Called under ``self._lock``. A decision that has already waited out the
+        pending-age cap still starts, so that it either gets a slot or falls back.
+        """
+        if self.chooser is not None:
+            return candidates
+        overdue = [
+            e for e in candidates
+            if now - self._busy_since.get(e, now) >= MAX_CHOOSER_PENDING_SECONDS
+        ]
+        waiting = [e for e in candidates if e not in overdue]
+        limit = max(0, self.runtime.summary_service.available_slots() - len(overdue))
+        for employee_id in waiting[limit:]:
+            self._busy_since.setdefault(employee_id, now)
+        return overdue + waiting[:limit]
+
     def tick(self, *, background: bool = True) -> list[str]:
         """Start each employee's due decisions together, preserving independent retries."""
+        # Almost every tick has nothing pending; only real work takes the write lock.
+        if not self._has_pending():
+            return []
         with self.store.transaction() as db:
             if self.store.firm(db)["state"] != "running":
                 return []
@@ -428,14 +473,25 @@ class Levels:
         with self._lock:
             if self._closed:
                 return []
-            due = [e for e in due if e not in self._inflight]
-            self._inflight.update(due)
+            # Forget waits for decisions that settled some other way.
+            for waits in (self._busy_since, self._busy_until):
+                for employee_id in set(waits) - set(due) - self._inflight:
+                    del waits[employee_id]
+            due = self._paced(
+                [
+                    e
+                    for e in due
+                    if e not in self._inflight and self._busy_until.get(e, now) <= now
+                ],
+                now,
+            )
             if background:
                 started = []
                 for employee_id in due:
                     thread = threading.Thread(
                         target=self._assess, args=(employee_id,), daemon=True, name="firm-level"
                     )
+                    self._inflight.add(employee_id)
                     self._threads.add(thread)
                     try:
                         thread.start()
@@ -445,12 +501,18 @@ class Levels:
                         raise
                     started.append(employee_id)
                 return started
-        for employee_id in due:
-            self._assess(employee_id)
+            self._inflight.update(due)
+        try:
+            for employee_id in due:
+                self._assess(employee_id)
+        finally:
+            with self._lock:
+                self._inflight.difference_update(due)
         return due
 
     def _assess(self, employee_id: str) -> None:
         level_request = guide_request = None
+        waiting = False
         try:
             try:
                 with self.store.read() as db:
@@ -463,8 +525,9 @@ class Levels:
                     now = self.store.clock()
                     record = self.record(db, employee_id)
                     level_request = record if self._due(record, now) else None
-                    # Staffing off stops guidance selection only; a pending level still fails
-                    # and defaults through the usual bounded retries rather than staying pending.
+                    # tick() defaults pending levels while staffing is off. Here, staffing
+                    # turned off since that tick only withholds guidance selection: a level
+                    # already due is still assessed and settles as usual.
                     staffing = config.get("staffing") is not False
                     guide_record = guidance.record(db, employee_id)
                     guide_request = (
@@ -472,7 +535,7 @@ class Levels:
                     )
                     if level_request is None and guide_request is None:
                         return
-                    prompt, _revision = build_prompt(
+                    prompt = build_prompt(
                         db,
                         self.store,
                         role,
@@ -481,6 +544,13 @@ class Levels:
                         guides=guide_request is not None,
                     )
                 value = self._choose(prompt)
+            except _ChooserBusy:
+                waiting = self._wait_for_slot(employee_id)
+                if not waiting:
+                    self._fail_decisions(
+                        employee_id, level_request, guide_request, "slot_busy", retry=False
+                    )
+                return
             except (FirmError, ValueError) as exc:
                 self._fail_decisions(
                     employee_id,
@@ -542,8 +612,21 @@ class Levels:
                     )
         finally:
             with self._lock:
+                if not waiting:
+                    self._busy_since.pop(employee_id, None)
+                    self._busy_until.pop(employee_id, None)
                 self._inflight.discard(employee_id)
                 self._threads.discard(threading.current_thread())
+
+    def _wait_for_slot(self, employee_id: str) -> bool:
+        """Defer an uncharged retry, or return False once the decision waited too long."""
+        now = self.store.clock()
+        with self._lock:
+            since = self._busy_since.setdefault(employee_id, now)
+            if now - since >= MAX_CHOOSER_PENDING_SECONDS:
+                return False
+            self._busy_until[employee_id] = now + CHOOSER_BUSY_RETRY_SECONDS
+            return True
 
     def _fail_decisions(
         self,
@@ -621,16 +704,14 @@ class Levels:
                 raise SummaryInputTooLarge(
                     "staffing prompt exceeds the isolated runner's input limit"
                 )
+            if outcome.get("reason") == "slot_busy":
+                raise _ChooserBusy
             if outcome["status"] != "completed":
+                # Includes busy: a refused account reservation is charged, so a
+                # persistently held account defaults through the bounded retries.
                 raise FirmError(outcome["reason"])
             text = outcome["text"]
-        match = _OBJECT.search(text)
-        if match is None:
-            raise ValueError("chooser reply contains no JSON object")
-        value = json.loads(match.group(0))
-        if not isinstance(value, dict):
-            raise ValueError("chooser reply must be a JSON object")
-        return value
+        return _extract_json_object(text)
 
     def _apply(self, employee_id, model_class, effort, reason, *, request, db=None) -> None:
         if db is None:

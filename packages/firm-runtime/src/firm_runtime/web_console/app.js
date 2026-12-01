@@ -1,5 +1,5 @@
 // Owner console application shell and polling loop.
-import {age, time, firmMenuLabel, needsYou, pageTitle, resultHref, fileReplyMatches, replyActionSelection} from "./format.js";
+import {age, time, firmMenuLabel, needsYou, pageTitle, resultHref, fileReplyMatches, replyActionSelection, parseJsonSafe, operationFor} from "./format.js";
 import {createOverview} from "./overview.js";
 import {createInbox} from "./inbox.js";
 import {createTeam} from "./team.js";
@@ -44,8 +44,8 @@ async function api(path, signal) {
   const bounded = signal ? AbortSignal.any([signal, timeout]) : timeout;
   try {
     const response = await fetch(path, {signal: bounded, headers: {Accept: "application/json"}});
-    const value = await response.json();
-    if (!response.ok) throw new Error(value?.error?.message || `HTTP ${response.status}`);
+    const value = await parseJsonSafe(response);
+    if (!response.ok || value === null) throw new Error(value?.error?.message || `HTTP ${response.status}`);
     sources.set(key, {sampledAt: value.sampled_at ?? value.readiness?.sampled_at ?? Date.now() / 1000, failed: false});
     return value;
   } catch (error) {
@@ -63,36 +63,51 @@ function sourceText(path, always = false) {
 function operationKey() {
   return `op-${crypto.randomUUID()}`;
 }
-function scopedStorageKey(key) {
-  if (key.startsWith(`firm-console:${firmStorageScope}:`)) return key;
+// Lifecycle keys belong to one host process; every other key to the firm's identity.
+function scopedKey(key) {
   const scope = key.startsWith("firm-control:") ? hostStorageScope : firmStorageScope;
   if (!scope) throw new Error("Firm identity is not ready yet.");
-  return `firm-console:${scope}:${key}`;
+  return `${scope}:${key}`;
 }
-async function post(path, body, storageKey) {
+// Unanswered mutations by action key, for this page's lifetime. The server's operation
+// receipts make an identical resubmission safe; nothing here survives a reload.
+const operations = new Map();
+async function post(path, body, key) {
   if (!connected) throw new Error("Can’t reach the firm. Actions are off until the connection returns.");
-  storageKey = scopedStorageKey(storageKey);
-  let saved;
-  try { saved = JSON.parse(sessionStorage.getItem(storageKey) || "null"); } catch { saved = null; }
-  const payload = saved?.payload || body;
-  const operation_id = saved?.operation_id || operationKey();
-  if (!saved) sessionStorage.setItem(storageKey, JSON.stringify({operation_id, payload, ...(path === "/api/messages/reply" ? {replyAudience} : {})}));
-  const response = await fetch(path, {
-    method: "POST",
-    headers: {
-      "Accept": "application/json",
-      "Content-Type": "application/json",
-      "X-Firm-Console": "same-origin",
-    },
-    body: JSON.stringify({...payload, operation_id}),
-  });
-  const value = await response.json();
-  if (!response.ok) {
-    if (response.status < 500) sessionStorage.removeItem(storageKey);
-    throw new Error(value?.error?.message || `HTTP ${response.status}`);
+  key = scopedKey(key);
+  const operation_id = operationFor(operations.get(key), body, operationKey);
+  operations.set(key, {operation_id, payloadJson: body});
+  let response;
+  try {
+    response = await fetch(path, {
+      method: "POST",
+      signal: AbortSignal.timeout(60000),
+      headers: {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "X-Firm-Console": "same-origin",
+      },
+      body: JSON.stringify({...body, operation_id}),
+    });
+  } catch (error) {
+    throw new Error(error.name === "TimeoutError"
+      ? "The firm did not answer within a minute, so the outcome is unknown."
+      : `The request did not complete (${error.message}), so the outcome is unknown.`);
   }
-  sessionStorage.removeItem(storageKey);
+  const value = await parseJsonSafe(response);
+  if (!response.ok) {
+    // A refusal is final; a server failure may have acted, so its key stays for a retry.
+    if (response.status < 500) operations.delete(key);
+    const failure = new Error(value?.error?.message || `HTTP ${response.status}`);
+    failure.status = response.status;
+    throw failure;
+  }
+  if (value === null) throw new Error("The firm's answer could not be read, so the outcome is unknown.");
+  operations.delete(key);
   return value;
+}
+function forgetOperation(key) {
+  if (firmStorageScope) operations.delete(scopedKey(key));
 }
 
 function button(label, action, className = "") {
@@ -225,8 +240,14 @@ function setReplyActions(audience, selected = null) {
 function selectedReplyActions() {
   return [...$("#reply-action-options").querySelectorAll("input:checked")].map((input) => input.value);
 }
+// A draft whose send has an unknown outcome stays until it is retried or abandoned.
+function uncertainDraft() {
+  if ($("#new-message-draft").hidden) return false;
+  notice("Retry the unsent message unchanged, or start a new draft, first.");
+  return true;
+}
 async function reply(message, attachment = null) {
-  if ($("#send-form").dataset.pendingKey) { notice("Resolve the saved send before starting a reply."); return; }
+  if (sending || uncertainDraft()) return;
   replyTarget = message.message_id;
   replyAttachments = attachment ? [attachment] : [];
   setReplyActions(message.reply_audience);
@@ -255,7 +276,8 @@ function placeComposer() {
   if (form.parentElement !== host) host.append(form);
   $("#inbox-composer").hidden = form.parentElement !== $("#inbox-composer");
   $("#cancel-reply").hidden = !replyTarget;
-  $("#cancel-reply").disabled = Boolean(form.dataset.pendingKey) || sending;
+  // An uncertain reply is abandoned with "Start new draft", which says what that risks.
+  $("#cancel-reply").disabled = sending || !$("#new-message-draft").hidden;
   form.querySelector("button[type=submit]").textContent = replyTarget ? "Send reply" : "Send message";
   if (!replyTarget) $("#ask-title").textContent = "Ask or instruct";
   $("#reply-actions").hidden = !replyTarget;
@@ -264,141 +286,76 @@ function placeComposer() {
   $("#send-attachment").textContent = replyAttachments.length ? `Attached: ${replyAttachments.map((item) => item.name).join(", ")}` : "";
 }
 function cancelReply() {
-  if ($("#send-form").dataset.pendingKey || sending) return;
-  replyTarget = null;
-  replyAttachments = [];
-  $("#send-form").classList.remove("reply-mode");
-  unlockComposer();
-  $("#send-subject").value = ""; $("#send-body").value = ""; $("#send-status").textContent = "";
-  placeComposer();
+  if (sending || uncertainDraft()) return;
+  resetComposer();
+  $("#send-status").textContent = "";
 }
 function instruct(role, text) {
-  if ($("#send-form").dataset.pendingKey) { notice("Resolve the saved send before starting a new instruction."); return; }
-  replyTarget = null; replyAttachments = []; unlockComposer();
-  $("#send-form").classList.remove("reply-mode");
+  if (sending || uncertainDraft()) return;
+  resetComposer();
   selectRecipient(role.employee_id);
   $("#send-subject").value = "Continue from your saved notes";
   $("#send-body").value = text;
   $("#send-status").textContent = "Suggested wording; edit it before you send. It goes to the founder as a normal message from you.";
   $("#send-body").focus();
 }
-function restoreComposer() {
-  try {
-    const sendKey = scopedStorageKey("firm-message:send");
-    let key = sendKey;
-    let saved = JSON.parse(sessionStorage.getItem(key) || "null");
-    if (!saved) {
-      const replyPrefix = `firm-console:${firmStorageScope}:firm-message:reply:`;
-      key = Object.keys(sessionStorage).find((candidate) => candidate.startsWith(replyPrefix));
-    }
-    if (!saved && key && key !== sendKey) {
-      saved = JSON.parse(sessionStorage.getItem(key) || "null");
-    }
-    if (!saved) return;
-    const payload = saved.payload;
-    replyAttachments = payload.attachments || [];
-    const isReply = saved.operation === "reply" || Boolean(payload.message_id);
-    if (isReply) {
-      replyTarget = payload.message_id;
-      setReplyActions(saved.replyAudience || (payload.action_recipients || []).map((id) => ({employee_id: id})), payload.action_recipients || []);
-      $("#reply-actions").disabled = true;
-      $("#send-form").classList.add("reply-mode");
-      $("#send-recipients").disabled = true;
-      $("#send-subject").disabled = true;
-      $("#ask-title").textContent = "Reply in this conversation";
-    } else {
-      selectRecipient(payload.recipients[0]);
-      $("#send-subject").value = payload.subject || "";
-    }
-    $("#send-body").value = payload.body;
-    $("#send-form").dataset.pendingKey = key;
-    $("#send-recipients").disabled = true;
-    $("#send-subject").disabled = true;
-    $("#send-body").disabled = true;
-    $("#send-status").textContent = "Checking the saved send against this firm's recorded operations…";
-    void reconcileComposer(key, saved, isReply ? "reply" : "send");
-  } catch { /* A corrupt tab-local retry record can be discarded by the owner. */ }
-}
-async function reconcileComposer(key, saved, operation) {
-  try {
-    const result = await api(`/api/messages/operation?operation=${operation}&operation_id=${encodeURIComponent(saved.operation_id)}`);
-    if (result.status === "recorded") {
-      sessionStorage.removeItem(key);
-      if (operation === "reply") {
-        replyTarget = null;
-        replyAttachments = [];
-        $("#send-form").classList.remove("reply-mode");
-      }
-      unlockComposer();
-      $("#send-status").textContent = "The saved message was already recorded as sent. The original draft is retained for reference.";
-      await refresh(true);
-      return;
-    }
-    $("#send-status").textContent = `No receipt exists for the saved ${operation}. Retry sends this exact original text. A new draft may duplicate a message if it was sent outside the recorded operation.`;
-    if (operation === "send") $("#new-message-draft").hidden = false;
-  } catch (error) {
-    $("#send-status").textContent = `Could not check the saved send: ${error.message}. Retry after reconnecting.`;
-  }
-}
-function unlockComposer() {
-  $("#send-form").dataset.pendingKey = "";
+const composerKey = () => replyTarget ? `firm-message:reply:${replyTarget}` : "firm-message:send";
+// Return the composer to a blank new message: no reply target, attachment or action choice.
+function resetComposer() {
+  replyTarget = null;
+  replyAttachments = [];
+  replyAudience = [];
+  $("#reply-action-options").replaceChildren();
+  $("#send-form").classList.remove("reply-mode");
   $("#send-recipients").disabled = false;
   $("#send-subject").disabled = false;
-  $("#send-body").disabled = false;
-  $("#reply-actions").disabled = false;
-  if (!replyTarget) { replyAudience = []; $("#reply-action-options").replaceChildren(); }
+  $("#send-subject").value = "";
+  $("#send-body").value = "";
   $("#new-message-draft").hidden = true;
+  placeComposer();
 }
 function beginNewDraft() {
-  const key = $("#send-form").dataset.pendingKey;
-  if (key) sessionStorage.removeItem(key);
-  unlockComposer();
-  $("#send-body").value = "";
-  $("#send-status").textContent = "The prior operation may already have sent. A new send can create a duplicate.";
+  if (sending) return;
+  forgetOperation(composerKey());
+  resetComposer();
+  $("#send-status").textContent = "The previous message may already have been sent; check the Inbox before repeating it.";
 }
 async function sendComposer() {
   if (!connected || sending) return;
   sending = true;
-  updateActions();
-  const sendKey = "firm-message:send";
-  const pendingKey = $("#send-form").dataset.pendingKey || null;
-  const replyKey = replyTarget ? `firm-message:reply:${replyTarget}` : null;
-  const key = pendingKey || replyKey || sendKey;
-  const saved = pendingKey ? JSON.parse(sessionStorage.getItem(pendingKey) || "null") : null;
-  const payload = saved?.payload || (replyTarget
-    ? {message_id: replyTarget, body: $("#send-body").value, attachments: replyAttachments, action_recipients: selectedReplyActions()}
-    : {
-      recipients: [$("#send-recipients").value],
-      subject: $("#send-subject").value.trim() || null,
-      body: $("#send-body").value,
-    });
   const status = $("#send-status");
   try {
-    const isReply = saved ? Boolean(saved.payload.message_id) : Boolean(replyTarget);
-    await post(isReply ? "/api/messages/reply" : "/api/messages/send", payload, key);
-    status.textContent = isReply ? "Sent. This message is marked done." : "Sent.";
-    if (replyAttachments.length && route === "results") notice("Follow-up sent with the file attached. The delivering message is marked done.");
-    $("#send-body").value = "";
-    if (!replyTarget) {
-      $("#send-recipients").value = "";
-      $("#send-subject").value = "";
-    } else {
-      replyTarget = null;
-      replyAttachments = [];
-      $("#send-form").classList.remove("reply-mode");
-      $("#send-recipients").disabled = false;
-      $("#send-subject").disabled = false;
-      $("#send-subject").value = "";
+    updateActions(); placeComposer();
+    const isReply = Boolean(replyTarget);
+    const attached = replyAttachments.length > 0;
+    const payload = isReply
+      ? {message_id: replyTarget, body: $("#send-body").value, attachments: replyAttachments, action_recipients: selectedReplyActions()}
+      : {
+        recipients: [$("#send-recipients").value],
+        subject: $("#send-subject").value.trim() || null,
+        body: $("#send-body").value,
+      };
+    try {
+      await post(isReply ? "/api/messages/reply" : "/api/messages/send", payload, composerKey());
+    } catch (error) {
+      // The draft, its reply target and its attachment stay, so an unchanged
+      // resubmission is the same operation and cannot send twice.
+      const uncertain = !(error.status < 500);
+      status.textContent = uncertain
+        ? `${error.message} Your message is retained; submit it unchanged to retry safely.`
+        : `${error.message} Your message is retained; correct it and submit again.`;
+      $("#new-message-draft").hidden = !uncertain;
+      notice(status.textContent, true);
+      return;
     }
-    unlockComposer();
-    placeComposer();
+    resetComposer();
+    if (!isReply) $("#send-recipients").value = "";
+    status.textContent = isReply ? "Sent. This message is marked done." : "Sent.";
+    if (attached && route === "results") notice("Follow-up sent with the file attached. The delivering message is marked done.");
+  } finally {
+    sending = false; placeComposer(); updateActions();
     await refresh(true);
-  } catch (error) {
-    status.textContent = `${error.message} Your message is retained; submit again to retry.`;
-    notice(status.textContent, true);
-    restoreComposer();
-    await refresh(true);
-  } finally { sending = false; updateActions(); }
+  }
 }
 
 const context = {$, api, post, element, button, mutationButton, number, total, time, syncChildren, technicalDetails, refresh, reply, instruct, placeComposer, sourceText, connected: () => connected, notice, rememberResult: (result) => results.remember(result)};
@@ -443,13 +400,9 @@ async function refresh(force = false) {
       snapshot = data; connected = true; disconnectedAt = null;
       populateRecipients(data);
       const changed = firmStorageScope !== data.firm.console_scope;
-      if (changed && firmStorageScope !== null) {
-        unlockComposer(); replyTarget = null; replyAttachments = []; $("#send-form").classList.remove("reply-mode");
-        $("#send-subject").value = ""; $("#send-body").value = "";
-      }
+      if (changed && firmStorageScope !== null && !sending) resetComposer();
       firmStorageScope = data.firm.console_scope;
       hostStorageScope = `${data.firm.console_scope}:${data.host_epoch}`;
-      if (changed) restoreComposer();
       $("#firm-name").textContent = data.firm.firm_id;
       const count = needsYou(data).count;
       $("#decision-count").textContent = count; $("#decision-count").hidden = !count;

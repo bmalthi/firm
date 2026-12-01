@@ -5,6 +5,7 @@ from typing import Annotated, Literal, TypedDict
 
 from pydantic import ConfigDict, Field
 
+from .errors import FirmError
 from .store import encoded
 
 # Modifier keys the helper holds down while it posts an event.
@@ -58,17 +59,14 @@ class RoleTools:
             request_id = hashlib.sha256(encoded(
                 [actor["activation_id"], operation, arguments]
             ).encode("utf-8")).hexdigest()
-            with self.runtime.store.read() as db:
-                prior = self.runtime.store.operation_result(db, actor["employee_id"], request_id)
-            kwargs = dict(arguments, request_id=request_id)
+            # Messaging says whether it replayed, from the transaction that decided it.
+            kwargs = dict(arguments, request_id=request_id, report_replay=True)
             if operation != "introduce":
                 result = getattr(self.runtime.messaging, operation)(actor["employee_id"], **kwargs)
             else:
                 kwargs.update(session_id=actor["session_id"], activation_id=actor["activation_id"])
         if operation == "introduce":
             result = self.runtime.messaging.introduce(actor["employee_id"], **kwargs)
-        if prior is not None:
-            result = {**result, "replayed": True}
         return self.runtime.present_controls(actor["activation_id"], result)
 
     def send(
@@ -155,8 +153,6 @@ class RoleTools:
         with self.runtime.authorized(self.token) as actor:
             with self.runtime.store.read() as db:
                 selected = self.runtime.store.resolve(db, role)
-            from .errors import FirmError
-
             if selected is None:
                 raise FirmError("unknown employee or current role address")
             result = self.runtime.discovery.get_role(

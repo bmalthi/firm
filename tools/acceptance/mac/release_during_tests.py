@@ -36,6 +36,7 @@ from acceptance_common import (
     station_uid,
     write_json,
 )
+
 from firm_sandbox import Config, Sandbox
 
 ROLE = "parallel-tester"

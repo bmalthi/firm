@@ -1,9 +1,8 @@
 import hashlib
 import json
 
-from firm_sandbox import RunSpec
-
 from firm_runtime.prompt_records import record_inputs
+from firm_sandbox import RunSpec
 
 
 def test_records_exact_inputs_without_credentials_or_editorial_wrappers(tmp_path):

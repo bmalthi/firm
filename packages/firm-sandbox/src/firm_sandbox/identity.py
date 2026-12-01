@@ -6,25 +6,20 @@ import json
 import os
 import re
 import secrets
-import stat
 from pathlib import Path
+
+from .host_paths import UnsafePrivateFile, read_private_json
 
 # runtime_id identifies this firm's sandbox installation and is the only key.
 REQUIRED_KEYS = {"runtime_id"}
 
 
 def _read_json(path: Path, *, limit: int = 256 * 1024) -> dict:
-    info = path.lstat()
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or info.st_uid != os.getuid()
-        or info.st_mode & 0o022
-        or info.st_size > limit
-    ):
-        raise RuntimeError(f"Unsafe firm identity file: {path}")
     try:
-        value = json.loads(path.read_text())
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        value = read_private_json(path, limit=limit)
+    except UnsafePrivateFile:
+        raise RuntimeError(f"Unsafe firm identity file: {path}") from None
+    except ValueError:
         raise RuntimeError(f"Invalid firm identity file: {path}") from None
     if not isinstance(value, dict):
         raise RuntimeError(f"Invalid firm identity file: {path}")
@@ -58,4 +53,6 @@ def ensure_runtime_id(config) -> str:
         return load_runtime_id(config)
     with os.fdopen(descriptor, "w") as handle:
         handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
     return runtime_id

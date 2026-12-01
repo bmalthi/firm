@@ -2,8 +2,7 @@ import hashlib
 import json
 
 import pytest
-from firm_sandbox import Config, Layout
-from firm_sandbox.file_server import FileServer, local_runner
+from linux_guest_sim import local_runner
 
 from firm_runtime.discovery import (
     MAX_DISCOVERY_BYTES,
@@ -16,6 +15,8 @@ from firm_runtime.role_output import render_tool_result
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store, encoded
 from firm_runtime.workspaces import grants_for, provision_runtime_role
+from firm_sandbox import Config, Layout
+from firm_sandbox.file_server import FileServer
 
 CONFIG = {
     "max_active": 4,
@@ -225,6 +226,32 @@ def test_get_role_pages_unicode_exactly_and_authenticates_changed_continuation(t
         tools.get_role(role=FOUNDER_ID, cursor=first["continuation"])
     with pytest.raises(FirmError, match="invalid discovery continuation"):
         tools.get_role(role=FOUNDER_ID, cursor="A" * 8193)
+
+
+def test_unsigned_cursors_still_bind_the_view_actor_and_position(tmp_path):
+    import base64
+
+    runtime = _runtime(tmp_path)
+    for slug in ("alpha", "beta"):
+        _hire(runtime, FOUNDER_ID, slug)
+    first = runtime.discovery.find_roles(FOUNDER_ID, "", limit=1)
+    cursor = first["continuation"]
+    payload = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+    assert payload["operation"] == "find_roles" and payload["actor"] == FOUNDER_ID
+
+    def forged(**changes):
+        raw = encoded({**payload, **changes}).encode()
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    assert runtime.discovery.find_roles(FOUNDER_ID, "", limit=1, cursor=forged())["roles"]
+    for offset in (-1, 99, "1", True):
+        with pytest.raises(FirmError, match="continuation position"):
+            runtime.discovery.find_roles(FOUNDER_ID, "", limit=1, cursor=forged(offset=offset))
+    with pytest.raises(FirmError, match="no longer matches"):
+        runtime.discovery.find_roles(FOUNDER_ID, "", limit=1, cursor=forged(actor=OWNER))
+    for bad in (cursor + "=", cursor + ".sig", "not base64!"):
+        with pytest.raises(FirmError, match="invalid discovery continuation"):
+            runtime.discovery.find_roles(FOUNDER_ID, "", limit=1, cursor=bad)
 
 
 def test_get_role_can_advance_after_a_complete_document_fills_the_page(tmp_path):

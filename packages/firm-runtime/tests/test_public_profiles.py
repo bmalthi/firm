@@ -124,6 +124,26 @@ def test_retirement_during_guest_scan_preserves_last_profile(system):
         assert runtime.store.role(db, analyst)["public_profile"] == "# Original analyst"
 
 
+def test_an_unchanged_scan_takes_no_write_transaction(system, monkeypatch):
+    runtime, records, _, storage, _ = system
+    records[sandbox_role_id(FOUNDER_ID)] = available("# Founder")
+    assert ingest_public_profiles(runtime.store, files=storage)["changed"] == 1
+    writes = []
+    transaction = runtime.store.transaction
+
+    def counted():
+        writes.append(True)
+        return transaction()
+
+    monkeypatch.setattr(runtime.store, "transaction", counted)
+    for _ in range(3):
+        assert ingest_public_profiles(runtime.store, files=storage)["changed"] == 0
+    assert writes == []
+    records[sandbox_role_id(FOUNDER_ID)] = available("# Founder, revised")
+    assert ingest_public_profiles(runtime.store, files=storage)["changed"] == 1
+    assert writes == [True]
+
+
 def test_profiles_require_explicit_guest_storage(system):
     runtime, records, organization, storage, _ = system
     records[sandbox_role_id(FOUNDER_ID)] = available("# Guest founder")

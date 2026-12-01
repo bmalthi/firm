@@ -6,9 +6,7 @@ import contextlib
 import ctypes
 import io
 import json
-import math
 import os
-import re
 import runpy
 import select
 import shlex
@@ -17,96 +15,27 @@ import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
+
+try:  # The host imports this module; the sandbox runs it beside its staged helper.
+    from . import guest_support
+except ImportError:
+    guest_support = SimpleNamespace(
+        **runpy.run_path(str(Path(__file__).with_name("guest-support")))
+    )
 
 PROVIDERS = ("claude", "codex", "agy")
-NATIVE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+NATIVE_ID = guest_support.AGY_NATIVE_ID
 MAX_LOG_BYTES = 512 * 1024
 HEARTBEAT_INTERVAL = 25.0
-STARTUP_MARGIN = 300
 DEFAULT_CLAUDE_TOOLS = "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch,NotebookEdit"
 
-AGY_NATIVE_TOOLS = [
-    "view_file",
-    "list_dir",
-    "grep_search",
-    "find_by_name",
-    "run_command",
-    "command_status",
-    "write_to_file",
-    "replace_file_content",
-    "multi_replace_file_content",
-    "search_web",
-    "generate_image",
-]
-AGY_NATIVE_INVENTORY = [
-    "ask_custom_permission",
-    "ask_permission",
-    "ask_question",
-    "browser_click_element",
-    "browser_drag_pixel_to_pixel",
-    "browser_get_dom",
-    "browser_get_network_request",
-    "browser_input",
-    "browser_list_network_requests",
-    "browser_mouse_down",
-    "browser_mouse_up",
-    "browser_move_mouse",
-    "browser_press_key",
-    "browser_refresh_page",
-    "browser_resize_window",
-    "browser_scroll",
-    "browser_scroll_dom",
-    "browser_select_option",
-    "browser_subagent",
-    "call_mcp_tool",
-    "capture_browser_console_logs",
-    "capture_browser_screenshot",
-    "click_browser_pixel",
-    "command_status",
-    "define_subagent",
-    "delete_knowledge",
-    "execute_browser_javascript",
-    "find_by_name",
-    "finish",
-    "generate_image",
-    "grep_search",
-    "invoke_subagent",
-    "list_browser_pages",
-    "list_dir",
-    "list_permissions",
-    "list_plugin_accounts",
-    "list_resources",
-    "manage_inbox",
-    "manage_subagents",
-    "manage_task",
-    "multi_replace_file_content",
-    "notebook_edit",
-    "notebook_execution",
-    "open_browser_url",
-    "read_browser_page",
-    "read_resource",
-    "read_url_content",
-    "replace_file_content",
-    "run_command",
-    "run_workflow",
-    "schedule",
-    "search_marketplace",
-    "search_web",
-    "sed_file",
-    "send_command_input",
-    "send_message",
-    "view_file",
-    "wait",
-    "wait_5_seconds",
-    "write_to_file",
-]
+AGY_NATIVE_TOOLS = guest_support.AGY_NATIVE_TOOLS
 
 CODEX_VALUE_FLAGS = {
     "-c",
@@ -174,47 +103,54 @@ AGY_VALUE_FLAGS = {
     "--output-format",
     "--print-timeout",
 }
+_VALUE_FLAGS = {"claude": CLAUDE_VALUE_FLAGS, "codex": CODEX_VALUE_FLAGS, "agy": AGY_VALUE_FLAGS}
+
+# A cooperative guardrail, not a security boundary: the role can run these binaries
+# itself. The table only keeps a call from silently replacing what Firm sets for the
+# run (model, settings sources and launch framing). Values: "model" or "settings".
+MANAGED_FLAGS = {
+    "claude": {
+        "--fallback-model": "model",
+        "--agent": "model",
+        "--agents": "model",
+        "--settings": "settings",
+        "--setting-sources": "settings",
+    },
+    "codex": {
+        "-p": "model",
+        "--profile": "model",
+        "--oss": "model",
+        "--local-provider": "model",
+    },
+    "agy": {
+        "--agent": "settings",
+        "--input-format": "settings",
+        "--output-format": "settings",
+        "--print-timeout": "settings",
+    },
+}
+# Codex config keys Firm sets for every call; model and MCP keys have their own refusals.
+CODEX_MANAGED_CONFIG = frozenset({
+    "approval_policy",
+    "sandbox_mode",
+    "model_instructions_file",
+    "model_reasoning_effort",
+    "cli_auth_credentials_store",
+})
+MAX_SYSTEM_PROMPT_BYTES = 256 * 1024
+_MODEL_REFUSAL = (
+    "firm: model selection is managed by the firm; "
+    "omit --model (use --effort to choose reasoning effort)"
+)
+_MCP_REFUSAL = (
+    "firm: MCP configuration is managed by the firm and cannot be overridden in CLI calls"
+)
 
 _TRANSIENT_REFUSALS = {"firm_stopping", "busy", "capacity", "hold", "provider_failure"}
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *_args, **_kwargs):
-        return None
-
-
-def _directory(path: Path) -> Path:
-    """Ensure a real, owner-only 0700 directory without following symlinks."""
-    try:
-        details = path.lstat()
-    except FileNotFoundError:
-        path.mkdir(mode=0o700)
-        return path
-    if not stat.S_ISDIR(details.st_mode):
-        raise ValueError(f"{path} must be a real directory")
-    if details.st_uid != os.getuid():
-        raise ValueError(f"{path} must belong to the current user")
-    path.chmod(0o700)
-    return path
-
-
-def _write_atomic(path: Path, data: bytes, mode: int = 0o600) -> None:
-    """Atomically write an ordinary file without following an existing symlink."""
-    try:
-        existing = path.lstat()
-    except FileNotFoundError:
-        existing = None
-    if existing is not None and not stat.S_ISREG(existing.st_mode):
-        raise ValueError(f"{path} must be a regular file")
-    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=".firm-llm-")
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-        os.chmod(temp_name, mode)
-        os.replace(temp_name, path)
-    finally:
-        Path(temp_name).unlink(missing_ok=True)
+_directory = guest_support.safe_directory
+_write_atomic = guest_support.write_atomic
 
 
 def install_shims(
@@ -410,12 +346,56 @@ def _split_double_dash(args: list[str]) -> tuple[list[str], list[str], bool]:
 
 
 def _is_help_or_version(provider: str, head: list[str]) -> bool:
-    for arg in head:
+    """Help or version anywhere a flag can be, never as another flag's value."""
+    value_flags = _VALUE_FLAGS[provider]
+    i = 0
+    while i < len(head):
+        arg = head[i]
         if arg in {"-h", "--help", "-V", "--version"}:
             return True
-    if provider == "codex" and head[:1] == ["help"]:
-        return True
+        if provider == "codex" and i == 0 and arg == "help":
+            return True
+        i += 2 if arg in value_flags else 1
     return False
+
+
+def _option(arg: str) -> tuple[str, str | None]:
+    """Split ``--name=value``, ``-x=value`` and attached ``-xvalue`` into name and value."""
+    if arg.startswith("--"):
+        name, separator, value = arg.partition("=")
+        return name, value if separator else None
+    if arg.startswith("-") and len(arg) > 2:
+        return arg[:2], arg[3:] if arg[2] == "=" else arg[2:]
+    return arg, None
+
+
+def _refuse(message: str) -> int:
+    print(message, file=sys.stderr)
+    return 2
+
+
+def _read_system_prompt_file(path: str) -> str:
+    """A caller's prompt file: a regular UTF-8 file, never a FIFO or device, and bounded."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    with open(descriptor, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("not a regular file")
+        data = handle.read(MAX_SYSTEM_PROMPT_BYTES + 1)
+    if len(data) > MAX_SYSTEM_PROMPT_BYTES:
+        raise ValueError("too large")
+    return data.decode("utf-8")
+
+
+def _managed_codex_config(value: str) -> str | None:
+    """The refusal for a ``-c key=value`` that would replace a setting Firm owns."""
+    key = value.split("=", 1)[0].strip()
+    if key == "mcp_servers" or key.startswith("mcp_servers."):
+        return _MCP_REFUSAL
+    if key in {"model", "model_provider", "profile"} or key.startswith("model_providers"):
+        return _MODEL_REFUSAL
+    if key in CODEX_MANAGED_CONFIG:
+        return f"firm: {key} is managed by the firm and cannot be overridden in CLI calls"
+    return None
 
 
 def _validate_and_parse(provider: str, args: list[str]) -> dict | int:
@@ -423,11 +403,8 @@ def _validate_and_parse(provider: str, args: list[str]) -> dict | int:
     if _is_help_or_version(provider, head):
         return {"help_or_version": True}
 
-    value_flags = {
-        "claude": CLAUDE_VALUE_FLAGS,
-        "codex": CODEX_VALUE_FLAGS,
-        "agy": AGY_VALUE_FLAGS,
-    }[provider]
+    value_flags = _VALUE_FLAGS[provider]
+    managed = MANAGED_FLAGS[provider]
 
     effort = None
     system_prompt = None
@@ -442,46 +419,23 @@ def _validate_and_parse(provider: str, args: list[str]) -> dict | int:
     i = 0
     while i < len(head):
         arg = head[i]
-        # Reject --model / -m
-        if arg in {"-m", "--model"} or arg.startswith("--model="):
-            print(
-                "firm: model selection is managed by the firm; "
-                "omit --model (use --effort low|medium|high if needed)",
-                file=sys.stderr,
+        name, attached = _option(arg)
+        if name in {"-m", "--model"}:
+            return _refuse(_MODEL_REFUSAL)
+        if name in {"--mcp-config", "--strict-mcp-config"}:
+            return _refuse(_MCP_REFUSAL)
+        if name in managed:
+            return _refuse(
+                _MODEL_REFUSAL
+                if managed[name] == "model"
+                else f"firm: {name} is managed by the firm and cannot be overridden in CLI calls"
             )
-            return 2
-
-        # Reject MCP override flags
-        if arg in {"--mcp-config", "--strict-mcp-config"} or arg.startswith("--mcp-config="):
-            print(
-                "firm: MCP configuration is managed by the firm "
-                "and cannot be overridden in CLI calls",
-                file=sys.stderr,
-            )
-            return 2
-        if provider == "codex":
-            cfg_val = None
-            if arg in {"-c", "--config"} and i + 1 < len(head):
-                cfg_val = head[i + 1]
-            elif arg.startswith(("-c=", "--config=")):
-                cfg_val = arg.split("=", 1)[1]
-            if cfg_val is not None:
-                key_part = cfg_val.split("=", 1)[0].strip()
-                if key_part == "mcp_servers" or key_part.startswith("mcp_servers."):
-                    print(
-                        "firm: MCP configuration is managed by the firm "
-                        "and cannot be overridden in CLI calls",
-                        file=sys.stderr,
-                    )
-                    return 2
-                if key_part in {"model", "model_instructions_file", "model_reasoning_effort"}:
-                    if key_part == "model":
-                        print(
-                            "firm: model selection is managed by the firm; "
-                            "omit --model (use --effort low|medium|high if needed)",
-                            file=sys.stderr,
-                        )
-                        return 2
+        if arg in value_flags and i + 1 >= len(head):
+            return _refuse(f"firm: missing value for {arg}")
+        if provider == "codex" and name in {"-c", "--config"}:
+            refusal = _managed_codex_config(head[i + 1] if attached is None else attached)
+            if refusal is not None:
+                return _refuse(refusal)
 
         # Extract --effort
         if arg == "--effort":
@@ -515,25 +469,22 @@ def _validate_and_parse(provider: str, args: list[str]) -> dict | int:
                 system_prompt = arg.split("=", 1)[1]
                 i += 1
                 continue
-            if arg == "--system-prompt-file":
-                if i + 1 >= len(head):
-                    print("firm: missing value for --system-prompt-file", file=sys.stderr)
-                    return 2
-                system_prompt = Path(head[i + 1]).read_text(encoding="utf-8")
-                i += 2
-                continue
-            if arg.startswith("--system-prompt-file="):
-                system_prompt = Path(arg.split("=", 1)[1]).read_text(encoding="utf-8")
-                i += 1
+            if name == "--system-prompt-file":
+                path = head[i + 1] if attached is None else attached
+                try:
+                    system_prompt = _read_system_prompt_file(path)
+                except (OSError, ValueError):
+                    return _refuse(
+                        "firm: --system-prompt-file must name a readable regular UTF-8 file "
+                        f"of at most {MAX_SYSTEM_PROMPT_BYTES // 1024} KiB"
+                    )
+                i += 1 if attached is not None else 2
                 continue
 
         # Print/non-interactive detection & stripping conflicting stream options
         if provider in {"claude", "agy"}:
             if arg in {"-p", "--print"}:
                 has_print = True
-                if provider == "claude":
-                    i += 1
-                    continue
                 i += 1
                 continue
             if provider == "agy" and arg.startswith("--print="):
@@ -543,7 +494,13 @@ def _validate_and_parse(provider: str, args: list[str]) -> dict | int:
                     forwarded_head.append(val)
                 i += 1
                 continue
-            if arg in {"--tools"} and i + 1 < len(head):
+            if provider == "agy" and arg in {"--continue", "-c"}:
+                # A fresh AGY conversation would otherwise be counted as resumed.
+                return _refuse(
+                    "firm: agy cannot continue an unnamed conversation; "
+                    "pass --resume SESSION_ID"
+                )
+            if arg == "--tools":
                 tools_value = head[i + 1]
                 tools_set = True
                 if provider == "claude":
@@ -557,32 +514,20 @@ def _validate_and_parse(provider: str, args: list[str]) -> dict | int:
                     forwarded_head.append(arg)
                 i += 1
                 continue
-            if arg in {"--resume", "-r", "--continue", "-c"}:
+            if name in {"--resume", "-r"}:
+                # Every spelling counts: --resume ID, --resume=ID, -r ID, -r=ID and -rID.
                 resumed = True
-                if arg in {"--resume", "-r"}:
-                    if i + 1 >= len(head):
-                        print(f"firm: missing value for {arg}", file=sys.stderr)
-                        return 2
-                    resume_id = head[i + 1]
-                    if provider == "claude":
-                        forwarded_head.extend([arg, head[i + 1]])
-                    i += 2
-                    continue
+                resume_id = head[i + 1] if attached is None else attached
                 if provider == "claude":
-                    forwarded_head.append(arg)
+                    forwarded_head.extend([arg, head[i + 1]] if attached is None else [arg])
+                i += 2 if attached is None else 1
+                continue
+            if arg in {"--continue", "-c"}:
+                resumed = True
+                forwarded_head.append(arg)
                 i += 1
                 continue
-            if arg.startswith(("--resume=", "-r=")):
-                resumed = True
-                resume_id = arg.split("=", 1)[1]
-                if provider == "claude":
-                    forwarded_head.append(arg)
-                i += 1
-                continue
-            if provider == "agy" and arg in {"--conversation"}:
-                if i + 1 >= len(head):
-                    print("firm: missing value for --conversation", file=sys.stderr)
-                    return 2
+            if provider == "agy" and arg == "--conversation":
                 resumed = True
                 resume_id = head[i + 1]
                 i += 2
@@ -593,7 +538,7 @@ def _validate_and_parse(provider: str, args: list[str]) -> dict | int:
                 i += 1
                 continue
             if provider == "claude" and arg == "--output-format":
-                i += 2 if i + 1 < len(head) else 1
+                i += 2
                 continue
             if provider == "claude" and arg.startswith("--output-format="):
                 i += 1
@@ -601,10 +546,14 @@ def _validate_and_parse(provider: str, args: list[str]) -> dict | int:
             if provider == "claude" and arg == "--verbose":
                 i += 1
                 continue
+            if provider == "agy" and arg.startswith("-") and arg != "-":
+                # Every other AGY argument becomes instruction text, so an option
+                # Firm does not translate would silently join the prompt.
+                return _refuse(f"firm: unsupported agy option {arg}")
 
         # Copy normal flag + value or positional
         forwarded_head.append(arg)
-        if arg in value_flags and i + 1 < len(head):
+        if arg in value_flags:
             forwarded_head.append(head[i + 1])
             i += 2
             continue
@@ -737,7 +686,7 @@ def _http_json(
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     request = urllib.request.Request(url, data=data, headers=headers, method="POST")
     try:
-        with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout) as response:
+        with guest_support.open_without_redirects(request, timeout=timeout) as response:
             body = json.loads(response.read(1024 * 1024 + 1))
             return response.status, body
     except urllib.error.HTTPError as exc:
@@ -782,7 +731,10 @@ def _format_refusal(provider: str, response: dict, requested_effort: str | None)
             "continue directly or try another configured CLI"
         )
     if reason == "configuration":
-        return f"firm: {provider} CLI settings failed setup; Operations has notified the owner"
+        return (
+            f"firm: {provider} CLI settings were rejected; "
+            "continue directly or try another configured CLI"
+        )
     if reason == "invalid_effort":
         supported = response.get("supported") or []
         return (
@@ -794,124 +746,13 @@ def _format_refusal(provider: str, response: dict, requested_effort: str | None)
     return f"firm: {provider} CLI call is currently unavailable ({reason or 'unknown'})"
 
 
-def _rate_limits_event(value: object) -> dict | None:
-    if not isinstance(value, dict):
-        return None
-    result: dict[str, object] = {}
-    limit_id = value.get("limit_id")
-    if (
-        isinstance(limit_id, str)
-        and 0 < len(limit_id) <= 64
-        and all((c.isascii() and c.isalnum()) or c in "._-" for c in limit_id)
-    ):
-        result["limit_id"] = limit_id
-    for name in ("primary", "secondary"):
-        source = value.get(name)
-        if not isinstance(source, dict):
-            continue
-        used, reset = source.get("used_percent"), source.get("resets_at")
-        if type(used) not in (int, float) or type(reset) not in (int, float):
-            continue
-        try:
-            used_f, reset_f = float(used), float(reset)
-        except OverflowError:
-            continue
-        if (
-            not math.isfinite(used_f)
-            or used_f < 0
-            or not math.isfinite(reset_f)
-            or not 0 < reset_f <= 253402300799
-        ):
-            continue
-        result[name] = {"used_percent": used_f, "resets_at": reset_f}
-    return result if "primary" in result or "secondary" in result else None
-
-
-def _codex_usage_event(record: object) -> dict | None:
-    if not isinstance(record, dict):
-        return None
-    payload = record.get("payload")
-    if not isinstance(payload, dict):
-        return None
-    if record.get("type") == "turn_context":
-        model = payload.get("model")
-        if isinstance(model, str) and model.strip():
-            return {"type": "firm.telemetry", "provider": "codex", "model": model}
-        return None
-    if record.get("type") != "event_msg":
-        return None
-    if payload.get("type") == "context_compacted":
-        return {"type": "firm.telemetry", "provider": "codex", "native_compaction": True}
-    if payload.get("type") != "token_count":
-        return None
-    info = payload.get("info")
-    if not isinstance(info, dict):
-        info = {}
-
-    def counters(value: object) -> dict:
-        if not isinstance(value, dict):
-            return {}
-        return {
-            key: value[key]
-            for key in (
-                "input_tokens",
-                "cached_input_tokens",
-                "output_tokens",
-                "reasoning_output_tokens",
-                "total_tokens",
-            )
-            if type(value.get(key)) is int and value[key] >= 0
-        }
-
-    usage = {
-        "last_token_usage": counters(info.get("last_token_usage")),
-        "total_token_usage": counters(info.get("total_token_usage")),
-    }
-    rate_limits = _rate_limits_event(payload.get("rate_limits"))
-    window = info.get("model_context_window")
-    if type(window) is int and window > 0:
-        usage["model_context_window"] = window
-    if not usage["last_token_usage"] and not usage["total_token_usage"] and not rate_limits:
-        return None
-    event: dict[str, object] = {"type": "firm.telemetry", "provider": "codex", "usage": usage}
-    if rate_limits:
-        event["rate_limits"] = rate_limits
-    return event
-
-
-def _rollouts(root: Path) -> list[Path]:
-    return [p for p in root.glob("**/*.jsonl") if p.is_file() and not p.is_symlink()]
-
-
-def _scan_rollouts(root: Path, offsets: dict[Path, int], emit) -> None:
-    for path in _rollouts(root):
-        offset = offsets.get(path, 0)
-        try:
-            size = path.stat().st_size
-            if size < offset:
-                offset = 0
-            with path.open("rb") as handle:
-                handle.seek(offset)
-                data = handle.read()
-                end = handle.tell()
-        except OSError:
-            continue
-        complete, separator, remainder = data.rpartition(b"\n")
-        if not separator:
-            offsets[path] = offset
-            continue
-        offsets[path] = end - len(remainder)
-        for line in complete.splitlines():
-            try:
-                event = _codex_usage_event(json.loads(line))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            if event is not None:
-                emit(json.dumps(event, separators=(",", ":")))
-
-
 class _TelemetryBuffer:
-    """Keep compact telemetry lines within MAX_LOG_BYTES, preserving session/terminal events."""
+    """Keep compact telemetry lines within MAX_LOG_BYTES, preserving session/terminal events.
+
+    The rendered total never exceeds the limit /llm/finish accepts. The oldest middle
+    lines go first, then the session line itself; the newest line, normally the
+    terminal event, always stays. A single line over the limit is dropped.
+    """
 
     def __init__(self, limit: int = MAX_LOG_BYTES):
         self.limit = limit
@@ -920,7 +761,9 @@ class _TelemetryBuffer:
         self._bytes = 0
 
     def add(self, line: str | bytes) -> None:
-        raw = line.encode("utf-8", errors="replace") if isinstance(line, str) else line
+        # Count the UTF-8 the host will receive, after any replacement characters.
+        text = line if isinstance(line, str) else line.decode("utf-8", errors="replace")
+        raw = text.encode("utf-8", errors="replace")
         if not raw.endswith(b"\n"):
             raw = raw + b"\n"
         with self._lock:
@@ -928,9 +771,8 @@ class _TelemetryBuffer:
                 return
             self._lines.append(raw)
             self._bytes += len(raw)
-            # Evict oldest middle lines once past limit, keeping line 0 (session init) intact.
-            while self._bytes > self.limit and len(self._lines) > 2:
-                removed = self._lines.pop(1)
+            while self._bytes > self.limit:
+                removed = self._lines.pop(1 if len(self._lines) > 2 else 0)
                 self._bytes -= len(removed)
 
     def render(self) -> str:
@@ -1064,13 +906,15 @@ def _project_event(
         )
 
 
-def _stage_credentials(provider: str, creds: dict, run_dir: Path) -> Path | None:
+def _stage_credentials(provider: str, creds: dict, run_dir: Path, env: dict[str, str]) -> Path:
+    """Stage the granted credential; a Claude setup token goes only into the child ``env``."""
     kind = creds.get("kind")
     data = creds.get("data")
     if provider == "claude":
         if kind == "oauth-token":
-            os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = str(data)
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = str(data)
             return run_dir / ".credentials.json"
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
         if kind == "credentials-json":
             auth = run_dir / ".credentials.json"
             _write_atomic(auth, json.dumps(data).encode("utf-8"), 0o600)
@@ -1090,21 +934,6 @@ def _stage_credentials(provider: str, creds: dict, run_dir: Path) -> Path | None
     return auth
 
 
-def _agy_settings(tool_free: bool) -> dict:
-    denied = ["read_url(*)", "execute_url(*)", "mcp(*)"]
-    if tool_free:
-        denied += [
-            f"{name}(*)"
-            for name in sorted(set(AGY_NATIVE_INVENTORY) | {"command", "read_file", "write_file"})
-        ]
-    return {
-        "useG1Credits": False,
-        "toolPermission": "strict" if tool_free else "always-proceed",
-        "agentMode": "accept-edits",
-        "permissions": {"deny": denied},
-    }
-
-
 _AGY_ALIASES = {
     "hydrogen": "gemini-4-hydrogen",
     "neon": "gemini-4-neon",
@@ -1119,17 +948,6 @@ _AGY_ALIASES = {
 def _agy_native_model(model: str, effort: str) -> str:
     base = _AGY_ALIASES.get(model, model)
     return "gemini-4-carbon-high" if effort == "xhigh" else f"{base}-{effort}"
-
-
-def _agy_print_timeout(auth_path: Path, max_timeout: int) -> int:
-    value = json.loads(auth_path.read_bytes())
-    expiry = datetime.fromisoformat(value["token"]["expiry"].replace("Z", "+00:00"))
-    if expiry.tzinfo is None:
-        raise ValueError("AGY token expiry requires timezone")
-    headroom = math.floor(expiry.timestamp() - time.time() - STARTUP_MARGIN - 1)
-    if headroom < 1:
-        raise ValueError("AGY token has insufficient startup headroom")
-    return min(max_timeout, headroom)
 
 
 def _agy_agent_tools(tools_enabled: bool, tools_value: str | None) -> list[str]:
@@ -1180,39 +998,43 @@ def _run_managed(
     llm_url = config["llm_url"]
     credentials_url = config["credentials_url"]
 
-    llm_root = _directory(state_dir / "llm")
-    run_root = _directory(llm_root / run_id)
-    run_dir = _directory(run_root / provider)
-
-    cli_root = _directory(private_home / ".firm")
-    cli_base = _directory(cli_root / "cli")
-    provider_persist = _directory(cli_base / provider)
-    persist_sub = {"claude": "projects", "codex": "sessions", "agy": "conversations"}[provider]
-    persist_dir = _directory(provider_persist / persist_sub)
-
-    worker_instructions = (creds_dir / "llm-instructions").read_text(encoding="utf-8")
-    caller_prompt = parsed.get("system_prompt")
-    full_instructions = (
-        f"{worker_instructions.rstrip()}\n\n{caller_prompt}"
-        if caller_prompt
-        else worker_instructions
-    )
-
     telemetry = _TelemetryBuffer()
     state: dict[str, object] = {"answer": None}
     reason: str | None = None
     exit_code = 1
     resumed = bool(parsed["resumed"])
-    prior_claude_oauth = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
+    run_root: Path | None = None
+    finish_body: dict = {}
+    status_code = 0
+    # The child's environment is built here and never written back to os.environ.
+    child_env = _scrub_base_env(dict(os.environ))
 
     try:
+        llm_root = _directory(state_dir / "llm")
+        run_root = _directory(llm_root / run_id)
+        run_dir = _directory(run_root / provider)
+
+        cli_root = _directory(private_home / ".firm")
+        cli_base = _directory(cli_root / "cli")
+        provider_persist = _directory(cli_base / provider)
+        persist_sub = {"claude": "projects", "codex": "sessions", "agy": "conversations"}[provider]
+        persist_dir = _directory(provider_persist / persist_sub)
+
+        worker_instructions = (creds_dir / "llm-instructions").read_text(encoding="utf-8")
+        caller_prompt = parsed.get("system_prompt")
+        full_instructions = (
+            f"{worker_instructions.rstrip()}\n\n{caller_prompt}"
+            if caller_prompt
+            else worker_instructions
+        )
+
         if provider == "agy":
             _directory(run_dir / ".gemini")
             _directory(run_dir / ".gemini" / "antigravity-cli")
             _directory(run_dir / ".gemini" / "config")
             _directory(run_dir / ".gemini" / "config" / "agents")
 
-        auth_path = _stage_credentials(provider, creds, run_dir)
+        auth_path = _stage_credentials(provider, creds, run_dir, child_env)
         if provider == "claude":
             (run_dir / "projects").symlink_to(persist_dir, target_is_directory=True)
         elif provider == "codex":
@@ -1230,8 +1052,13 @@ def _run_managed(
 
         mirror_mod = runpy.run_path(str(creds_dir / "credential-mirror"))
         try:
+            # Polling starts only after the child is spawned from this one thread.
             mirror = mirror_mod["CredentialMirror"](
-                auth_path, url=credentials_url, token=run_token
+                auth_path,
+                url=credentials_url,
+                token=run_token,
+                env=child_env,
+                start_polling=False,
             )
             with contextlib.redirect_stdout(io.StringIO()):
                 mirror.__enter__()
@@ -1244,7 +1071,6 @@ def _run_managed(
             return 75
 
         try:
-            child_env = _scrub_base_env(dict(os.environ))
             child_stdin: bytes | None = None
             popen_stdin: int | object = subprocess.DEVNULL
 
@@ -1253,10 +1079,6 @@ def _run_managed(
                     popen_stdin = sys.stdin
                 else:
                     popen_stdin = subprocess.DEVNULL
-                if creds.get("kind") != "oauth-token":
-                    child_env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
-                elif "CLAUDE_CODE_OAUTH_TOKEN" in os.environ:
-                    child_env["CLAUDE_CODE_OAUTH_TOKEN"] = os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
                 child_env["CLAUDE_CONFIG_DIR"] = str(run_dir)
                 child_env["CLAUDE_CODE_MAX_RETRIES"] = "0"
                 child_env["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] = "1"
@@ -1390,8 +1212,10 @@ def _run_managed(
             else:
                 # agy
                 try:
-                    print_timeout = _agy_print_timeout(auth_path, timeout_seconds)
-                except (KeyError, ValueError, OSError):
+                    print_timeout = min(
+                        timeout_seconds, guest_support.agy_print_timeout(auth_path)
+                    )
+                except (ValueError, OSError):
                     reason = "provider_failure"
                     print(
                         _format_refusal(provider, {"reason": "provider_failure"}, effort),
@@ -1403,7 +1227,9 @@ def _run_managed(
                 agent_tools = _agy_agent_tools(not tool_free, parsed["tools_value"])
                 _write_atomic(
                     run_dir / ".gemini" / "antigravity-cli" / "settings.json",
-                    json.dumps(_agy_settings(tool_free)).encode("utf-8"),
+                    json.dumps(
+                        guest_support.agy_settings("tool_free" if tool_free else "llm")
+                    ).encode("utf-8"),
                     0o600,
                 )
                 _write_atomic(
@@ -1421,35 +1247,10 @@ def _run_managed(
                     ).encode("utf-8"),
                     0o600,
                 )
-                agy_env = {
-                    key: child_env[key]
-                    for key in (
-                        "PATH",
-                        "USER",
-                        "LOGNAME",
-                        "LANG",
-                        "HTTP_PROXY",
-                        "HTTPS_PROXY",
-                        "NO_PROXY",
-                        "http_proxy",
-                        "https_proxy",
-                        "no_proxy",
-                        "SSL_CERT_FILE",
-                        "SSL_CERT_DIR",
-                        "PLAYWRIGHT_BROWSERS_PATH",
-                        "PLAYWRIGHT_SKIP_BROWSER_GC",
-                    )
-                    if key in child_env
+                child_env = {
+                    **guest_support.agy_environment(run_dir, child_env, "llm"),
+                    "FIRM_LLM_CHILD": "1",
                 }
-                agy_env.update(
-                    HOME=str(run_dir),
-                    AGY_CLI_DISABLE_AUTO_UPDATE="true",
-                    FIRM_LLM_CHILD="1",
-                )
-                for var in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR"):
-                    sub = _directory(run_dir / var.lower())
-                    agy_env[var] = str(sub)
-                child_env = agy_env
 
                 prompt_parts = list(parsed["positionals"])
                 stdin_text = (
@@ -1495,20 +1296,9 @@ def _run_managed(
                 ]
 
             rollout_offsets = (
-                {p: p.stat().st_size for p in _rollouts(persist_dir)}
+                {p: p.stat().st_size for p in guest_support.codex_rollouts(persist_dir)}
                 if provider == "codex"
                 else {}
-            )
-
-            preexec = _load_pdeathsig()
-            process = subprocess.Popen(
-                command,
-                env=child_env,
-                stdin=popen_stdin,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL if provider == "agy" else subprocess.PIPE,
-                start_new_session=True,
-                preexec_fn=preexec,
             )
 
             progress_lock = threading.Lock()
@@ -1516,6 +1306,18 @@ def _run_managed(
             stop_event = threading.Event()
             stop_reason: dict[str, str | None] = {"value": None}
             deadline_mono = time.monotonic() + timeout_seconds
+            process = None
+            hb_thread = None
+            # Self-pipe: the signal handler only writes a byte; the heartbeat thread,
+            # never the interrupted main thread, takes locks and stops the child.
+            wake_read, wake_write = os.pipe()
+            os.set_blocking(wake_write, False)
+
+            def wake(marker: bytes) -> None:
+                try:
+                    os.write(wake_write, marker)
+                except OSError:
+                    pass
 
             def mark_progress() -> None:
                 with progress_lock:
@@ -1540,7 +1342,13 @@ def _run_managed(
 
             def heartbeat_loop() -> None:
                 next_beat = time.monotonic() + HEARTBEAT_INTERVAL
-                while not stop_event.wait(0.25):
+                while not stop_event.is_set():
+                    if select.select([wake_read], [], [], 0.25)[0]:
+                        if b"s" in os.read(wake_read, 64):
+                            terminate_child("cancelled")
+                            return
+                    if stop_event.is_set():
+                        return
                     now_m = time.monotonic()
                     if now_m >= deadline_mono:
                         terminate_child("timeout")
@@ -1559,34 +1367,33 @@ def _run_managed(
                             terminate_child(hb_body.get("reason") or "cancelled")
                             return
                         if provider == "codex":
-                            _scan_rollouts(persist_dir, rollout_offsets, telemetry.add)
+                            guest_support.codex_scan_rollouts(
+                                persist_dir, rollout_offsets, telemetry.add
+                            )
                         next_beat = time.monotonic() + HEARTBEAT_INTERVAL
 
-            stderr_chunks: list[bytes] = []
-
-            def read_stderr() -> None:
-                if process.stderr is None:
-                    return
-                try:
-                    while chunk := process.stderr.read(4096):
-                        if sum(len(c) for c in stderr_chunks) < 64 * 1024:
-                            stderr_chunks.append(chunk)
-                except OSError:
-                    pass
-
-            stderr_thread = threading.Thread(target=read_stderr, daemon=True)
-            stderr_thread.start()
-            hb_thread = threading.Thread(target=heartbeat_loop, daemon=True)
-            hb_thread.start()
-
-            def forward_signal(signum, _frame):
-                terminate_child("cancelled")
+            def forward_signal(_signum, _frame):
+                wake(b"s")
 
             previous = {
                 sig: signal.signal(sig, forward_signal)
                 for sig in (signal.SIGTERM, signal.SIGINT)
             }
             try:
+                # preexec_fn forks safely only while this is the process's one thread,
+                # so the mirror's poller and the heartbeat start after the spawn.
+                process = subprocess.Popen(
+                    command,
+                    env=child_env,
+                    stdin=popen_stdin,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    preexec_fn=_load_pdeathsig(),
+                )
+                mirror.start_polling()
+                hb_thread = threading.Thread(target=heartbeat_loop, daemon=True)
+                hb_thread.start()
                 if child_stdin is not None and process.stdin is not None:
                     try:
                         process.stdin.write(child_stdin)
@@ -1608,24 +1415,36 @@ def _run_managed(
                 exit_code = process.wait()
             finally:
                 stop_event.set()
-                hb_thread.join(timeout=6.0)
-                stderr_thread.join(timeout=2.0)
+                wake(b"x")
+                if hb_thread is not None:
+                    hb_thread.join(timeout=6.0)
                 for sig, handler in previous.items():
                     signal.signal(sig, handler)
-                if process.poll() is None:
+                if process is not None and process.poll() is None:
                     try:
                         os.killpg(process.pid, signal.SIGKILL)
                     except (ProcessLookupError, PermissionError):
                         pass
                     process.wait()
+                if process is not None and process.stdout is not None:
+                    process.stdout.close()
+                if hb_thread is None or not hb_thread.is_alive():
+                    os.close(wake_read)
+                os.close(wake_write)
 
             if provider == "codex":
-                _scan_rollouts(persist_dir, rollout_offsets, telemetry.add)
+                guest_support.codex_scan_rollouts(persist_dir, rollout_offsets, telemetry.add)
 
             if stop_reason["value"] is not None:
                 reason = stop_reason["value"]
         finally:
             mirror.__exit__()
+    except (OSError, ValueError):
+        # Local preparation failed (a replaced session link, a full disk, a missing
+        # binary). The run is still settled below, as a local launcher failure.
+        reason = "launcher_setup"
+        print(f"firm: {provider} CLI could not be prepared in this sandbox", file=sys.stderr)
+        exit_code = 1
     finally:
         status_code, finish_body = _http_json(
             llm_url + "/finish",
@@ -1638,11 +1457,8 @@ def _run_managed(
             },
             timeout=30.0,
         )
-        if prior_claude_oauth is None:
-            os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
-        else:
-            os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = prior_claude_oauth
-        shutil.rmtree(run_root, ignore_errors=True)
+        if run_root is not None:
+            shutil.rmtree(run_root, ignore_errors=True)
 
     answer = state.get("answer")
     finish_status = finish_body.get("status")

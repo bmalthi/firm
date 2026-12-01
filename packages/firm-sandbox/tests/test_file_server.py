@@ -2,11 +2,13 @@
 
 import json
 import os
+import socket
 import threading
 from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
+from linux_guest_sim import local_runner
 
 from firm_sandbox import Config, Organization
 from firm_sandbox.file_server import (
@@ -15,7 +17,6 @@ from firm_sandbox.file_server import (
     SMB_CONF,
     WORK_FILE_LIMIT,
     FileServer,
-    local_runner,
 )
 
 
@@ -137,6 +138,8 @@ def test_retirement_leaves_its_work_read_only_to_its_reporting_line(server):
     steps = dict(server.log)
     (strip,) = [argv for argv in steps["retire"] if argv[0] == "setfacl"]
     assert strip[:4] == ["setfacl", "-R", "-x", f"u:{api},d:u:{api}"]
+    # Every entry that let anyone write the vacated work goes before the read-only grants.
+    assert steps["grants"][0] == ["setfacl", "-R", "-b", "/srv/firm/org/founder/eng/api/work"]
     assert [path.rsplit("/", 1)[1] for path in strip[4:]] == ["org", "shared"]
     read_only = [
         "setfacl",
@@ -712,3 +715,147 @@ def test_retired_role_view_reads_local_account_ledger_only(server):
     server.retire_role("never-provisioned")
     assert server.retired_roles() == {"never-provisioned"}
     assert server.log == []
+
+
+def test_new_files_never_get_world_access_and_keep_the_acl_mask_open():
+    # Under a default ACL the group bits become the new file's ACL mask; 0640 would cap
+    # every named user, the reporting line included, at read.
+    assert "create mask = 0770" in SMB_CONF and SMB_CONF.count("create mask") == 1
+
+
+def test_the_forwarded_port_is_outside_ephemeral_ranges_and_moves_only_when_taken(server):
+    server.start()
+    port = server._load()["port"]
+    assert 41000 <= port < 49000
+    server.stop()
+    server.start()
+    assert server._load()["port"] == port
+    server.stop()
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", port))
+        taken.listen()
+        moved = server.start()
+    new = server._load()["port"]
+    assert new != port and 41000 <= new < 49000 and f":{new}/" in moved["url"]
+    ledger = server._load()
+    ledger["port"] = 55555  # An ephemeral port an older ledger recorded.
+    server._save(ledger)
+    server.start()
+    assert 41000 <= server._load()["port"] < 49000
+
+
+def fail_on(server, monkeypatch, action):
+    original = server.run
+
+    def run(request):
+        if any(step["action"] == action for step in request["steps"]):
+            raise RuntimeError("guest lost mid-step")
+        return original(request)
+
+    monkeypatch.setattr(server, "run", run)
+    return original
+
+
+@pytest.mark.parametrize("finish", ["start", "retry"])
+def test_an_interrupted_retirement_is_written_ahead_and_finished_later(
+    server, monkeypatch, finish
+):
+    server.start()
+    creds = provision(server, "r-one")
+    original = fail_on(server, monkeypatch, "retire")
+    with pytest.raises(RuntimeError, match="mid-step"):
+        server.retire_role("r-one")
+    entry = server._load()["accounts"]["r-one"]
+    # The password is gone before the guest step, and the step is still owed.
+    assert entry["retiring"] is True and entry["password"] is None and not entry["retired"]
+    assert creds.password not in server.record.read_text()
+    with pytest.raises(RuntimeError, match="no file server login"):
+        server.credentials("r-one")
+    with pytest.raises(RuntimeError, match="retired"):
+        provision(server, "r-one")
+    assert server.retired_roles() == set()  # The runtime retries until the guest step lands.
+    monkeypatch.setattr(server, "run", original)
+    server.log.clear()
+    if finish == "start":
+        server.start()
+    else:
+        server.retire_role("r-one")
+    retire = dict(server.log)["retire"]
+    assert ["smbpasswd", "-x", creds.user] in retire
+    assert not any(creds.user in " ".join(argv) for argv in dict(server.log)["grants"])
+    entry = server._load()["accounts"]["r-one"]
+    assert entry["retired"] is True and "retiring" not in entry
+    assert server.retired_roles() == {"r-one"}
+    server.log.clear()
+    server.start()
+    assert "retire" not in dict(server.log)
+
+
+def test_replacement_revokes_the_logins_of_the_replaced_role_and_its_reports(
+    server, monkeypatch
+):
+    server.start()
+    server.provision("r-founder", Organization("founder"))
+    eng = provision_at(server, "r-eng", "founder/eng")
+    api = provision_at(server, "r-api", "founder/eng/api")
+    original = fail_on(server, monkeypatch, "archive")
+    with pytest.raises(RuntimeError, match="mid-step"):
+        server.provision("r-eng2", Organization("founder/eng"), replace_role_id="r-eng")
+    ledger = server._load()
+    # Written ahead before any record moved: a retry finds the same roles again.
+    assert ledger["pending_archive"]["role"] == "r-eng"
+    assert not ledger["roles"]["r-api"]["archived"]
+    assert all(ledger["accounts"][role]["password"] is None for role in ("r-eng", "r-api"))
+    assert eng.password not in server.record.read_text()
+    assert api.password not in server.record.read_text()
+    monkeypatch.setattr(server, "run", original)
+    server.log.clear()
+    server.provision("r-eng2", Organization("founder/eng"), replace_role_id="r-eng")
+    actions = [action for action, _ in server.log]
+    assert actions[:3] == ["retire", "retire", "archive"]
+    retired = [argv for action, commands in server.log if action == "retire" for argv in commands]
+    for creds in (eng, api):
+        assert ["smbpasswd", "-x", creds.user] in retired
+    for role in ("r-eng", "r-api"):
+        with pytest.raises(RuntimeError, match="no file server login"):
+            server.credentials(role)
+    # Their Linux retirement is still the runtime's to do; the file server finishes it.
+    assert server.retired_roles() == set()
+    server.retire_role("r-eng")
+    assert server.retired_roles() == {"r-eng"}
+    server.log.clear()
+    server.start()
+    replayed = [argv for _, commands in server.log if isinstance(commands, list)
+                for argv in commands]
+    assert replayed and not any(
+        creds.user in " ".join(argv) for argv in replayed for creds in (eng, api))
+
+
+def provision_at(server, role_id, address):
+    server.provision(role_id, Organization(address))
+    return server.credentials(role_id)
+
+
+@pytest.mark.parametrize("operation", ["stop", "discard"])
+def test_stop_and_discard_wait_for_the_ledger_lock(server, operation):
+    server.start()
+    held, done = threading.Event(), threading.Event()
+    release = threading.Event()
+
+    def hold():
+        with server._lock():
+            held.set()
+            release.wait(5)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert held.wait(2)
+    worker = threading.Thread(target=lambda: (getattr(server, operation)(), done.set()))
+    worker.start()
+    try:
+        assert not done.wait(0.2)
+    finally:
+        release.set()
+        holder.join(2)
+        worker.join(2)
+    assert done.is_set()

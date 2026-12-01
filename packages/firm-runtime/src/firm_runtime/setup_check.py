@@ -13,6 +13,8 @@ import sqlite3
 import stat
 import subprocess
 import tomllib
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from firm_sandbox import Config, linux_base
@@ -23,7 +25,7 @@ from .claude_auth import setup_token_warning
 from .errors import FirmError
 from .lifecycle import validate_config
 from .provider_contract import ProviderSetupError
-from .providers import provider_adapter
+from .providers import validate_account_credentials
 from .store import read_employee_sequence
 
 MIN_LIMA_VERSION = (2, 2, 0)
@@ -65,13 +67,20 @@ def _check_directory(path: Path) -> dict:
     return _result("directory", "good", "The firm directory is owner-controlled.")
 
 
+@contextmanager
+def _read_only(path: Path) -> Iterator[sqlite3.Connection]:
+    """A read-only connection that is closed on exit, not merely committed."""
+    # Store uses WAL, so immutable mode could miss a concurrent committed update.
+    uri = path.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=2)) as database:
+        database.execute("PRAGMA query_only=ON")
+        yield database
+
+
 def _read_database(path: Path) -> tuple[dict | None, dict]:
     """Read the current singleton through SQLite's read-only connection mode."""
     try:
-        # Store uses WAL, so immutable mode could miss a concurrent committed update.
-        uri = path.resolve().as_uri() + "?mode=ro"
-        with sqlite3.connect(uri, uri=True, isolation_level=None, timeout=2) as database:
-            database.execute("PRAGMA query_only=ON")
+        with _read_only(path) as database:
             row = database.execute(
                 "SELECT firm_id,config_json,initial_mandate FROM firm WHERE singleton=1"
             ).fetchone()
@@ -138,9 +147,7 @@ def database_initialization_state(path: Path) -> str:
     except (OSError, ValueError):
         return "invalid"
     try:
-        uri = path.resolve().as_uri() + "?mode=ro"
-        with sqlite3.connect(uri, uri=True, isolation_level=None, timeout=2) as database:
-            database.execute("PRAGMA query_only=ON")
+        with _read_only(path) as database:
             tables = [
                 row[0]
                 for row in database.execute(
@@ -186,7 +193,9 @@ def database_initialization_state(path: Path) -> str:
                         ]
                     except sqlite3.Error:
                         return "invalid"
-                    if keys == ["discovery_cursor"]:
+                    # A new store seeds file_server_identity; one an older runtime made
+                    # holds discovery_cursor, which a newer one copies, keeping both.
+                    if set(keys) <= {"discovery_cursor", "file_server_identity"}:
                         continue
                 if table == "employee_sequence":
                     try:
@@ -456,6 +465,26 @@ def _check_vm_resources(directory: Path, memory_gib: int, disk_gib: int) -> list
     return results
 
 
+def configured_account_profiles(config: dict) -> dict[str, dict | None]:
+    """Every configured account that work can run on, with the first profile naming it.
+
+    An account no profile names is still used by the `llm` CLIs while ``[llm]`` is
+    enabled, so it is included with no profile. Accounts that nothing can use are left out.
+    """
+    profiles: dict[str, dict] = {}
+    for profile in config.get("profiles", {}).values():
+        if profile.get("provider") is None:
+            continue
+        for account_id in profile["accounts"]:
+            profiles.setdefault(account_id, profile)
+    llm_enabled = config.get("llm", {}).get("enabled", True)
+    return {
+        account_id: profiles.get(account_id)
+        for account_id in config.get("accounts") or {}
+        if account_id in profiles or llm_enabled
+    }
+
+
 def _check_credentials(config: dict | None) -> list[dict]:
     if config is None:
         return [
@@ -475,28 +504,21 @@ def _check_credentials(config: dict | None) -> list[dict]:
             )
         ]
 
-    profiles_by_account: dict[str, dict] = {}
-    for profile in config["profiles"].values():
-        if profile.get("provider") is None:
-            continue
-        for account_id in profile["accounts"]:
-            profiles_by_account.setdefault(account_id, profile)
-
+    used = configured_account_profiles(config)
     results = []
     for account_id, account in accounts.items():
-        profile = profiles_by_account.get(account_id)
         name = f"credential:{account_id}"
-        if profile is None:
+        if account_id not in used:
             results.append(
                 _result(
                     name,
                     "skipped",
-                    "The account is not used by any execution profile.",
+                    "The account is not used by any execution profile, and LLM CLIs are off.",
                 )
             )
             continue
         try:
-            provider_adapter(profile, account).validate_credentials()
+            validate_account_credentials(account["provider"], account["auth_file"])
         except ProviderSetupError as exc:
             results.append(
                 {

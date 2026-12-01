@@ -68,12 +68,12 @@ def _choose_provider(*, input_fn=None) -> str:
     print("Choose the model provider for this firm:\n  1) Codex\n  2) Claude Code"
           "\n  3) AGY (experimental subscription)", file=sys.stderr)
     while True:
-        choice = _ask("Provider [1/2/3]: ", input_fn=input_fn)
-        if choice in {"1", "codex", "Codex", "CODEx"}:
+        choice = _ask("Provider [1/2/3]: ", input_fn=input_fn).lower()
+        if choice in {"1", "codex"}:
             return "codex"
-        if choice in {"2", "claude", "Claude", "Claude Code", "claude code"}:
+        if choice in {"2", "claude", "claude code"}:
             return "claude"
-        if choice.lower() in {"3", "agy"}:
+        if choice in {"3", "agy"}:
             return "agy"
         print("Enter 1 for Codex, 2 for Claude Code or 3 for experimental AGY.", file=sys.stderr)
 
@@ -108,11 +108,12 @@ def _choose_task(*, input_fn=None) -> tuple[str, str]:
 
 def _provider_for_directory(directory: Path) -> tuple[str, dict, str]:
     try:
+        from .levels import founder_execution
         from .lifecycle import validate_config
 
         config = validate_config(tomllib.loads(read_text_file(directory / "firm.toml")))
-        profile_name = config.get("founder_profile", config.get("default_profile"))
-        profile = config["profiles"][profile_name]
+        # The founder's profile as initialization resolves it, including staffing's default.
+        profile = config["profiles"][founder_execution(config)[0]]
         provider = profile["provider"]
         account_id = profile["accounts"][0]
     except (OSError, ValueError, KeyError, TypeError, tomllib.TOMLDecodeError):
@@ -150,7 +151,7 @@ def _announce_first_run(provider: str, *, directory: Path | None = None) -> None
         "firm.toml and apply it with `firm configure DIRECTORY --config DIRECTORY/firm.toml`."
         if provider == "codex"
         else " Experimental AGY uses subscription login; credit overages are disabled. "
-        "Quota and context are unavailable. Workspace instructions can be read; "
+        "Subscription quota is not reported. Workspace instructions can be read; "
         "implicit native tools are not fully isolated."
         if provider == "agy"
         else " Claude Code sign-in uses its one-year setup token, saved owner-only for this firm."
@@ -203,23 +204,21 @@ def _explain_auth_hold(account_id: str, hold: dict) -> None:
 def _repair_accounts(directory: Path, config: dict, runtime) -> None:
     """Sign in where a saved login is unusable or held, then offer to resume held accounts.
 
-    Every account a profile routes work to is covered, not only the founder's. Signing
+    Every account work can run on is covered, not only the founder's: those a profile
+    routes work to, and those only the `llm` CLIs use. Signing
     in is asked for, not forced, when the hold's cause says it cannot help. Resuming is
     the owner's decision: nothing here proves remote access, the next work period does.
     """
-    from .providers import provider_adapter
+    from .providers import validate_account_credentials
+    from .setup_check import configured_account_profiles
 
-    profiles: dict[str, dict] = {}
-    for profile in config["profiles"].values():
-        for account_id in profile["accounts"]:
-            profiles.setdefault(account_id, profile)
-    for account_id, profile in profiles.items():
+    for account_id in configured_account_profiles(config):
         account = config["accounts"][account_id]
         provider = account["provider"]
         hold = _auth_hold(runtime, account_id)
         if hold is None:
             try:
-                provider_adapter(profile, account).validate_credentials()
+                validate_account_credentials(provider, account["auth_file"])
                 continue
             except ProviderSetupError:
                 print(

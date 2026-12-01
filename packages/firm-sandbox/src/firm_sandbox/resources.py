@@ -67,10 +67,10 @@ def process_usage(pid):
     if library.proc_pid_rusage(
         ctypes.c_int(pid), ctypes.c_int(RUSAGE_INFO_V2), ctypes.byref(usage)
     ):
-        return UNKNOWN_PROCESS
+        return dict(UNKNOWN_PROCESS)
     timebase = Timebase()
     if library.mach_timebase_info(ctypes.byref(timebase)) or not timebase.denom:
-        return UNKNOWN_PROCESS
+        return dict(UNKNOWN_PROCESS)
     return {
         "host_footprint_bytes": usage.phys_footprint,
         "host_cpu_usec": cpu_usec(
@@ -96,5 +96,6 @@ def vm_process(vm):
             )
             pids.update(int(pid) for pid in found.stdout.split() if pid.isdigit())
     if len(pids) != 1:
-        return UNKNOWN_PROCESS
+        # A copy, so a caller that changes its result cannot change every later one.
+        return dict(UNKNOWN_PROCESS)
     return process_usage(pids.pop())

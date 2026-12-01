@@ -19,8 +19,15 @@ struct Tap {
   let afterMilliseconds: Int
 }
 
+// Request arguments follow one rule. A required argument is present with its exact type;
+// JSON null is not a value. An optional argument that is absent or null takes its
+// default; present, it must have the exact type and range a required one would, and is
+// refused rather than replaced by the default when it does not.
+
+/// A required JSON integer: a whole number, never a boolean or a fraction-typed number.
 func integer(_ request: [String: Any], _ key: String) throws -> Int {
   guard let value = request[key] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+    !CFNumberIsFloatType(value),
     value.doubleValue.isFinite, floor(value.doubleValue) == value.doubleValue,
     let exact = Int(exactly: value.doubleValue)
   else {
@@ -35,16 +42,33 @@ func optionalInteger(_ r: [String: Any], _ key: String) throws -> Int? {
   return try integer(r, key)
 }
 
-func bounded(_ value: Any?, _ fallback: Int, _ range: ClosedRange<Int>) -> Int {
-  guard let value, let number = value as? NSNumber,
-    CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite,
-    floor(number.doubleValue) == number.doubleValue
-  else { return fallback }
-  if number.doubleValue <= Double(range.lowerBound) { return range.lowerBound }
-  if number.doubleValue >= Double(range.upperBound) { return range.upperBound }
-  return Int(number.doubleValue)
+/// A whole number in `range`, or `fallback` when absent or null. Out of range is refused,
+/// never clamped: the caller asked for something else.
+func optionalBoundedInteger(
+  _ r: [String: Any], _ key: String, default fallback: Int, _ range: ClosedRange<Int>
+) throws -> Int {
+  guard let value = try optionalInteger(r, key) else { return fallback }
+  guard range.contains(value) else {
+    throw HelperError.invalid("\(key) must be between \(range.lowerBound) and \(range.upperBound)")
+  }
+  return value
 }
 
+/// A required nonempty string of at most `maximumInputBytes` UTF-8 bytes.
+func string(_ r: [String: Any], _ key: String) throws -> String {
+  guard let v = r[key] as? String, !v.isEmpty, v.utf8.count <= maximumInputBytes else {
+    throw HelperError.invalid("\(key) must be a nonempty string up to \(maximumInputBytes) bytes")
+  }
+  return v
+}
+
+/// A string as `string` requires, or nil when absent or null.
+func optionalString(_ r: [String: Any], _ key: String) throws -> String? {
+  guard let raw = r[key], !(raw is NSNull) else { return nil }
+  return try string(r, key)
+}
+
+/// A required finite coordinate; unlike an integer argument it may be fractional.
 func number(_ r: [String: Any], _ key: String) throws -> CGFloat {
   guard let value = r[key] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
     value.doubleValue.isFinite,

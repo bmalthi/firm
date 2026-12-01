@@ -19,6 +19,19 @@ CREATE TABLE IF NOT EXISTS reminders (
 );
 CREATE INDEX IF NOT EXISTS due_reminders ON reminders(state,due_at);
 """
+# Measured in bytes so the released notice always fits a message body.
+MAX_NOTE_BYTES = 4096
+# 9999-12-31T23:59:59Z: the latest time a released reminder can render as a date.
+MAX_DUE_AT = 253402300799
+
+
+def cancel_for_role(db, employee_id: str, now: float) -> int:
+    """Cancel every pending reminder of one role; a retired role is never reminded."""
+    return db.execute(
+        "UPDATE reminders SET state='cancelled',resolved_at=? "
+        "WHERE employee_id=? AND state='pending'",
+        (now, employee_id),
+    ).rowcount
 
 
 class Reminders:
@@ -27,10 +40,21 @@ class Reminders:
         self.messaging = messaging
 
     def set(self, actor_id: str, due_at: float, note: str, request_id: str) -> dict:
-        if type(due_at) not in (float, int) or not math.isfinite(due_at):
-            raise FirmError("due_at must be a finite UTC epoch timestamp")
-        if not isinstance(note, str) or not note.strip() or len(note) > 4096:
-            raise FirmError("reminder note must contain 1–4096 characters")
+        if (
+            type(due_at) not in (float, int)
+            or not math.isfinite(due_at)
+            or not 0 <= due_at <= MAX_DUE_AT
+        ):
+            raise FirmError(
+                f"due_at must be a UTC epoch timestamp no later than {MAX_DUE_AT} "
+                "(9999-12-31T23:59:59Z)"
+            )
+        if (
+            not isinstance(note, str)
+            or not note.strip()
+            or len(note.encode("utf-8")) > MAX_NOTE_BYTES
+        ):
+            raise FirmError(f"reminder note must contain 1–{MAX_NOTE_BYTES} UTF-8 bytes")
         with self.store.transaction() as db:
             self.store.require_actor(db, actor_id)
 
@@ -44,13 +68,16 @@ class Reminders:
                 ).fetchone()[0]
                 if pending >= 100:
                     raise FirmError("at most 100 pending reminders per employee")
-                number = db.execute("SELECT COALESCE(MAX(number),0)+1 FROM reminders").fetchone()[0]
+                # The AUTOINCREMENT key names the reminder; the writer lock makes the
+                # placeholder unique for the instant before it is replaced.
+                number = db.execute(
+                    "INSERT INTO reminders(reminder_id,employee_id,due_at,note,state,created_at) "
+                    "VALUES('',?,?,?,'pending',?) RETURNING number",
+                    (actor_id, due_at, note, now),
+                ).fetchone()[0]
                 reminder_id = f"r{number}"
                 db.execute(
-                    "INSERT INTO reminders(number,reminder_id,employee_id,due_at,note,state,"
-                    "created_at) "
-                    "VALUES(?,?,?,?,?,'pending',?)",
-                    (number, reminder_id, actor_id, due_at, note, now),
+                    "UPDATE reminders SET reminder_id=? WHERE number=?", (reminder_id, number)
                 )
                 return {"reminder_id": reminder_id, "due_at": due_at, "state": "pending"}
 

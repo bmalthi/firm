@@ -4,7 +4,6 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from firm_sandbox import Run, RunSpec, Sandbox
 from runtime_test_support import FakeProvider, FakeSandbox, summary_snapshot
 from starlette.testclient import TestClient
 
@@ -14,9 +13,10 @@ from firm_runtime.codex_provider import CodexProvider
 from firm_runtime.errors import FirmError
 from firm_runtime.mcp_http import build_http_app
 from firm_runtime.runtime import Runtime
-from firm_runtime.sandbox_dispatcher import SandboxDispatcher
+from firm_runtime.sandbox_dispatcher import SandboxDispatcher, _MappingProviderPool
 from firm_runtime.store import Store
 from firm_runtime.summaries import SandboxSummaryRunner, SummaryLaunch, SummaryOutput
+from firm_sandbox import Run, RunSpec, Sandbox
 
 
 class SummarySandbox(FakeSandbox):
@@ -97,13 +97,10 @@ def setup(tmp_path):
         start_allowed=lambda: runtime.status()["state"] == "running",
     )
 
-    class Providers(dict):
-        def summary_runner(self, sandbox, *, mcp_url):
-            return runner
-
+    providers = _MappingProviderPool(runtime, {"codex": FakeProvider()}, summary_runner=runner)
     runtime.summary_service.capacity = None
     with SandboxDispatcher(
-        runtime, box, Providers(codex=FakeProvider()), mcp_url="http://127.0.0.1:8000/mcp"
+        runtime, box, providers, mcp_url="http://127.0.0.1:8000/mcp"
     ) as host:
         host.start()
         try:

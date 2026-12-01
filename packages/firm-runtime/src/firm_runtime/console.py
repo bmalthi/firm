@@ -56,6 +56,7 @@ STATIC_ASSETS = {
 }
 MAX_DIAGNOSTIC_HISTORY = 50
 MAX_MUTATION_BYTES = 20_000
+PREVIEW_LIMIT = 2 * 1024 * 1024
 
 
 def console_key(durable: Path) -> str:
@@ -305,8 +306,9 @@ def build_console_app(
                     account["subscription_quota"] = quota_observer.snapshot(
                         account["account_id"],
                         runtime.accounts.subscription_reading(db, account["account_id"]),
+                        provider=account["provider"],
                     )
-            return {
+            value = {
                 "firm": {
                     "firm_id": firm["firm_id"],
                     "console_scope": console_scope(runtime.store.path, firm["firm_id"]),
@@ -320,7 +322,6 @@ def build_console_app(
                     db, runtime.store.clock(), can_select=runtime.levels.can_select()
                 ),
                 "infrastructure_state": host["infrastructure_state"] if host is not None else None,
-                "mac": runtime.mac.summary(),
                 "github": github,
                 "active": status["active"],
                 "waiting_roles": status["waiting"],
@@ -335,6 +336,10 @@ def build_console_app(
                 "usage": usage,
                 "accounts": accounts,
             }
+        # Mac stations are probed outside the database, so the read snapshot is not
+        # held open across that external work.
+        value["mac"] = runtime.mac.summary()
+        return value
 
     async def snapshot(request: Request) -> Response:
         denied = require_session(request)
@@ -707,27 +712,6 @@ def build_console_app(
             return _error(400, "reply_refused", str(exc))
         return JSONResponse(result)
 
-    async def message_operation(request: Request) -> Response:
-        denied = require_session(request)
-        if denied is not None:
-            return denied
-        operation_id = request.query_params.get("operation_id", "")
-        expected = request.query_params.get("operation", "")
-        if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", operation_id) is None or expected not in {
-            "send",
-            "reply",
-        }:
-            return _error(400, "invalid_query", "operation_id or operation is invalid.")
-        with runtime.store.read() as db:
-            receipt = runtime.store.operation_result(db, OWNER, operation_id)
-        if receipt is None:
-            return JSONResponse({"status": "not_recorded"})
-        if receipt["operation"] != expected:
-            return _error(
-                409, "operation_conflict", "This operation key belongs to another action."
-            )
-        return JSONResponse({"status": "recorded", "result": receipt["result"]})
-
     async def decide_request(request: Request) -> Response:
         denied = require_session(request)
         if denied is not None:
@@ -869,23 +853,27 @@ def build_console_app(
                 415, "preview_type_unsupported", "Preview supports HTML, Markdown and text files."
             )
         try:
-            result = await run(
-                sandbox.file_server.browse_read,
-                path,
-                name,
-                limit=2 * 1024 * 1024,
-            )
+            if request.method == "HEAD":
+                status = await run(preview_status, path, name)
+            else:
+                result = await run(
+                    sandbox.file_server.browse_read,
+                    path,
+                    name,
+                    limit=PREVIEW_LIMIT,
+                )
+                status = result["status"]
         except ValueError as exc:
             return _error(400, "invalid_path", str(exc))
         except (OSError, RuntimeError) as exc:
             return _error(503, "files_unavailable", str(exc))
-        if result["status"] != "available":
+        if status != "available":
+            # A directory or other non-regular entry is not previewable, whatever its size.
             return _error(
-                404 if result["status"] == "missing" else 413,
-                f"file_{result['status']}",
+                {"missing": 404, "unsupported": 415}.get(status, 413),
+                f"file_{status}",
                 "Preview is unavailable or exceeds the 2 MiB preview limit.",
             )
-        data = base64.b64decode(result["data"], validate=True)
         policy = (
             "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; "
             "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; "
@@ -894,59 +882,89 @@ def build_console_app(
             f"frame-ancestors http://{allowed_host}"
         )
         if extension != ".html":
-            text = data.decode("utf-8", errors="replace")
-            content = (
-                f"<pre>{html.escape(text)}</pre>"
-                if extension == ".txt"
-                else MarkdownIt("commonmark", {"html": False}).enable("table").render(text)
-            )
-            data = (
-                '<!doctype html><html lang="en"><head><meta charset="utf-8">'
-                '<meta name="viewport" content="width=device-width, initial-scale=1">'
-                f"<title>{html.escape(name)}</title><style>"
-                "body{margin:0;padding:24px;color:#14181d;background:#fff;"
-                "font:16px/1.6 system-ui,sans-serif;overflow-wrap:anywhere}"
-                "h1,h2,h3{line-height:1.3}h1{font-size:26px}"
-                "pre{white-space:pre-wrap}code{font-size:.9em}"
-                "table{border-collapse:collapse;width:100%;table-layout:fixed;font-size:14px}"
-                "td,th{border-bottom:1px solid #dce0e5;padding:8px;text-align:left}"
-                "img{max-width:100%;height:auto}a{color:#1d4ed8}"
-                "blockquote{border-left:3px solid #dce0e5;margin-left:0;padding-left:16px}"
-                f"</style></head><body>{content}</body></html>"
-            ).encode()
             policy = (
                 "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
                 f"frame-ancestors http://{allowed_host}"
             )
-        return Response(
-            data,
-            media_type="text/html; charset=utf-8",
-            headers={
-                "Content-Security-Policy": policy,
-                "Content-Disposition": "inline",
-                "X-Content-Type-Options": "nosniff",
-                "Cache-Control": "no-store",
-            },
+        headers = {
+            "Content-Security-Policy": policy,
+            "Content-Disposition": "inline",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        }
+        if request.method == "HEAD":
+            # A preflight for the reader: the file fits, without transferring it.
+            return Response(None, media_type="text/html; charset=utf-8", headers=headers)
+        data = base64.b64decode(result["data"], validate=True)
+        if extension != ".html":
+            data = await run(preview_page, name, extension, data)
+        return Response(data, media_type="text/html; charset=utf-8", headers=headers)
+
+    def preview_status(path: str, name: str) -> str:
+        """Classify a preview from the directory listing's stat, without reading the file."""
+        sandbox.file_server.validate_browse_file(path, name)
+        listing = sandbox.file_server.browse_list(path)
+        entry = next((item for item in listing["entries"] if item.get("name") == name), None)
+        if entry is None and listing["truncated"]:
+            # The listing is capped; only a bounded read can say whether the file exists.
+            return sandbox.file_server.browse_read(path, name, limit=PREVIEW_LIMIT)["status"]
+        if entry is None:
+            return "missing"
+        if entry.get("type") != "file":
+            return "unsupported"
+        size = entry.get("size")
+        return "too_large" if type(size) is int and size > PREVIEW_LIMIT else "available"
+
+    def preview_page(name: str, extension: str, data: bytes) -> bytes:
+        text = data.decode("utf-8", errors="replace")
+        content = (
+            f"<pre>{html.escape(text)}</pre>"
+            if extension == ".txt"
+            else MarkdownIt("commonmark", {"html": False}).enable("table").render(text)
         )
+        return (
+            '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            f"<title>{html.escape(name)}</title><style>"
+            "body{margin:0;padding:24px;color:#14181d;background:#fff;"
+            "font:16px/1.6 system-ui,sans-serif;overflow-wrap:anywhere}"
+            "h1,h2,h3{line-height:1.3}h1{font-size:26px}"
+            "pre{white-space:pre-wrap}code{font-size:.9em}"
+            "table{border-collapse:collapse;width:100%;table-layout:fixed;font-size:14px}"
+            "td,th{border-bottom:1px solid #dce0e5;padding:8px;text-align:left}"
+            "img{max-width:100%;height:auto}a{color:#1d4ed8}"
+            "blockquote{border-left:3px solid #dce0e5;margin-left:0;padding-left:16px}"
+            f"</style></head><body>{content}</body></html>"
+        ).encode()
+
+    def lifecycle_value() -> dict:
+        """Firm and VM state from one read snapshot.
+
+        No execution-host row means no VM was ever provisioned, which reads as stopped.
+        """
+        with runtime.store.read() as db:
+            firm_state = runtime.status()["state"]
+            host = db.execute(
+                "SELECT infrastructure_state FROM execution_host WHERE singleton=1"
+            ).fetchone()
+        return {
+            "firm_state": firm_state,
+            "infrastructure_state": host["infrastructure_state"] if host else "stopped",
+        }
 
     async def control_status(request: Request) -> Response:
         denied = require_session(request)
         if denied is not None:
             return denied
-        status = runtime.status()
-        with runtime.store.read() as db:
-            host = db.execute(
-                "SELECT infrastructure_state FROM execution_host WHERE singleton=1"
-            ).fetchone()
+        state = await run(lifecycle_value)
+        settled = (
+            state["firm_state"] == "stopped" and state["infrastructure_state"] == "stopped"
+        )
         return JSONResponse(
             {
-                "firm_state": status["state"],
-                "infrastructure_state": host["infrastructure_state"] if host else "stopped",
-                "can_resume": status["state"] == "stopped"
-                and host is not None
-                and host["infrastructure_state"] == "stopped",
-                "can_close": status["state"] == "stopped"
-                and (host is None or host["infrastructure_state"] == "stopped"),
+                **state,
+                "can_resume": settled,
+                "can_close": settled,
                 "startup_error": (
                     control.startup_error()
                     if control is not None and hasattr(control, "startup_error")
@@ -974,10 +992,13 @@ def build_console_app(
                 runtime.store.require_actor(db, OWNER)
                 return runtime.store.request(db, OWNER, operation_id, operation, payload, action_fn)
 
-        def prior(operation: str, payload: dict):
+        def replay(operation: str, payload: dict):
+            with runtime.store.read() as db:
+                return runtime.store.replay(db, OWNER, operation_id, operation, payload)
+
+        async def prior(operation: str, payload: dict):
             try:
-                with runtime.store.read() as db:
-                    return runtime.store.replay(db, OWNER, operation_id, operation, payload)
+                return await run(replay, operation, payload)
             except FirmError as exc:
                 return _error(409, "operation_conflict", str(exc))
 
@@ -989,19 +1010,15 @@ def build_console_app(
 
         if action == "resume":
             payload = {"action": action}
-            prior_result = prior("console_control.resume", payload)
+            prior_result = await prior("console_control.resume", payload)
             if isinstance(prior_result, Response):
                 return prior_result
             if prior_result is not None:
                 return JSONResponse(prior_result, status_code=202)
-            status = await run(runtime.status)
-            if status["state"] != "stopped":
+            state = await run(lifecycle_value)
+            if state["firm_state"] != "stopped":
                 return _error(409, "not_stopped", "Stop execution fully before resuming.")
-            with runtime.store.read() as db:
-                host = db.execute(
-                    "SELECT infrastructure_state FROM execution_host WHERE singleton=1"
-                ).fetchone()
-            if host is None or host["infrastructure_state"] != "stopped":
+            if state["infrastructure_state"] != "stopped":
                 return _error(409, "infrastructure_not_stopped", "VM shutdown is not confirmed.")
             try:
                 from firm_sandbox.firm_paths import validate_firm_directories
@@ -1041,17 +1058,13 @@ def build_console_app(
             return JSONResponse(result)
         if action == "close":
             payload = {"action": action}
-            prior_result = prior("console_control.close", payload)
+            prior_result = await prior("console_control.close", payload)
             if isinstance(prior_result, Response):
                 return prior_result
             if prior_result is not None:
                 return JSONResponse(prior_result, status_code=202)
-            status = await run(runtime.status)
-            with runtime.store.read() as db:
-                host = db.execute(
-                    "SELECT infrastructure_state FROM execution_host WHERE singleton=1"
-                ).fetchone()
-            if status["state"] != "stopped" or (host and host["infrastructure_state"] != "stopped"):
+            state = await run(lifecycle_value)
+            if state["firm_state"] != "stopped" or state["infrastructure_state"] != "stopped":
                 return _error(
                     409,
                     "firm_running",
@@ -1322,8 +1335,11 @@ def build_console_app(
         denied = require_session(request)
         if denied is not None:
             return denied
-        with runtime.store.read() as db:
-            firm_id = runtime.store.firm(db)["firm_id"]
+        def firm_id_value():
+            with runtime.store.read() as db:
+                return runtime.store.firm(db)["firm_id"]
+
+        firm_id = await run(firm_id_value)
         return JSONResponse(
             {
                 "principal": OWNER,
@@ -1394,6 +1410,13 @@ def build_console_app(
                 LOGGER.exception("owner console request failed")
                 response = _error(503, "unavailable", "Owner service is temporarily unavailable.")
         response.headers["Cache-Control"] = "no-store"
+        # Only a successful preview carries its own policy; its frame-ancestors names this
+        # console, so the legacy header must allow the same origin rather than deny it.
+        framed = (
+            request.url.path == "/api/files/preview"
+            and response.status_code == 200
+            and "Content-Security-Policy" in response.headers
+        )
         if "Content-Security-Policy" not in response.headers:
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
@@ -1402,7 +1425,7 @@ def build_console_app(
             )
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-Frame-Options"] = "SAMEORIGIN" if framed else "DENY"
         response.headers["Permissions-Policy"] = (
             "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
         )
@@ -1424,7 +1447,6 @@ def build_console_app(
             Route("/api/results", results, methods=["GET"]),
             Route("/api/incidents", incidents, methods=["GET"]),
             Route("/api/incidents/clear", clear_incident, methods=["POST"]),
-            Route("/api/messages/operation", message_operation, methods=["GET"]),
             Route("/api/messages/send", send_message, methods=["POST"]),
             Route("/api/messages/reply", reply_message, methods=["POST"]),
             Route("/api/messages/dismiss", dismiss_messages, methods=["POST"]),
@@ -1433,7 +1455,7 @@ def build_console_app(
             Route("/api/files/roots", file_roots, methods=["GET"]),
             Route("/api/files/list", file_list, methods=["GET"]),
             Route("/api/files/read", file_read, methods=["GET"]),
-            Route("/api/files/preview", file_preview, methods=["GET"]),
+            Route("/api/files/preview", file_preview, methods=["GET", "HEAD"]),
             Route("/api/control/status", control_status, methods=["GET"]),
             Route("/api/control/{action}", control_action, methods=["POST"]),
             Route("/api/roles/tree", role_tree, methods=["GET"]),

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -381,13 +382,18 @@ def retry_after_seconds(*mappings: Mapping[str, object]) -> float | int | None:
 
 
 def reset_at(*mappings: Mapping[str, object]) -> float | None:
-    """Read only explicit structured absolute reset timestamps."""
+    """Read only explicit structured absolute reset timestamps.
+
+    Role-run logs and guest LLM CLI logs both reach account holds through this
+    value, so a reset is bounded like a relative delay: none ends later than
+    ``MAX_RETRY_AFTER_SECONDS`` from now, whatever the stream claims.
+    """
     for mapping in mappings:
         for key in ("reset_at", "resets_at", "resetAt", "resetsAt"):
             value = mapping.get(key)
             number = _bounded_number(value)
             if number is not None and number > 0:
-                return number
+                return _bounded_reset(number)
             if isinstance(value, str) and len(value) <= 64:
                 try:
                     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -399,8 +405,12 @@ def reset_at(*mappings: Mapping[str, object]) -> float | None:
                     except (OSError, OverflowError):
                         continue
                     if timestamp > 0:
-                        return timestamp
+                        return _bounded_reset(timestamp)
     return None
+
+
+def _bounded_reset(timestamp: float) -> float:
+    return min(timestamp, time.time() + MAX_RETRY_AFTER_SECONDS)
 
 
 def _bounded_number(value: object) -> float | None:

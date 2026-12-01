@@ -32,10 +32,14 @@ from .commands import (
 )
 from .guest_control import GuestControl, lifecycle, private_directory, read_record, save
 from .host_network import HostNetwork
+from .host_paths import _copy_file, atomic_write_bytes
 from .models import VMSettings
 
 INSTANCE = "mac"
 CONTROL_USER = "firmvm"
+# What the owner types at an enrollment console turn, under the Mac's root; mac-prepare
+# removes it once no turn is left and a successful seal removes it again.
+ENROLLMENT_CREDENTIALS = "enrollment-credentials.txt"
 CONTROLLER = "/usr/local/libexec/firm-controller.py"
 PYTHON = "/usr/local/firm/bin/python3"
 CONTROLLER_COMMAND = (PYTHON, "-I", CONTROLLER)
@@ -44,6 +48,9 @@ BOOT_AGENT = "/Volumes/cidata/lima-guestagent"
 BOOT_DONE = "/var/run/lima-boot-done"
 BOOT_POLL = 2
 BOOT_GRACE = 10
+# The one SSH connection every station's helper relay is a channel on, in the Mac's
+# runtime. It is the VM's, not a station's: only stopping the VM closes it.
+RELAY_MASTER = "relay.sock"
 logger = logging.getLogger(__name__)
 
 
@@ -53,6 +60,24 @@ def require_image_identity(record):
     if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{32}", identity):
         raise ValueError("Mac image record has no valid image identity")
     return record
+
+
+def copy_image_file(commands, source: Path, destination: Path):
+    """Copy one image file to the new path ``destination``, its holes kept as holes.
+
+    On one volume ``cp -c`` clones it and costs no space. Across volumes there is nothing
+    to clone, and older macOS ``cp -c`` refuses rather than copy, so the copy is a sparse
+    ``fcopyfile`` of its own there.
+    """
+    if source.lstat().st_dev == destination.parent.stat().st_dev:
+        commands.run(["/bin/cp", "-c", str(source), str(destination)], timeout=600)
+    else:
+        _copy_file(source, destination)
+
+
+def copy_private_file(source: Path, destination: Path):
+    """Publish ``source``'s bytes at ``destination`` as an owner-only file from the start."""
+    atomic_write_bytes(destination, source.read_bytes())
 
 
 class MacVM(GuestControl):
@@ -99,6 +124,7 @@ class MacVM(GuestControl):
             subnet=subnet,
             verify=self.paths.verify_runtime,
             proxy_role="mac",
+            tooling_hosts=settings.tooling_hosts,
         )
 
     def _lima(self, *args, **kwargs):
@@ -107,6 +133,9 @@ class MacVM(GuestControl):
         return self.commands.run([self.lima, *args], **kwargs)
 
     def _state(self):
+        # Before the first clone there is no record, and nothing is ready yet.
+        if not self.record.exists():
+            return {"ready": False}
         return read_record(self.record)
 
     def _running(self):
@@ -243,9 +272,7 @@ class MacVM(GuestControl):
             info = source.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
                 raise ValueError(f"Image asset is not a regular file: {name}")
-            self.commands.run(
-                ["/bin/cp", "-c", str(source), str(self.instance / name)], timeout=600
-            )
+            copy_image_file(self.commands, source, self.instance / name)
         # Empty identity triggers Lima's supported fresh VZMacMachineIdentifier.
         (self.instance / "vz-identifier").touch()
         key_dir = self.home / "_config"
@@ -268,8 +295,7 @@ class MacVM(GuestControl):
                 or (key_dir / name).is_symlink()
             ):
                 raise ValueError("Image control keys must be owner-controlled regular files")
-            shutil.copyfile(source, key_dir / name)
-            (key_dir / name).chmod(0o600)
+            copy_private_file(source, key_dir / name)
         cfg = yaml.safe_load((base / "lima.yaml").read_text())
         # Construct the complete boot policy; do not inherit provisioning hooks,
         # exports, arbitrary sockets, or user-provided NICs from the template.
@@ -587,7 +613,31 @@ printf '%s\\n' 'firmvm ALL=(root) NOPASSWD: {" ".join(CONTROLLER_COMMAND)}' > /e
         self._settle_stopped()
         return {"running": False}
 
+    def _close_relay_master(self):
+        """Close the SSH master the stations' helper relays share, once the guest is down.
+
+        Stations 1 to 8 multiplex their relays on it, so a station's release never
+        closes it. Left running, it keeps Lima's ssh.config in its command line and
+        reads as a live VM host process to ``verify_stopped``. Never raises: nothing
+        here may block a stop.
+        """
+        master = self.socket_root / RELAY_MASTER
+        if not os.path.lexists(master):
+            return
+        try:
+            subprocess.run(
+                ["/usr/bin/ssh", "-F", "/dev/null", "-S", str(master), "-O", "exit", "lima-mac"],
+                capture_output=True, check=False, timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("Mac relay master did not close: %s", type(exc).__name__)
+        try:
+            master.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Mac relay master socket was not removed: %s", type(exc).__name__)
+
     def _settle_stopped(self):
+        self._close_relay_master()
         self.paths.verify_stopped(self._running)
         # Before the filter is stopped: a filter that refuses to stop must not cost the
         # logs of a VM that did. The running record goes only once the filter has.

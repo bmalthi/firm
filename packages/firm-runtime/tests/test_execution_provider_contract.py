@@ -9,7 +9,6 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from firm_sandbox import Layout
 from test_agy_credentials import account
 from test_agy_provider import encode, stream
 from test_codex_provider import invocation
@@ -29,6 +28,7 @@ from firm_runtime.providers import Providers, provider_adapter
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import Store
 from firm_runtime.summaries import SummaryLaunch
+from firm_sandbox import Layout
 
 
 def worker_logs(name):
@@ -353,3 +353,143 @@ assert "firm_runtime.agy_provider" not in sys.modules
     subprocess.run([sys.executable, "-c", script], check=True)
     with pytest.raises(FirmError, match="unsupported provider in retained binding"):
         provider_implementation("unknown")
+
+
+GUEST_PROBE = '''import importlib.abc, json, runpy, sys
+from pathlib import Path
+class RefuseHost(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "firm_runtime" or fullname.startswith("firm_runtime."):
+            raise AssertionError("guest imported host package")
+sys.meta_path.insert(0, RefuseHost())
+root = Path(sys.argv[1])
+results = {}
+for name in sorted(path.name for path in root.iterdir()):
+    if name.endswith("-launcher") or name == "llm-cli":
+        module = runpy.run_path(str(root / name))
+        helper = module["guest_support"]
+        settings = helper.agy_settings("tool_free")
+        results[name] = [helper.safe_http_code(404), settings["toolPermission"]]
+assert not any(n == "firm_runtime" or n.startswith("firm_runtime.") for n in sys.modules)
+print(json.dumps(results))
+'''
+
+
+def test_every_spec_stages_guest_support_and_launchers_load_it_without_the_host(
+    real_provider, tmp_path
+):
+    from pathlib import Path
+
+    from firm_runtime import guest_support
+    from firm_runtime.llm_service import LlmService
+
+    name, adapter, _, _ = real_provider
+    role = adapter.build_spec(
+        RoleLaunchRequest(
+            invocation=invocation(), role_id="r", run_id="run",
+            mcp_url="http://firm.local:8421/mcp", provider_session_id=None,
+            offered_tools=("peek",),
+        ),
+        layout=Layout(),
+    )
+    summary = adapter.build_summary_spec(
+        SummaryLaunch(
+            run_id="s-" + uuid4().hex, prompt="x", timeout=30, provider=name,
+            model=adapter.model, effort="high", start_url="http://firm.local/summary/start",
+            start_token="t",
+        ),
+        Layout(),
+    )
+    _env, llm_secrets, _ = LlmService.launch_settings("http://firm.local/llm")
+    helper = Path(guest_support.__file__).read_bytes()
+    for spec in (role, summary):
+        assert spec.secrets["guest-support"] == helper
+    guest = tmp_path / "guest"
+    guest.mkdir()
+    for staged, data in {**role.secrets, **llm_secrets}.items():
+        if staged.endswith("-launcher") or staged in {"llm-cli", "guest-support"}:
+            (guest / staged).write_bytes(data)
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", GUEST_PROBE, str(guest)],
+        capture_output=True, text=True, cwd=guest, check=True, timeout=20,
+    )
+    loaded = json.loads(result.stdout)
+    assert set(loaded) == {f"{name}-launcher", "llm-cli"}
+    assert all(value == ["http_404", "strict"] for value in loaded.values())
+
+
+def test_reset_timestamps_are_bounded_like_relative_delays(monkeypatch):
+    from firm_runtime import provider_contract
+    from firm_runtime.provider_contract import MAX_RETRY_AFTER_SECONDS, reset_at
+
+    monkeypatch.setattr(provider_contract.time, "time", lambda: 1_000_000.0)
+    bound = 1_000_000.0 + MAX_RETRY_AFTER_SECONDS
+    assert reset_at({"resets_at": 32503680000}) == bound
+    assert reset_at({"reset_at": "3000-01-01T00:00:00Z"}) == bound
+    assert reset_at({"resetsAt": 1_000_100}) == 1_000_100
+    assert reset_at({"resetAt": 5}) == 5
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_forged_far_future_reset_in_role_logs_cannot_hold_an_account_for_years(provider):
+    import time
+
+    from firm_runtime import claude_provider, codex_provider
+    from firm_runtime.provider_contract import MAX_RETRY_AFTER_SECONDS
+
+    detail = {"code": "usage_limit_reached", "resets_at": 32503680000}
+    if provider == "claude":
+        logs = json.dumps({"type": "result", "subtype": "error", "is_error": True,
+                           "error": detail, "session_id": str(uuid4())})
+        parsed = claude_provider.parse_result(logs, 1)
+    else:
+        logs = json.dumps({"type": "turn.failed", "error": detail})
+        parsed = codex_provider.parse_result(logs, 1)
+    assert parsed.error.category == "quota"
+    assert parsed.error.reset_at <= time.time() + MAX_RETRY_AFTER_SECONDS
+
+
+def test_account_credentials_validate_without_a_profile(tmp_path):
+    from firm_runtime.providers import validate_account_credentials
+
+    codex = tmp_path / "codex.json"
+    codex.write_text('{"tokens":{"access_token":"a"}}')
+    codex.chmod(0o600)
+    claude = tmp_path / "claude"
+    claude.write_text("setup-token")
+    claude.chmod(0o600)
+    validate_account_credentials("codex", codex)
+    validate_account_credentials("claude", str(claude))
+    validate_account_credentials("agy", account(tmp_path, expiry=4102444800))
+    for provider, path, code in (
+        ("codex", tmp_path / "missing", "credential_unreadable"),
+        ("claude", tmp_path / "missing", "credential_unreadable"),
+        ("other", codex, "credential_provider_invalid"),
+    ):
+        with pytest.raises(ProviderSetupError) as caught:
+            validate_account_credentials(provider, path)
+        assert caught.value.code == code
+
+
+def test_preflight_checks_accounts_only_llm_uses(tmp_path):
+    good = tmp_path / "good"
+    good.write_text("synthetic-access")
+    good.chmod(0o600)
+    runtime = provider_runtime(
+        tmp_path,
+        {"provider": "claude", "model": "m", "effort": "high", "accounts": ["personal"]},
+        {"provider": "claude", "auth_file": str(good), "max_active": 1},
+    )
+    with runtime.store.transaction() as db:
+        config = runtime.accounts.config(db)
+        config["accounts"]["llm_only"] = {
+            "provider": "codex", "auth_file": str(tmp_path / "missing"), "max_active": 1,
+        }
+        db.execute("UPDATE firm SET config_json=?", (json.dumps(config),))
+    report = Providers(runtime).preflight()
+    assert report["checked_accounts"] == ["personal"]
+    assert report["failures"] == [
+        {"scope": "account", "dependency": "llm_only", "code": "credential_unreadable"}
+    ]
+    (incident,) = runtime.accounts.status()["incidents"]
+    assert (incident["dependency"], incident["kind"]) == ("llm_only", "auth")

@@ -39,3 +39,8 @@ include = ["/src", "/tests", "/pyproject.toml", "/README.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "integration: requires a dedicated VM and built image",
+    "darwin: requires macOS filesystem or process facilities",
+    "slow: long-running synthetic scale benchmark or stress test",
+]

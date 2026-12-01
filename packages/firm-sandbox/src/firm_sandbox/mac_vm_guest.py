@@ -71,12 +71,6 @@ DELETE_TESTING_SET = (
 )
 
 
-def identifier(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,39}", value):
-        raise ValueError("Invalid identifier")
-    return value
-
-
 def firm_identifier(value):
     if not isinstance(value, str) or len(value) > 64 or not re.fullmatch(
         r"[a-z0-9]+(?:[-_][a-z0-9]+)*", value
@@ -290,13 +284,8 @@ def mount_drive(info, drive):
         info["drive"],
     ]
 
-    def enter_user():
-        os.setgroups(info["groups"])
-        os.setgid(info["gid"])
-        os.setuid(info["uid"])
-
     for attempt in range(2):
-        code, output = run_with_passwords(argv, [drive["password"]], enter_user)
+        code, output = run_with_passwords(argv, [drive["password"]], info)
         if not code and station_drive_mounted(info):
             return
         detail = output.replace(drive["password"], "***").strip().splitlines()
@@ -310,27 +299,55 @@ def mount_drive(info, drive):
         )
 
 
-def run_with_passwords(argv, passwords, enter, timeout=120):
-    """Run argv on a pseudo-terminal and answer its password prompts in order."""
-    import pty
+# A prompt is what the command has said since the last answer, ending in "...assword...:"
+# with nothing after it yet: an error that merely mentions a password ends its line.
+PASSWORD_PROMPT = re.compile(rb"assword[^\r\n]*:[ \t]*\Z")
+# Run by the controller's own Python on the terminal it is given: a new session whose
+# controlling terminal that is, so the command's prompt reaches /dev/tty, then the command.
+ON_TERMINAL = (
+    "import os,sys\n"
+    "try:\n"
+    "    os.login_tty(0)\n"
+    "    os.execv(sys.argv[1], sys.argv[1:])\n"
+    "except OSError:\n"
+    "    os._exit(126)\n"
+)
+
+
+def run_with_passwords(argv, passwords, user=None, timeout=120):
+    """Run argv on a pseudo-terminal and answer its password prompts in order.
+
+    ``user``, a station's info, runs the command as that account. The child is started
+    with ``subprocess``, not forked from this process, and its terminal is a new one.
+    """
     import termios
 
-    pid, fd = pty.fork()
-    if pid == 0:
-        try:
-            enter()
-            os.execv(argv[0], argv)
-        finally:
-            os._exit(126)
-    output, sent, status = b"", 0, None
+    master, terminal = os.openpty()
+    credentials = {} if user is None else {
+        "user": user["uid"], "group": user["gid"], "extra_groups": user["groups"],
+    }
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-I", "-c", ON_TERMINAL, *argv],
+            stdin=terminal, stdout=terminal, stderr=terminal, **credentials,
+        )
+    except BaseException:
+        os.close(master)
+        raise
+    finally:
+        # Only the child holds the terminal now, so its exit is the master's end of file.
+        os.close(terminal)
+    output, sent, answered = b"", 0, 0
     deadline = time.monotonic() + timeout
     try:
         while time.monotonic() < deadline:
-            ready, _, _ = select.select([fd], [], [], max(0, min(1, deadline - time.monotonic())))
+            ready, _, _ = select.select(
+                [master], [], [], max(0, min(1, deadline - time.monotonic()))
+            )
             if not ready:
                 continue
             try:
-                chunk = os.read(fd, 4096)
+                chunk = os.read(master, 4096)
             except OSError:
                 break  # The child closed its terminal.
             if not chunk:
@@ -338,30 +355,29 @@ def run_with_passwords(argv, passwords, enter, timeout=120):
             output += chunk
             if len(output) > LIMIT:
                 raise RuntimeError("Password command output exceeded its limit")
-            if sent < min(output.count(b"assword"), len(passwords)):
-                attributes = termios.tcgetattr(fd)
+            if sent < len(passwords) and PASSWORD_PROMPT.search(output, answered):
+                attributes = termios.tcgetattr(master)
                 attributes[3] &= ~termios.ECHO
-                termios.tcsetattr(fd, termios.TCSANOW, attributes)
-                os.write(fd, passwords[sent].encode() + b"\n")
-                sent += 1
+                termios.tcsetattr(master, termios.TCSANOW, attributes)
+                os.write(master, passwords[sent].encode() + b"\n")
+                sent, answered = sent + 1, len(output)
         # Closing the PTY does not prove the child exited. Keep the exit wait
         # inside the same deadline too, then kill and reap our unreaped child.
-        while time.monotonic() < deadline:
-            waited, status = os.waitpid(pid, os.WNOHANG)
-            if waited:
-                break
-            time.sleep(0.01)
-        else:
-            status = None
+        try:
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
     finally:
-        os.close(fd)
-        if status is None:
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            _, status = os.waitpid(pid, 0)
-    return os.waitstatus_to_exitcode(status), output.decode(errors="replace")
+        os.close(master)
+        if process.returncode is None:
+            # Its own session, so its group is its pid once it got that far.
+            for kill in (lambda: os.killpg(process.pid, signal.SIGKILL), process.kill):
+                try:
+                    kill()
+                except (ProcessLookupError, PermissionError):
+                    pass
+            process.wait()
+    return process.returncode, output.decode(errors="replace")
 
 
 def fresh_password(typeable):
@@ -481,7 +497,7 @@ def rotate_control_once(typeable):
     def authenticates(password):
         code, _ = run_with_passwords(
             ["/usr/bin/dscl", ".", "-authonly", CONTROL_USER],
-            [password], lambda: None, timeout=30,
+            [password], timeout=30,
         )
         return code == 0
 
@@ -493,7 +509,7 @@ def rotate_control_once(typeable):
         run_with_passwords(
             account_command(CONTROL_UID) +
             ["/usr/sbin/sysadminctl", "-newPassword", "-", "-oldPassword", "-"],
-            [old, new], lambda: None, timeout=60,
+            [old, new], timeout=60,
         )
         if not authenticates(new):
             raise RuntimeError("The control account password change did not take effect; "
@@ -515,7 +531,7 @@ def rotate_control_once(typeable):
                          check=True, capture_output=True)
         code, _ = run_with_passwords(
             account_command(CONTROL_UID) + ["/usr/bin/security", "unlock-keychain", keychain],
-            [new], lambda: None, timeout=30,
+            [new], timeout=30,
         )
         if code:
             raise RuntimeError("Control login keychain did not unlock; rotation retained")
@@ -529,12 +545,13 @@ def unmount_drive(info):
         station_command(info, ["/sbin/umount", "-f", info["drive"]], 10)
 
 
-def station_drive_mounted(info):
-    def mounted(deadline, publish):
-        with station_directory(info) as home:
-            return drive_mounted_at(info, home)
+def worker_drive_mounted(info, deadline, publish):
+    with station_directory(info) as home:
+        return drive_mounted_at(info, home)
 
-    result, timed_out = station_worker(info, mounted, 5)
+
+def station_drive_mounted(info):
+    result, timed_out = station_worker(info, "drive-mounted", 5)
     if timed_out:
         raise TimeoutError("Station mount check timed out")
     return result
@@ -580,42 +597,36 @@ def station_info(n):
     }
 
 
-def enter_station(info):
-    os.setgroups(info["groups"])
-    os.setgid(info["gid"])
-    os.setuid(info["uid"])
-    os.environ["HOME"] = info["home"]
+# What a station worker is told of its account; JSON, so no path objects or caches.
+WORKER_INFO = ("station", "user", "uid", "gid", "groups", "home", "drive", "scratch")
+STATION_WORKER = "--station-worker"
 
 
-def station_worker(info, work, timeout):
-    """Run station-owned work unprivileged; stream progress and always reap it.
+def station_worker(info, name, timeout, **arguments):
+    """Run one of STATION_WORKERS as the station account; stream progress, always reap it.
 
-    Work accepts a deadline and a progress callback. A killed worker's last
-    checkpoint is partial evidence, never a claim that its work completed.
-    Workers must not spawn children: external commands use station_command.
+    The worker is this file run again with ``--station-worker`` by this controller's own
+    Python, started with the station's uid, gid and groups and its HOME, never forked
+    from this process. It is given its account, ``arguments`` and the deadline, and
+    reports on its stdout. A killed worker's last checkpoint is partial evidence, never
+    a claim that its work completed. Workers must not spawn children: external commands
+    use station_command.
     """
-    reader, writer = os.pipe()
     deadline = time.monotonic() + timeout
-    pid = os.fork()
-    if pid == 0:
-        os.close(reader)
-
-        def publish(value):
-            data = (json.dumps(value) + "\n").encode()
-            while data:
-                data = data[os.write(writer, data):]
-
-        try:
-            enter_station(info)
-            publish({"result": work(deadline, lambda value: publish({"result": value})),
-                     "done": True})
-        except BaseException as exc:
-            # Do not expose station-controlled names through exception messages.
-            publish({"error": type(exc).__name__})
-        finally:
-            os._exit(0)
-    os.close(writer)
-    latest, pending, status = None, b"", None
+    request = json.dumps({
+        "name": name, "deadline": deadline, "arguments": arguments,
+        "info": {key: info[key] for key in WORKER_INFO},
+    }).encode()
+    process = subprocess.Popen(
+        [sys.executable, "-I", os.path.abspath(__file__), STATION_WORKER],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        user=info["uid"], group=info["gid"], extra_groups=info["groups"],
+        env={**os.environ, "HOME": info["home"]}, cwd="/",
+    )
+    reader, writer = process.stdout.fileno(), process.stdin.fileno()
+    os.set_blocking(writer, False)
+    unsent = memoryview(request)
+    latest, pending = None, b""
     expired = False
     try:
         while True:
@@ -623,32 +634,65 @@ def station_worker(info, work, timeout):
             if remaining <= 0:
                 expired = True
                 break
-            ready, _, _ = select.select([reader], [], [], remaining)
-            if not ready:
+            ready, writable, _ = select.select(
+                [reader], [writer] if unsent else [], [], remaining
+            )
+            if not ready and not writable:
                 expired = True
                 break
+            if writable:
+                try:
+                    unsent = unsent[os.write(writer, unsent):]
+                except BrokenPipeError:
+                    unsent = unsent[:0]
+                if not unsent:
+                    process.stdin.close()
+            if not ready:
+                continue
             chunk = os.read(reader, 65536)
             if not chunk:
                 break
             pending += chunk
+            if len(pending) > LIMIT:
+                raise RuntimeError("Station worker output exceeded its limit")
             while b"\n" in pending:
                 line, pending = pending.split(b"\n", 1)
                 latest = json.loads(line)
     finally:
-        os.close(reader)
+        process.stdin.close()
+        process.stdout.close()
         # Even after EOF the worker could have been interrupted before exiting.
-        waited, status = os.waitpid(pid, os.WNOHANG)
-        if not waited:
+        if process.poll() is None:
             try:
-                os.kill(pid, signal.SIGKILL)
+                process.kill()
             except ProcessLookupError:
                 pass
-            _, status = os.waitpid(pid, 0)
+        process.wait()
     if expired:
         return (latest or {}).get("result"), True
     if latest is None or "error" in latest or pending or not latest.get("done"):
         raise RuntimeError("Station worker failed: " + (latest or {}).get("error", "no reply"))
     return latest["result"], False
+
+
+def run_station_worker():
+    """The ``--station-worker`` side: one named worker, already the station account."""
+    def publish(value):
+        sys.stdout.write(json.dumps(value) + "\n")
+        sys.stdout.flush()
+
+    try:
+        request = json.loads(sys.stdin.buffer.read(2 * LIMIT))
+        # Only ever the account it was started as: never root, whatever asked for it.
+        if os.getuid() == 0 or os.getuid() != request["info"]["uid"]:
+            raise PermissionError("A station worker runs only as its station account")
+        work = STATION_WORKERS[request["name"]]
+        result = work(request["info"], request["deadline"],
+                      lambda value: publish({"result": value}), **request["arguments"])
+        publish({"result": result, "done": True})
+    except BaseException as exc:
+        # Do not expose station-controlled names through exception messages.
+        publish({"error": type(exc).__name__})
 
 
 @contextmanager
@@ -672,6 +716,18 @@ def station_directory(info, relative="", *, home_fd=None):
         for component in Path(relative).parts:
             if component in ("..", "/"):
                 raise ValueError("Expected a fixed relative path")
+            # A directory the station owns but locked itself out of is reopened for it:
+            # the owner may restore its own permissions, and the walk must enter it.
+            entry = os.stat(component, dir_fd=fd, follow_symlinks=False)
+            if (
+                stat.S_ISDIR(entry.st_mode)
+                and entry.st_uid == info["uid"]
+                and entry.st_mode & 0o700 != 0o700
+            ):
+                os.chmod(
+                    component, stat.S_IMODE(entry.st_mode) | 0o700,
+                    dir_fd=fd, follow_symlinks=False,
+                )
             child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
@@ -717,12 +773,29 @@ def clear_user_immutable(fd, flags):
         raise OSError(number, os.strerror(number))
 
 
+# Each directory being cleared holds two descriptors, its own and its listing's, against
+# macOS's default limit of 256; a subtree deeper than this is lifted up instead.
+CLEAR_MAX_DEPTH = 32
+LIFTED = ".firm-reclaim-"
+
+
+def owner_access(mode):
+    """A directory mode with the owner's read, write and search given back."""
+    return stat.S_IMODE(mode) | stat.S_IRWXU
+
+
 def clear_station_tree(info, parent, names, deadline, counts, progress):
     """Iterative fd-relative removal, with no symlink or filesystem traversal.
 
     Hard links are skipped: clearing flags would change the other name too, and
     its bytes cannot be attributed to this cleanup. Skipped directory sizes are
     not recursive estimates. Concurrent replacements are reported, not retried.
+
+    Descriptors stay bounded however deep a lease nests directories: a directory
+    CLEAR_MAX_DEPTH levels down is renamed up into the top-level entry being removed,
+    ``stack[1]``, and removed from there; never into ``parent``, whose other entries are
+    kept. A station directory whose owner took away its own access (``0500``, ``0000``)
+    is given it back first: it is the station's own, and the walk runs as the station.
     """
     parent_info = os.fstat(parent)
     device = parent_info.st_dev
@@ -731,7 +804,10 @@ def clear_station_tree(info, parent, names, deadline, counts, progress):
         cleanup_skip(counts, "other_uid" if parent_info.st_uid != info["uid"] else "schg")
         return True
     clear_user_immutable(parent, flags)
+    if owner_access(parent_info.st_mode) != stat.S_IMODE(parent_info.st_mode):
+        os.fchmod(parent, owner_access(parent_info.st_mode))
     stack = [(os.dup(parent), iter(names), None)]
+    lifted = []  # names lifted into stack[1]'s directory during its current pass
     try:
         while stack:
             if time.monotonic() >= deadline:
@@ -740,6 +816,13 @@ def clear_station_tree(info, parent, names, deadline, counts, progress):
             try:
                 name = next(children)
             except StopIteration:
+                if len(stack) == 2 and lifted:
+                    # A listing need not show names added while it ran: take the lifted
+                    # subtrees by name, then remove the emptied top-level entry.
+                    if hasattr(children, "close"):
+                        children.close()
+                    stack[-1], lifted = (fd, iter(lifted), removal), []
+                    continue
                 if removal is not None:
                     parent_fd, name, original = removal
                     try:
@@ -784,6 +867,12 @@ def clear_station_tree(info, parent, names, deadline, counts, progress):
                         if not is_directory and not stat.S_ISREG(entry.st_mode):
                             cleanup_skip(counts, "flags", entry)
                             continue
+                        if is_directory and owner_access(entry.st_mode) != stat.S_IMODE(
+                            entry.st_mode
+                        ):
+                            # Before it is opened: a 0000 directory cannot be.
+                            os.chmod(name, owner_access(entry.st_mode), dir_fd=fd,
+                                     follow_symlinks=False)
                         opened = os.open(
                             name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
                             | (os.O_DIRECTORY if is_directory else 0), dir_fd=fd,
@@ -802,7 +891,17 @@ def clear_station_tree(info, parent, names, deadline, counts, progress):
                             )
                             continue
                         clear_user_immutable(opened, flags)
-                    if is_directory:
+                    if is_directory and len(stack) > CLEAR_MAX_DEPTH:
+                        root = stack[1][0]
+                        while True:
+                            fresh = LIFTED + os.urandom(8).hex()
+                            try:
+                                os.stat(fresh, dir_fd=root, follow_symlinks=False)
+                            except FileNotFoundError:
+                                break
+                        os.rename(name, fresh, src_dir_fd=fd, dst_dir_fd=root)
+                        lifted.append(fresh)
+                    elif is_directory:
                         children = os.scandir(opened)
                         stack.append((opened, children, (fd, name, entry)))
                         opened = None
@@ -864,10 +963,12 @@ def reclaim_station_files(info, deadline, publish):
             "DerivedData", "Archives", "Products", "Previews",
         )),
     }
+    # Shell history is not kept: what one lease typed, secrets in arguments included, is
+    # not the next lease's to read. Lease shells still write it (HISTFILE in the
+    # root-owned .zshrc); it lasts only until the release.
     keep_home = {
         "Library", "Applications", "Desktop", "Documents", "Downloads", "Movies", "Music",
         "Pictures", "Public", "Sites", Path(info["drive"]).name,
-        ".bash_history", ".zsh_history", ".bash_sessions", ".zsh_sessions",
     }
     keep_entries = {
         # CoreSimulatorService may outlive the sweep as a trusted service and owns this
@@ -942,9 +1043,7 @@ def reclaim_station_files(info, deadline, publish):
 def station_reclaim(info):
     # 60 s permits large local trees; the worker stops at 58 s, leaving 2 s to
     # deliver its final counters. The supervisor enforces 60 s even on a stuck IO.
-    report, timed_out = station_worker(
-        info, lambda deadline, publish: reclaim_station_files(info, deadline - 2, publish), 60,
-    )
+    report, timed_out = station_worker(info, "reclaim", 60)
     if report is None:
         raise RuntimeError("Station reclaim returned no evidence")
     if timed_out:
@@ -964,11 +1063,13 @@ def station_account(n):
 def station_processes(info, deadline=None):
     """``(pid, start, executable)`` for every process of the station account."""
     station_uid = info["uid"]
+    # The C locale's lstart is always five words, which the split below counts on.
     result = deadline_command(
         ["/bin/ps", "-axo", "uid=,pid=,lstart=,comm="], deadline=deadline,
         check=True,
         capture_output=True,
         text=True,
+        env={**os.environ, "LC_ALL": "C"},
     )
     processes = []
     for line in result.stdout.splitlines():
@@ -1029,16 +1130,16 @@ def station_services(info, deadline=None):
     return {"services": services, "unparsed": unparsed, "errors": errors}
 
 
+def worker_launch_agents(info, deadline, publish):
+    try:
+        with station_directory(info, "Library/LaunchAgents") as fd:
+            return sorted(os.listdir(fd))
+    except FileNotFoundError:
+        return []
+
+
 def station_launch_agents(info, deadline=None):
-
-    def listing(_deadline, _publish):
-        try:
-            with station_directory(info, "Library/LaunchAgents") as fd:
-                return sorted(os.listdir(fd))
-        except FileNotFoundError:
-            return []
-
-    result, timed_out = station_worker(info, listing, time_left(deadline))
+    result, timed_out = station_worker(info, "launch-agents", time_left(deadline))
     if timed_out:
         raise TimeoutError("Station LaunchAgents listing timed out")
     return result
@@ -1105,6 +1206,16 @@ def service_details(target, deadline=None):
 # trusts the same two owners for Xcode.
 SYSTEM_OWNERS = (0,)
 XCODE_OWNERS = (0, CONTROL_UID)
+# Where a program launchd runs for a station may be trusted from, beside the selected
+# Xcode: the system roots, the sealed system volume's program directories, and the
+# station helper's launcher. Never /opt/homebrew or anywhere else a station can write.
+TRUSTED_PROGRAM_ROOTS = (
+    *SYSTEM_ROOTS,
+    Path("/Library/Apple"),
+    *(Path(directory) for directory in ("/usr/libexec", "/usr/bin", "/usr/sbin", "/usr/lib",
+                                         "/bin", "/sbin")),
+    Path("/usr/local/libexec/firm-station-launch"),
+)
 
 
 def trusted_service_path(value, xcode):
@@ -1124,7 +1235,7 @@ def trusted_service_path(value, xcode):
                 return False
         while True:
             info = path.stat()
-            if info.st_uid not in owners or info.st_mode & 0o022:
+            if info.st_uid not in owners or info.st_mode & 0o022 or has_write_acl(path):
                 return False
             if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
                 return False
@@ -1157,6 +1268,29 @@ def trust_fingerprint(value, xcode):
         return None
 
 
+# The checks a station worker may run on a path for station_trust; it is told one by name.
+TRUST_CHECKS = ("trusted_service_path", "trusted_program")
+
+
+def trust_check_name(check):
+    name = next((name for name in TRUST_CHECKS if globals()[name] is check), None)
+    if name is None:
+        raise ValueError("Unknown station trust check")
+    return name
+
+
+def worker_trust(info, deadline, publish, check, value, xcode, fingerprint):
+    """One TRUST_CHECKS check, with the fingerprint a cache may keep when it held."""
+    if check not in TRUST_CHECKS:
+        raise ValueError("Unknown station trust check")
+    before = trust_fingerprint(value, xcode) if fingerprint else None
+    result = globals()[check](value, xcode)
+    fingerprint = before if (
+        result and before is not None and before == trust_fingerprint(value, xcode)
+    ) else None
+    return result, fingerprint
+
+
 def station_trust(info, check, value, xcode, deadline):
     cache = info.get("trust_cache")
     key = (check, value, xcode)
@@ -1170,16 +1304,10 @@ def station_trust(info, check, value, xcode, deadline):
             cache[key] = fingerprint
             return True
 
-    def inspect(end, publish):
-        before = trust_fingerprint(value, xcode) if cache is not None else None
-        result = check(value, xcode)
-        fingerprint = before if (
-            result and before is not None and before == trust_fingerprint(value, xcode)
-        ) else None
-        return result, fingerprint
-
     result, timed_out = station_worker(
-        info, inspect, time_left(deadline),
+        info, "trust", time_left(deadline),
+        check=trust_check_name(check), value=value, xcode=xcode,
+        fingerprint=cache is not None,
     )
     if timed_out:
         raise TimeoutError("Station provenance check timed out")
@@ -1258,10 +1386,13 @@ def process_provenance(pid, deadline=None):
 
 
 def trusted_program(value, xcode=None):
-    """A root-owned regular file nobody else can write; the lease cannot supply one.
+    """A root-owned regular file nobody else can write, under a root a lease cannot touch.
 
-    Inside the selected Xcode, which the image build copied as the control account,
-    the control account's files are trusted too.
+    The roots are the system ones, the sealed volume's own program directories (Apple's
+    agents run from /usr/libexec as well as /System) and Firm's helper launcher; inside
+    the selected Xcode, which the image build copied as the control account, the control
+    account's files are trusted too. An ACL that lets anyone write it disqualifies it,
+    as shared Homebrew's do for everything in that prefix.
     """
     if not value or not os.path.isabs(value):
         return False
@@ -1269,10 +1400,13 @@ def trusted_program(value, xcode=None):
         path = Path(value).resolve(strict=True)
         info = path.stat()
         in_xcode = bool(xcode) and path.is_relative_to(Path(xcode).resolve(strict=True))
+        if not in_xcode and not any(path.is_relative_to(root) for root in TRUSTED_PROGRAM_ROOTS):
+            return False
+        owners = XCODE_OWNERS if in_xcode else SYSTEM_OWNERS
+        return (stat.S_ISREG(info.st_mode) and info.st_uid in owners
+                and not info.st_mode & 0o022 and not has_write_acl(path))
     except (OSError, RuntimeError):
         return False
-    owners = XCODE_OWNERS if in_xcode else SYSTEM_OWNERS
-    return stat.S_ISREG(info.st_mode) and info.st_uid in owners and not info.st_mode & 0o022
 
 
 def explained_process(pid, provenance, command, explained, xcode, info, deadline=None):
@@ -1423,6 +1557,88 @@ def judge_processes(entries, baseline, info, deadline, services, verdicts):
                 verdicts[key] = {**entry, **remediator}
 
 
+# The station's platform installer (mac-station-add-platform.py) holds this while an
+# install runs and records in it who started it: the install runs as root, through the
+# station's sudo, so no station process stands for it.
+PLATFORM_INSTALL_LOCK = Path("/var/run/firm-station-add-platform.lock")
+
+
+def platform_install_running(descriptor):
+    """Whether an installer holds the lock open on ``descriptor``."""
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    fcntl.flock(descriptor, fcntl.LOCK_UN)
+    return False
+
+
+def station_platform_install(info):
+    """The running platform install this station started, as its lock records it, or None.
+
+    One another station started, or mac-image-apply through the control account, is not
+    this station's to report or stop. While the lock is held its recorded pid is the
+    installer's own: the installer opened the lock, and no child of it inherits it.
+    """
+    try:
+        descriptor = os.open(PLATFORM_INSTALL_LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    try:
+        entry = os.fstat(descriptor)
+        if (not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.getuid()
+                or entry.st_mode & 0o022):
+            raise RuntimeError("The platform install lock is not the controller's own")
+        if not platform_install_running(descriptor):
+            return None
+        try:
+            record = json.loads(os.pread(descriptor, 4096, 0) or b"{}")
+        except ValueError:
+            return None  # being written: the next read attributes it
+    finally:
+        os.close(descriptor)
+    if not isinstance(record, dict) or record.get("sudo_uid") != info["uid"]:
+        return None
+    pid, pgid = record.get("pid"), record.get("pgid")
+    if type(pid) is not int or pid <= 1 or not (pgid is None or type(pgid) is int and pgid > 1):
+        raise RuntimeError("The platform install lock names no installer")
+    return {"pid": pid, "pgid": pgid}
+
+
+def reap_platform_install(installer, deadline):
+    """Stop the station's own install as root; the next read says whether it stopped.
+
+    Asked first: the installer kills its download's process group and releases the lock
+    on SIGTERM. Then forced, the download's group and the installer itself.
+    """
+    def running():
+        try:
+            descriptor = os.open(PLATFORM_INSTALL_LOCK, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return False
+        try:
+            return platform_install_running(descriptor)
+        finally:
+            os.close(descriptor)
+
+    forced = [(os.kill, installer["pid"], signal.SIGKILL)]
+    if installer["pgid"]:
+        forced.insert(0, (os.killpg, installer["pgid"], signal.SIGKILL))
+    for stage in ([(os.kill, installer["pid"], signal.SIGTERM)], forced):
+        for kill, target, number in stage:
+            try:
+                kill(target, number)
+            except ProcessLookupError:
+                pass
+        end = min(time.monotonic() + 5, deadline)
+        while running():
+            if time.monotonic() >= end:
+                break
+            time.sleep(0.1)
+        else:
+            return
+
+
 def process_report(baseline, info, deadline, services):
     # Capture the fallback before consulting launchd. Only ps and the baseline are
     # needed to identify station work; a failed provenance read cannot erase it.
@@ -1441,7 +1657,12 @@ def process_report(baseline, info, deadline, services):
     result["tolerated"] = [verdicts[(e["pid"], e["started"])] for e in entries
                            if (e["pid"], e["started"]) in verdicts]
     result["extra"] = [e for e in entries if (e["pid"], e["started"]) not in verdicts]
-    result["ok"] = result["verified"] and not result["extra"]
+    # A platform install the station started detached is lease work too, though it runs
+    # as root; one another station or mac-image-apply started is left alone.
+    installer = station_platform_install(info)
+    if installer is not None:
+        result["installer"] = installer
+    result["ok"] = result["verified"] and not result["extra"] and installer is None
     return result
 
 
@@ -1557,6 +1778,9 @@ def kill_station_processes(info, entries, deadline, publish):
 
 def clean_part(name, info, part, deadline):
     """Clean one inventory once; only a subsequent read can attest its current state."""
+    if name == "processes" and part.get("installer"):
+        # Root's, so the station worker below could not signal it.
+        reap_platform_install(part["installer"], deadline)
     if name == "services":
         for target in part.get("extra", []):
             deadline_command(["/bin/launchctl", "bootout", target], deadline,
@@ -1565,14 +1789,15 @@ def clean_part(name, info, part, deadline):
         deadline_command(["/usr/bin/crontab", "-u", info["user"], "-r"],
                          deadline, check=True, capture_output=True)
     elif name in {"launch_agents", "processes"} and part.get("extra"):
-        worker = remove_station_agents if name == "launch_agents" else kill_station_processes
+        worker, argument = (
+            ("remove-agents", "names") if name == "launch_agents" else ("kill", "entries")
+        )
         # Once dispatched, a missing completion acknowledgement remains blocking even
         # if a later inventory is clean. A read cannot attest a mutation's completion.
         timeout = time_left(deadline)
         part["cleanup_incomplete"] = True
         result, timed_out = station_worker(
-            info, lambda end, publish: worker(info, part["extra"], end, publish),
-            timeout,
+            info, worker, timeout, **{argument: part["extra"]},
         )
         key = "remove_errors" if name == "launch_agents" else "kill_errors"
         if result:
@@ -1655,15 +1880,6 @@ def station_sweep(baseline, info, seconds=None, *, simulators=True):
             "ok": clean and not incomplete}
 
 
-def station_status(info):
-    """What a lease leaves behind, without a baseline: key, sessions, drive."""
-    return {
-        "key_present": os.path.lexists(LEASE_KEYS / info["user"]),
-        "sessions": station_sessions(info),
-        "drive_mounted": station_drive_mounted(info),
-    }
-
-
 def station_verify(baseline, info):
     """Every release check except the helper's, terminating nothing."""
     report = station_report(baseline, info)
@@ -1693,9 +1909,7 @@ def station_kill_sessions(info):
         if not remaining:
             return {"remaining": []}
         killed, timed_out = station_worker(
-            info, lambda end, publish, entries=entries: kill_station_processes(
-                info, entries, end, publish,
-            ), time_left(deadline),
+            info, "kill", time_left(deadline), entries=entries,
         )
         incomplete = timed_out or not killed or not killed["completed"]
         if incomplete or time.monotonic() >= deadline:
@@ -1733,25 +1947,26 @@ def station_key_remove(info):
     return {"present": os.path.lexists(path)}
 
 
+def worker_directories(info, deadline, publish):
+    """Make the drive's mount point and scratch, unless either is a mount already."""
+    with station_directory(info) as home:
+        for path in (info["drive"], info["scratch"]):
+            try:
+                entry = os.stat(Path(path).name, dir_fd=home, follow_symlinks=False)
+                if entry.st_dev != os.fstat(home).st_dev:
+                    return False
+            except FileNotFoundError:
+                pass
+            managed_directory(path, uid=info["uid"], gid=info["gid"])
+    return True
+
+
 def station_mount(drive, info):
     drive = validate_drive({"drive": drive})
     if drive is None:
         raise ValueError("Station mount requires drive credentials")
     unmount_drive(info)
-
-    def directories(deadline, publish):
-        with station_directory(info) as home:
-            for path in (info["drive"], info["scratch"]):
-                try:
-                    entry = os.stat(Path(path).name, dir_fd=home, follow_symlinks=False)
-                    if entry.st_dev != os.fstat(home).st_dev:
-                        return False
-                except FileNotFoundError:
-                    pass
-                managed_directory(path, uid=info["uid"], gid=info["gid"])
-        return True
-
-    created, timed_out = station_worker(info, directories, 5)
+    created, timed_out = station_worker(info, "directories", 5)
     if timed_out:
         raise TimeoutError("Station directories timed out")
     if not created:
@@ -1788,6 +2003,53 @@ def has_acl(fd):
     libc.acl_free.argtypes = [ctypes.c_void_p]
     libc.acl_free(acl)
     return True
+
+
+# <sys/acl.h>: an entry's tag, and the rights that let someone change a file or what a
+# directory holds: write or append data (add a file or subdirectory), delete it or a
+# child, and write its attributes, extended attributes, ACL or owner.
+ACL_FIRST_ENTRY, ACL_NEXT_ENTRY = 0, -1
+ACL_EXTENDED_ALLOW = 1
+ACL_WRITE_RIGHTS = (1 << 2, 1 << 4, 1 << 5, 1 << 6, 1 << 8, 1 << 10, 1 << 12, 1 << 13)
+
+
+def has_write_acl(path):
+    """Whether ``path``'s own ACL (never a link's target) allows anyone to change it.
+
+    Mode bits say nothing about an ACL: a root-owned 0755 file can carry an entry
+    letting a group write it, as shared Homebrew's do. Only allow entries count: macOS
+    gives its own system directories "everyone deny delete", which grants nothing.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.acl_get_link_np.restype = ctypes.c_void_p
+    libc.acl_get_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    libc.acl_get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+    libc.acl_get_tag_type.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    libc.acl_get_permset.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    libc.acl_get_perm_np.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+    ctypes.set_errno(0)
+    acl = libc.acl_get_link_np(os.fsencode(path), ACL_TYPE_EXTENDED)
+    if not acl:
+        error = ctypes.get_errno()
+        if error != errno.ENOENT:
+            raise RuntimeError(f"Could not read the file's access control list: errno {error}")
+        return False
+    try:
+        entry, which = ctypes.c_void_p(), ACL_FIRST_ENTRY
+        while libc.acl_get_entry(acl, which, ctypes.byref(entry)) == 0:
+            which = ACL_NEXT_ENTRY
+            tag, permset = ctypes.c_int(), ctypes.c_void_p()
+            if (libc.acl_get_tag_type(entry, ctypes.byref(tag))
+                    or libc.acl_get_permset(entry, ctypes.byref(permset))):
+                raise RuntimeError("Could not read an access control entry")
+            if tag.value == ACL_EXTENDED_ALLOW and any(
+                libc.acl_get_perm_np(permset, right) == 1 for right in ACL_WRITE_RIGHTS
+            ):
+                return True
+        return False
+    finally:
+        libc.acl_free(acl)
 
 
 def credential_fd(path, flags, *, owner=0):
@@ -1831,8 +2093,7 @@ def station_password_once(info, typeable):
 
     def authenticates(password):
         code, _ = run_with_passwords(
-            ["/usr/bin/dscl", ".", "-authonly", info["user"]], [password], lambda: None,
-            timeout=30,
+            ["/usr/bin/dscl", ".", "-authonly", info["user"]], [password], timeout=30,
         )
         return code == 0
 
@@ -1852,7 +2113,7 @@ def station_password_once(info, typeable):
         run_with_passwords(
             account_command(info["uid"]) +
             ["/usr/sbin/sysadminctl", "-newPassword", "-", "-oldPassword", "-"],
-            [old, new], lambda: None, timeout=60,
+            [old, new], timeout=60,
         )
         if not authenticates(new):
             raise RuntimeError("The station password change did not take effect; "
@@ -1943,7 +2204,7 @@ def station_keep_awake(info):
     code, _ = run_with_passwords(
         account_command(info["uid"]) +
         ["/usr/sbin/sysadminctl", "-screenLock", "off", "-password", "-"],
-        [station_password(info)], lambda: None, timeout=60,
+        [station_password(info)], timeout=60,
     )
     if code:
         raise RuntimeError(f"Screen lock configuration failed ({code})")
@@ -2182,7 +2443,7 @@ def password_verdict(info, deadline):
     try:
         code, output = run_with_passwords(
             ["/usr/bin/dscl", ".", "-authonly", info["user"]], [station_password(info)],
-            lambda: None, timeout=time_left(deadline, 30),
+            timeout=time_left(deadline, 30),
         )
     except (OSError, TimeoutError):
         return "unknown"
@@ -2346,8 +2607,6 @@ def station_operation(operation, request):
     if operation == "station-account":
         return station_account(n)
     info = station_info(n)
-    if operation == "station-status":
-        return station_status(info)
     if operation == "station-baseline":
         return station_baseline(info)
     if operation == "station-sweep":
@@ -2409,6 +2668,23 @@ def dispatch(request):
         raise ValueError("Unknown operation")
 
 
+# Everything station_worker can run as a station account: (info, deadline, publish, ...).
+STATION_WORKERS = {
+    "drive-mounted": worker_drive_mounted,
+    "directories": worker_directories,
+    "launch-agents": worker_launch_agents,
+    "trust": worker_trust,
+    # The worker stops 2 s short of its supervisor's deadline to deliver its counters.
+    "reclaim": lambda info, deadline, publish: reclaim_station_files(info, deadline - 2, publish),
+    "remove-agents": lambda info, deadline, publish, names: remove_station_agents(
+        info, names, deadline, publish,
+    ),
+    "kill": lambda info, deadline, publish, entries: kill_station_processes(
+        info, entries, deadline, publish,
+    ),
+}
+
+
 def main():
     if sys.platform != "darwin" or os.getuid() != 0:
         raise RuntimeError("The guest controller runs only as root inside a macOS VM")
@@ -2428,4 +2704,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == [STATION_WORKER]:
+        run_station_worker()
+    else:
+        main()

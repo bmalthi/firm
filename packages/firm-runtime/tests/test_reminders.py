@@ -3,6 +3,7 @@ import json
 import pytest
 
 from firm_runtime.errors import FirmError
+from firm_runtime.reminders import cancel_for_role
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import ORDINARY_PRIORITY, Store
 
@@ -127,12 +128,50 @@ def test_expired_activation_cannot_schedule(system):
         runtime.tools(first.token).set_reminder(1100, "Follow up", "schedule")
 
 
-def test_note_length_is_bounded_at_4096_characters(system):
+def test_note_length_is_bounded_at_4096_utf8_bytes(system):
     runtime, first, _ = system
     tools = runtime.tools(first.token)
     tools.set_reminder(1100, "x" * 4096, "max-note")
-    with pytest.raises(FirmError, match="4096 characters"):
+    with pytest.raises(FirmError, match="4096 UTF-8 bytes"):
         tools.set_reminder(1200, "x" * 4097, "too-long")
+    with pytest.raises(FirmError, match="4096 UTF-8 bytes"):
+        tools.set_reminder(1200, "😀" * 1025, "too-wide")
+
+
+def test_a_largest_multibyte_note_still_releases_at_admission(system):
+    runtime, first, now = system
+    note = "😀" * 1024
+    runtime.tools(first.token).set_reminder(1100, note, "wide")
+    runtime.finish(first.activation_id)
+    now[0] = 1200
+    due = runtime.admit()
+    assert due is not None and due.employee_id == first.employee_id
+    with runtime.store.read() as db:
+        (body,) = db.execute(
+            "SELECT body FROM messages WHERE body LIKE 'Scheduled self-reminder\n\n%'"
+        ).fetchone()
+    assert note in body
+
+
+@pytest.mark.parametrize("due", [1e15, 253402300800, -1])
+def test_due_time_must_render_as_a_date(system, due):
+    runtime, first, _ = system
+    with pytest.raises(FirmError, match="253402300799"):
+        runtime.tools(first.token).set_reminder(due, "Follow up", "schedule")
+
+
+def test_cancel_for_role_cancels_only_that_roles_pending_reminders(system):
+    runtime, first, now = system
+    tools = runtime.tools(first.token)
+    kept = tools.set_reminder(1100, "Mine", "mine")
+    child = tools.hire("child", "Help", "hire")["employee_id"]
+    runtime.reminders.set(child, 1100, "Child one", "one")
+    runtime.reminders.set(child, 1200, "Child two", "two")
+    with runtime.store.transaction() as db:
+        assert cancel_for_role(db, child, now[0]) == 2
+    with runtime.store.read() as db:
+        states = dict(db.execute("SELECT reminder_id,state FROM reminders").fetchall())
+    assert states == {kept["reminder_id"]: "pending", "r2": "cancelled", "r3": "cancelled"}
 
 
 def test_at_most_100_pending_reminders_per_employee(system):

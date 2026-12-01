@@ -161,21 +161,58 @@ def _write_host_record(path: Path, value: dict) -> None:
     path.chmod(0o600)
 
 
-def _read_host_record(path: Path) -> dict | None:
+def _read_private_text(path: Path, limit: int) -> str | None:
+    """Read a small owner-only regular file through one descriptor, or None.
+
+    The checks run on the opened descriptor, so a file swapped between a check
+    and the read cannot be substituted; links are refused rather than followed.
+    """
     try:
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            return None
-        value = json.loads(path.read_text(encoding="utf-8"))
-        if (
-            not isinstance(value, dict)
-            or not all(type(value.get(key)) is int for key in ("pid", "mcp_port", "console_port"))
-            or not isinstance(value.get("firm_id"), str)
-            or not isinstance(value.get("console_scope"), str)
-        ):
-            return None
-        return value
-    except (OSError, ValueError, json.JSONDecodeError):
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) & 0o077
+            ):
+                return None
+            return stream.read(limit).decode("utf-8")
+    except (OSError, UnicodeError):
+        return None
+
+
+def _read_console_key(durable: Path) -> str | None:
+    text = _read_private_text(durable / "console-key", 128)
+    key = text.strip() if text is not None else ""
+    return key if re.fullmatch(r"[A-Za-z0-9_-]{43}", key) else None
+
+
+def _read_host_record(path: Path) -> dict | None:
+    text = _read_private_text(path, 64 * 1024)
+    if text is None:
+        return None
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    if (
+        not isinstance(value, dict)
+        or not all(type(value.get(key)) is int for key in ("pid", "mcp_port", "console_port"))
+        or not isinstance(value.get("firm_id"), str)
+        or not isinstance(value.get("console_scope"), str)
+    ):
+        return None
+    return value
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects so the console cookie is only ever sent to the probed port."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
@@ -184,21 +221,8 @@ def _console_read(record: dict, durable: Path, endpoint: str) -> dict | None:
         os.kill(record["pid"], 0)
     except (OSError, TypeError):
         return None
-    key_path = durable / "console-key"
-    try:
-        descriptor = os.open(key_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(descriptor, "r", encoding="ascii") as stream:
-            info = os.fstat(stream.fileno())
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.getuid()
-                or stat.S_IMODE(info.st_mode) & 0o077
-            ):
-                return None
-            key = stream.read(128).strip()
-    except (OSError, UnicodeError):
-        return None
-    if re.fullmatch(r"[A-Za-z0-9_-]{43}", key) is None:
+    key = _read_console_key(durable)
+    if key is None:
         return None
     expected_scope = console_scope(durable / "firm.sqlite3", record["firm_id"])
     if record.get("console_scope") != expected_scope:
@@ -209,8 +233,9 @@ def _console_read(record: dict, durable: Path, endpoint: str) -> dict | None:
         f"http://127.0.0.1:{port}{endpoint}",
         headers={"Host": f"127.0.0.1:{port}", "Cookie": cookie},
     )
+    opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with urllib.request.urlopen(request, timeout=0.5) as response:
+        with opener.open(request, timeout=0.5) as response:
             # A startup error carries its cause's text, such as a command's stderr.
             value = json.loads(response.read(256 * 1024))
             return value if response.status == 200 and isinstance(value, dict) else None
@@ -412,6 +437,7 @@ def serve(
                     while True:
                         firm_state = runtime.status()["state"]
                         infrastructure_state = None
+                        waited = False
                         if startup_failure:
                             with runtime.store.read() as db:
                                 host = db.execute(
@@ -424,6 +450,7 @@ def serve(
                         if (
                             wait_for_resume
                             and not start_pending
+                            and not shutdown
                             and firm_state == "stopped"
                             and (not startup_failure or infrastructure_state == "stopped")
                         ):
@@ -433,14 +460,18 @@ def serve(
                                     "cause, then retry."
                                 )
                             resume, close = host_control.consume()
+                            waited = True
                             if close:
                                 print("The owner closed the Firm host.", flush=True)
                                 return
                             if resume:
                                 start_pending = True
-                        if startup_failure and (
-                            firm_state not in {"stopping", "stopped"}
-                            or infrastructure_state != "stopped"
+                        # A forced stop already in progress finishes through tick(); asking
+                        # again every second would only rewrite the same stopping state.
+                        if (
+                            startup_failure
+                            and firm_state != "stopping"
+                            and (firm_state != "stopped" or infrastructure_state != "stopped")
                         ):
                             try:
                                 dispatcher.stop(force=True)
@@ -523,7 +554,8 @@ def serve(
                             if not wait_for_resume:
                                 print("The firm is stopped; closing the host.", flush=True)
                                 return
-                            continue
+                            if waited:
+                                continue  # consume() already paced this pass.
                         time.sleep(1)
                 finally:
                     for sig, handler in previous.items():
@@ -640,8 +672,9 @@ def launch_local_host(
                     existing["console_port"],
                 )
     url = f"http://127.0.0.1:{actual_console}/"
-    key_path = durable / "console-key"
-    key = key_path.read_text(encoding="ascii").strip()
+    key = _read_console_key(durable)
+    if key is None:
+        raise FirmError(f"The console key in {durable} is missing or not a private owner file")
     result = {
         "pid": pid,
         "mcp_port": actual_mcp,

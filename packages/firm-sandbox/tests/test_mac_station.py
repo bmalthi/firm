@@ -162,7 +162,7 @@ def station(tmp_path, monkeypatch):
         "relays": [],
     }
 
-    def relay(binding, *, recovery_only=False):
+    def relay(binding, *, recovery_only=False, persist="yes"):
         connection = FakeRelay(helper["state"], helper["apps"])
         helper["relays"].append((binding, recovery_only, connection))
         return connection
@@ -1097,12 +1097,80 @@ def test_relay_argv_keeps_control_account_keys_and_sudo_out_of_the_guest(tmp_pat
     assert "lima-mac" in argv and "sudo" not in " ".join(argv)
     assert argv[argv.index("-F") + 1] == str(root / "lima" / "mac" / "ssh.config")
     # One persistent connection in the Mac's runtime carries every relay as a channel.
-    assert "-oControlMaster=auto" in argv and "-oControlPersist=yes" in argv
+    # An owner probe is often a CLI that exits at once: a master it starts lasts a minute.
+    assert "-oControlMaster=auto" in argv and "-oControlPersist=60" in argv
     assert f"-oControlPath={root / 'lima' / 'mac' / 'relay.sock'}" in argv
     assert options == {"recovery_only": True}
     assert binding == {
         "firm_id": "test-firm", "role_id": "owner-probe", "lease_id": "owner-probe",
     }
+    # A lease's relays keep the master the runtime shares across every station; nothing
+    # a station does closes it (MacVM does, when the guest stops).
+    station._relay({"firm_id": "test-firm", "role_id": "r-e1", "lease_id": LEASE})
+    lease_argv = captured[1][0]
+    assert "-oControlPersist=yes" in lease_argv
+    assert not any(argument in ("-O", "exit") for argument in argv + lease_argv)
+
+
+def test_a_release_racing_another_process_finds_its_lease_gone(station, monkeypatch):
+    import firm_sandbox.mac_station as module
+
+    acquire(station)
+    # As another process sees this lease: its record, while that process holds the lock.
+    holder, station._held = station._held["lock"], None
+    record = station.root / "leases" / f"{LEASE}.json"
+    locked = module.station_lock
+
+    def released_meanwhile(locks, number):
+        # The holder's release finished between the check and the lock.
+        record.unlink()
+        (station.root / DIRTY_MARKER).unlink()
+        os.close(holder)
+        return locked(locks, number)
+
+    monkeypatch.setattr(module, "station_lock", released_meanwhile)
+    assert station.release(LEASE) == {"status": "ok", "lease_id": LEASE, "gone": True}
+    lock_is_free(station)
+
+
+def test_recovery_reads_only_what_the_lock_holder_left(station, monkeypatch):
+    import firm_sandbox.mac_station as module
+
+    acquire(station)
+    os.close(station._held["lock"])
+    station._held = None
+    locked = module.station_lock
+
+    def released_meanwhile(locks, number):
+        # A release in another process removed the marker and record just before.
+        (station.root / DIRTY_MARKER).unlink()
+        (station.root / "leases" / f"{LEASE}.json").unlink()
+        return locked(locks, number)
+
+    monkeypatch.setattr(module, "station_lock", released_meanwhile)
+    assert station.recover(confirm_cleanup=True) == {
+        "status": "ok", "clean": True, "recovered": False,
+    }
+    lock_is_free(station)
+
+
+def test_status_of_a_record_released_while_it_is_read_is_not_an_error(station, monkeypatch):
+    import firm_sandbox.mac_station as module
+
+    acquire(station)
+    station.release(LEASE)
+    record = station.root / "leases" / f"{OTHER}.json"
+    record.write_text(json.dumps({"lease_id": OTHER, "role_id": "r-e2", "acquired_at": 1.0}))
+    record.chmod(0o600)
+
+    def removed(path):
+        path.unlink()
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(module, "read_record", removed)
+    status = station.status()
+    assert status["lease_id"] is None and status["held"] is False
+    assert status["dirty"] is False
 
 
 def test_no_relay_is_opened_through_a_runtime_the_mac_refuses(tmp_path, monkeypatch):

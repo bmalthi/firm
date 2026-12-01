@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import tomllib
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -16,6 +17,13 @@ from firm_runtime.cli import main
 from firm_runtime.lifecycle import validate_config
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import Store
+
+
+@contextmanager
+def _connect(path):
+    """Commit or roll back like sqlite3's own context manager, then also close."""
+    with closing(sqlite3.connect(path)) as connection, connection:
+        yield connection
 
 
 def _ports():
@@ -162,11 +170,11 @@ def test_database_initialization_state_distinguishes_safe_partial_and_live_data(
     assert database_initialization_state(database_path) == "missing"
     Runtime(Store(database_path))
     assert database_initialization_state(database_path) == "partial"
-    with sqlite3.connect(database_path) as connection:
+    with _connect(database_path) as connection:
         connection.execute("CREATE TABLE unrecognized (value TEXT)")
         connection.execute("INSERT INTO unrecognized VALUES ('keep')")
     assert database_initialization_state(database_path) == "invalid"
-    with sqlite3.connect(database_path) as connection:
+    with _connect(database_path) as connection:
         connection.execute("DROP TABLE unrecognized")
     runtime = Runtime(Store(database_path))
     runtime.lifecycle.initialize(
@@ -180,6 +188,26 @@ def test_database_initialization_state_distinguishes_safe_partial_and_live_data(
         ),
     )
     assert database_initialization_state(database_path) == "initialized"
+
+
+def test_a_fresh_database_from_this_or_an_older_runtime_is_partial(tmp_path):
+    from firm_runtime.setup_check import database_initialization_state
+
+    database_path = tmp_path / "durable" / "firm.sqlite3"
+    Store(database_path)
+    with _connect(database_path) as connection:
+        names = [row[0] for row in connection.execute("SELECT name FROM runtime_secrets")]
+    assert names == ["file_server_identity"]
+    assert database_initialization_state(database_path) == "partial"
+    # An older runtime seeded only the secret that file_server_identity is copied from.
+    with _connect(database_path) as connection:
+        connection.execute("UPDATE runtime_secrets SET name='discovery_cursor'")
+    assert database_initialization_state(database_path) == "partial"
+    Store(database_path)
+    assert database_initialization_state(database_path) == "partial"
+    with _connect(database_path) as connection:
+        connection.execute("INSERT INTO runtime_secrets VALUES('unexpected','x')")
+    assert database_initialization_state(database_path) == "invalid"
 
 
 def _snapshot(root):
@@ -465,6 +493,55 @@ def test_check_reports_unapplied_config_and_malformed_credentials_without_secret
     assert str(credential) not in serialized
 
 
+@pytest.mark.parametrize("llm_enabled", [True, False])
+def test_check_validates_an_account_only_the_llm_clis_use(
+    tmp_path, monkeypatch, capsys, llm_enabled
+):
+    directory = tmp_path / "demo"
+    directory.mkdir()
+    good = tmp_path / "codex.json"
+    good.write_text(json.dumps({"tokens": {"access_token": "a", "refresh_token": "r"}}))
+    good.chmod(0o600)
+    broken = tmp_path / "reviewer.json"
+    broken.write_text("not a credential")
+    broken.chmod(0o600)
+    (directory / "mandate.md").write_text("Build.\n")
+    (directory / "firm.toml").write_text(
+        'max_active = 1\nstaffing = false\nfounder_profile = "codex"\n'
+        '[profiles.codex]\nprovider = "codex"\nmodel = "gpt-5.6-sol"\n'
+        'effort = "medium"\naccounts = ["personal"]\n'
+        f'[accounts.personal]\nprovider = "codex"\nmax_active = 1\nauth_file = "{good}"\n'
+        f'[accounts.reviewer]\nprovider = "codex"\nmax_active = 1\nauth_file = "{broken}"\n'
+        f"[llm]\nenabled = {'true' if llm_enabled else 'false'}\n"
+    )
+    (directory / "sandbox.toml").write_text('[firm]\nid = "demo"\n')
+
+    report = _invoke(monkeypatch, capsys, directory, fails=llm_enabled)
+
+    checks = _checks(report)
+    assert checks["credential:personal"]["status"] == "good"
+    if llm_enabled:
+        assert checks["credential:reviewer"]["status"] == "failure"
+        assert checks["credential:reviewer"]["code"] == "credential_invalid"
+    else:
+        assert checks["credential:reviewer"]["status"] == "skipped"
+
+
+def test_configured_account_profiles_covers_profile_and_llm_only_accounts():
+    from firm_runtime.setup_check import configured_account_profiles
+
+    profile = {"provider": "codex", "accounts": ["personal"]}
+    config = {
+        "profiles": {"codex": profile, "controlled": {}},
+        "accounts": {"personal": {}, "reviewer": {}},
+        "llm": {"enabled": True},
+    }
+    assert configured_account_profiles(config) == {"personal": profile, "reviewer": None}
+    config["llm"]["enabled"] = False
+    assert configured_account_profiles(config) == {"personal": profile}
+    assert configured_account_profiles({"profiles": {"controlled": {}}}) == {}
+
+
 def test_check_nul_credential_path_reports_safe_failure(tmp_path, monkeypatch, capsys):
     directory = tmp_path / "demo"
     directory.mkdir()
@@ -584,6 +661,6 @@ def test_database_initialization_state_rejects_missing_view_and_corrupt_sidecar(
     assert database_initialization_state(database_path) == "invalid"
     sequence.write_text("1\n")
     assert database_initialization_state(database_path) == "initialized"
-    with sqlite3.connect(database_path) as connection:
+    with _connect(database_path) as connection:
         connection.execute("DROP VIEW scheduling_opportunities")
     assert database_initialization_state(database_path) == "invalid"

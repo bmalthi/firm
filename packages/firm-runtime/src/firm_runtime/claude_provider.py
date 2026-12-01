@@ -12,7 +12,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from firm_sandbox import Layout, RunSpec
 
-from . import claude_auth, claude_launch, credential_mirror
+from . import claude_auth, claude_launch, credential_mirror, guest_support
 from .credential_store import access_credentials
 from .provider_contract import (
     ErrorKind,
@@ -206,6 +206,7 @@ class ClaudeProvider:
             },
             secrets={
                 "credential-mirror": Path(credential_mirror.__file__).read_bytes(),
+                "guest-support": Path(guest_support.__file__).read_bytes(),
                 "activation-token": invocation.token.encode(),
                 "role-instructions": instructions.encode(),
                 "claude-auth": access_credentials("claude", auth),
@@ -240,7 +241,7 @@ class ClaudeProvider:
             raise ProviderSetupError(
                 category="config", code="provider_mismatch", message="summary provider mismatch"
             )
-        model = request.model or self.model
+        model = resolve_model(self.name, request.model) if request.model else self.model
         effort = request.effort or self.effort
         if effort not in PROVIDER_DEFINITIONS["claude"].supported_efforts:
             raise ProviderSetupError(
@@ -311,6 +312,7 @@ class ClaudeProvider:
             },
             secrets={
                 "credential-mirror": Path(credential_mirror.__file__).read_bytes(),
+                "guest-support": Path(guest_support.__file__).read_bytes(),
                 "claude-auth": access_credentials("claude", auth),
                 "claude-launcher": Path(claude_launch.__file__).read_bytes(),
                 "summary-token": request.start_token.encode(),
@@ -385,7 +387,9 @@ def _error(
         "process_exit": "Claude exited before completing the turn",
         "invalid_output": "Claude did not produce a valid completed turn",
     }
-    category = "config" if kind == "launcher_setup" else category_for_code(code)
+    # A launcher setup failure is local to one role's sandbox (a replaced session link,
+    # a full disk): it never names a shared configuration fault, so it holds nothing.
+    category = "unknown" if kind == "launcher_setup" else category_for_code(code)
     return ProviderError(
         kind=kind,
         category=category,

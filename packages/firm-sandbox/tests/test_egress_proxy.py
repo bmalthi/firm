@@ -17,10 +17,15 @@ import pytest
 
 from firm_sandbox.egress_proxy import (
     BASELINE_HOSTS,
+    PROVIDER_BASELINE_HOSTS,
+    TOOLING_BASELINE_HOSTS,
     EgressProxy,
+    NotTLS,
     RequestLog,
     Summary,
+    client_hello,
     connect_public,
+    literal,
     matches,
     permitted,
     pipe,
@@ -90,11 +95,14 @@ class Continue(socketserver.BaseRequestHandler):
         self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
 
 
+RELEASE = threading.Event()  # Set once a test is over: lets held origins go.
+
+
 class Deaf(socketserver.BaseRequestHandler):
     """An origin that accepts the connection and never reads from it."""
 
     def handle(self):
-        time.sleep(3)
+        RELEASE.wait(10)
 
 
 def serve(handler):
@@ -108,9 +116,11 @@ def serve(handler):
 @pytest.fixture
 def servers():
     Origin.received = []
+    RELEASE.clear()
     running = {"echo": serve(Echo), "origin": serve(Origin), "stall": serve(Stall),
                "continue": serve(Continue), "deaf": serve(Deaf)}
     yield {name: server.server_address[1] for name, server in running.items()}
+    RELEASE.set()
     for server in running.values():
         server.shutdown()
         server.server_close()
@@ -169,10 +179,10 @@ def hello(name=None, *, records=1, extensions=None):
     body = (b"\x03\x03" + bytes(32) + b"\x00" + b"\x00\x02\x13\x01" + b"\x01\x00"
             + size(extensions))
     handshake = b"\x01" + len(body).to_bytes(3, "big") + body
-    step = -(-len(handshake) // records)
+    bounds = [len(handshake) * index // records for index in range(records + 1)]
     return b"".join(
-        b"\x16\x03\x01" + size(part)
-        for part in (handshake[index:index + step] for index in range(0, len(handshake), step))
+        b"\x16\x03\x01" + size(handshake[start:end])
+        for start, end in zip(bounds, bounds[1:], strict=False)
     )
 
 
@@ -240,6 +250,20 @@ def records(tmp_path, count=1):
     raise AssertionError("the proxy wrote no log record")
 
 
+def settle(proxy):
+    """Return once the proxy's loop has run every callback scheduled before this call."""
+    done = threading.Event()
+    proxy._loop.call_soon_threadsafe(done.set)
+    assert done.wait(5)
+
+
+def until(condition, timeout=5):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition never held"
+        time.sleep(0.005)
+
+
 def connect(proxy, target, *extra):
     connection = socket.create_connection(("127.0.0.1", proxy.port), timeout=5)
     connection.sendall(f"CONNECT {target} HTTP/1.1\r\n".encode() + b"".join(extra) + b"\r\n")
@@ -270,6 +294,30 @@ def test_baseline_is_sorted_valid_and_carries_the_provider_and_registry_hosts():
                  "pypi.org", "files.pythonhosted.org", "registry-1.docker.io", "ghcr.io",
                  "ports.ubuntu.com", "objects.githubusercontent.com"):
         assert permitted(host, BASELINE_HOSTS), host
+
+
+def test_the_baseline_is_the_provider_tranche_and_the_tooling_tranche():
+    from firm_sandbox.models import host_entries
+
+    for tranche in (PROVIDER_BASELINE_HOSTS, TOOLING_BASELINE_HOSTS):
+        assert tranche == host_entries(tranche)
+    assert not set(PROVIDER_BASELINE_HOSTS) & set(TOOLING_BASELINE_HOSTS)
+    assert BASELINE_HOSTS == tuple(sorted({*PROVIDER_BASELINE_HOSTS, *TOOLING_BASELINE_HOSTS}))
+    assert PROVIDER_BASELINE_HOSTS == (
+        "*.anthropic.com", "*.chatgpt.com", "*.claude.com", "*.openai.com", "chatgpt.com",
+        "daily-cloudcode-pa.googleapis.com", "www.googleapis.com",
+    )
+    for host in ("github.com", "pypi.org", "registry.npmjs.org", "registry-1.docker.io",
+                 "ghcr.io", "deb.debian.org", "nodejs.org", "formulae.brew.sh"):
+        assert permitted(host, TOOLING_BASELINE_HOSTS), host
+        assert not permitted(host, PROVIDER_BASELINE_HOSTS), host
+
+
+def test_a_providers_only_baseline_keeps_the_models_and_drops_the_tooling(start):
+    proxy = start(baseline=PROVIDER_BASELINE_HOSTS)
+    assert tunnel(proxy, "api.anthropic.com").startswith(b"HTTP/1.1 200")
+    assert b" 403 " in tunnel(proxy, "pypi.org")
+    assert not proxy.listed("github.com") and start().listed("github.com")
 
 
 def test_uv_installer_redirect_host_is_allowed_without_wildcarding_astral():
@@ -392,7 +440,14 @@ def test_missing_or_wrong_credentials_get_407_and_are_logged_as_unknown(
     (b"CONNECT 127.1:443 HTTP/1.1", "literal_address"),
     (b"CONNECT [::1]:443 HTTP/1.1", "literal_address"),
     (b"GET http://2130706433/ HTTP/1.1", "literal_address"),
+    # Hex and octal spellings the resolver would read as addresses.
+    (b"CONNECT 1.1.1.0x1:443 HTTP/1.1", "literal_address"),
+    (b"CONNECT 0x7f.0x0.0x0.0x1:443 HTTP/1.1", "literal_address"),
+    (b"GET http://0x7f000001/ HTTP/1.1", "literal_address"),
+    (b"CONNECT [::ffff:127.0.0.1]:443 HTTP/1.1", "literal_address"),
+    (b"CONNECT [64:ff9b::808:808]:443 HTTP/1.1", "literal_address"),
     (b"CONNECT localhost:443 HTTP/1.1", "bad_host"),
+    (b"CONNECT api.anthropic.com..:443 HTTP/1.1", "bad_host"),
     (b"CONNECT private.example:443 HTTP/1.1", "private_address"),
 ])
 def test_ports_literals_and_private_names_are_refused_in_either_mode(
@@ -429,6 +484,21 @@ def test_only_the_public_addresses_of_a_name_are_dialed(start):
     b"GET http://pypi.org/ HTTP/1.1\r\nAccept: */*\nHost: evil.example\r\n",
     b"GET http://pypi.org/ HTTP/1.1\r\nAccept: */*\rHost: evil.example\r\n",
     b"GET http://pypi.org/ HTTP/1.1\r\nBad Name: x\r\n",
+    # The request line: a method token, a visible target, HTTP/1.0 or HTTP/1.1.
+    b" http://pypi.org/ HTTP/1.1\r\n",
+    b"G@T http://pypi.org/ HTTP/1.1\r\n",
+    b"GET http://pypi.org/ HTTP/1.999\r\n",
+    b"GET http://pypi.org/ HTTP/2.0\r\n",
+    b"GET http://pypi.org/ http/1.1\r\n",
+    b"GET http://pypi.org/\tunlisted.example HTTP/1.1\r\n",
+    b"GET http://pypi.org/\x7f HTTP/1.1\r\n",
+    b"GET http://pypi.org/\xe9 HTTP/1.1\r\n",
+    b"CONNECT api.anthropic.com\t:443 HTTP/1.1\r\n",
+    # Header values: only optional whitespace is trimmed, and no control character passes.
+    b"GET http://pypi.org/ HTTP/1.1\r\nAccept: a\x00b\r\n",
+    b"GET http://pypi.org/ HTTP/1.1\r\nAccept: \x0bx\r\n",
+    b"GET http://pypi.org/ HTTP/1.1\r\nAccept: x\x7f\r\n",
+    b"POST http://pypi.org/ HTTP/1.1\r\nContent-Length: \x0c5\r\n",
 ])
 def test_malformed_requests_are_refused_without_a_record_or_a_dial(start, tmp_path, head):
     proxy = start()
@@ -469,6 +539,23 @@ def test_exactly_one_request_and_its_body_reach_the_origin(start):
     assert b"unlisted.example" not in received and answer.startswith(b"HTTP/1.1 200 OK")
 
 
+def test_hop_by_hop_headers_and_those_connection_names_stop_at_the_proxy(start):
+    proxy = start()
+    ask(
+        proxy,
+        b"POST http://pypi.org/upload HTTP/1.1\r\nConnection: X-Secret , keep-alive,"
+        b"content-length\r\nX-Secret: 1\r\nKeep-Alive: timeout=5\r\nTE: trailers\r\n"
+        b"Trailer: X-Sum\r\nUpgrade: websocket\r\nProxy-Debug: on\r\nAccept: */*\r\n"
+        b"Content-Length: 5\r\nUser-Agent:  \t spaced\tout \r\n" + credentials("analyst"),
+        body=b"hello",
+    )
+    # Content-Length frames the one body forwarded, whatever Connection says of it.
+    assert Origin.received == [
+        b"POST /upload HTTP/1.1\r\nHost: pypi.org\r\nAccept: */*\r\nContent-Length: 5\r\n"
+        b"User-Agent: spaced\tout\r\nConnection: close\r\n\r\nhello"
+    ]
+
+
 # ---- the TLS destination ----------------------------------------------------------------
 
 
@@ -479,17 +566,26 @@ def test_the_server_name_matches_without_regard_to_case(start, first):
     assert ask(proxy, head, body=first) == b"HTTP/1.1 200 Connection established\r\n\r\n" + first
 
 
-def test_a_client_hello_spread_over_records_is_read_whole(start):
+@pytest.mark.parametrize("count", [3, 16])
+def test_a_client_hello_spread_over_records_is_read_whole(start, count):
     proxy = start()
-    first = hello("api.anthropic.com", records=3)
+    first = hello("api.anthropic.com", records=count)
     head = b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n" + credentials("analyst")
     assert ask(proxy, head, body=first).endswith(first)
+
+
+def altered(data, start, replacement):
+    return data[:start] + replacement + data[start + len(replacement):]
 
 
 @pytest.mark.parametrize(("first", "reason"), [
     (hello("unlisted.example"), "sni_mismatch"),
     (hello("evil.api.anthropic.com"), "sni_mismatch"),
+    (hello("api.anthropic.com.."), "sni_mismatch"),
     (hello(None), "sni_mismatch"),
+    (hello("api.anthropic.com", records=17), "not_tls"),
+    (altered(hello("api.anthropic.com"), 1, b"\x03\x05"), "not_tls"),  # record version
+    (altered(hello("api.anthropic.com"), 9, b"\x03\x05"), "not_tls"),  # ClientHello version
     (b"GET / HTTP/1.1\r\nHost: unlisted.example\r\n\r\n", "not_tls"),
     (b"\x16\x03\x01\x00\x05\x02\x00\x00\x01\x00", "not_tls"),
     (hello("api.anthropic.com")[:20], "not_tls"),
@@ -515,6 +611,58 @@ def test_the_client_hello_parser_refuses_every_length_that_does_not_fit(name):
     with pytest.raises(NotTLS):
         server_name(handshake[4:])
     assert server_name(hello("api.anthropic.com")[9:]) == "api.anthropic.com"
+
+
+def test_a_client_hello_in_one_byte_records_costs_sixteen_records_and_no_more():
+    # A ClientHello declaring 65,000 bytes, within the limit, sent one byte per record.
+    handshake = b"\x01" + (65_000).to_bytes(3, "big") + bytes(65_000)
+    stream = b"".join(b"\x16\x03\x01\x00\x01" + bytes([byte]) for byte in handshake)
+
+    async def run():
+        reader = asyncio.StreamReader()
+        reader.feed_data(stream)
+        reader.feed_eof()
+        with pytest.raises(NotTLS, match="too many records"):
+            await client_hello(reader)
+        return len(await reader.read())
+
+    assert asyncio.run(run()) == len(stream) - 16 * 6
+
+
+@pytest.mark.parametrize(("host", "expected"), [
+    ("1.1.1.1", True), ("127.1", True), ("2130706433", True), ("1.1.1.0x1", True),
+    ("0x7f.0x0.0x0.0x1", True), ("0x7f000001", True), ("::1", True), ("64:ff9b::808:808", True),
+    ("api.anthropic.com", False), ("0x1.example", False), ("a.0x1g", False),
+])
+def test_every_spelling_of_an_address_is_a_literal(host, expected):
+    assert literal(host) is expected
+
+
+@pytest.mark.parametrize("reason", [None, "revoked", "egress_off"])
+def test_the_idle_reason_never_overrides_a_revocation_or_cutoff(tmp_path, reason):
+    proxy = EgressProxy(port=0, role="analyst", log=RequestLog(tmp_path / "log"), idle=0.01)
+
+    class Silent:
+        async def read(self, size):
+            await asyncio.Event().wait()
+
+    class Writer:
+        def write(self, chunk):
+            pass
+
+        async def drain(self):
+            pass
+
+    async def run():
+        upload = {"bytes_up": 0, "reason": reason}
+        assert await proxy._upload(Silent(), Writer(), upload, b"head", 5, [0]) is False
+        relay = {"reason": reason}
+        loop = asyncio.get_running_loop()
+        down = asyncio.create_task(asyncio.Event().wait())
+        await proxy._until_done(down, None, [loop.time()], relay)
+        return upload["reason"], relay["reason"]
+
+    assert asyncio.run(run()) == (reason or "idle", reason or "idle")
 
 
 # ---- revocation ---------------------------------------------------------------------------
@@ -546,11 +694,7 @@ def test_a_tunnel_revoked_before_its_client_hello_forwards_nothing(start, tmp_pa
     with connect(proxy, "unlisted.example:443", credentials("analyst")) as connection:
         assert read_head(connection) == b"HTTP/1.1 200 Connection established\r\n\r\n"
         proxy.set_granted([])
-        time.sleep(0.1)
-        try:
-            connection.sendall(hello("unlisted.example"))
-        except OSError:
-            pass  # Already closed: the point of the test.
+        # The proxy ends the tunnel while it still waits for the hello.
         assert read_all(connection) == b""
     (record,) = records(tmp_path)
     assert (record["allowed"], record["reason"], record["bytes_up"]) == (False, "revoked", 0)
@@ -673,7 +817,7 @@ def test_revoking_one_host_leaves_a_relay_to_another_open(start):
         while len(received) < len(first):
             received += connection.recv(65536)
         proxy.set_granted([])
-        time.sleep(0.1)
+        settle(proxy)  # The revocation has looked at every relay.
         connection.sendall(b"still open")
         assert connection.recv(64) == b"still open"
 
@@ -681,8 +825,24 @@ def test_revoking_one_host_leaves_a_relay_to_another_open(start):
 # ---- idle relays ----------------------------------------------------------------------------
 
 
+def test_the_idle_watch_counts_silence_from_the_last_bytes_either_way():
+    from firm_sandbox.egress_proxy import idle_watch
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        await asyncio.wait_for(idle_watch([loop.time() - 1], 0.2), 0.1)  # Idle already.
+        activity = [loop.time()]
+        watch = asyncio.create_task(idle_watch(activity, 0.2))
+        await asyncio.sleep(0.1)
+        activity[0] = moved = loop.time()  # Bytes moved: the watch starts over.
+        await watch
+        return loop.time() - moved
+
+    assert asyncio.run(run()) >= 0.2
+
+
 def test_a_silent_tunnel_closes_after_the_idle_time(start, tmp_path):
-    proxy = start(idle=0.3)
+    proxy = start(idle=0.4)  # Well past the pings' pace below.
     first = hello("api.anthropic.com")
     with connect(proxy, "api.anthropic.com:443", credentials("analyst")) as connection:
         read_head(connection)
@@ -817,6 +977,55 @@ def test_a_taken_port_fails_the_start(start):
         start(port=proxy.port)
 
 
+def test_a_connection_past_the_limit_is_answered_503_and_never_read(
+    start, tmp_path, monkeypatch
+):
+    monkeypatch.setattr("firm_sandbox.egress_proxy.MAX_CONNECTIONS", 1)
+    proxy = start()
+    with socket.create_connection(("127.0.0.1", proxy.port), timeout=5):
+        until(lambda: proxy.connections == 1)
+        with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as refused:
+            answer = read_all(refused)
+    assert answer.startswith(b"HTTP/1.1 503 Service Unavailable")
+    assert b"connection limit" in answer
+    until(lambda: proxy.connections == 0)
+    assert tunnel(proxy, "api.anthropic.com").startswith(b"HTTP/1.1 200")
+    assert [record["host"] for record in records(tmp_path)] == ["api.anthropic.com"]
+
+
+def test_a_request_head_that_never_ends_is_dropped_unrecorded(start, tmp_path, monkeypatch):
+    monkeypatch.setattr("firm_sandbox.egress_proxy.HEAD_TIMEOUT", 0.2)
+    proxy = start()
+    with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as connection:
+        connection.sendall(b"CONNECT api.anthropic.com:443 HTTP/1.1\r\nX-Slow: ")
+        started = time.monotonic()
+        assert read_all(connection) == b""
+        assert time.monotonic() - started < 2
+    until(lambda: proxy.connections == 0)
+    assert not (tmp_path / "egress.jsonl").exists() and proxy.dialed == []
+
+
+def test_a_request_head_past_its_limit_is_dropped_unrecorded(start, tmp_path):
+    proxy = start()
+    with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as connection:
+        try:
+            connection.sendall(b"GET http://pypi.org/ HTTP/1.1\r\nX-Big: " + b"a" * 70_000)
+        except OSError:
+            pass  # The proxy may hang up before taking it all.
+        assert read_all(connection) == b""
+    until(lambda: proxy.connections == 0)
+    assert not (tmp_path / "egress.jsonl").exists() and proxy.dialed == []
+
+
+def test_a_name_that_resolves_only_to_ipv6_is_never_dialed(start, tmp_path):
+    async def resolver(host, port):
+        return ["64:ff9b::5db8:d822", "::ffff:93.184.216.34", "2606:4700:4700::1111"]
+
+    proxy = start(resolver=resolver, allow_hosts=("nat64.example",))
+    assert tunnel(proxy, "nat64.example").startswith(b"HTTP/1.1 403")
+    assert records(tmp_path)[-1]["reason"] == "private_address" and proxy.dialed == []
+
+
 def test_stop_ends_the_listener(start):
     proxy = start()
     assert proxy.alive
@@ -826,20 +1035,134 @@ def test_stop_ends_the_listener(start):
         socket.create_connection(("127.0.0.1", proxy.port), timeout=1).close()
 
 
-def test_summary_is_bounded_with_an_overflow_count():
-    summary = Summary(capacity=2)
+def summary_rows(summary):
+    return {(row["role"], row["host"]): row for row in summary.snapshot()["entries"]}
+
+
+def test_summary_rows_are_shared_fairly_and_what_they_give_up_is_counted():
+    summary = Summary(capacity=4)
+    # One role alone may fill every row.
+    for host in ("one", "two", "three", "four"):
+        summary.request("a", f"{host}.example", True, True)
     summary.request("a", "one.example", True, True)
     summary.request("a", "two.example", False, False)
+    assert len(summary_rows(summary)) == 4 and summary.snapshot()["overflow"] == 0
+    # Another role takes the least recently seen row of the role with the most...
     summary.request("b", "one.example", True, True)
-    summary.request("a", "one.example", True, True)
+    summary.request("b", "two.example", True, True)
+    assert set(summary_rows(summary)) == {
+        ("a", "one.example"), ("a", "two.example"), ("b", "one.example"), ("b", "two.example"),
+    }
+    # ...until it holds as many, when a new host of its own displaces its own oldest.
+    summary.request("b", "three.example", True, True)
     summary.transfer("a", "one.example", 5, 7)
-    summary.transfer("b", "one.example", 5, 7)
-    snapshot = summary.snapshot()
-    assert snapshot["overflow"] == 1
-    rows = {(row["role"], row["host"]): row for row in snapshot["entries"]}
-    assert set(rows) == {("a", "one.example"), ("a", "two.example")}
+    summary.transfer("b", "one.example", 5, 7)  # Given up already: nothing to add to.
+    rows = summary_rows(summary)
+    assert set(rows) == {
+        ("a", "one.example"), ("a", "two.example"), ("b", "two.example"), ("b", "three.example"),
+    }
     assert (rows["a", "one.example"]["requests"], rows["a", "one.example"]["bytes_down"]) == (2, 7)
     assert (rows["a", "two.example"]["denied"], rows["a", "two.example"]["unlisted"]) == (1, 1)
+    # Every request is either in a row or counted as given up.
+    snapshot = summary.snapshot()
+    assert snapshot["overflow"] == 3
+    assert sum(row["requests"] for row in snapshot["entries"]) + snapshot["overflow"] == 9
+
+
+def test_requests_without_credentials_keep_to_a_small_lane_of_their_own():
+    assert Summary(capacity=512).unknown_lane == 32
+    assert Summary(capacity=8).unknown_lane == 1
+    summary = Summary(capacity=64)
+    assert summary.unknown_lane == 4
+    for index in range(10):
+        summary.request("unknown", f"h{index}.example", False, False)
+    for index in range(61):
+        summary.request("analyst", f"a{index}.example", True, True)
+    rows = summary_rows(summary)
+    assert len(rows) == 64
+    assert {host for role, host in rows if role == "unknown"} == {
+        f"h{index}.example" for index in range(6, 10)
+    }
+    assert sum(role == "analyst" for role, _ in rows) == 60
+    assert summary.snapshot()["overflow"] == 7
+
+
+def test_long_hosts_without_credentials_cannot_outgrow_the_summary(start, tmp_path):
+    proxy = start()
+    for index in range(9):
+        host = f"{index}{'a' * 60_000}.example"
+        answer = ask(proxy, f"CONNECT {host}:443 HTTP/1.1\r\n".encode())
+        assert answer.startswith(b"HTTP/1.1 407")
+    entries = proxy.summary.snapshot()["entries"]
+    assert len(entries) == 9 and all(len(row["host"]) == 253 for row in entries)
+    # The control socket's readers stop at 512 KiB; one full table stays far below it.
+    assert len(json.dumps(proxy.summary.snapshot())) < 16 * 1024
+    assert all(len(record["host"]) == 253 for record in records(tmp_path, 9))
+
+
+def test_a_recorded_host_is_cut_to_a_name_length_and_masked_to_visible_ascii():
+    from firm_sandbox.egress_proxy import _bounded_host
+
+    assert _bounded_host("api.anthropic.com") == "api.anthropic.com"
+    assert _bounded_host("a\x00b\xa0c" + "d" * 300) == "a?b?c" + "d" * 248
+
+
+def test_the_fair_table_matches_its_rule_through_any_sequence_of_changes():
+    """Against a plain model: capacity, tiers, max-min shares and least-recent victims."""
+    import random
+
+    from firm_sandbox.egress_proxy import FairTable
+
+    generator = random.Random(6)
+    table, model = FairTable(8), {}  # model: key -> (partition, tier), least recent first
+
+    def size(partition):
+        return sum(place == partition for place, _ in model.values())
+
+    for step in range(5000):
+        partition = generator.randrange(5)
+        tier = partition % 3
+        choice = generator.random()
+        if choice < 0.6:
+            key = step
+            full = len(model) >= 8
+            expendable = max((level for _, level in model.values()), default=None)
+            added, displaced = table.add(key, key, partition, tier)
+            if not full:
+                assert (added, displaced) == (True, None)
+            elif expendable < tier:
+                assert (added, displaced) == (False, None)
+                continue
+            else:
+                victim_partition, victim_tier = model[displaced]
+                assert victim_tier == expendable
+                largest = max(size(place) for place, level in model.values()
+                              if level == expendable)
+                if expendable == tier and size(partition) == largest:
+                    assert victim_partition == partition
+                else:
+                    assert size(victim_partition) == largest
+                assert displaced == next(key for key, (place, _) in model.items()
+                                         if place == victim_partition)
+                del model[displaced]
+            model[key] = (partition, tier)
+        elif model and choice < 0.8:
+            key = generator.choice(list(model))
+            table.touch(key)
+            model[key] = model.pop(key)
+        elif model and choice < 0.9:
+            key = generator.choice(list(model))
+            assert table.remove(key) == key
+            del model[key]
+        elif model:
+            key = generator.choice(list(model))
+            table.move(key, partition, tier)
+            del model[key]
+            model[key] = (partition, tier)
+        assert len(table) == len(model) <= 8
+        assert sorted(table.values()) == sorted(model)
+        for place in range(5):
+            assert table.size(place) == size(place)
 
 
 @pytest.mark.parametrize("failure", ["read", "write"])
@@ -1112,5 +1435,9 @@ def test_public_address_refuses_private_and_host_addresses():
     assert public_address(PUBLIC, local_addresses=set)
     assert not public_address(PUBLIC, local_addresses=lambda: {socket.inet_aton(PUBLIC)})
     for address in ("10.0.0.1", "127.0.0.1", "169.254.169.254", "100.64.0.1", "224.0.0.1",
-                    "0.0.0.0", "::1", "not-an-address"):
-        assert not public_address(address, local_addresses=set)
+                    "0.0.0.0", "240.0.0.1", "255.255.255.255", "198.18.0.1", "192.0.2.1",
+                    "::1", "not-an-address",
+                    # IPv4 only: no IPv6 spelling of any address, public or not.
+                    "::ffff:93.184.216.34", "64:ff9b::5db8:d822", "2002:5db8:d822::1",
+                    "2001:0:5db8:d822::1", "2606:4700:4700::1111"):
+        assert not public_address(address, local_addresses=set), address

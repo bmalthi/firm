@@ -305,13 +305,13 @@ def test_prepare_walks_each_console_then_returns_to_firmvm(tmp_path, monkeypatch
         return {"stations": [], "next": "what the guest asks of the whole enrollment"}
 
     monkeypatch.setattr(enrollment, "install_helper", install)
-    monkeypatch.setattr(
-        enrollment, "_control_credentials",
-        lambda vm, station=None: {
-            "credentials_file": str(vm.root / "enrollment-credentials.txt"),
-            "administrator": "firmvm",
-        },
-    )
+    credentials = vm.root / "enrollment-credentials.txt"
+
+    def written(vm, station=None):
+        credentials.write_text(f"Station password for station {station}\n")
+        return {"credentials_file": str(credentials), "administrator": "firmvm"}
+
+    monkeypatch.setattr(enrollment, "_control_credentials", written)
     monkeypatch.setattr(
         enrollment, "_select_automatic_login", lambda vm, user: setattr(vm, "login", user)
     )
@@ -341,9 +341,16 @@ def test_prepare_walks_each_console_then_returns_to_firmvm(tmp_path, monkeypatch
     assert final["complete"] is False and final["automatic_login"] == "firmvm"
     assert final["su_closed"] is False and "full disk access" in final["next"]
     assert vm._state()["enrollment_progress"]["phase"] == "console"
+    # Closing su again may need the administrator at the console: the file stays.
+    assert final["credentials_file"] == str(credentials) and credentials.exists()
     again = prepare(vm, app, recipe)
     assert again["complete"] is True and again["su_closed"] is True
     assert again["next"] == "Apply the recipe and seal the image."
+    # Nobody types a password into this Mac again, so the file goes and stays gone.
+    assert "credentials_file" not in again and not credentials.exists()
+    finished = prepare(vm, app, recipe)
+    assert finished["complete"] is True and "credentials_file" not in finished
+    assert not credentials.exists()
     assert vm._state()["enrollment_progress"]["phase"] == "complete"
     assert vm._state()["enrollment_progress"]["su_closed"] is True
     assert vm.reboots == 3

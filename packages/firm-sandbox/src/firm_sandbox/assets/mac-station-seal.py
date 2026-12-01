@@ -27,6 +27,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -49,7 +50,9 @@ SYSTEM_PATHS = (Path("/etc/paths"), Path("/etc/paths.d"))
 LEASE_SHELL = Path("/usr/local/libexec/firm-lease-shell")
 LEASE_PATH = "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/opt/homebrew/sbin"
 # Station accounts' zsh startup files: /etc/zshenv sends them to a root-owned
-# ZDOTDIR, so nothing a lease leaves in the home runs in a later lease's shell. The
+# ZDOTDIR, so a ~/.zshrc a lease leaves never runs in a later lease's shell. That is
+# startup hygiene, not isolation: Homebrew and the home's programs are shared and
+# writable, and a later lease that runs one runs what an earlier lease left. The
 # texts are the installer's; a unit test keeps them in step.
 ZSHENV = Path("/etc/zshenv")
 ZSHENV_BLOCK = """# firm-lease begin
@@ -82,7 +85,7 @@ PLATFORM_INSTALL_LOCK = "/var/run/firm-station-add-platform.lock"
 # The one argument that only asks whether an install is running; mac_image.py sends it.
 NO_INSTALL_RUNNING = "--no-install-running"
 WORKER = "--seal-worker"
-PLATFORM_INSTALLER_SHA256 = "ef8052a4f19659c5c5ba2d24de962f2d429f08fe159012c251158f8a5671dd0b"
+PLATFORM_INSTALLER_SHA256 = "db9a186eede200f206ad48bb3a0437d4a3419e39e3a4390b6dbfb8e6459d13fb"
 # The platform installer runs the selected Xcode's xcodebuild as root; no part of an
 # Xcode bundle may be writable by a group or other.
 APPLICATIONS = Path("/Applications")
@@ -174,6 +177,54 @@ def verify_lease_access(stations):
             raise SystemExit(f"The lease command log is unsafe for {station['user']}")
 
 
+# <sys/acl.h>: the rights that let someone change a file or what a directory holds:
+# write or append data (add a file or subdirectory), delete it or a child, and write
+# its attributes, extended attributes, ACL or owner.
+ACL_TYPE_EXTENDED = 0x100
+ACL_EXTENDED_ALLOW = 1
+ACL_WRITE_RIGHTS = (1 << 2, 1 << 4, 1 << 5, 1 << 6, 1 << 8, 1 << 10, 1 << 12, 1 << 13)
+
+
+def has_write_acl(path):
+    """Whether ``path``'s own ACL (never a link's target) allows anyone to change it.
+
+    Mode bits say nothing about an ACL. Only allow entries count: macOS gives its own
+    directories "everyone deny delete", which grants nothing.
+    """
+    import ctypes
+    import errno
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.acl_get_link_np.restype = ctypes.c_void_p
+    libc.acl_get_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    libc.acl_get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+    libc.acl_get_tag_type.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    libc.acl_get_permset.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    libc.acl_get_perm_np.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+    ctypes.set_errno(0)
+    acl = libc.acl_get_link_np(os.fsencode(path), ACL_TYPE_EXTENDED)
+    if not acl:
+        if ctypes.get_errno() != errno.ENOENT:
+            raise SystemExit(f"Could not read the access control list of {path}")
+        return False
+    try:
+        entry, which = ctypes.c_void_p(), 0
+        while libc.acl_get_entry(acl, which, ctypes.byref(entry)) == 0:
+            which = -1
+            tag, permset = ctypes.c_int(), ctypes.c_void_p()
+            if (libc.acl_get_tag_type(entry, ctypes.byref(tag))
+                    or libc.acl_get_permset(entry, ctypes.byref(permset))):
+                raise SystemExit(f"Could not read the access control list of {path}")
+            if tag.value == ACL_EXTENDED_ALLOW and any(
+                libc.acl_get_perm_np(permset, right) == 1 for right in ACL_WRITE_RIGHTS
+            ):
+                return True
+        return False
+    finally:
+        libc.acl_free(acl)
+
+
 def root_file(path, *, directory=False):
     """True for a root-owned file or directory, not a symlink, that no one else writes."""
     try:
@@ -181,7 +232,8 @@ def root_file(path, *, directory=False):
     except OSError:
         return False
     kind = stat.S_ISDIR if directory else stat.S_ISREG
-    return kind(info.st_mode) and info.st_uid == ROOT_UID and not info.st_mode & 0o022
+    return (kind(info.st_mode) and info.st_uid == ROOT_UID and not info.st_mode & 0o022
+            and not has_write_acl(path))
 
 
 def verify_lease_shell_startup():
@@ -323,6 +375,24 @@ def verify_system_paths():
             raise SystemExit(f"A system PATH entry names Homebrew: {source}")
 
 
+def homebrew_shared(listing):
+    """Whether ``ls -lde``'s listing grants firmstations read and write, inherited.
+
+    Rights are read as whole tokens: "readattr" is not "read". ls names a directory's
+    rights for what they do there, so "list" is read and "add_file" write.
+    """
+    for line in listing.splitlines():
+        _, found, rights = line.partition("group:firmstations allow ")
+        if not found:
+            continue
+        granted = {right.strip() for right in rights.split(",")}
+        if {"file_inherit", "directory_inherit"} <= granted and all(
+            granted & choices for choices in ({"read", "list"}, {"write", "add_file"})
+        ):
+            return True
+    return False
+
+
 def verify_homebrew(stations):
     """Every station can write shared Homebrew, no system PATH names it, and it runs nothing.
 
@@ -338,9 +408,7 @@ def verify_homebrew(stations):
     acl = subprocess.run(
         ["/bin/ls", "-lde", str(HOMEBREW)], capture_output=True, text=True, check=True
     ).stdout
-    if "group:firmstations allow" not in acl or not all(
-        right in acl for right in ("file_inherit", "directory_inherit", "read", "write")
-    ):
+    if not homebrew_shared(acl):
         raise SystemExit("Homebrew lacks the inheritable firmstations ACL")
     for station in stations:
         writable = subprocess.run(
@@ -564,12 +632,16 @@ def verify_platform_installer(stations):
 
 
 def writable_entries(root):
-    """Non-symlink paths in ``root``, itself included, that a group or other can write."""
+    """Non-symlink paths in ``root``, itself included, that a group or other can write.
+
+    By mode or by ACL; a link's own ACL is not its target's, and its target is checked
+    where it lives.
+    """
     found = []
 
     def check(path):
         info = os.lstat(path)
-        if not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o022:
+        if not stat.S_ISLNK(info.st_mode) and (info.st_mode & 0o022 or has_write_acl(path)):
             found.append(path)
 
     check(root)
@@ -750,7 +822,8 @@ def main():
             / station["user"]
             / ".firm-station-helper-ledger.json"
         )
-        if ledger.exists():
+        # lexists: a dangling link at the ledger's name is unfinished business too.
+        if os.path.lexists(ledger):
             raise SystemExit(f"{station['user']} has an unfinished application ledger")
     os_build = subprocess.check_output(["/usr/bin/sw_vers", "-buildVersion"], text=True).strip()
     for station in stations:
@@ -794,7 +867,8 @@ def main():
         Path("/etc/ssh/firm-lease-keys"),
     ):
         info = path.lstat()
-        if stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        if (stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+                or has_write_acl(path)):
             raise SystemExit("The station helper installation is not root-owned and sealed")
     verify_lease_access(stations)
     verify_lease_shell_startup()
@@ -831,13 +905,17 @@ def main():
     homebrew = read_homebrew(homebrew_prefix, stations[0])
     # Remove only the template's firm identity; each new clone binds its own. Never
     # scan or wipe the station account's data or TCC; this is a dedicated enrollment image.
-    temporary = record.with_suffix(".seal-new")
-    with temporary.open("x") as stream:
-        json.dump({}, stream)
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.chmod(0o600)
-    temporary.replace(record)
+    # A fresh name each time: a draft an interrupted seal left would refuse a fixed one.
+    descriptor, temporary = tempfile.mkstemp(dir=record.parent, prefix=".firm.", suffix=".seal")
+    try:
+        with os.fdopen(descriptor, "w") as stream:
+            json.dump({}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, record)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
     print(
         json.dumps(
             {

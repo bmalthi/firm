@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import runpy
 import shlex
 import shutil
@@ -16,8 +17,9 @@ from uuid import uuid4
 import pytest
 import yaml
 
-from firm_sandbox import Config, Sandbox, guest_control, mac_vm, mac_vm_guest, sandbox
+from firm_sandbox import Config, Sandbox, guest_control, host_paths, mac_vm, mac_vm_guest, sandbox
 from firm_sandbox.guest_control import save
+from firm_sandbox.host_network import policy_id
 from firm_sandbox.models import VMSettings
 from firm_sandbox.release import image_identity
 
@@ -157,6 +159,21 @@ def test_constructor_rejects_owner_root_symlink(tmp_path, monkeypatch):
     monkeypatch.setattr(mac_vm.shutil, "which", lambda _: "/opt/homebrew/bin/limactl")
     with pytest.raises(ValueError, match="must not be a symlink"):
         mac_vm.MacVM(settings(link, tmp_path))
+
+
+@pytest.mark.parametrize("tooling_hosts", [True, False])
+def test_the_mac_proxy_follows_the_firms_tooling_hosts_choice(tmp_path, monkeypatch, tooling_hosts):
+    monkeypatch.setattr(mac_vm.shutil, "which", lambda _: "/opt/homebrew/bin/limactl")
+    chosen = VMSettings(
+        tmp_path / "mac", firm_locks=tmp_path / "locks", firm_id="firm", cpus=4, memory_gib=12,
+        tooling_hosts=tooling_hosts,
+    )
+    vm = mac_vm.MacVM(chosen)
+    network = vm.network
+    assert network.tooling_hosts is tooling_hosts
+    assert network.policy == policy_id(
+        network.gateway, network.proxy_port, chosen.egress_mode, tooling_hosts=tooling_hosts
+    )
 
 
 def test_mac_vm_is_the_mac_instance_under_its_own_root_sharing_the_firm_lifecycle_lock(firm):
@@ -1015,6 +1032,44 @@ def test_a_filter_that_will_not_stop_does_not_cost_the_stopped_vms_logs(
     assert calls == ["lima-stop", "logs", "filter-stop"]
 
 
+@pytest.mark.parametrize("operation", ["force_down", "down"])
+@pytest.mark.parametrize("answers", [True, False])
+def test_stopping_the_mac_closes_the_relay_master_every_station_shares(
+    firm, monkeypatch, operation, answers
+):
+    vm, calls = firm.mac, []
+    vm.instance.mkdir(parents=True)
+    master = vm.socket_root / "relay.sock"
+    master.touch()
+    running = iter([True, False]) if operation == "down" else iter([False])
+    monkeypatch.setattr(vm, "_validate_config", lambda: None)
+    monkeypatch.setattr(vm, "_running", lambda: next(running))
+    monkeypatch.setattr(vm.network, "ready", lambda: True)
+    monkeypatch.setattr(vm.network, "stop", lambda: calls.append("filter-stop"))
+    monkeypatch.setattr(vm, "_lima", lambda *args, **kwargs: calls.append("lima-stop"))
+    monkeypatch.setattr(
+        vm.paths, "verify_stopped",
+        lambda running: calls.append(("verify-stopped", os.path.lexists(master))),
+    )
+
+    def ssh(argv, **kwargs):
+        calls.append(argv)
+        if not answers:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(mac_vm.subprocess, "run", ssh)
+    assert getattr(vm, operation)() == {"running": False}
+    # After the guest stopped and before its host processes are checked; a master that
+    # does not answer is still forgotten, and never stops the shutdown.
+    assert calls[:3] == [
+        "lima-stop",
+        ["/usr/bin/ssh", "-F", "/dev/null", "-S", str(master), "-O", "exit", "lima-mac"],
+        ("verify-stopped", False),
+    ]
+    assert not master.exists()
+
+
 def test_down_falls_back_to_force_stop_when_the_graceful_stop_fails(firm, monkeypatch):
     vm, calls = firm.mac, []
     running = iter([True, False])
@@ -1251,6 +1306,60 @@ def test_clone_records_the_image_account_inventory_once(firm, monkeypatch, count
     assert vm.instance == vm.root / "lima/mac"
     save(image / "image.json", marked_image(enrollment={"stations": 1}))
     assert len(vm.stations) == count
+
+
+def test_a_mac_never_cloned_has_a_state_that_is_not_ready(firm, monkeypatch):
+    vm = firm.mac
+    vm.record.unlink()
+    monkeypatch.setattr(vm, "_shell", lambda *args, **kwargs: pytest.fail(str(args)))
+    assert vm._state() == {"ready": False}
+    assert vm.controller_installed() is False
+
+
+@pytest.mark.parametrize("same_volume", [True, False])
+def test_image_files_are_cloned_on_one_volume_and_sparsely_copied_across(
+    tmp_path, monkeypatch, same_volume
+):
+    source, destination = tmp_path / "disk", tmp_path / "copy" / "disk"
+    source.write_bytes(b"image disk")
+    destination.parent.mkdir()
+    ran, copied = [], []
+    commands = SimpleNamespace(run=lambda argv, **kwargs: ran.append(argv))
+    monkeypatch.setattr(mac_vm, "_copy_file", lambda *paths: copied.append(paths))
+    if not same_volume:
+        device = destination.parent.stat().st_dev
+        real_stat = Path.stat
+        monkeypatch.setattr(
+            Path, "stat",
+            lambda self, **kwargs: SimpleNamespace(st_dev=device + 1)
+            if self == destination.parent else real_stat(self, **kwargs),
+        )
+    mac_vm.copy_image_file(commands, source, destination)
+    if same_volume:
+        assert ran == [["/bin/cp", "-c", str(source), str(destination)]] and copied == []
+    else:
+        # clonefile cannot cross volumes; the fallback is host_paths' sparse fcopyfile.
+        assert ran == [] and copied == [(source, destination)]
+
+
+def test_control_keys_are_owner_only_from_the_moment_they_exist(tmp_path, monkeypatch):
+    source, destination = tmp_path / "user", tmp_path / "keys" / "user"
+    source.write_text("synthetic-control-key")
+    source.chmod(0o644)
+    destination.parent.mkdir()
+    created = []
+    real_mkstemp = host_paths.tempfile.mkstemp
+
+    def mkstemp(**kwargs):
+        descriptor, name = real_mkstemp(**kwargs)
+        created.append(os.fstat(descriptor).st_mode & 0o777)
+        return descriptor, name
+
+    monkeypatch.setattr(host_paths.tempfile, "mkstemp", mkstemp)
+    mac_vm.copy_private_file(source, destination)
+    assert destination.read_text() == "synthetic-control-key"
+    assert destination.stat().st_mode & 0o777 == 0o600 and created == [0o600]
+    assert [path.name for path in destination.parent.iterdir()] == ["user"]
 
 
 @pytest.mark.parametrize("identity", [None, "", "wrong", "g" * 32])

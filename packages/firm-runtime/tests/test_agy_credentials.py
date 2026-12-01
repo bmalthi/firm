@@ -619,3 +619,77 @@ def test_force_native_snapshot_overrides_public_margin(tmp_path, monkeypatch, ma
                             refresh=lambda *_: pytest.fail("HTTP refresh"))
     assert store.snapshot(force=True, margin=margin)["expires_at"] == 20000
     assert calls == [path]
+
+
+def test_complete_invalid_native_document_stays_an_auth_failure(tmp_path):
+    path = account(tmp_path, 4102444800)
+    document = json.loads(path.read_bytes())
+    document["token"]["token_type"] = "MAC"
+    path.write_text(json.dumps(document))
+    with pytest.raises(ProviderSetupError) as invalid:
+        agy_auth.read_native(path)
+    assert (invalid.value.category, invalid.value.code) == ("auth", "credential_invalid")
+    # Only a document that does not parse can be a native write in progress.
+    path.write_bytes(b"{")
+    with pytest.raises(ProviderSetupError) as partial:
+        agy_auth.read_native(path)
+    assert (partial.value.category, partial.value.code) == (
+        "transient", "credential_read_unavailable"
+    )
+
+
+def test_native_renewal_keeps_the_precise_failure_it_raised(tmp_path, monkeypatch):
+    path = account(tmp_path, 4102444800)
+    native = fake_agy(tmp_path, "raise SystemExit(0)\n")
+
+    def invalid(_path):
+        raise agy_auth.failure("credential_invalid")
+
+    monkeypatch.setattr(agy_auth, "read_native", invalid)
+    with pytest.raises(ProviderSetupError) as error:
+        agy_auth.renew(path, executable=str(native))
+    assert (error.value.category, error.value.code) == ("auth", "credential_invalid")
+
+
+def test_interrupted_expiry_restore_reports_its_conflict(tmp_path):
+    path = account(tmp_path, 2000)
+    original = json.loads(path.read_bytes())
+    backup = agy_auth._expiry_backup(path)
+    backup.write_text(json.dumps({key: original["token"][key]
+                                  for key in ("access_token", "expiry")}))
+    backup.chmod(0o600)
+    original["token"]["expiry"] = agy_auth.FORCED_EXPIRY
+    path.write_text(json.dumps(original))
+    with pytest.raises(ProviderSetupError) as error:
+        agy_auth.restore_expiry(path, replace=lambda *_: False)
+    assert (error.value.category, error.value.code) == (
+        "transient", "credential_refresh_conflict"
+    )
+    assert backup.exists()
+
+
+def test_forced_renewal_never_hands_back_the_refused_token(tmp_path, monkeypatch):
+    path = account(tmp_path, 10000)
+
+    def unavailable(*_args, **_kwargs):
+        raise agy_auth.failure("credential_refresh_unavailable", transient=True)
+
+    monkeypatch.setattr(agy_auth, "force_renew", unavailable)
+    store = CredentialStore("agy", path, clock=lambda: 1000)
+    # Unforced, a still-fresh token survives a transient renewal failure.
+    assert store.snapshot(margin=9500)["expires_at"] == 10000
+    with pytest.raises(ProviderSetupError) as error:
+        store.snapshot(force=True)
+    assert error.value.category == "transient"
+
+
+def test_corrupt_native_settings_report_a_profile_code(tmp_path):
+    path = account(tmp_path, 4102444800)
+    settings = path.parents[2] / ".gemini/config/config.json"
+    settings.write_text("{")
+    settings.chmod(0o600)
+    with pytest.raises(ProviderSetupError) as error:
+        agy_auth.prepare_profile(path)
+    assert (error.value.category, error.value.code) == (
+        "auth", "credential_profile_settings_changed"
+    )

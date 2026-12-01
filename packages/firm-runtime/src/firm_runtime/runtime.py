@@ -11,7 +11,7 @@ from uuid import uuid4
 from . import analysis_history, guidance
 from .accounts import Accounts
 from .discovery import Discovery, identity
-from .errors import FirmError
+from .errors import AuthError, FirmError
 from .execution_activity import record_activity
 from .github import GitHubAccess
 from .hosts import NetworkHosts
@@ -113,8 +113,6 @@ class Runtime:
             }
 
     def start(self) -> dict:
-        self.summary_service.open()
-        self.levels.open()
         with self.store.transaction() as db:
             firm = self.store.firm(db)
             if firm["state"] in {"draining", "stopping"}:
@@ -127,7 +125,10 @@ class Runtime:
             guidance.reconcile(db, self)
             db.execute("UPDATE firm SET state='running'")
             analysis_history.firm_changed(db, self.store.clock(), firm["state"])
-            return self.status()
+        # Background services open only for a firm that actually started.
+        self.summary_service.open()
+        self.levels.open()
+        return self.status()
 
     def stop(self, force: bool = False) -> dict:
         """Close admission. Dispatcher must separately verify actual execution exit."""
@@ -221,6 +222,9 @@ class Runtime:
         with self.store.transaction() as db:
             activation = self._activation(db, activation_id)
             presented = dict(result)
+            if activation["state"] not in ACTIVE:
+                # The work period ended while the operation ran; it has no controls left.
+                return presented
             observed_sequence = result.get("observed_sequence") if observed_inbox else None
             mail = self._mail_waiting(db, activation, observed_sequence=observed_sequence)
             if mail is not None:
@@ -450,7 +454,7 @@ class Runtime:
                 assert frontier > context["inbox_frontier_before"]
             else:
                 context["inbox"] = self.messaging.peek(
-                    role["employee_id"], activation_id=activation_id
+                    role["employee_id"], activation_id=activation_id, allow_admitted=True
                 )
             inbox_observation = db.execute(
                 "SELECT COALESCE(MAX(sequence),0) FROM message_sequence"
@@ -468,19 +472,28 @@ class Runtime:
 
     def _authenticate(self, db, token: str) -> dict:
         if not isinstance(token, str) or not token:
-            raise FirmError("invalid activation token")
+            raise AuthError("invalid activation token")
         row = db.execute(
             "SELECT a.* FROM activations a JOIN roles r USING(employee_id) "
             "WHERE a.token_hash=? AND a.state='running' AND r.employment='active'",
             (self._hash(token),),
         ).fetchone()
         if row is None or self.store.firm(db)["state"] == "stopping":
-            raise FirmError("invalid or expired activation token")
+            raise AuthError("invalid or expired activation token")
         return dict(row)
 
     def authenticate(self, token: str) -> dict:
         with self.store.read() as db:
             return self._authenticate(db, token)
+
+    def require_live_activation(self, db, activation_id: str, employee_id: str) -> dict:
+        """Re-check, in the caller's transaction, a running activation authorized earlier.
+
+        A tool that leaves ``authorized()`` for slow work (GitHub, the owner, a summary)
+        calls this before acting outside the firm and again where it commits, so a
+        stopped firm, a retired or paused role or an ended work period acts no further.
+        """
+        return self.store.live_activation(db, activation_id, employee_id)
 
     def record_mcp_catalog(self, token: str) -> None:
         """A successful authenticated tools/list belongs to this activation only."""
@@ -499,10 +512,10 @@ class Runtime:
                 "SELECT * FROM activations WHERE token_hash=?", (self._hash(token),)
             ).fetchone()
             if row is None or row["state"] not in ACTIVE:
-                raise FirmError("invalid or expired activation token")
+                raise AuthError("invalid or expired activation token")
             if row["state"] == "admitted":
                 if row["launch_attempted_at"] is None:
-                    raise FirmError("execution launch was not authorized")
+                    raise AuthError("execution launch was not authorized")
                 self.mark_started(row["activation_id"])
             else:
                 self._authenticate(db, token)
@@ -940,8 +953,9 @@ class Runtime:
                     "status": "queued",
                     "employee_id": employee_id,
                     "recovery_episode": new_episode,
+                    # Read-only: answering a retry must not change account routing.
                     "execution_dependency_blocked": self.accounts.enabled(db)
-                    and self.accounts.select(db, self.store.role(db, employee_id)) is None,
+                    and self.accounts.is_role_blocked(db, self.store.role(db, employee_id)),
                 }
 
             return self.store.request(

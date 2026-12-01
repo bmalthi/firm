@@ -47,12 +47,36 @@ requested cadence and reports the offsets it achieved. One request may intend at
 Input requests use a scoped macOS interactive activity so a windowless helper's
 timers and WindowServer calls are not treated as discretionary background work.
 Posting offsets remain observations, not guarantees of application receipt timing.
+`type_text` keeps to the same 20-second budget, and posts a character longer than a
+keyboard event's 20 UTF-16 units as several events split between Unicode scalars.
+
+Arguments follow one rule. A required argument has its exact type, and JSON null is
+not a value. An optional argument that is absent or null takes its default; present,
+it is checked like a required one and refused when wrong, never replaced by the
+default or clamped. Integers are whole JSON numbers, so `4.0` and `true` are refused.
 
 `inspect_ax` accepts an optional `handle` from an earlier inspection of the same PID
 and lease. Its depth (0–8) is relative to that element; omitted handles start at the
 application. Inspections batch attribute reads, cap elements at 500 and time at three
 seconds, and return the useful partial tree with `truncated` and `truncation_reasons`.
 Continue from a returned branch handle to reach deeper controls or avoid a slow subtree.
+The walk runs off the main actor, so a slow application does not hold up cancellation
+or the connection's other events. Handles last five minutes, and the helper keeps at
+most 4096, dropping the oldest first.
+
+A relocated executable keeps tool access only while its signature matches the
+original's CodeDirectory hash for the helper's own architecture. An application run
+translated under Rosetta has a different hash, so a relocation there loses access: the
+check fails closed.
+
+`Main.swift` serves the socket protocol. Its accept thread owns each connection,
+closing the descriptor only once that connection's server and reader thread are done.
+`StationHelper.swift` implements the operations, behind the `StationHelperServing`
+protocol; `StationRuntime.swift` holds the session, process and sleep operations its
+lease lifecycle uses, so tests can substitute a process table. `HandleStore.swift`
+keeps element handles, and `LaunchReply.swift` bounds a LaunchServices launch by its
+deadline and its request's cancellation. `Ledger.swift` writes each change to an
+owner-only file, replaced whole and never through a link, before it takes effect.
 
 Build the VM helper with Xcode and a signing identity:
 
@@ -66,17 +90,19 @@ Use `-` as the identity for disposable compile checks. Install and enroll the
 signed helper through the
 [station enrollment guide](../docs/mac-vm-images.md#station-enrollment).
 
-On macOS with Xcode selected, run the focused Swift checks from the repository root:
+`build.sh` refuses a version that is not one to three dot-separated numbers, and UIDs
+the helper would refuse at launch: not positive decimal integers, or a control UID
+among the eight station UIDs.
+
+On macOS with Xcode selected, run every helper check from the repository root:
 
 ```sh
-bash station-helper/tests/test-executable-code.sh
-bash station-helper/tests/test-launch-policy.sh
-bash station-helper/tests/test-held-input.sh
-bash station-helper/tests/test-inspection-budget.sh
-bash station-helper/tests/test-ledger.sh
-bash station-helper/tests/test-request-values.sh
-bash station-helper/tests/test-process-identity.sh
-bash station-helper/tests/test-unix-socket.sh
-bash station-helper/tests/test-peer-authentication.sh
-bash station-helper/tests/test-request-framing.sh
+for script in station-helper/tests/test-*.sh; do sh "$script"; done
 ```
+
+Each script compiles and runs one focused suite. `test-main.sh` serves the socket
+protocol from a stand-in helper, `test-station-helper.sh` runs the lease lifecycle
+against a substitute process table, and `test-build.sh` checks a disposable build and
+the arguments `build.sh` refuses. `test-signing.sh` runs `test_signing.py`, which the
+workspace's default pytest paths do not include, against stand-ins for openssl and
+security.

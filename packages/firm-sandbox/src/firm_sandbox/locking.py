@@ -1,6 +1,7 @@
 """Host locks coordinate processes; they are not guest security boundaries."""
 
 import fcntl
+import os
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -18,7 +19,12 @@ class LockBusy(RuntimeError):
 def locked(directory: Path, name: str, *, shared: bool = False, timeout: float | None = None):
     """Hold a host lock; with ``timeout``, raise ``LockBusy`` rather than wait longer."""
     directory.mkdir(mode=0o700, exist_ok=True)
-    with (directory / name).open("a") as handle:
+    # Never through a link: a lock name swapped for one would otherwise create, and
+    # lock, a file wherever it points. Owner-only, like the directory it is in.
+    descriptor = os.open(
+        directory / name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600
+    )
+    with os.fdopen(descriptor, "rb+", buffering=0) as handle:
         mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
         if timeout is None:
             fcntl.flock(handle, mode)
@@ -49,7 +55,9 @@ def lifecycle_locked(locks: Path, *, exclusive: bool = False, timeout: float | N
     without locking again; a shared holder cannot upgrade to exclusive. With
     ``timeout`` the wait is bounded and ``LockBusy`` raised past it.
     """
-    path = Path(locks).absolute() / LIFECYCLE
+    # Resolved, so two spellings of one directory (a link, a relative path) are one lock
+    # to the nesting check below rather than a self-deadlock.
+    path = Path(locks).resolve() / LIFECYCLE
     held = _held.get()
     for other, writer in held:
         if other == path:

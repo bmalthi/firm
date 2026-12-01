@@ -23,6 +23,34 @@ def provider_adapter(profile, account) -> ExecutionProvider:
     )
 
 
+def validate_account_credentials(provider: str, auth_file: str | Path) -> None:
+    """Check one account's local credentials, whether or not any profile names it.
+
+    This is the same check each adapter's ``validate_credentials`` makes, without
+    needing a model or effort, so ``[llm]``-only accounts are covered too. Failures
+    raise ProviderSetupError; nothing here contacts the provider.
+    """
+    path = Path(auth_file).expanduser()
+    if provider == "claude":
+        from .claude_auth import validate_credentials
+
+        validate_credentials(path)
+    elif provider == "codex":
+        from .codex_auth import validate_credentials
+
+        validate_credentials(path)
+    elif provider == "agy":
+        from .credential_store import CredentialStore
+
+        CredentialStore(provider, path).snapshot(margin=None)
+    else:
+        raise ProviderSetupError(
+            category="config",
+            code="credential_provider_invalid",
+            message="account provider must be claude, codex or agy",
+        )
+
+
 class Providers:
     def __init__(self, runtime):
         self.runtime = runtime
@@ -58,6 +86,24 @@ class Providers:
                             OWNER, scope, dependency, exc.category, code=exc.code
                         )
                     result.append({"scope": scope, "dependency": dependency, "code": exc.code})
+        # Accounts only [llm] uses have no profile, but guest CLI calls still draw on them.
+        profiled = {
+            account_id
+            for profile in config["profiles"].values()
+            for account_id in profile["accounts"]
+        }
+        for account_id, account in config["accounts"].items():
+            if account_id in profiled:
+                continue
+            try:
+                validate_account_credentials(account["provider"], account["auth_file"])
+                checked.add(account_id)
+            except ProviderSetupError as exc:
+                if exc.category == "auth":
+                    self.runtime.accounts.pause(
+                        OWNER, "account", account_id, "auth", code=exc.code
+                    )
+                result.append({"scope": "account", "dependency": account_id, "code": exc.code})
         return {"checked_accounts": sorted(checked), "failures": result}
 
     def for_session(self, session_id) -> ExecutionProvider:

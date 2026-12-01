@@ -1,4 +1,4 @@
-#!/usr/local/firm/bin/python3
+#!/usr/local/firm/bin/python3 -I
 """Prepare a fresh VM's ordinary station accounts and shared tools, without consent."""
 
 import fcntl
@@ -51,7 +51,7 @@ def run(*arguments):
 def prompted(arguments, passwords):
     controller = runpy.run_path("/usr/local/libexec/firm-controller.py")
     code, _ = controller["run_with_passwords"](
-        arguments, passwords, lambda: None, timeout=remaining(60),
+        arguments, passwords, timeout=remaining(60),
     )
     if code:
         raise RuntimeError("Station account password operation failed")
@@ -215,7 +215,11 @@ if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit("usage: mac-station-prepare.py STATIONS")
     os.makedirs("/var/db/firm", mode=0o700, exist_ok=True)
-    with open("/var/db/firm/lock", "a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    # The guest controller's machine lock, opened as it opens it: never through a link.
+    lock = os.open("/var/db/firm/lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         DEADLINE = time.monotonic() + 1800
         prepare(int(sys.argv[1]))
+    finally:
+        os.close(lock)

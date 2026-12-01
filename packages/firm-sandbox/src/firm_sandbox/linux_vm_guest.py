@@ -8,9 +8,10 @@ the same controller. This module is self-contained so the guest needs nothing bu
 Python.
 
 Every privileged step (accounts, systemd, mounts, processes) goes through ``Privileged``.
-Contract tests run the controller in simulation: those steps are recorded, not run, and
-every pure step (journal, ledger, fingerprint, subordinate ranges, unit files, cgroup
-check, the file server's trees) runs for real against a temporary tree.
+Contract tests (``tests/linux_guest_sim.py``) replace it with a recorder: those steps
+are recorded, not run, and every pure step (journal, ledger, fingerprint, subordinate
+ranges, unit files, cgroup check, the file server's trees) runs for real against a
+temporary tree. Nothing of that harness is installed with this file.
 """
 
 from __future__ import annotations
@@ -19,7 +20,6 @@ import base64
 import ctypes
 import fcntl
 import hashlib
-import io
 import json
 import math
 import os
@@ -33,7 +33,6 @@ import tarfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from urllib.parse import quote
 
 STATE = Path("/var/lib/firm")  # ledger, run journals
@@ -93,6 +92,21 @@ def firm_identifier(value):
     return value
 
 
+def role_address(value):
+    """An organization address, as ``models.role_address`` accepts it."""
+    if (
+        not isinstance(value, str)
+        or len(value) > 1024
+        or len(value.split("/")) > 16
+        or any(
+            part == "work" or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", part)
+            for part in value.split("/")
+        )
+    ):
+        raise ValueError("Invalid organization address")
+    return value
+
+
 def allocate_identity(seed, *, account_prefix, uid_start, uid_count, used_uids):
     """A deterministic account name and UID; callers reserve retired UIDs in used_uids."""
     if uid_count <= 0:
@@ -115,121 +129,84 @@ def role_account(role_id):
 
 
 class Privileged:
-    """Every step that needs root: commands, account lookups, ownership, mounts, spawning.
+    """Every step that needs root: commands, account lookups, ownership, mounts, spawning,
+    and the processes that bound work as root.
 
-    Under ``simulate`` commands are recorded and answered from ``replies`` (keyed by an
-    argv prefix); accounts created by a recorded ``useradd`` become visible to later
-    lookups; mounts recorded by ``mount.cifs`` are reported mounted until ``umount``;
-    ownership set through ``chown`` is what ``owner`` reports.
+    ``commands`` records each command's argv, which the file server's replies carry.
+    Contract tests substitute a recording subclass for ``privileged``; it lives with
+    them, never in this installed file.
     """
 
-    def __init__(self, *, simulate=False):
-        self.simulate = simulate
+    def __init__(self):
         self.commands = []
-        self.environments = []
-        self.replies = {}
-        self.accounts = {}
-        self.mounts = set()
-        self.owned = {}
-        self.spawned = []
-        self.processes = []
 
-    def run(self, argv, *, input=None, env=None, check=True, timeout=None):
+    def run(self, argv, *, input=None, env=None, check=True, timeout=None, pass_fds=()):
         argv = [str(item) for item in argv]
         self.commands.append(argv)
-        self.environments.append(env)
-        if not self.simulate:
-            return subprocess.run(
-                argv,
-                input=input,
-                env=env,
-                check=check,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-        code, output = next(
-            (
-                reply
-                for prefix, reply in self.replies.items()
-                if tuple(argv[: len(prefix)]) == prefix
-            ),
-            (0, ""),
+        return subprocess.run(
+            argv,
+            input=input,
+            env=env,
+            check=check,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            pass_fds=pass_fds,
         )
-        if argv[0] == "useradd" and not code:
-            name = argv[-1]
-            uid = int(argv[argv.index("-u") + 1]) if "-u" in argv else 65533
-            gid = int(argv[argv.index("-g") + 1]) if "-g" in argv else uid
-            home = argv[argv.index("-d") + 1] if "-d" in argv else ""
-            self.accounts[name] = SimpleNamespace(pw_name=name, pw_uid=uid, pw_gid=gid, pw_dir=home)
-        elif argv[0] == "mount.cifs" and not code:
-            self.mounts.add(argv[2])
-        elif argv[0] == "umount":
-            self.mounts.discard(argv[-1])
-        if check and code:
-            raise subprocess.CalledProcessError(code, argv, output)
-        return subprocess.CompletedProcess(argv, code, output, output)
 
     def lookup(self, *, name=None, uid=None):
-        if self.simulate:
-            for entry in self.accounts.values():
-                if entry.pw_name == name or entry.pw_uid == uid:
-                    return entry
-            return None
         try:
             return pwd.getpwnam(name) if name is not None else pwd.getpwuid(uid)
         except KeyError:
             return None
 
     def chown(self, fd, uid, gid):
-        self.owned[os.fstat(fd).st_ino] = (uid, gid)
-        if not self.simulate:
-            os.fchown(fd, uid, gid)
+        os.fchown(fd, uid, gid)
 
     def owner(self, fd):
-        if self.simulate:
-            return self.owned.get(os.fstat(fd).st_ino, (0, 0))[0]
         return os.fstat(fd).st_uid
 
     def mounted(self, point):
-        return point in self.mounts if self.simulate else os.path.ismount(point)
+        """Whether the kernel lists exactly ``point`` as a mount point.
+
+        Not ``os.path.ismount``: it reads a substituted link itself and misses the
+        mount behind it.
+        """
+        return str(point) in mount_points()
+
+    def reclaim_worker(self, request, timeout):
+        """``reclaim_scratch`` in its own controller process, which also bounds a
+        filesystem call that never returns."""
+        result = self.run(
+            [PYTHON, "-I", CONTROLLER, "--reclaim-scratch"],
+            input=json.dumps(request),
+            timeout=timeout,
+        )
+        return json.loads(result.stdout)
+
+    def wait_for_socket(self, path, deadline):
+        """Wait until ``path`` is a socket or the monotonic ``deadline`` passes."""
+        while not path.is_socket() and time.monotonic() < deadline:
+            time.sleep(0.05)
 
     @contextmanager
     def as_user(self, info):
-        if self.simulate:
-            yield
-            return
+        groups = os.getgroups()
         os.setgroups([info["gid"]])
-        os.setegid(info["gid"])
-        os.seteuid(info["uid"])
         try:
+            os.setegid(info["gid"])
+            os.seteuid(info["uid"])
             yield
         finally:
             os.seteuid(0)
             os.setegid(0)
+            os.setgroups(groups)
 
     def spawn(self, argv, **options):
-        argv = [str(item) for item in argv]
-        self.spawned.append((argv, options))
-        if not self.simulate:
-            return subprocess.Popen(argv, **options)
-        if self.processes:
-            return self.processes.pop(0)
-        return SimpleNamespace(pid=4242, wait=lambda: 0, stdout=io.BytesIO(b""))
+        return subprocess.Popen([str(item) for item in argv], **options)
 
 
 privileged = Privileged()
-
-
-@contextmanager
-def simulation(recorder=None):
-    """Run the controller against the module's paths with privileged steps recorded."""
-    global privileged
-    previous, privileged = privileged, recorder or Privileged(simulate=True)
-    try:
-        yield privileged
-    finally:
-        privileged = previous
 
 
 # ---- ledger and journal ----------------------------------------------------------------
@@ -299,6 +276,65 @@ def run_lock(run_id):
 
 
 # ---- accounts, ranges and units --------------------------------------------------------
+
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def mount_points():
+    """Every mount point the kernel lists for this namespace, unescaped."""
+    points = set()
+    for line in (PROC / "self/mountinfo").read_text().splitlines():
+        fields = line.split()
+        if len(fields) > 4:
+            points.add(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[4]))
+    return points
+
+
+def _open_relative_dir(root, parts, *, same_device=False):
+    """A descriptor for ``root/parts...``, never following a link at any component.
+
+    Root opens role- and SMB-writable trees only through this. With ``same_device``
+    no component may be another filesystem's mount. The caller closes the descriptor.
+    """
+    fd = os.open(root, DIRECTORY_FLAGS)
+    try:
+        device = os.fstat(fd).st_dev
+        for part in parts:
+            if not isinstance(part, str) or part in {"", ".", ".."} or "/" in part:
+                raise ValueError("Invalid relative directory")
+            child = os.open(part, DIRECTORY_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            if same_device and os.fstat(fd).st_dev != device:
+                raise OSError(f"Directory crosses a mount: {part}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def relative_parts(relative):
+    """The components of a tree-relative path, refusing absolute, empty and dot parts."""
+    parts = relative.split("/") if isinstance(relative, str) else []
+    if not parts or any(part in {"", ".", ".."} or "\0" in part for part in parts):
+        raise ValueError("Invalid relative path")
+    return parts
+
+
+def make_relative_dirs(root, relative, mode):
+    """``mkdir -p root/relative`` without following a link at any component."""
+    fd = os.open(root, DIRECTORY_FLAGS)
+    try:
+        for part in relative_parts(relative):
+            try:
+                os.mkdir(part, mode, dir_fd=fd)
+            except FileExistsError:
+                pass
+            child = os.open(part, DIRECTORY_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    finally:
+        os.close(fd)
 
 
 def managed_directory(path, uid, gid, mode):
@@ -446,12 +482,18 @@ def write_units(role, uid):
         os.chmod(path, 0o644)
 
 
-def role_scope(info, argv):
+ENTER_DIRECTORY = 'cd -- "$1" && shift && exec "$@"'
+
+
+def role_scope(info, argv, cwd=None):
     """Enter the role's slice as its account: the one seam for the scope command.
 
-    If systemd-run refuses ``--uid`` in scope mode, the fallback is
+    With ``cwd`` the account itself enters the directory once systemd-run has dropped
+    to it, so root never resolves a path the role can rewrite. If systemd-run refuses
+    ``--uid`` in scope mode, the fallback is
     ``setpriv --reuid=<uid> --regid=<gid> --init-groups`` inside the scope.
     """
+    enter = ["/bin/sh", "-c", ENTER_DIRECTORY, "sh", cwd] if cwd is not None else []
     return [
         "systemd-run",
         "--quiet",
@@ -461,6 +503,7 @@ def role_scope(info, argv):
         f"--uid={info['uid']}",
         f"--gid={info['gid']}",
         "--",
+        *enter,
         *argv,
     ]
 
@@ -477,6 +520,9 @@ def stateless_command(info, request, environment, cwd):
         f"ReadWritePaths={info['home']} {info['state']} {info['credentials']}",
         "PrivateTmp=yes", "PrivateIPC=yes", "PrivateDevices=yes",
         "TemporaryFileSystem=/run:ro /dev/shm:rw,nosuid,nodev,mode=1777",
+        # Other accounts' processes, their argv included, vanish from /proc. Not
+        # ProcSubset=pid: Python and V8 read /proc/meminfo and /proc/cpuinfo.
+        "ProtectProc=invisible",
         "ProtectControlGroups=yes", "ProtectKernelTunables=yes",
         "ProtectKernelModules=yes", "RestrictNamespaces=yes",
         # PrivateIPC does not isolate abstract Unix sockets. Internal socketpairs
@@ -624,29 +670,63 @@ def link_shared_browsers(info):
             os.close(directory)
 
 
-def update_role_json(info, directories, name, update):
+def strip_docker_proxies(info):
+    """Remove the run proxy Docker would keep injecting, and its credential, at retirement."""
+
+    def strip(config):
+        proxies = config.get("proxies")
+        if isinstance(proxies, dict):
+            proxies.pop("default", None)
+            if not proxies:
+                config.pop("proxies")
+
+    update_role_json(info, (".docker",), "config.json", strip, create=False)
+
+
+def update_role_json(info, directories, name, update, *, create=True):
     """Apply ``update`` to a JSON object under the role's home, creating what is missing.
 
     Done as the account without following links, so the role's own home can never steer
     a root write; the file is 0600 because it may hold the role's proxy credential. An
-    unreadable or non-object file starts from an empty object.
+    unreadable or non-object file starts from an empty object. Without ``create`` a
+    missing file or directory is left missing.
     """
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with privileged.as_user(info):
-        directory = os.open(info["home"], flags)
+        try:
+            directory = os.open(info["home"], flags)
+        except FileNotFoundError:
+            if create:
+                raise
+            return
         try:
             for part in directories:
+                if create:
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=directory)
+                    except FileExistsError:
+                        pass
                 try:
-                    os.mkdir(part, 0o700, dir_fd=directory)
-                except FileExistsError:
-                    pass
-                child = os.open(part, flags, dir_fd=directory)
+                    child = os.open(part, flags, dir_fd=directory)
+                except FileNotFoundError:
+                    if create:
+                        raise
+                    return
                 os.close(directory)
                 directory = child
             try:
-                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+                # Nonblocking, so a FIFO the role planted here cannot hold the open.
+                fd = os.open(
+                    name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+                )
                 with os.fdopen(fd) as stream:
+                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                        raise FileNotFoundError(name)  # Anything but a file counts as none.
                     config = json.load(stream)
+            except FileNotFoundError:
+                if not create:
+                    return
+                config = {}
             except (OSError, ValueError):
                 config = {}
             if not isinstance(config, dict):
@@ -886,16 +966,10 @@ def scratch_worker(info, deadline, *, entire_home=False):
     if timeout <= 0:
         return reclaim_skipped("deadline", timed_out=True)
     try:
-        if privileged.simulate:
-            return reclaim_scratch(info, worker_deadline - 0.1, entire_home=entire_home)
-        # An independent process also bounds a filesystem call that never returns.
-        result = privileged.run(
-            [PYTHON, "-I", CONTROLLER, "--reclaim-scratch"],
-            input=json.dumps({"info": info, "deadline": worker_deadline - 0.1,
-                              "entire_home": entire_home}),
-            timeout=timeout,
+        return privileged.reclaim_worker(
+            {"info": info, "deadline": worker_deadline - 0.1, "entire_home": entire_home},
+            timeout,
         )
-        return json.loads(result.stdout)
     except subprocess.TimeoutExpired:
         return reclaim_skipped("deadline", timed_out=True)
     except (OSError, ValueError, subprocess.CalledProcessError):
@@ -924,10 +998,16 @@ def storage(role_id=None):
             if remaining <= 0:
                 continue
             try:
-                measured = privileged.run(
-                    ["du", "-s", "-x", "-B1", str(Path(info["home"]) / relative)],
-                    timeout=remaining, check=False,
-                )
+                # du measures the directory this descriptor pinned, not whatever a
+                # role-writable path names by the time du resolves it.
+                fd = _open_relative_dir(info["home"], relative.split("/"), same_device=True)
+                try:
+                    measured = privileged.run(
+                        ["du", "-s", "-x", "-B1", f"/proc/self/fd/{fd}/."],
+                        timeout=remaining, check=False, pass_fds=(fd,),
+                    )
+                finally:
+                    os.close(fd)
                 total = int(measured.stdout.split()[0])
                 row[category] = {"bytes": total, "completed": measured.returncode == 0,
                                  "timed_out": False,
@@ -1106,15 +1186,26 @@ def request_fingerprint(request):
 
 
 def supervisor_identity(pid, run_id):
+    """Whether ``pid`` is root running exactly this run's supervisor with the guest's Python.
+
+    A role can name its own process anything; it cannot run as root or make its
+    executable the system interpreter's inode.
+    """
     try:
-        result = privileged.run(["ps", "-p", str(pid), "-o", "args="], check=False)
+        result = privileged.run(["ps", "-p", str(pid), "-o", "uid=,args="], check=False)
     except OSError:
         return False
     if result.returncode != 0:
         return False
-    expected = r"(?:^|\s)--supervise\s+" + re.escape(run_id) + r"(?:\s|$)"
-    command = result.stdout.strip()
-    return CONTROLLER in command and re.search(expected, command) is not None
+    uid, _, command = result.stdout.strip().partition(" ")
+    if uid != "0" or command.strip() != f"{PYTHON} -I {CONTROLLER} --supervise {run_id}":
+        return False
+    try:
+        executable = (PROC / str(pid) / "exe").stat()
+        interpreter = Path(PYTHON).stat()
+    except OSError:
+        return False
+    return (executable.st_dev, executable.st_ino) == (interpreter.st_dev, interpreter.st_ino)
 
 
 def status(run_id):
@@ -1236,33 +1327,46 @@ def validate_drive(request):
     return drive
 
 
-def heal_scratch(info):
-    """Caller holds the global lock and has verified that the role slice is empty."""
-    home = os.open(info["home"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+HEALED_DIRECTORIES = ("scratch", "work", "drive")
+
+
+def heal_role_directory(info, name):
+    """Make ``~/<name>`` a real directory of the account again, keeping its contents.
+
+    The role could replace it while it ran, even during disposal through its own user
+    units, and root later enters ``work`` and mounts over ``drive``. Caller holds the
+    global lock and has verified that the role slice is empty.
+    """
+    if name not in HEALED_DIRECTORIES:
+        raise ValueError("Unknown role directory")
+    home = _open_relative_dir(info["home"], ())
     action = None
     try:
         try:
-            entry = os.stat("scratch", dir_fd=home, follow_symlinks=False)
+            entry = os.stat(name, dir_fd=home, follow_symlinks=False)
         except FileNotFoundError:
             entry = None
         if entry is not None:
             if not stat.S_ISDIR(entry.st_mode):
-                os.unlink("scratch", dir_fd=home)
-                action = {"action": "replaced_non_directory"}
-            else:
-                fd = os.open("scratch", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home)
+                os.unlink(name, dir_fd=home)
+                action = "replaced_non_directory"
+            elif entry.st_dev == os.fstat(home).st_dev:
+                fd = os.open(name, DIRECTORY_FLAGS, dir_fd=home)
                 try:
                     if privileged.owner(fd) != info["uid"]:
                         privileged.chown(fd, info["uid"], info["gid"])
                         os.fchmod(fd, 0o700)
-                        action = {"action": "reowned_directory"}
+                        action = "reowned_directory"
                 finally:
                     os.close(fd)
-        managed_directory(Path(info["home"]) / "scratch", info["uid"], info["gid"], 0o700)
+            else:
+                return  # A drive left mounted; mount_drive unmounts and checks it again.
+        managed_directory(Path(info["home"]) / name, info["uid"], info["gid"], 0o700)
     finally:
         os.close(home)
     if action:
-        print(f"Scratch repaired for {info['role_id']}: {action['action']}", file=sys.stderr)
+        label = name.capitalize()
+        print(f"{label} repaired for {info['role_id']}: {action}", file=sys.stderr)
 
 
 def prepare_run_state(info):
@@ -1377,6 +1481,8 @@ def start(request):
         raise ValueError("stateless must be a boolean")
     if stateless and (request.get("organization") is not None or request.get("drive") is not None):
         raise ValueError("Stateless runs cannot receive organization or drive authority")
+    if request.get("organization") is not None:
+        role_address(request["organization"])  # The run's working directory is built from it.
     if validate_drive(request) is not None and request.get("organization") is None:
         raise ValueError("A drive requires an organization address")
     try:
@@ -1426,7 +1532,9 @@ def start(request):
         if stateless:
             for name in ("work", "drive", ".runtime"):
                 managed_directory(Path(info["home"]) / name, info["uid"], info["gid"], 0o700)
-        heal_scratch(info)
+        # After disposal too: the role's own units ran during it.
+        for name in HEALED_DIRECTORIES:
+            heal_role_directory(info, name)
         prepare_run_state(info)
     except Exception as exc:
         if stateless:
@@ -1484,9 +1592,21 @@ def mount_drive(info, drive):
     """Mount the shared trees at the role's drive, as root, owned by the account.
 
     The password travels in the mount helper's environment, never on a command line
-    or the guest disk.
+    or the guest disk. mount.cifs resolves the mount point as root, so it must be the
+    account's own real directory, and no role process may be left to replace it.
     """
     unmount_drive(info)
+    if not slice_empty(info["uid"]):
+        raise LaunchError("Shared drive mount refused: the role still has processes")
+    try:
+        point = _open_relative_dir(info["home"], ("drive",), same_device=True)
+        try:
+            if privileged.owner(point) != info["uid"]:
+                raise OSError("Drive is not the account's directory")
+        finally:
+            os.close(point)
+    except (OSError, ValueError) as exc:
+        raise LaunchError(f"Shared drive mount refused: {exc}") from exc
     options = f"uid={info['uid']},gid={info['gid']},{CIFS_OPTIONS}"
     argv = [
         "mount.cifs",
@@ -1510,9 +1630,16 @@ def mount_drive(info, drive):
 
 
 def unmount_drive(info):
-    """Best effort as root; the slice is already empty."""
-    if privileged.mounted(info["drive"]):
-        privileged.run(["umount", "-f", info["drive"]], check=False)
+    """Best effort as root; the slice is already empty.
+
+    Only a mount the kernel lists at exactly the drive, on a real directory: umount
+    resolves its argument as root, and a substituted link would name another mount.
+    """
+    if not privileged.mounted(info["drive"]):
+        return
+    if not stat.S_ISDIR(os.lstat(info["drive"]).st_mode):
+        raise RuntimeError("The role's drive mount point is not a directory")
+    privileged.run(["umount", "-f", info["drive"]], check=False)
 
 
 def create_credentials(info, files):
@@ -1578,7 +1705,7 @@ def supervise(run_id):
     # stays in its private work directory.
     cwd = f"{info['home']}/work"
     if request.get("drive") is not None:
-        cwd = f"{info['drive']}/org/{request['organization']}/work"
+        cwd = f"{info['drive']}/org/{role_address(request['organization'])}/work"
     process = None
     code = 125
     error = None
@@ -1608,19 +1735,23 @@ def supervise(run_id):
                 record.update({"supervisor": os.getpid(), "phase": "running"})
                 save(directory / "record.json", record)
                 with (directory / "stdin").open("rb") as source:
-                    # systemd-run drops to the account before it execs the command;
-                    # the working directory is entered by this root supervisor, which
-                    # only changes directory there and opens nothing.
+                    # systemd-run drops to the account before it execs the command, and
+                    # the account enters the working directory itself: root resolves no
+                    # path the role or the file server's clients can rewrite.
                     process = privileged.spawn(
                         (stateless_command(info, request, environment, cwd)
-                         if info.get("stateless") else role_scope(info, request["argv"])),
+                         if info.get("stateless")
+                         else role_scope(info, request["argv"], cwd)),
                         env=environment,
-                        cwd=cwd,
+                        cwd="/",
                         stdin=source,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
                         start_new_session=True,
                     )
+                # The child holds its input open; the credential-bearing journal goes now.
+                for name in ("stdin", "request.json"):
+                    (directory / name).unlink(missing_ok=True)
         if process is not None:
             saved = 0
             with (directory / "log").open("wb") as log:
@@ -1796,6 +1927,8 @@ def retire_role(role_id):
     settle(info)
     unmount_drive(info)
     clean_run_state(info)
+    if not info.get("stateless"):
+        strip_docker_proxies(info)
     # The home stays; the UID and subordinate range are tombstoned forever.
     data = database()
     data["roles"][role_id]["retired"] = True
@@ -1816,11 +1949,7 @@ def dispose_account(info):
         try:
             deadline = time.monotonic() + DISPOSE_DAEMON_TIMEOUT
             start_services(info, timeout=DISPOSE_DAEMON_TIMEOUT)
-            socket = Path(f"/run/user/{info['uid']}/docker.sock")
-            while not privileged.simulate and not socket.is_socket():
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(0.05)
+            privileged.wait_for_socket(Path(f"/run/user/{info['uid']}/docker.sock"), deadline)
         except (OSError, subprocess.SubprocessError):
             pass  # The prune API reports docker_unavailable; scratch still clears.
         settle(info, reclaim=receipt)
@@ -1958,6 +2087,84 @@ def samba_account(name, uid, password, extra=()):
     privileged.run(["smbpasswd", "-s", "-a", name], input=f"{password}\n{password}\n")
 
 
+# The tree ``file_grants`` addresses; a grant may also name the request's own root.
+FILE_TREE = "/srv/firm"
+ACL_ENTRY = re.compile(r"(?:d:)?[ug]:[a-z_][a-z0-9_-]{0,31}:(?=[rwx])r?w?x?")
+SMB_SESSION_GRACE = 3.0
+
+
+def grant_argv(root, argv):
+    """A ``file_grants.Grant.argv``, refused unless it is exactly that grammar."""
+    if not isinstance(argv, list) or not all(isinstance(item, str) for item in argv):
+        raise ValueError("Invalid file server grant")
+    rest = argv[1:]
+    if rest[:1] == ["-R"]:
+        rest = rest[1:]
+    if argv[:1] == ["setfacl"] and len(rest) == 2 and rest[0] == "-b":
+        path = rest[1]
+    elif (
+        argv[:1] == ["setfacl"]
+        and len(rest) == 3
+        and rest[0] == "-m"
+        and all(ACL_ENTRY.fullmatch(entry) for entry in rest[1].split(","))
+    ):
+        path = rest[2]
+    else:
+        raise ValueError("Invalid file server grant")
+    for anchor in dict.fromkeys((root, FILE_TREE)):
+        if path == anchor:
+            return argv
+        if path.startswith(anchor + "/"):
+            relative_parts(path[len(anchor) + 1 :])
+            return argv
+    raise ValueError("File server grant is outside the shared trees")
+
+
+def smb_session_pids(name):
+    """The smbd processes serving ``name``, from smbstatus's own JSON."""
+    result = privileged.run(["smbstatus", "-p", "--json"], check=False)
+    try:
+        if result.returncode:
+            raise ValueError(result.returncode)
+        sessions = json.loads(result.stdout).get("sessions") or {}
+        return {
+            int(session["server_id"]["pid"])
+            for session in sessions.values()
+            if session.get("username") == name
+        }
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise RuntimeError("smbstatus did not report the file server's sessions") from exc
+
+
+def end_smb_sessions(name):
+    """Terminate, then kill, every smbd serving ``name``; fail while any remains."""
+    for signal_name in ("TERM", "KILL"):
+        pids = smb_session_pids(name)
+        deadline = time.monotonic() + SMB_SESSION_GRACE
+        for pid in pids:
+            privileged.run(["kill", "-s", signal_name, str(pid)], check=False)
+        while pids and time.monotonic() < deadline:
+            time.sleep(0.1)
+            pids = smb_session_pids(name)
+        if not pids:
+            return
+    raise RuntimeError(f"File server sessions of {name} survived retirement")
+
+
+def bind_shared(root):
+    """Make ``shared`` its own mount, so a rename into or out of it fails with EXDEV.
+
+    An SMB client then copies the file, and the copy takes the destination's default
+    ACLs instead of keeping the entries of the area it came from.
+    """
+    shared = os.path.join(root, "shared")
+    if privileged.mounted(shared):
+        return
+    if not stat.S_ISDIR(os.lstat(shared).st_mode):
+        raise RuntimeError("The shared tree is not a directory")
+    privileged.run(["mount", "--bind", shared, shared])
+
+
 def write_new_file(root, directory, name, data):
     """Create ``name``, or ``<stem>-<n>.<suffix>`` beside it, in an ``org`` directory.
 
@@ -2018,6 +2225,7 @@ def file_step(root, item):
         for path in (root, *(os.path.join(root, n) for n in ("org", "shared"))):
             os.makedirs(path, exist_ok=True)
             os.chmod(path, 0o700)
+        bind_shared(root)
         samba_account(item["owner"], None, item["owner_password"])
         try:
             changed = SMB_CONF.read_text() != item["smb_conf"]
@@ -2043,30 +2251,47 @@ def file_step(root, item):
         else:
             privileged.run(["smbpasswd", "-x", name], check=False)
             privileged.run(["gpasswd", "-d", name, item["group"]], check=False)
-            sessions = privileged.run(["smbstatus", "-p"], check=False).stdout
-            for line in sessions.splitlines():
-                fields = line.split()
-                if len(fields) > 1 and fields[1] == name and fields[0].isdigit():
-                    privileged.run(["kill", fields[0]], check=False)
+            # Without its password a new session cannot start; an open one ends here.
+            end_smb_sessions(name)
             trees = [os.path.join(root, n) for n in ("org", "shared")]
             privileged.run(["setfacl", "-R", "-x", f"u:{name},d:u:{name}", *trees])
     elif action == "grants":
-        for argv in item["grants"]:
+        # Validate the whole batch first: a refused grant applies none of them.
+        for argv in [grant_argv(root, argv) for argv in item["grants"]]:
             privileged.run(argv)
     elif action == "provision":
+        os.makedirs(root, mode=0o770, exist_ok=True)  # Root's own path, before setup's.
         for relative in item["directories"]:
-            os.makedirs(os.path.join(root, relative), mode=0o770, exist_ok=True)
+            make_relative_dirs(root, relative, 0o770)
     elif action == "archive":
-        source, destination = (os.path.join(root, item[k]) for k in ("source", "destination"))
-        if os.path.isdir(destination) and not os.path.lexists(source):
+        source_parts, destination_parts = (
+            relative_parts(item[k]) for k in ("source", "destination")
+        )
+        source, destination = (
+            os.path.join(root, *parts) for parts in (source_parts, destination_parts)
+        )
+
+        def is_directory(path):
+            try:
+                return stat.S_ISDIR(os.lstat(path).st_mode)
+            except FileNotFoundError:
+                return False
+
+        if is_directory(destination) and not os.path.lexists(source):
             reply = {"archived": False}
-        elif os.path.isdir(source) and not os.path.lexists(destination):
-            os.makedirs(os.path.dirname(destination), mode=0o770, exist_ok=True)
+        elif is_directory(source) and not os.path.lexists(destination):
+            if destination_parts[:-1]:
+                make_relative_dirs(root, "/".join(destination_parts[:-1]), 0o770)
+            # Both parents are reached without following links before the rename.
+            for parts in (source_parts[:-1], destination_parts[:-1]):
+                os.close(_open_relative_dir(root, parts))
             rename_exclusive(source, destination)
-            for path in {os.path.dirname(source), os.path.dirname(destination)}:
-                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-                os.fsync(fd)
-                os.close(fd)
+            for parts in {tuple(source_parts[:-1]), tuple(destination_parts[:-1])}:
+                fd = _open_relative_dir(root, parts)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
             reply = {"archived": True}
         else:
             raise RuntimeError("Organization archive source and destination are inconsistent")
@@ -2075,19 +2300,39 @@ def file_step(root, item):
         reply = {"name": write_new_file(root, item["directory"], item["name"], data)}
     elif action == "profiles":
         for role, relative in item["paths"].items():
-            path = os.path.join(root, relative, "profile.md")
+            parts = relative_parts(relative)
             try:
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                directory = _open_relative_dir(root, parts)
             except FileNotFoundError:
                 reply[role] = {"status": "missing"}
                 continue
             except OSError:
                 reply[role] = {"status": "unreadable"}
                 continue
-            with os.fdopen(fd, "rb") as stream:
+            try:
+                fd = os.open(
+                    "profile.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                    dir_fd=directory,
+                )
+            except FileNotFoundError:
+                reply[role] = {"status": "missing"}
+                continue
+            except OSError:
+                reply[role] = {"status": "unreadable"}
+                continue
+            finally:
+                os.close(directory)
+            try:
+                # Checked before reading: a FIFO would block and a hard link could
+                # name a file outside the workspace.
                 info = os.fstat(fd)
-                content = stream.read(item["limit"] + 1)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or len(content) > item["limit"]:
+                content = None
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    with os.fdopen(os.dup(fd), "rb") as stream:
+                        content = stream.read(item["limit"] + 1)
+            finally:
+                os.close(fd)
+            if content is None or len(content) > item["limit"]:
                 reply[role] = {"status": "unreadable"}
             else:
                 reply[role] = {

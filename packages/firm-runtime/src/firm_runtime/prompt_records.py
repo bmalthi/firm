@@ -41,10 +41,10 @@ def record_inputs(root: Path, identifier: str, spec, *, kind: str, metadata: dic
 
 def role_tool_catalog(runtime) -> list[dict]:
     """Record the offered catalog, not a claim about a provider's deferred tool loading."""
-    from .mcp_server import build_server
+    from .mcp_server import build_server, registered_tools
 
     server = build_server(runtime, "")
     return [
         {"name": tool.name, "description": tool.description, "inputSchema": tool.parameters}
-        for tool in server._tool_manager.list_tools()
+        for tool in registered_tools(server)
     ]

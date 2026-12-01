@@ -40,6 +40,7 @@ from acceptance_common import (
     start_worker,
     station_after_release,
 )
+
 from firm_sandbox import Config, Sandbox
 
 ROLE = "device-hub-tapper"

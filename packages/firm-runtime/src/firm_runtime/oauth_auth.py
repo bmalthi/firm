@@ -55,6 +55,8 @@ def refresh_credentials(provider, document, now):
         if not isinstance(rotated, str) or not rotated.strip():
             raise ValueError
         return codec.apply_refresh(document, result, now, rotated)
+    except ProviderSetupError:
+        raise
     except urllib.error.HTTPError as exc:
         raise failure(
             "credential_refresh_rejected"

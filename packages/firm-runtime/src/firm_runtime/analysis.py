@@ -13,8 +13,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .accounts import incident_resolution
-from .analysis_history import RESOURCE_INTERVAL, public_event
+from .analysis_history import public_event
 from .discovery import identity
+from .disk_policy import disk_state
 from .errors import FirmError
 from .hosts import granted_hosts
 from .requests import pending_requests
@@ -54,9 +55,6 @@ COUNTER_FIELDS = (
     "oom_kills",
     "swapouts",
 )
-LOW_DISK_FRACTION = 0.85  # used/total at or above this is low_disk.
-# The host is the owner's own large disk, where a fraction fires with hundreds of GB left.
-HOST_LOW_DISK_FREE_BYTES = 100 * 1000**3
 ACTIVATION_FIELDS = (
     "activation_id,employee_id,session_id,state,created_at,launch_attempted_at,started_at,"
     "finished_at,next_intent,drain_requested_at,drain_presented_at,failure_category,failure,"
@@ -159,33 +157,6 @@ def counter_delta(before, after):
     if before is None or after is None or after < before:
         return None
     return after - before
-
-
-def disk_state(sample, now=None):
-    """One resource sample's disk state: free bytes, `low_disk` and staleness.
-
-    The one calculation every disk consumer shares. With ``now`` it answers for the
-    present: a reading older than three sampling intervals is stale, and a stale or
-    unknown one (a missing used or total figure) never asserts low_disk; it reports that
-    instead. Without ``now`` it answers for the moment of the sample, which is what a
-    historical window wants: a firm that ended low must still read as low next week.
-    """
-    used, total = sample["disk_used_bytes"], sample["disk_total_bytes"]
-    unknown = used is None or total is None or total <= 0
-    stale = now is not None and now - sample["observed_at"] > 3 * RESOURCE_INTERVAL
-    host = "machine" in sample.keys() and sample["machine"] == "host"
-    low = not unknown and not stale and (
-        total - used < HOST_LOW_DISK_FREE_BYTES if host else used / total >= LOW_DISK_FRACTION
-    )
-    return {
-        "used_bytes": used,
-        "total_bytes": total,
-        "free_bytes": None if unknown else total - used,
-        "low_disk": low,
-        "observed_at": sample["observed_at"],
-        "stale": stale,
-        "unknown": unknown,
-    }
 
 
 class AnalysisReader:
@@ -333,11 +304,14 @@ class AnalysisReader:
                 rows = sorted(data.pop("rows", []), key=lambda r: r["id"])
                 if row_type is not None:
                     rows = [r for r in rows if r["type"] == row_type]
-                if name == "timeline" and row_type == "activation":
-                    rows.sort(key=lambda r: (-r["created_at"], r["id"]))
+                # Activity reads newest first: work periods by request, LLM calls by start.
+                newest_first = name == "timeline" and row_type in {"activation", "llm"}
+                if newest_first:
+                    at = "created_at" if row_type == "activation" else "started_at"
+                    rows.sort(key=lambda r: (-r[at], r["id"]))
                 total_rows = len(rows)
                 if token:
-                    if name == "timeline" and row_type == "activation":
+                    if newest_first:
                         after = next(
                             (i for i, row in enumerate(rows) if row["id"] == token["after"]), None
                         )
@@ -794,7 +768,8 @@ class AnalysisReader:
             r[0]: (r[1], r[2])
             for r in db.execute(
                 "SELECT session_id,MIN(created_at),MIN(started_at) FROM activations "
-                "WHERE rowid<=? AND (? IS NULL OR employee_id=?) GROUP BY session_id",
+                "WHERE rowid<=? AND (? IS NULL OR employee_id=?) "
+                "AND session_id IS NOT NULL AND session_id!='' GROUP BY session_id",
                 (cutoffs["activations"], employee_id, employee_id),
             )
         }
@@ -1055,14 +1030,16 @@ class AnalysisReader:
                 for d in m["deliveries"]
                 if d["disposition"] == "pending"
             ]
+            # The thread is titled by its first message, as owner mail titles a thread.
+            first = min(group, key=lambda m: m["sequence"])
             rows.append(
                 {
                     "id": "conversation:" + cid,
                     "type": "conversation",
                     "conversation_id": cid,
-                    "subject": min(group, key=lambda m: m["sequence"])["subject"],
-                    "preview": (" ".join(group[-1]["body"].split())[:80]
-                                if group[-1]["subject"] is None else None),
+                    "subject": first["subject"],
+                    "preview": (" ".join(first["body"].split())[:80]
+                                if first["subject"] is None else None),
                     "messages": len(group),
                     "replies": sum(m["reply_to"] is not None for m in group),
                     "participants": sorted(
@@ -1551,6 +1528,13 @@ class AnalysisReader:
                 )
                 else "blocked"
             )
+            # A quota hold with no end time lifts only when someone clears it; a timed one
+            # is a wait. The role needs someone only when every blocked option is held so.
+            untimed_quota = any(r.endswith("_quota_hold") for r in reasons) and all(
+                any(i["kind"] == "quota" and i["until_at"] is None for i in o["incidents"])
+                for o in options
+                if o["blockers"]
+            )
             rows.append(
                 {
                     "id": "role:" + eid,
@@ -1570,7 +1554,8 @@ class AnalysisReader:
                     "next_check_at": min(deadlines) if deadlines else None,
                     "sampled_at": now,
                     "actionable_by": "owner_or_manager"
-                    if any(
+                    if untimed_quota
+                    or any(
                         r in reasons
                         for r in (
                             "owner_paused",
