@@ -3,6 +3,11 @@
 The host owns the SSH key and control socket. Guests get a loopback address, not
 authority to create tunnels or connect to arbitrary owner services. A tunnel is
 bound to one VM generation; a replaced VM cannot inherit a stale forward.
+
+Failures are the sandbox's named errors: a forward that is not up, an ssh command that
+fails or does not finish, a record that cannot be read or is malformed, or a runtime
+that cannot be vouched for is ``SandboxUnavailable``; a forward, record or control
+socket that is not this tunnel's is ``RequestRefused``.
 """
 
 from __future__ import annotations
@@ -11,8 +16,11 @@ import hashlib
 import os
 import socket
 import stat
+import subprocess
 from pathlib import Path
 
+from .commands import CommandError
+from .errors import RequestRefused, SandboxError, SandboxUnavailable, failing_as_unavailable
 from .guest_control import read_record, save
 from .host_paths import private_directory
 from .locking import locked
@@ -43,7 +51,10 @@ class Tunnel:
 
     def _argv(self):
         # Every ssh command this tunnel runs is built here.
-        self._verify()
+        try:
+            self._verify()
+        except SandboxError as exc:
+            raise SandboxUnavailable(f"The VM runtime cannot be vouched for: {exc}") from exc
         return [
             "/usr/bin/ssh",
             "-F",
@@ -59,13 +70,17 @@ class Tunnel:
             "ServerAliveCountMax=6",
         ]
 
+    def _ssh(self, argv, **options):
+        """Run one ssh command; one that fails or does not finish is ``SandboxUnavailable``."""
+        try:
+            return self.commands.run(argv, **options)
+        except (CommandError, OSError, subprocess.SubprocessError) as exc:
+            raise SandboxUnavailable(f"The {self.name} tunnel's ssh did not answer: {exc}") from exc
+
     def _control(self, operation):
-        return (
-            self.commands.run(
-                [*self._argv(), "-O", operation, self.host], check=False, timeout=10
-            ).returncode
-            == 0
-        )
+        return self._ssh(
+            [*self._argv(), "-O", operation, self.host], check=False, timeout=10
+        ).returncode == 0
 
     def _identity(self):
         return {"generation": self.generation(), "forward": list(self.forward)}
@@ -79,9 +94,9 @@ class Tunnel:
         except FileNotFoundError:
             return
         if not stat.S_ISSOCK(before.st_mode) or before.st_uid != os.getuid():
-            raise RuntimeError(f"Unsafe {self.name} control socket")
+            raise RequestRefused(f"Unsafe {self.name} control socket")
         if not self.record.exists():
-            raise RuntimeError(f"Unrecognized {self.name} control socket")
+            raise RequestRefused(f"Unrecognized {self.name} control socket")
         read_record(self.record)  # Verify owner-controlled metadata before recovery.
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
             probe.settimeout(1)
@@ -92,53 +107,71 @@ class Tunnel:
             except FileNotFoundError:
                 return
             else:
-                raise RuntimeError(f"{self.name} control socket has a live unrecognized listener")
+                raise RequestRefused(
+                    f"{self.name} control socket has a live unrecognized listener"
+                )
         after = self.socket.lstat()
         if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
-            raise RuntimeError(f"{self.name} control socket changed during recovery")
+            raise RequestRefused(f"{self.name} control socket changed during recovery")
         self.socket.unlink()
 
     def start(self):
-        private_directory(self.root)
-        private_directory(self.locks)
-        with locked(self.locks, self.name):
-            if self._control("check"):
-                if not self._matches():
-                    raise RuntimeError(f"An existing {self.name} tunnel has a different binding")
-                return
-            self._remove_dead_socket()
-            save(self.record, self._identity())
-            self.commands.run(
-                [
-                    *self._argv(),
-                    "-o",
-                    "ControlMaster=yes",
-                    "-o",
-                    "ControlPersist=yes",
-                    "-o",
-                    "ExitOnForwardFailure=yes",
-                    "-fN",
-                    *self.forward,
-                    self.host,
-                ],
-                timeout=30,
-            )
-            self.require_ready()
+        with failing_as_unavailable(f"The {self.name} tunnel did not start"):
+            private_directory(self.root)
+            with locked(self.locks, self.name):
+                if self._control("check"):
+                    if not self._matches():
+                        raise RequestRefused(
+                            f"An existing {self.name} tunnel has a different binding"
+                        )
+                    return
+                self._remove_dead_socket()
+                save(self.record, self._identity())
+                self._ssh(
+                    [
+                        *self._argv(),
+                        "-o",
+                        "ControlMaster=yes",
+                        "-o",
+                        "ControlPersist=yes",
+                        "-o",
+                        "ExitOnForwardFailure=yes",
+                        "-fN",
+                        *self.forward,
+                        self.host,
+                    ],
+                    timeout=30,
+                )
+                self.require_ready()
+
+    def ready(self):
+        """Whether this forward is up and bound as recorded.
+
+        ``SandboxUnavailable`` when the check itself cannot answer (its ssh failed to run
+        or did not finish, or its record or the VM's cannot be read or is malformed);
+        ``RequestRefused`` for a record that is not the owner's.
+        """
+        with failing_as_unavailable(f"The {self.name} tunnel could not be checked"):
+            return self._matches() and self._control("check")
 
     def require_ready(self):
-        if not self._matches() or not self._control("check"):
-            raise RuntimeError(f"{self.name} connection is unavailable; reconnect before use")
+        if not self.ready():
+            raise SandboxUnavailable(
+                f"{self.name} connection is unavailable; reconnect before use"
+            )
 
     def close(self):
-        private_directory(self.locks)
-        with locked(self.locks, self.name):
-            if self._control("check"):
-                if not self._matches():
-                    raise RuntimeError(f"Refusing to close a differently bound {self.name} tunnel")
-                if not self._control("exit"):
-                    raise RuntimeError(f"{self.name} tunnel shutdown was not confirmed")
-            else:
-                self._remove_dead_socket()
+        with failing_as_unavailable(f"The {self.name} tunnel did not close"):
+            with locked(self.locks, self.name):
+                if self._control("check"):
+                    if not self._matches():
+                        raise RequestRefused(
+                            f"Refusing to close a differently bound {self.name} tunnel"
+                        )
+                    if not self._control("exit"):
+                        raise SandboxUnavailable(f"{self.name} tunnel shutdown was not confirmed")
+                else:
+                    self._remove_dead_socket()
 
 
 def runtime_tunnel(vm, port: int) -> Tunnel:

@@ -1,7 +1,7 @@
-import fcntl
 import io
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -13,34 +13,46 @@ import pytest
 
 from firm_runtime import fleet
 from firm_runtime.cli import main
+from firm_sandbox import Config, Sandbox, lima_paths
+from firm_sandbox.firm_paths import HOST_LOCK, FirmDirectory, config_file
+from firm_sandbox.linux_stand_in import SimulatedLinuxVM, booted_guest
+from firm_sandbox.locking import hold
 
 
-class FakeSandbox:
-    """Shared filesystem markers model stopped and running VMs."""
+@pytest.fixture
+def guest(tmp_path, monkeypatch):
+    """The Linux guest every firm's sandbox here is the real one over, run by its real
+    controller, kept in a dotted directory no firm listing reads. ``roots`` is the firm
+    directory of each sandbox a command opened."""
+    stand_in = tmp_path / ".stand-in"
+    monkeypatch.setattr(lima_paths, "RUNTIME_PARENT", stand_in / "runtime" / "lima")
+    with booted_guest(stand_in / "guest", monkeypatch) as machine:
+        machine.roots = []
 
-    def __init__(self, config):
-        self.config = config
+        def sandbox(config):
+            machine.roots.append(config.root)
+            return Sandbox(config, linux_vm_factory=lambda s: SimulatedLinuxVM(s, machine))
 
-    def state(self):
-        if (self.config.root / "running").exists():
-            return "running"
-        return "stopped"
+        monkeypatch.setattr(fleet, "Sandbox", sandbox)
+        machine.sandbox = sandbox
+        yield machine
 
 
-def _mark_sandbox(directory, *, state):
-    """Write a minimal sandbox.toml and a running marker matching FakeSandbox's rules."""
-    (directory / "sandbox.toml").write_text("")
+def _mark_sandbox(guest, directory, *, state):
+    """Write a minimal sandbox.toml; a running firm has booted its Linux VM."""
+    config_file(directory).write_text("")
     if state == "running":
-        (directory / "running").touch()
+        guest.sandbox(Config.load(FirmDirectory(directory))).linux.up()
+    guest.roots.clear()
 
 
 def _write_controlled_setup_files(directory):
-    directory.mkdir()
+    directory.mkdir(mode=0o700)
     (directory / "mandate.md").write_text("Build a useful firm.\n")
     (directory / "firm.toml").write_text(
         'max_active = 1\nstaffing = false\nfounder_profile = "controlled"\n[profiles.controlled]\n'
     )
-    (directory / "sandbox.toml").write_text(f'[firm]\nid = "{directory.name}"\n')
+    config_file(directory).write_text(f'[firm]\nid = "{directory.name}"\n')
 
 
 def _invoke(monkeypatch, capsys, *args):
@@ -126,22 +138,42 @@ def test_status_does_not_create_an_unknown_firm(tmp_path, monkeypatch, capsys):
     assert not directory.exists()
 
 
+def _patch_host_checks(monkeypatch):
+    """Keep check_setup's file checks real; stub only what probes this host."""
+    for name in ("host_platform", "lima"):
+        monkeypatch.setattr(
+            f"firm_runtime.setup_check._check_{name}",
+            lambda name=name: {"check": name, "status": "good", "message": "test"},
+        )
+    monkeypatch.setattr(
+        "firm_runtime.setup_check._check_linux_base",
+        lambda directory: {"check": "linux_base", "status": "good", "message": "test"},
+    )
+    monkeypatch.setattr("firm_runtime.setup_check._check_vm_resources", lambda *args: [])
+    monkeypatch.setattr("firm_runtime.setup_check._check_ports", lambda ports: [])
+    monkeypatch.setattr("firm_runtime.setup_check._check_credentials", lambda config: [])
+
+
+@pytest.mark.parametrize("name", ["2026-09-22_miniature-city", "Weekly-Planner"])
 @pytest.mark.parametrize("provider", ["codex", "claude"])
 def test_starter_configuration_initializes_using_directory_defaults(
-    tmp_path, monkeypatch, capsys, provider
+    tmp_path, monkeypatch, capsys, provider, name
 ):
     from firm_runtime.onboarding import generated_files
+    from firm_runtime.setup_check import check_setup
 
-    directory = tmp_path / "2026-09-22_miniature-city"
-    directory.mkdir()
+    _patch_host_checks(monkeypatch)
+    directory = tmp_path / name
+    directory.mkdir(mode=0o700)
     mandate = "# Miniature city\n\nBuild a small, playable city simulation.\n"
-    files = generated_files(directory, provider, mandate)
-    for name in ("firm.toml", "mandate.md"):
-        path = directory / name
-        path.write_text(files[path])
+    for path, content in generated_files(directory, provider, mandate).items():
+        path.write_text(content)
+    report = check_setup(directory)
+    assert report["ok"], report["checks"]
     result = _invoke(monkeypatch, capsys, "init", directory)
-    assert result["firm"]["firm_id"] == directory.name
+    assert result["firm"]["firm_id"] == name.lower()
     assert result["firm"]["state"] == "stopped"
+    assert check_setup(directory)["ok"]
     assert _invoke(monkeypatch, capsys, "init", directory) == result
     assert _invoke(monkeypatch, capsys, "status", directory)["active"] == []
 
@@ -167,11 +199,10 @@ def test_init_resumes_a_marked_database_schema_before_firm_record(tmp_path, monk
     config.write_text(
         'max_active = 1\nstaffing = false\nfounder_profile = "controlled"\n[profiles.controlled]\n'
     )
-    directory.mkdir()
+    directory.mkdir(mode=0o700)
     (directory / "mandate.md").write_text(mandate.read_text())
     (directory / "firm.toml").write_text(config.read_text())
-    database = directory / "durable" / "firm.sqlite3"
-    Store(database)
+    Store(FirmDirectory(directory))
 
     result = _invoke(monkeypatch, capsys, "init", directory)
 
@@ -218,7 +249,7 @@ def test_init_checks_directory_before_registering_github(tmp_path, monkeypatch, 
     from firm_runtime import github_app
 
     target = tmp_path / "target"
-    target.mkdir()
+    target.mkdir(mode=0o700)
     (target / "mandate.md").write_text("Build useful things.")
     (target / "firm.toml").write_text(
         'max_active = 1\nstaffing = false\nfounder_profile = "controlled"\n'
@@ -305,7 +336,7 @@ def test_check_reports_linux_base_age_only_for_a_firm_without_a_vm(tmp_path, mon
     cache = tmp_path / "cache"
     cache.mkdir()
     monkeypatch.setattr(linux_base, "cache_directory", lambda: cache)
-    firm = tmp_path / "firm"
+    firm = FirmDirectory(tmp_path / "firm", create=True)
     assert "builds one" in _check_linux_base(firm)["message"]
     image = cache / f"{linux_base.image_key()}.img"
     image.touch()
@@ -314,9 +345,11 @@ def test_check_reports_linux_base_age_only_for_a_firm_without_a_vm(tmp_path, mon
     os.utime(image, (old, old))
     report = _check_linux_base(firm)
     assert report["status"] == "warning" and str(cache) in report["action"]
-    (firm / "durable" / "linux").mkdir(parents=True)
-    (firm / "durable" / "linux" / "vm.json").write_text("{}")
+    (firm.durable / "linux").mkdir()
+    (firm.durable / "linux" / "vm.json").write_text("{}")
     assert _check_linux_base(firm)["status"] == "skipped"
+    # A refused firm directory is not looked into; the base image is still reported.
+    assert _check_linux_base(None)["status"] == "warning"
 
 
 def test_start_uses_local_sandbox_config_and_reports_startup_failure(tmp_path, monkeypatch, capsys):
@@ -325,7 +358,7 @@ def test_start_uses_local_sandbox_config_and_reports_startup_failure(tmp_path, m
     directory = _init_firm(tmp_path, monkeypatch, capsys, "demo")
 
     def unavailable(runtime, *, sandbox_config, **kwargs):
-        assert sandbox_config == directory / "sandbox.toml"
+        assert sandbox_config == config_file(directory)
         raise RuntimeError("Lima is not installed")
 
     monkeypatch.setattr(foreground, "serve", unavailable)
@@ -351,7 +384,7 @@ def test_start_uses_detached_local_host_by_default(tmp_path, monkeypatch, capsys
     result = _invoke(monkeypatch, capsys, "start", directory, "--no-browser")
     assert result == {"url": "http://127.0.0.1:8766/", "reused": False}
     assert received["directory"] == directory
-    assert received["sandbox_config"] == directory / "sandbox.toml"
+    assert received["sandbox_config"] == config_file(directory)
     assert received["open_browser"] is False
 
 
@@ -441,9 +474,7 @@ def test_guided_start_folds_a_capitalized_directory_name_into_the_firm_id(
         "login_provider",
         lambda provider, account, **kwargs: data_dir / "credential.json",
     )
-    monkeypatch.setattr(
-        "firm_runtime.setup_check.check_setup", lambda *args, **kwargs: {"ok": True, "checks": []}
-    )
+    _patch_host_checks(monkeypatch)
     launched = []
     monkeypatch.setattr(
         "firm_runtime.foreground.launch_local_host",
@@ -456,8 +487,8 @@ def test_guided_start_folds_a_capitalized_directory_name_into_the_firm_id(
     cli.main(["start", "--data-dir", str(data_dir)])
     firm = data_dir / "Weekly-Planner"
     assert launched == [firm]
-    assert 'id = "weekly-planner"' in (firm / "sandbox.toml").read_text()
-    with Store(firm / "durable" / "firm.sqlite3").read() as db:
+    assert 'id = "weekly-planner"' in config_file(firm).read_text()
+    with Store(FirmDirectory(firm)).read() as db:
         assert db.execute("SELECT firm_id FROM firm").fetchone()[0] == "weekly-planner"
 
 
@@ -576,7 +607,7 @@ class _GuidedResume:
                     f'auth_file = "{self.other_auth}"\n'
                 )
         _invoke(monkeypatch, capsys, "init", self.firm)
-        self.runtime = Runtime(Store(self.firm / "durable" / "firm.sqlite3"))
+        self.runtime = Runtime(Store(FirmDirectory(self.firm)))
         script = iter(["2", *answers])
         monkeypatch.setattr(builtins, "input", lambda _prompt="": next(script))
         monkeypatch.setattr(sys, "stdin", FakeTTY())
@@ -1010,31 +1041,32 @@ def test_start_passes_idle_timeout_to_foreground(tmp_path, monkeypatch, capsys, 
     assert received["sandbox_config"] == sandbox
 
 
-def test_status_reports_sandbox_state_when_configured(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(fleet, "Sandbox", FakeSandbox)
+def test_status_reports_sandbox_state_when_configured(tmp_path, monkeypatch, capsys, guest):
     directory = _init_firm(tmp_path, monkeypatch, capsys, "demo")
-    _mark_sandbox(directory, state="stopped")
+    _mark_sandbox(guest, directory, state="stopped")
     status = _invoke(monkeypatch, capsys, "status", directory)
     assert status["sandbox_state"] == "stopped"
     assert "sandbox_error" not in status
 
 
 @pytest.mark.parametrize("flags", [[], ["--json"]])
-def test_status_reports_host_startup_error_until_cleared(tmp_path, monkeypatch, capsys, flags):
+def test_status_reports_host_startup_error_until_cleared(
+    tmp_path, monkeypatch, capsys, flags, guest
+):
+    import urllib.request
+
     from starlette.testclient import TestClient
 
-    from firm_runtime import foreground
+    from firm_runtime import foreground, loopback
     from firm_runtime.console import build_console_app
     from firm_runtime.console_context import console_scope
-    from firm_runtime.guest import guest_support
     from firm_runtime.runtime import Runtime
     from firm_runtime.store import Store
     from firm_sandbox.host_paths import atomic_write_json
 
     directory = _init_firm(tmp_path, monkeypatch, capsys, "demo")
-    monkeypatch.setattr(fleet, "Sandbox", FakeSandbox)
-    _mark_sandbox(directory, state="stopped")
-    runtime = Runtime(Store(directory / "durable" / "firm.sqlite3"))
+    _mark_sandbox(guest, directory, state="stopped")
+    runtime = Runtime(Store(FirmDirectory(directory)))
     control = foreground.HostControl(lambda **kwargs: None)
     app = build_console_app(runtime, allowed_host="127.0.0.1:8766", control=control)
     record = {
@@ -1056,10 +1088,13 @@ def test_status_reports_host_startup_error_until_cleared(tmp_path, monkeypatch, 
             return Response(response.content)
 
         def opener(*handlers):
-            assert guest_support.NoRedirect in handlers
+            assert any(
+                isinstance(handler, urllib.request.ProxyHandler) and handler.proxies == {}
+                for handler in handlers
+            )
             return SimpleNamespace(open=console_read)
 
-        monkeypatch.setattr(foreground.urllib.request, "build_opener", opener)
+        monkeypatch.setattr(loopback.urllib.request, "build_opener", opener)
         assert "startup_error" not in _invoke(monkeypatch, capsys, "status", directory, *flags)
         for message in (
             "Firm startup failed: provisioning. The host is confirming VM shutdown before "
@@ -1078,14 +1113,14 @@ def test_status_reports_host_startup_error_until_cleared(tmp_path, monkeypatch, 
         raise OSError("host is unavailable")
 
     monkeypatch.setattr(
-        foreground.urllib.request, "build_opener", lambda *handlers: SimpleNamespace(open=offline)
+        loopback.urllib.request, "build_opener", lambda *handlers: SimpleNamespace(open=offline)
     )
     assert "startup_error" not in _invoke(monkeypatch, capsys, "status", directory, *flags)
 
 
 def test_status_reports_unknown_sandbox_state_on_broken_config(tmp_path, monkeypatch, capsys):
     directory = _init_firm(tmp_path, monkeypatch, capsys, "demo")
-    (directory / "sandbox.toml").write_text("[firm")
+    config_file(directory).write_text("[firm")
     status = _invoke(monkeypatch, capsys, "status", directory)
     assert status["sandbox_state"] == "unknown"
     assert status["sandbox_error"]
@@ -1116,25 +1151,17 @@ def test_delete_refuses_with_active_activations(tmp_path, monkeypatch, capsys):
 
 def test_delete_refuses_while_execution_host_lock_is_held(tmp_path, monkeypatch, capsys):
     directory = _init_firm(tmp_path, monkeypatch, capsys, "demo")
-    lock_dir = directory / "locks"
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    handle = (lock_dir / "runtime-owner.lock").open("a")
-    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    try:
+    with hold(FirmDirectory(directory).locks, HOST_LOCK, timeout=0):
         monkeypatch.setattr(sys, "argv", ["firm", "delete", str(directory), "--confirm", "demo"])
         with pytest.raises(SystemExit) as error:
             main()
         assert error.value.code == 2
         assert "execution host owns" in capsys.readouterr().err
-    finally:
-        fcntl.flock(handle, fcntl.LOCK_UN)
-        handle.close()
 
 
-def test_delete_refuses_when_vm_running(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(fleet, "Sandbox", FakeSandbox)
+def test_delete_refuses_when_vm_running(tmp_path, monkeypatch, capsys, guest):
     directory = _init_firm(tmp_path, monkeypatch, capsys, "demo")
-    _mark_sandbox(directory, state="running")
+    _mark_sandbox(guest, directory, state="running")
     firm_id = _invoke(monkeypatch, capsys, "status", directory)["firm_id"]
 
     monkeypatch.setattr(sys, "argv", ["firm", "delete", str(directory), "--confirm", firm_id])
@@ -1145,10 +1172,9 @@ def test_delete_refuses_when_vm_running(tmp_path, monkeypatch, capsys):
     assert directory.exists()
 
 
-def test_delete_refuses_with_wrong_confirmation(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(fleet, "Sandbox", FakeSandbox)
+def test_delete_refuses_with_wrong_confirmation(tmp_path, monkeypatch, capsys, guest):
     directory = _init_firm(tmp_path, monkeypatch, capsys, "demo")
-    _mark_sandbox(directory, state="stopped")
+    _mark_sandbox(guest, directory, state="stopped")
 
     monkeypatch.setattr(sys, "argv", ["firm", "delete", str(directory), "--confirm", "wrong-id"])
     with pytest.raises(SystemExit) as error:
@@ -1158,10 +1184,9 @@ def test_delete_refuses_with_wrong_confirmation(tmp_path, monkeypatch, capsys):
     assert directory.exists()
 
 
-def test_delete_removes_a_stopped_firm(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(fleet, "Sandbox", FakeSandbox)
+def test_delete_removes_a_stopped_firm(tmp_path, monkeypatch, capsys, guest):
     directory = _init_firm(tmp_path, monkeypatch, capsys, "demo")
-    _mark_sandbox(directory, state="stopped")
+    _mark_sandbox(guest, directory, state="stopped")
     firm_id = _invoke(monkeypatch, capsys, "status", directory)["firm_id"]
 
     result = _invoke(monkeypatch, capsys, "delete", directory, "--confirm", firm_id)
@@ -1170,24 +1195,24 @@ def test_delete_removes_a_stopped_firm(tmp_path, monkeypatch, capsys):
     assert tmp_path.exists()
 
 
-def test_list_reports_directory_state_size_and_newest_event(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(fleet, "Sandbox", FakeSandbox)
+def test_list_reports_directory_state_size_and_newest_event(tmp_path, monkeypatch, capsys, guest):
     alpha = _init_firm(tmp_path, monkeypatch, capsys, "alpha")
     beta = _init_firm(tmp_path, monkeypatch, capsys, "beta")
 
-    _mark_sandbox(alpha, state="stopped")
+    _mark_sandbox(guest, alpha, state="stopped")
     (alpha / "durable" / "blob").write_bytes(b"x" * 4096)
     (alpha / "durable" / "events.jsonl").write_text(
         '{"time": "2020-01-01T00:00:00+00:00", "kind": "firm.stopped"}\n'
         '{"time": "2021-06-15T12:00:00+00:00", "kind": "firm.stopped"}\n'
     )
 
-    _mark_sandbox(beta, state="running")
+    _mark_sandbox(guest, beta, state="running")
 
     # An immediate subdirectory without a firm database, and a dotted one, are both skipped,
     # even when the former carries a sandbox identity file.
     not_a_firm = tmp_path / "not-a-firm"
-    (not_a_firm / "durable").mkdir(parents=True)
+    (not_a_firm / "durable").mkdir(mode=0o700, parents=True)
+    not_a_firm.chmod(0o700)
     (not_a_firm / "durable" / "firm.json").write_text("{}")
     hidden = tmp_path / ".hidden"
     (hidden / "durable").mkdir(parents=True)
@@ -1209,12 +1234,97 @@ def test_list_reports_directory_state_size_and_newest_event(tmp_path, monkeypatc
     assert by_directory["beta"]["firm_id"] == "beta"
     assert by_directory["beta"]["sandbox_state"] == "running"
     assert by_directory["beta"]["newest_event_at"] is None
+    assert [entry["needs_attention"] for entry in entries] == [None, None]
 
 
-def test_list_durable_size_ignores_symlinks(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(fleet, "Sandbox", FakeSandbox)
+def test_list_never_reads_or_writes_through_a_firm_directory_it_refuses(
+    tmp_path, monkeypatch, capsys, guest
+):
+    """A firm open to others, or whose durable/ is a link, is listed as needing attention
+    and left as it is: nothing is read through the link and no lock directory is made."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    db = sqlite3.connect(elsewhere / "firm.sqlite3")
+    db.execute("CREATE TABLE firm(singleton INTEGER, firm_id TEXT)")
+    db.execute("INSERT INTO firm VALUES(1, 'someone-elses')")
+    db.commit()
+    db.close()
+    (elsewhere / "events.jsonl").write_text('{"time": "2026-01-01T00:00:00+00:00"}\n')
+    firms = tmp_path / "firms"
+    firms.mkdir(mode=0o700)
+    linked = firms / "linked"
+    linked.mkdir(mode=0o700)
+    (linked / "durable").symlink_to(elsewhere, target_is_directory=True)
+    open_firm = firms / "open"
+    (open_firm / "durable").mkdir(mode=0o755, parents=True)
+    (open_firm / "durable" / "firm.sqlite3").write_bytes(b"")
+    open_firm.chmod(0o755)
+    # A plain shared directory that never was a firm is not listed at all.
+    (firms / "notes").mkdir(mode=0o755)
+    before = sorted((str(path), path.lstat().st_mode) for path in tmp_path.rglob("*"))
+
+    entries = _invoke(monkeypatch, capsys, "list", firms)
+
+    assert [entry["directory"] for entry in entries] == ["linked", "open"]
+    for entry in entries:
+        assert entry["firm_id"] is None and entry["newest_event_at"] is None
+        assert "chmod 700" in entry["needs_attention"]
+    assert sorted((str(path), path.lstat().st_mode) for path in tmp_path.rglob("*")) == before
+    assert guest.roots == []  # No sandbox was opened for either.
+
+
+@pytest.mark.parametrize("unsafe", ["open", "link"])
+def test_list_shows_a_firm_whose_lock_directory_it_refuses_and_lists_the_rest(
+    tmp_path, monkeypatch, capsys, unsafe, guest
+):
+    """One firm's locks/ open to others or a link is that firm's row needing attention,
+    with the owner's action; the listing still reports every other firm."""
+    alpha = _init_firm(tmp_path, monkeypatch, capsys, "alpha")
+    _mark_sandbox(guest, alpha, state="stopped")
+    beta = _init_firm(tmp_path, monkeypatch, capsys, "beta")
+    (beta / "durable" / "events.jsonl").write_text('{"time": "2026-01-01T00:00:00+00:00"}\n')
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    shutil.rmtree(beta / "locks", ignore_errors=True)
+    if unsafe == "open":
+        (beta / "locks").mkdir(mode=0o755)
+        (beta / "locks").chmod(0o755)
+    else:
+        (beta / "locks").symlink_to(elsewhere, target_is_directory=True)
+
+    entries = {entry["directory"]: entry for entry in _invoke(monkeypatch, capsys, "list",
+                                                              tmp_path)}
+
+    assert entries["alpha"]["needs_attention"] is None
+    assert entries["alpha"]["sandbox_state"] == "stopped"
+    assert f"chmod 700 {beta / 'locks'}" in entries["beta"]["needs_attention"]
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_list_opens_each_firms_sandbox_in_its_own_directory_through_a_linked_config(
+    tmp_path, monkeypatch, capsys, guest
+):
+    """A sandbox.toml the owner links in from elsewhere names settings only: the sandbox
+    `firm list` opens, and every record it writes, stay in the firm's own directory."""
+    (tmp_path / "firms").mkdir(mode=0o700)
+    alpha = _init_firm(tmp_path / "firms", monkeypatch, capsys, "alpha")
+    kept = tmp_path / "dotfiles"
+    kept.mkdir(mode=0o700)
+    (kept / "sandbox.toml").write_text('[firm]\nid = "alpha"\n')
+    config_file(alpha).symlink_to(kept / "sandbox.toml")
+    guest.roots.clear()
+
+    (entry,) = [e for e in _invoke(monkeypatch, capsys, "list", tmp_path / "firms")
+                if e["directory"] == "alpha"]
+
+    assert entry["sandbox_state"] == "stopped"
+    assert guest.roots == [alpha.resolve()]
+    assert [path.name for path in kept.iterdir()] == ["sandbox.toml"]
+
+
+def test_list_durable_size_ignores_symlinks(tmp_path, monkeypatch, capsys, guest):
     directory = _init_firm(tmp_path, monkeypatch, capsys, "alpha")
-    _mark_sandbox(directory, state="stopped")
+    _mark_sandbox(guest, directory, state="stopped")
 
     def alpha_size():
         entries = _invoke(monkeypatch, capsys, "list", tmp_path)
@@ -1232,54 +1342,45 @@ def test_list_durable_size_ignores_symlinks(tmp_path, monkeypatch, capsys):
 
 @pytest.mark.parametrize("mode,enabled", [("on", True), ("off", False), ("status", None)])
 def test_owner_network_command_controls_only_selected_vm(
-    tmp_path, monkeypatch, capsys, mode, enabled
+    tmp_path, monkeypatch, capsys, guest, mode, enabled
 ):
-    from runtime_test_support import FakeNetwork
-
     import firm_sandbox
 
     directory = _init_firm(tmp_path, monkeypatch, capsys, "2026-09-14_network-probe")
-    (directory / "sandbox.toml").write_text("")
-    calls = []
-
-    class NetworkSandbox(FakeNetwork):
-        def __init__(self, config):
-            assert config.root == directory
-            super().__init__()
-
-        def set_network_enabled(self, value):
-            calls.append(value)
-            return super().set_network_enabled(value)
-
-    monkeypatch.setattr(firm_sandbox, "Sandbox", NetworkSandbox)
+    config_file(directory).write_text("")
+    monkeypatch.setattr(firm_sandbox, "Sandbox", guest.sandbox)
     result = _invoke(monkeypatch, capsys, "network", directory, mode)
+    assert guest.roots == [directory]
     if enabled is None:
-        assert result["enabled"] is True and result["mode"] == "enforce"
-        assert set(result) == {"enabled", "mode", "allowed_hosts", "egress", "vms"}
+        assert result["enabled"] is True and result["mode"] == "observe"
+        assert set(result) == {
+            "enabled", "mode", "tooling_hosts", "allowed_hosts", "egress", "vms",
+        }
     else:
         assert result == {"linux": {"egress": enabled, "live": False}}
-    assert calls == ([] if enabled is None else [enabled])
+    # The switch is the firm's own record, which the next status reads back.
+    status = _invoke(monkeypatch, capsys, "network", directory, "status")
+    assert status["enabled"] is (True if enabled is None else enabled)
 
 
-def test_owner_decides_requests_and_hosts_through_the_sandbox(tmp_path, monkeypatch, capsys):
+def test_owner_decides_requests_and_hosts_through_the_sandbox(
+    tmp_path, monkeypatch, capsys, guest
+):
     import firm_sandbox
     from firm_runtime.runtime import Runtime
     from firm_runtime.store import Store
 
     directory = _init_firm(tmp_path, monkeypatch, capsys, "2026-10-26_requests")
-    (directory / "sandbox.toml").write_text("")
-    from runtime_test_support import FakeNetwork
+    config_file(directory).write_text("")
+    monkeypatch.setattr(firm_sandbox, "Sandbox", guest.sandbox)
 
-    writes = []
+    def granted():
+        """The hosts the firm's sandbox has granted; every sandbox opened was this firm's."""
+        hosts = list(guest.sandbox(Config.load(FirmDirectory(directory))).granted_hosts())
+        assert set(guest.roots) == {directory}
+        return hosts
 
-    class NetworkSandbox(FakeNetwork):
-        def __init__(self, config):
-            assert config.root == directory
-            super().__init__()
-            self.writes = writes
-
-    monkeypatch.setattr(firm_sandbox, "Sandbox", NetworkSandbox)
-    runtime = Runtime(Store(directory / "durable" / "firm.sqlite3"))
+    runtime = Runtime(Store(FirmDirectory(directory)))
     runtime.start()
     founder = runtime.admit()
     runtime.mark_started(founder.activation_id)
@@ -1292,16 +1393,20 @@ def test_owner_decides_requests_and_hosts_through_the_sandbox(tmp_path, monkeypa
     assert _invoke(monkeypatch, capsys, "requests", directory, "grant", "q1")["status"] == (
         "granted"
     )
-    assert writes == [["pypi.org"]]
+    assert granted() == ["pypi.org"]
+    # A write that failed part-way left a host on the VM that the firm never granted.
+    guest.sandbox(Config.load(FirmDirectory(directory))).set_allowed_hosts(
+        ["pastebin.com", "pypi.org"]
+    )
     denied = _invoke(
         monkeypatch, capsys, "requests", directory, "deny", "q2", "--reason", "Use the drive."
     )
     # A denial rewrites the recorded grants, removing anything a failed write left behind.
-    assert denied["status"] == "denied" and writes == [["pypi.org"], ["pypi.org"]]
+    assert denied["status"] == "denied" and granted() == ["pypi.org"]
     _invoke(monkeypatch, capsys, "network", directory, "allow", "npmjs.org")
-    assert writes[-1] == ["npmjs.org", "pypi.org"]
+    assert granted() == ["npmjs.org", "pypi.org"]
     _invoke(monkeypatch, capsys, "network", directory, "revoke", "pypi.org")
-    assert writes[-1] == ["npmjs.org"]
+    assert granted() == ["npmjs.org"]
     listing = _invoke(monkeypatch, capsys, "requests", directory)
     assert listing["pending"] == []
     assert {item["request_id"]: item["status"] for item in listing["recent"]} == {
@@ -1319,7 +1424,7 @@ def test_llm_config_applied_by_init_and_configure(tmp_path, monkeypatch, capsys)
     from firm_runtime.store import Store
 
     directory = _init_firm(tmp_path, monkeypatch, capsys, "llm-config")
-    store = Store(directory / "durable" / "firm.sqlite3")
+    store = Store(FirmDirectory(directory))
 
     def stored():
         with store.read() as db:
@@ -1388,7 +1493,7 @@ def test_guidance_cli_automatic_uses_current_revision_in_both_staffing_modes(
     from firm_runtime.store import OWNER, Store
 
     directory = _init_firm(tmp_path, monkeypatch, capsys, "guidance")
-    runtime = Runtime(Store(directory / "durable/firm.sqlite3"))
+    runtime = Runtime(Store(FirmDirectory(directory)))
     if staffing:
         with runtime.store.read() as db:
             config = runtime.store.config(db)
@@ -1453,7 +1558,7 @@ def test_init_rejects_a_bad_firm_id_before_creating_the_database(tmp_path, monke
 
 def test_commands_explain_a_missing_or_unreadable_database(tmp_path, monkeypatch, capsys):
     missing = tmp_path / "missing"
-    missing.mkdir()
+    missing.mkdir(mode=0o700)
     monkeypatch.setattr(sys, "argv", ["firm", "status", str(missing)])
     with pytest.raises(SystemExit) as error:
         main()

@@ -1,4 +1,4 @@
-"""What `network.py` and `requests.py` share: the report, the owner's CLI and proxy records.
+"""What `network.py` and `requests.py` share: the owner's CLI and the proxy's records.
 
 Not itself a check, as `mac/acceptance_common.py` is not. Nothing here needs a VM: the
 helpers parse text, and `firm` runs the owner's command in a subprocess exactly as the
@@ -11,72 +11,6 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-
-PASS, FAIL, SKIPPED = "PASS", "FAIL", "SKIPPED"
-
-
-def describe(error):
-    """An exception as evidence: its type and message, bounded."""
-    return f"{type(error).__name__}: {error}"[:2000]
-
-
-class Report:
-    """PASS, FAIL or SKIPPED per declared check, saved to `result.json` on every change.
-
-    A declared check never reached fails at `finish`, so a run that stopped early never
-    reads as a pass.
-    """
-
-    def __init__(self, evidence: Path, names, **fields):
-        self.path = Path(evidence) / "result.json"
-        self.names = tuple(names)
-        self.value = {**fields, "checks": {}, "observations": {}}
-
-    def save(self):
-        self.path.write_text(json.dumps(self.value, indent=2) + "\n")
-
-    def _record(self, name, status, evidence):
-        if name not in self.names:
-            raise KeyError(f"Undeclared check: {name}")
-        self.value["checks"][name] = {"status": status, **(evidence or {})}
-        self.save()
-        print(f"{status} {name}", flush=True)
-
-    def check(self, name, passed, evidence=None):
-        self._record(name, PASS if passed else FAIL, evidence)
-        return bool(passed)
-
-    def skip(self, name, reason):
-        self._record(name, SKIPPED, {"reason": reason})
-
-    def attempt(self, name, step):
-        """Run `step`, which returns `(passed, evidence)`; an exception is this check's FAIL."""
-        try:
-            passed, evidence = step()
-        except Exception as error:
-            return self.check(name, False, {"error": describe(error)})
-        return self.check(name, passed, evidence)
-
-    def observe(self, name, value):
-        self.value["observations"][name] = value
-        self.save()
-
-    def finish(self, error=None, cleanup_errors=()):
-        """Fail what was never reached; the run passes only with no FAIL, error or cleanup error."""
-        for name in self.names:
-            if name not in self.value["checks"]:
-                self.check(name, False, {"reason": "Not reached"})
-        if error is not None:
-            self.value["error"] = describe(error)
-        if cleanup_errors:
-            self.value["cleanup_errors"] = list(cleanup_errors)
-        self.value["passed"] = (
-            error is None
-            and not cleanup_errors
-            and all(row["status"] != FAIL for row in self.value["checks"].values())
-        )
-        self.save()
-        return self.value["passed"]
 
 
 def firm(*arguments, timeout=180):

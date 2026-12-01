@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from runtime_test_support import local_runner, make_runtime
+from runtime_test_support import make_runtime
 
 import firm_runtime.sandbox_dispatcher as sandbox_dispatcher
 from firm_runtime import foreground
@@ -21,12 +21,18 @@ from firm_runtime.foreground import (
     console_announcement,
     drive_announcement,
 )
-from firm_runtime.guest import guest_support
 from firm_runtime.hosting import LocalServer
 from firm_runtime.notify import OwnerNotifier
+from firm_runtime.sandbox_dispatcher import SandboxDispatcher, StartFailed, TickFailed
 from firm_runtime.store import OWNER, Store
-from firm_sandbox import Config, Layout
-from firm_sandbox.file_server import FileServer
+from firm_sandbox import Config, Sandbox, SandboxUnavailable, lima_paths
+from firm_sandbox.firm_paths import HOST_LOCK, FirmDirectory, config_file
+from firm_sandbox.linux_stand_in import (
+    SimulatedLinuxVM,
+    booted_guest,
+    simulated_sandbox,
+    simulated_tunnels,
+)
 
 
 def test_stop_cancels_a_pending_resume_request():
@@ -57,7 +63,7 @@ def _runtime(tmp_path, auth_file="/missing/codex-auth.json"):
                 }
             },
         },
-        store=Store.scratch(tmp_path / "durable" / "firm.sqlite3"),
+        store=Store(FirmDirectory(tmp_path, create=True)),
     )
     return runtime
 
@@ -79,87 +85,47 @@ def test_relative_auth_file_is_still_rejected(tmp_path):
 
 
 def _sandbox_config(tmp_path):
-    root = tmp_path
-    return SimpleNamespace(
-        root=root,
-        durable=root / "durable",
-        identity_file=root / "durable" / "firm.json",
-        locks=root / "locks",
-        firm_id="test",
-        egress_mode="enforce",
-        allow_hosts=(),
-    )
+    """The firm's own sandbox.toml, written and loaded as the host loads it."""
+    config_file(tmp_path).write_text('[firm]\nid = "test"\n')
+    return Config.load(FirmDirectory(tmp_path))
 
 
-class Box:
-    """The sandbox as the foreground host uses it, with no VM."""
+class Box(Sandbox):
+    """The real sandbox the foreground host opens, a firm without a Mac, over the Linux
+    stand-in (``guest``, booted for each test), counting its starts and stops; ``latest``
+    is the one the host opened last. A test's subclass makes one step fail."""
 
     latest = None
+    guest = None
 
     def __init__(self, config):
-        self.config = config
-        self.live = False
+        super().__init__(
+            config, linux_vm_factory=lambda settings: SimulatedLinuxVM(settings, Box.guest)
+        )
         self.ups = self.downs = 0
-        config.root.mkdir(parents=True, exist_ok=True)
-        config.root.chmod(0o700)
-        config.durable.mkdir(mode=0o700, exist_ok=True)
-        config.durable.chmod(0o700)
-        tree = config.root / "tree"
-        tree.mkdir(exist_ok=True)
-        self.file_server = FileServer(Config(root=config.root), local_runner(tree))
         Box.latest = self
 
-    def identity(self):
-        return "0123456789abcdef"
-
-    def host_address(self):
-        return Layout().host
-
-    def configure_runtime(self, port):
-        assert port == 8765
-
-    def data_status(self):
-        return {
-            "storage": "linux-vm",
-            "url": "smb://firmowner@127.0.0.1:52817/firm",
-            "user": "firmowner",
-            "password": "drive-admin-secret",
-            "path": "/srv/firm",
-        }
-
-    def mac_acquire(self, role_id, activation_id):
-        raise AssertionError("the Mac lease is not part of these host tests")
-
-    def mac_release(self, lease_id):
-        return {"status": "ok", "lease_id": lease_id, "gone": True}
-
-    def mac_status(self):
-        return {"configured": False, "enrolled": False, "stations": []}
-
-    def mac_connect(self, lease_id):
-        raise AssertionError("the Mac lease is not part of these host tests")
-
     def up(self):
-        self.file_server.start()
-        self.live = True
+        result = super().up()
         self.ups += 1
+        return result
 
-    def set_allowed_hosts(self, hosts):
-        self.allowed_hosts = hosts
-
-    def runs(self):
-        return []
-
-    def inventory(self):
-        return {}
-
-    def infrastructure_status(self):
-        return {"running": self.live}
-
-    def down(self, *, expected_runs=(), force=False):
-        assert expected_runs == ()
-        self.live = False
+    def down(self, **options):
+        result = super().down(**options)
         self.downs += 1
+        return result
+
+
+@pytest.fixture(autouse=True)
+def linux_guest(tmp_path, monkeypatch):
+    """The Linux guest every ``Box`` here runs on, kept in a directory of its own."""
+    stand_in = tmp_path / ".stand-in"
+    monkeypatch.setattr(lima_paths, "RUNTIME_PARENT", stand_in / "runtime" / "lima")
+    simulated_tunnels(monkeypatch)
+    with booted_guest(stand_in / "guest", monkeypatch) as machine:
+        monkeypatch.setattr(Box, "guest", machine)
+        monkeypatch.setattr(Box, "latest", None)
+        yield machine
 
 
 class Server:
@@ -174,7 +140,7 @@ class Server:
 
 
 def _serve(monkeypatch, runtime, config, sandbox=Box, *, wait_for_resume=False):
-    monkeypatch.setattr(foreground.Config, "load", lambda path: config)
+    monkeypatch.setattr(foreground.Config, "load", lambda firm, path=None: config)
     monkeypatch.setattr(foreground, "Sandbox", sandbox)
     monkeypatch.setattr(foreground, "LocalServer", Server)
     silent = OwnerNotifier(runner=lambda argv: None)
@@ -183,7 +149,7 @@ def _serve(monkeypatch, runtime, config, sandbox=Box, *, wait_for_resume=False):
     monkeypatch.setattr(sandbox_dispatcher, "ingest_public_profiles", lambda *args, **kwargs: None)
     foreground.serve(
         runtime,
-        sandbox_config=config.root / "sandbox.toml",
+        sandbox_config=config_file(config.root),
         wait_for_resume=wait_for_resume,
     )
 
@@ -231,8 +197,9 @@ def test_duplicate_signals_during_unregistered_transaction_drain_before_admissio
     monkeypatch.setattr(foreground.signal, "signal", install)
     _serve(monkeypatch, runtime, config, Signalling)
     printed = capsys.readouterr().out
-    assert "Drive: smb://firmowner@127.0.0.1:52817/firm\n" in printed
-    assert "  Log in as firmowner with password drive-admin-secret\n" in printed
+    drive = Box.latest.data_status()
+    assert f"Drive: {drive['url']}\n" in printed
+    assert f"  Log in as firmowner with password {drive['password']}\n" in printed
     assert runtime.status()["state"] == "stopped"
     with runtime.store.read() as db:
         assert db.execute("SELECT COUNT(*) FROM activations").fetchone()[0] == 0
@@ -248,10 +215,11 @@ def test_a_stop_from_another_terminal_closes_the_host_after_its_start(
 
     class Stopped(Box):
         def infrastructure_status(self):
-            if self.live and self.ups == 1 and self.downs == 0:
+            status = super().infrastructure_status()
+            if status["running"] and self.ups == 1 and self.downs == 0:
                 # `firm stop <directory>` in another terminal, mid-tick.
                 runtime.stop()
-            return super().infrastructure_status()
+            return status
 
     _serve(monkeypatch, runtime, config, Stopped)
     sandbox = Box.latest
@@ -265,7 +233,7 @@ def test_waiting_host_resumes_and_stops_again_without_releasing_its_lifecycle(
 ):
     runtime = _runtime(tmp_path)
     config = _sandbox_config(tmp_path)
-    monkeypatch.setattr(foreground.Config, "load", lambda path: config)
+    monkeypatch.setattr(foreground.Config, "load", lambda firm, path=None: config)
     monkeypatch.setattr(foreground, "Sandbox", Box)
     monkeypatch.setattr(foreground, "LocalServer", Server)
     monkeypatch.setattr(
@@ -296,7 +264,7 @@ def test_waiting_host_resumes_and_stops_again_without_releasing_its_lifecycle(
         return len(consume_calls) == 1, len(consume_calls) == 2
 
     monkeypatch.setattr(foreground.HostControl, "consume", resume_then_close)
-    foreground.serve(runtime, sandbox_config=config.root / "sandbox.toml", wait_for_resume=True)
+    foreground.serve(runtime, sandbox_config=config_file(config.root), wait_for_resume=True)
     assert len(calls) == 2
     assert (Box.latest.ups, Box.latest.downs) == (2, 2)
     assert runtime.status()["state"] == "stopped"
@@ -310,7 +278,7 @@ def test_failed_start_is_reported_to_the_caller(tmp_path, monkeypatch):
         def up(self):
             raise RuntimeError("Linux VM failed to start")
 
-    with pytest.raises(RuntimeError, match="Linux VM failed"):
+    with pytest.raises(StartFailed, match="RuntimeError: Linux VM failed"):
         _serve(monkeypatch, runtime, _sandbox_config(tmp_path), Unavailable)
     assert runtime.status()["state"] == "stopped"
     with runtime.store.read() as db:
@@ -341,7 +309,7 @@ def test_detached_failed_start_keeps_console_until_shutdown_is_confirmed_then_al
             nonlocal active_servers
             active_servers -= 1
 
-    monkeypatch.setattr(foreground.Config, "load", lambda path: config)
+    monkeypatch.setattr(foreground.Config, "load", lambda firm, path=None: config)
     monkeypatch.setattr(foreground, "Sandbox", Box)
     monkeypatch.setattr(foreground, "LocalServer", TrackedServer)
     monkeypatch.setattr(
@@ -360,7 +328,7 @@ def test_detached_failed_start_keeps_console_until_shutdown_is_confirmed_then_al
         return control
 
     monkeypatch.setattr(foreground, "HostControl", capture_control)
-    original_start = sandbox_dispatcher.SandboxDispatcher.start
+    original_start = sandbox_dispatcher.SandboxDispatcher._start
     starts = []
 
     def fail_then_start(dispatcher):
@@ -371,24 +339,24 @@ def test_detached_failed_start_keeps_console_until_shutdown_is_confirmed_then_al
             raise RuntimeError("Linux VM provisioning failed")
         return original_start(dispatcher)
 
-    monkeypatch.setattr(sandbox_dispatcher.SandboxDispatcher, "start", fail_then_start)
-    original_stop = sandbox_dispatcher.SandboxDispatcher.stop
+    monkeypatch.setattr(sandbox_dispatcher.SandboxDispatcher, "_start", fail_then_start)
+    original_stop = runtime.stop
     stop_failures = []
 
-    def fail_stop_once(dispatcher, force=False):
+    def fail_stop_once(force=False):
         if force and not stop_failures:
             stop_failures.append(True)
             raise RuntimeError("stop request temporarily failed")
-        return original_stop(dispatcher, force=force)
+        return original_stop(force=force)
 
-    monkeypatch.setattr(sandbox_dispatcher.SandboxDispatcher, "stop", fail_stop_once)
+    monkeypatch.setattr(runtime, "stop", fail_stop_once)
     original_tick = sandbox_dispatcher.SandboxDispatcher.tick
     shutdown_failures = []
 
     def stop_after_retry(dispatcher):
         if runtime.status()["state"] == "stopping" and len(shutdown_failures) < 2:
             shutdown_failures.append(True)
-            raise RuntimeError("VM shutdown probe failed")
+            raise TickFailed("VM shutdown probe failed")
         if runtime.status()["state"] == "running":
             runtime.stop()
         return original_tick(dispatcher)
@@ -417,7 +385,7 @@ def test_detached_failed_start_keeps_console_until_shutdown_is_confirmed_then_al
     monkeypatch.setattr(original_control, "consume", resume_only_after_shutdown)
     foreground.serve(
         runtime,
-        sandbox_config=config.root / "sandbox.toml",
+        sandbox_config=config_file(config.root),
         wait_for_resume=True,
     )
 
@@ -427,7 +395,9 @@ def test_detached_failed_start_keeps_console_until_shutdown_is_confirmed_then_al
     assert len(shutdown_failures) == 2
     assert (Box.latest.ups, Box.latest.downs) == (2, 2)
     assert active_servers == 0
-    assert "Firm startup failed: Linux VM provisioning failed" in capsys.readouterr().out
+    assert "Firm startup failed: RuntimeError: Linux VM provisioning failed" in (
+        capsys.readouterr().out
+    )
 
 
 def test_http_startup_failure_closes_the_analysis_observation(tmp_path, monkeypatch):
@@ -461,7 +431,7 @@ def test_first_tick_failure_after_successful_start_keeps_the_host_open(
     def interrupted(dispatcher):
         calls.append(True)
         if len(calls) == 1:
-            raise RuntimeError("temporary inventory failure")
+            raise TickFailed("temporary inventory failure")
         runtime.stop()
         return tick(dispatcher)
 
@@ -484,7 +454,7 @@ def test_a_started_firm_reapplies_the_hosts_the_owner_granted(tmp_path, monkeypa
 
     monkeypatch.setattr(foreground.SandboxDispatcher, "tick", once)
     _serve(monkeypatch, runtime, _sandbox_config(tmp_path))
-    assert Box.latest.allowed_hosts == ["pypi.org"]
+    assert Box.latest.granted_hosts() == ["pypi.org"]
 
 
 def test_a_firm_whose_grants_cannot_be_applied_does_not_start(tmp_path, monkeypatch):
@@ -493,7 +463,7 @@ def test_a_firm_whose_grants_cannot_be_applied_does_not_start(tmp_path, monkeypa
 
     class Refusing(Box):
         def set_allowed_hosts(self, hosts):
-            raise RuntimeError("Allowed hosts change incomplete: linux: not confirmed")
+            raise SandboxUnavailable("Allowed hosts change incomplete: linux: not confirmed")
 
     with pytest.raises(FirmError, match="granted hosts could not be applied.*not confirmed"):
         _serve(monkeypatch, runtime, _sandbox_config(tmp_path), Refusing)
@@ -603,7 +573,7 @@ def test_a_signal_while_waiting_for_resume_closes_without_waiting_again(
 def test_unconfirmed_vm_shutdown_after_failed_start_paces_the_loop(tmp_path, monkeypatch):
     runtime = _runtime(tmp_path)
     config = _sandbox_config(tmp_path)
-    monkeypatch.setattr(foreground.Config, "load", lambda path: config)
+    monkeypatch.setattr(foreground.Config, "load", lambda firm, path=None: config)
     monkeypatch.setattr(foreground, "Sandbox", Box)
     monkeypatch.setattr(foreground, "LocalServer", Server)
     monkeypatch.setattr(
@@ -619,7 +589,7 @@ def test_unconfirmed_vm_shutdown_after_failed_start_paces_the_loop(tmp_path, mon
         dispatcher._infrastructure_state("unknown")
         raise RuntimeError("Linux VM provisioning failed")
 
-    monkeypatch.setattr(sandbox_dispatcher.SandboxDispatcher, "start", fail_start)
+    monkeypatch.setattr(sandbox_dispatcher.SandboxDispatcher, "_start", fail_start)
     original_stop = sandbox_dispatcher.SandboxDispatcher.stop
     forced = []
 
@@ -650,31 +620,43 @@ def test_unconfirmed_vm_shutdown_after_failed_start_paces_the_loop(tmp_path, mon
         return False, True
 
     monkeypatch.setattr(foreground.HostControl, "consume", close_when_confirmed)
-    foreground.serve(runtime, sandbox_config=config.root / "sandbox.toml", wait_for_resume=True)
+    foreground.serve(runtime, sandbox_config=config_file(config.root), wait_for_resume=True)
     assert waits == [True]
     # Every pass that did not wait for the owner slept instead of spinning.
     assert len(sleeps) >= len(passes) - 1
     assert "stopping" not in forced[1:]
 
 
-@pytest.mark.parametrize("mismatch", ["directory", "id"])
-def test_wrong_firm_configuration_is_refused_before_sandbox_creation(
-    tmp_path, monkeypatch, mismatch
-):
+def test_another_firms_configuration_is_refused_before_sandbox_creation(tmp_path, monkeypatch):
     runtime = _runtime(tmp_path)
-    config = _sandbox_config(tmp_path)
-    if mismatch == "directory":
-        config.root = tmp_path / "another-firm"
-    else:
-        config.firm_id = "another-firm"
-    monkeypatch.setattr(foreground.Config, "load", lambda _: config)
+    runtime.store.directory.config.write_text('[firm]\nid = "another-firm"\n')
 
     def unexpected_sandbox(_):
         pytest.fail("wrong firm configuration reached the sandbox")
 
     monkeypatch.setattr(foreground, "Sandbox", unexpected_sandbox)
-    with pytest.raises(FirmError, match="firm"):
-        foreground.serve(runtime, sandbox_config=tmp_path / "sandbox.toml")
+    with pytest.raises(FirmError, match="must match the initialized firm's id"):
+        foreground.serve(runtime, sandbox_config=runtime.store.directory.config)
+
+
+def test_the_host_serves_the_firm_its_database_belongs_to(tmp_path, monkeypatch):
+    """A configuration kept elsewhere, even beside another firm, gives its settings only:
+    the sandbox the host opens is rooted in the database's own firm directory."""
+    runtime = _runtime(tmp_path / "firm")
+    other = tmp_path / "other"
+    other.mkdir(mode=0o700)
+    config_file(other).write_text(f'[firm]\nid = "{runtime.status()["firm_id"]}"\n')
+    roots = []
+
+    def record(config):
+        roots.append(config.root)
+        raise FirmError("stop after the sandbox's configuration")
+
+    monkeypatch.setattr(foreground, "Sandbox", record)
+    with pytest.raises(FirmError, match="stop after"):
+        foreground.serve(runtime, sandbox_config=config_file(other))
+    assert roots == [runtime.store.directory.root]
+    assert [path.name for path in other.iterdir()] == ["sandbox.toml"]
 
 
 def test_a_taken_port_names_the_port_and_the_likely_cause():
@@ -731,11 +713,55 @@ def test_local_server_bind_failure_reports_the_cause_and_closes_socket(monkeypat
     listener.close.assert_called_once_with()
 
 
+def test_one_execution_host_holds_the_firms_host_lock_for_its_life(tmp_path):
+    """The host, the launcher's probe and the fleet commands share one lock and one name:
+    while a host is open a second cannot open, the probe sees it and nothing that must not
+    meet a host proceeds; once it closes, all three see the firm free."""
+    from firm_runtime import fleet
+
+    runtime = _runtime(tmp_path)
+    firm = runtime.store.directory
+    box = Box(_sandbox_config(tmp_path))
+    with SandboxDispatcher(runtime, box, {}, mcp_url="http://127.0.0.1:9/mcp"):
+        assert foreground._host_lock_active(firm)
+        with fleet.runtime_owner_lock(firm) as free:
+            assert not free
+        with pytest.raises(FirmError, match="another execution host owns this firm"):
+            SandboxDispatcher(runtime, Box(_sandbox_config(tmp_path)), {},
+                              mcp_url="http://127.0.0.1:9/mcp").__enter__()
+    assert not foreground._host_lock_active(firm)
+    with fleet.runtime_owner_lock(firm) as free:
+        assert free
+    assert sorted(path.name for path in firm.locks.iterdir()) == [HOST_LOCK]
+    assert not list(firm.durable.glob("*.lock"))
+
+
+def test_a_dispatcher_refused_the_host_releases_nothing_the_host_holds(tmp_path, monkeypatch):
+    """A second dispatcher that cannot become the host acquired nothing, so the open
+    host keeps its Mac calls and the GitHub tokens it issued."""
+    revoked = []
+    monkeypatch.setattr("firm_runtime.github._revoke", revoked.append)
+    runtime = _runtime(tmp_path)
+    with SandboxDispatcher(runtime, Box(_sandbox_config(tmp_path)), {},
+                           mcp_url="http://127.0.0.1:9/mcp"):
+        token = (("firmery/site",), "read", "ghs_live", runtime.store.clock() + 3600)
+        runtime.github.tokens["activation"] = [token]
+        second = SandboxDispatcher(runtime, Box(_sandbox_config(tmp_path)), {},
+                                   mcp_url="http://127.0.0.1:9/mcp")
+        with pytest.raises(FirmError, match="another execution host owns this firm"):
+            second.__enter__()
+        assert runtime.mac.attached
+        assert runtime.github.tokens == {"activation": [token]}
+        assert revoked == []
+    assert not runtime.mac.attached
+    assert revoked == ["ghs_live"]
+
+
 # The launcher leaves its host running on purpose and drops the Popen, so Python warns.
 @pytest.mark.filterwarnings("ignore:subprocess .* is still running:ResourceWarning")
 def test_detached_launcher_returns_reconnects_and_keeps_child_output_alive(tmp_path, monkeypatch):
     directory = tmp_path / "detached-firm"
-    directory.mkdir()
+    directory.mkdir(mode=0o700)
 
 
     durable = directory / "durable"
@@ -771,7 +797,7 @@ def test_detached_launcher_returns_reconnects_and_keeps_child_output_alive(tmp_p
     monkeypatch.setattr(foreground, "_console_alive", alive)
     first = foreground.launch_local_host(
         directory,
-        sandbox_config=directory / "sandbox.toml",
+        sandbox_config=config_file(directory),
         open_browser=False,
     )
     assert first["reused"] is False
@@ -785,7 +811,7 @@ def test_detached_launcher_returns_reconnects_and_keeps_child_output_alive(tmp_p
     assert os.kill(first["pid"], 0) is None
     second = foreground.launch_local_host(
         directory,
-        sandbox_config=directory / "sandbox.toml",
+        sandbox_config=config_file(directory),
         open_browser=False,
     )
     assert second["reused"] is True and second["pid"] == first["pid"]
@@ -798,9 +824,8 @@ def test_console_reconnect_probe_rejects_a_stale_or_different_http_service(tmp_p
 
     from firm_runtime.console_context import console_cookie_name, console_scope
 
-    durable = tmp_path / "durable"
-    durable.mkdir()
-    key_file = durable / "console-key"
+    firm = FirmDirectory(tmp_path, create=True)
+    key_file = firm.durable / "console-key"
     key_file.write_text("B" * 43, encoding="ascii")
     key_file.chmod(0o600)
     record = {
@@ -808,7 +833,7 @@ def test_console_reconnect_probe_rejects_a_stale_or_different_http_service(tmp_p
         "mcp_port": 8765,
         "console_port": 8766,
         "firm_id": "expected-firm",
-        "console_scope": console_scope(durable / "firm.sqlite3", "expected-firm"),
+        "console_scope": console_scope(firm.database, "expected-firm"),
     }
     seen = {}
 
@@ -817,7 +842,7 @@ def test_console_reconnect_probe_rejects_a_stale_or_different_http_service(tmp_p
         raise urllib.error.HTTPError(request.full_url, 401, "unauthorized", {}, None)
 
     _patch_opener(monkeypatch, stale)
-    assert foreground._console_alive(record, durable) is False
+    assert foreground._console_alive(record, firm) is False
     assert seen["cookie"] == f"{console_cookie_name('127.0.0.1:8766')}={'B' * 43}"
 
     class Response:
@@ -838,21 +863,96 @@ def test_console_reconnect_probe_rejects_a_stale_or_different_http_service(tmp_p
             ).encode()
 
     _patch_opener(monkeypatch, lambda request, timeout: Response("other-firm", "wrong-scope"))
-    assert foreground._console_alive(record, durable) is False
+    assert foreground._console_alive(record, firm) is False
     _patch_opener(
         monkeypatch, lambda request, timeout: Response("expected-firm", record["console_scope"])
     )
-    assert foreground._console_alive(record, durable) is True
+    assert foreground._console_alive(record, firm) is True
 
 
 def _patch_opener(monkeypatch, open_request):
-    """Replace the redirect-refusing console opener with a canned response."""
+    """Replace the loopback opener's transport with a canned response."""
+    import urllib.request
+
+    from firm_runtime import loopback
 
     def build_opener(*handlers):
-        assert guest_support.NoRedirect in handlers
+        (proxies,) = [h for h in handlers if isinstance(h, urllib.request.ProxyHandler)]
+        assert proxies.proxies == {}
+        assert any(isinstance(h, urllib.request.HTTPRedirectHandler) for h in handlers)
         return SimpleNamespace(open=open_request)
 
-    monkeypatch.setattr(foreground.urllib.request, "build_opener", build_opener)
+    monkeypatch.setattr(loopback.urllib.request, "build_opener", build_opener)
+
+
+def test_console_probe_never_sends_the_owner_cookie_to_a_proxy_in_the_environment(
+    tmp_path, monkeypatch
+):
+    """With every proxy variable naming a listener and no ``no_proxy``, the probe still
+    goes straight to the console, and nothing reaches the listener."""
+    import http.server
+
+    from firm_runtime.console_context import console_scope
+
+    firm = FirmDirectory(tmp_path, create=True)
+    key_file = firm.durable / "console-key"
+    key_file.write_text("P" * 43, encoding="ascii")
+    key_file.chmod(0o600)
+    with socket.socket() as stand_in:
+        stand_in.bind(("127.0.0.1", 0))
+        stand_in.listen()
+        stand_in.settimeout(0.2)
+        proxy = f"http://127.0.0.1:{stand_in.getsockname()[1]}"
+        for name in ("http_proxy", "https_proxy", "all_proxy"):
+            monkeypatch.setenv(name, proxy)
+            monkeypatch.setenv(name.upper(), proxy)
+        for name in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        record = {
+            "pid": os.getpid(), "mcp_port": 8765, "console_port": 0, "firm_id": "expected-firm",
+            "console_scope": console_scope(firm.database, "expected-firm"),
+        }
+        session = {
+            "principal": "owner", "firm_id": "expected-firm",
+            "console_scope": record["console_scope"],
+        }
+        cookies = []
+
+        class Console(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                cookies.append(self.headers.get("Cookie"))
+                body = json.dumps(session).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                return None
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Console)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            record["console_port"] = server.server_address[1]
+            assert foreground._console_alive(record, firm) is True
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert len(cookies) == 1 and cookies[0].endswith("=" + "P" * 43)
+        with pytest.raises(TimeoutError):
+            stand_in.accept()[0].close()  # Nothing reached the proxy.
+
+
+def test_the_loopback_opener_only_ever_asks_this_hosts_own_port():
+    from firm_runtime.loopback import open_loopback
+
+    for port in (0, 65536, "8766", True, None):
+        with pytest.raises(ValueError, match="port"):
+            open_loopback(port, "/api/session", timeout=0.1)
+    for path in ("api/session", "@evil.example/", "", b"/api"):
+        with pytest.raises(ValueError, match="path"):
+            open_loopback(8766, path, timeout=0.1)
 
 
 def test_console_probe_does_not_follow_a_redirect_with_the_owner_cookie(tmp_path):
@@ -860,9 +960,8 @@ def test_console_probe_does_not_follow_a_redirect_with_the_owner_cookie(tmp_path
 
     from firm_runtime.console_context import console_scope
 
-    durable = tmp_path / "durable"
-    durable.mkdir()
-    key_file = durable / "console-key"
+    firm = FirmDirectory(tmp_path, create=True)
+    key_file = firm.durable / "console-key"
     key_file.write_text("D" * 43, encoding="ascii")
     key_file.chmod(0o600)
     cookies = []
@@ -894,9 +993,9 @@ def test_console_probe_does_not_follow_a_redirect_with_the_owner_cookie(tmp_path
             "mcp_port": 8765,
             "console_port": port,
             "firm_id": "expected-firm",
-            "console_scope": console_scope(durable / "firm.sqlite3", "expected-firm"),
+            "console_scope": console_scope(firm.database, "expected-firm"),
         }
-        assert foreground._console_read(record, durable, "/api/session") is None
+        assert foreground._console_read(record, firm, "/api/session") is None
     finally:
         server.shutdown()
         server.server_close()
@@ -935,13 +1034,11 @@ def test_private_reads_refuse_links_shared_modes_and_malformed_keys(tmp_path):
 def test_cloned_firm_record_cannot_reconnect_to_the_source_console(tmp_path, monkeypatch):
     from firm_runtime.console_context import console_scope
 
-    source = tmp_path / "source-firm"
-    clone = tmp_path / "cloned-firm"
-    (source / "durable").mkdir(parents=True)
-    (clone / "durable").mkdir(parents=True)
+    source = FirmDirectory(tmp_path / "source-firm", create=True)
+    clone = FirmDirectory(tmp_path / "cloned-firm", create=True)
     key = "C" * 43
-    for durable in (source / "durable", clone / "durable"):
-        key_file = durable / "console-key"
+    for firm in (source, clone):
+        key_file = firm.durable / "console-key"
         key_file.write_text(key, encoding="ascii")
         key_file.chmod(0o600)
     record = {
@@ -949,11 +1046,11 @@ def test_cloned_firm_record_cannot_reconnect_to_the_source_console(tmp_path, mon
         "mcp_port": 8765,
         "console_port": 8766,
         "firm_id": "same-firm-id",
-        "console_scope": console_scope(source / "durable" / "firm.sqlite3", "same-firm-id"),
+        "console_scope": console_scope(source.database, "same-firm-id"),
     }
     contacted = []
     _patch_opener(monkeypatch, lambda request, timeout: contacted.append(request) or None)
-    assert foreground._console_alive(record, clone / "durable") is False
+    assert foreground._console_alive(record, clone) is False
     assert contacted == []
 
 
@@ -976,3 +1073,36 @@ def test_bounded_host_log_rotates_owner_only_and_refuses_symlinks(tmp_path):
     with pytest.raises(OSError):
         stream.write("blocked")
     assert target.read_text() == "untouched"
+
+
+def test_a_resource_sample_that_raises_a_bug_does_not_end_the_host_loop(
+    tmp_path, monkeypatch, caplog
+):
+    """The loop samples resources outside its step guards, over a real Sandbox; a builtin
+    leaving that read is logged with its traceback, and every later pass still runs."""
+    runtime = _runtime(tmp_path / "host")
+    with simulated_sandbox(tmp_path / "sandbox", monkeypatch) as (box, guest):
+        reads = []
+
+        def defective():
+            reads.append(True)
+            raise TypeError("'list' object is not a mapping")
+
+        monkeypatch.setattr(box, "resources", defective)
+        observer = foreground.AnalysisObserver(runtime.store, box)
+        passes = []
+
+        def tick():
+            passes.append(True)
+            observer.sampled_resources_at = None  # every pass samples, not once a minute
+            if len(passes) == 3:
+                runtime.stop()
+
+        dispatcher = SimpleNamespace(start=runtime.start, tick=tick, stop=runtime.stop)
+        monkeypatch.setattr(foreground, "time", SimpleNamespace(sleep=lambda seconds: None))
+        loop = foreground._HostLoop(runtime, box, dispatcher, observer,
+                                    HostControl(runtime.stop), wait_for_resume=False)
+        loop.run()
+    assert len(passes) == 3 and len(reads) == 3
+    assert runtime.status()["state"] == "stopped"
+    assert "Resource sample failed" in caplog.text and "TypeError" in caplog.text

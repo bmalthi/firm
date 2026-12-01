@@ -1,20 +1,8 @@
 from __future__ import annotations
 
-import importlib.util
-import sys
-from pathlib import Path
-
 import pytest
 
-MAC_ACCEPTANCE = Path(__file__).resolve().parents[1] / "acceptance" / "mac"
-sys.path.insert(0, str(MAC_ACCEPTANCE))
-spec = importlib.util.spec_from_file_location(
-    "device_hub_taps", MAC_ACCEPTANCE / "device_hub_taps.py"
-)
-device_hub_taps = importlib.util.module_from_spec(spec)
-assert spec.loader is not None
-sys.modules[spec.name] = device_hub_taps
-spec.loader.exec_module(device_hub_taps)
+from tools.acceptance.mac import device_hub_taps
 
 
 def test_compare_uses_monotonic_spacing_not_wall_clock_spacing():

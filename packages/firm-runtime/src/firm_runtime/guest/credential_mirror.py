@@ -1,19 +1,33 @@
 """Guest access-token mirror. Refresh credentials never enter the sandbox."""
 
-import json
 import os
+import runpy
 import signal
 import subprocess
 import tempfile
 import threading
-import urllib.error
-import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
+
+if __package__:  # The host imports this module; the sandbox runs it beside its staged helper.
+    from . import guest_support
+else:
+    guest_support = SimpleNamespace(
+        **runpy.run_path(str(Path(__file__).with_name("guest-support")))
+    )
+strict_json = guest_support.strict_json
+
+AGY_TOKEN_FIELDS = frozenset(
+    {"access_token", "token_type", "expiry", "expires_in", "refresh_token"}
+)
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
+class MirrorUnavailable(Exception):
+    """No credential could be fetched; ``code`` is the one safe word a launcher prints."""
+
+    def __init__(self, code="service_unavailable"):
+        super().__init__(code)
+        self.code = code
 
 
 class CredentialMirror:
@@ -38,30 +52,34 @@ class CredentialMirror:
         self.thread = None
 
     def refresh(self):
-        request = urllib.request.Request(
-            self.url, headers={"Authorization": f"Bearer {self.token}"}
-        )
-        with urllib.request.build_opener(NoRedirect).open(request, timeout=20) as response:
-            raw = response.read(1024 * 1024 + 1)
-        if len(raw) > 1024 * 1024:
-            raise ValueError("Credential response too large")
-        snapshot = json.loads(raw)
-        if snapshot["kind"] == "oauth-token":
+        """Fetch and install the current credential; raises MirrorUnavailable or OSError."""
+        status, snapshot = guest_support.call_host(self.url, self.token, timeout=20)
+        if status == 403:
+            raise MirrorUnavailable("authentication_failed")
+        if status != 200 or snapshot is None:
+            raise MirrorUnavailable
+        kind = strict_json.text(snapshot, "kind")
+        if kind == "oauth-token":
             # Explicit long-lived tokens have no renewal credential.
-            self.env["CLAUDE_CODE_OAUTH_TOKEN"] = snapshot["data"]
+            token = strict_json.text(snapshot, "data")
+            if not token:
+                raise MirrorUnavailable
+            self.env["CLAUDE_CODE_OAUTH_TOKEN"] = token
             return
-        if snapshot["kind"] == "agy-access":
+        document = strict_json.mapping(snapshot, "data")
+        if document is None or kind not in ("agy-access", "credentials-json", "codex-json"):
+            raise MirrorUnavailable
+        if kind == "agy-access":
             # Separate native file delivery, never Claude's environment token path.
-            document = snapshot["data"]
-            token = document.get("token", {})
-            if (set(document) != {"auth_method", "token"}
-                    or set(token) - {"access_token", "token_type", "expiry", "expires_in",
-                                     "refresh_token"}
-                    or token.get("refresh_token") != ""):
-                raise ValueError("Invalid AGY access projection")
-        elif snapshot["kind"] not in {"codex-json", "credentials-json"}:
-            raise ValueError("Unsupported credential kind")
-        raw = json.dumps(snapshot["data"]).encode()
+            token = strict_json.mapping(document, "token")
+            if (set(document) != {"auth_method", "token"} or token is None
+                    or set(token) - AGY_TOKEN_FIELDS or token.get("refresh_token") != ""):
+                raise MirrorUnavailable
+        elif kind == "credentials-json":
+            # Claude prefers a setup token in its environment over this file, so one
+            # staged before the account switched to renewable login must not stay.
+            self.env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        raw = strict_json.json_text(document).encode()
         if self.path.exists() and self.path.read_bytes() == raw:
             return
         fd, name = tempfile.mkstemp(dir=self.path.parent, prefix=".auth-")
@@ -77,7 +95,7 @@ class CredentialMirror:
         while not self.stop.wait(self.interval):
             try:
                 self.refresh()
-            except Exception:
+            except (MirrorUnavailable, OSError):
                 # Keep the last access token through temporary network failure.
                 # Never print credential responses or exception bodies.
                 pass
@@ -85,14 +103,10 @@ class CredentialMirror:
     def __enter__(self):
         try:
             self.refresh()
-        except Exception as exc:
-            code = (
-                "authentication_failed"
-                if isinstance(exc, urllib.error.HTTPError) and exc.code == 403
-                else "service_unavailable"
-            )
-            print(json.dumps({"type": "error", "error": {"code": code}}), flush=True)
-            raise MirrorUnavailable from None
+        except (MirrorUnavailable, OSError) as exc:
+            code = exc.code if isinstance(exc, MirrorUnavailable) else "service_unavailable"
+            print(strict_json.json_text({"type": "error", "error": {"code": code}}), flush=True)
+            raise MirrorUnavailable(code) from None
         if self.poll_on_enter:
             self.start_polling()
         return self
@@ -106,10 +120,6 @@ class CredentialMirror:
         self.stop.set()
         if self.thread:
             self.thread.join(timeout=21)
-
-
-class MirrorUnavailable(Exception):
-    pass
 
 
 def run_claude(command, path):

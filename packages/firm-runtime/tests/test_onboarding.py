@@ -10,9 +10,10 @@ from types import SimpleNamespace
 import pytest
 from runtime_test_support import make_runtime
 
-from firm_runtime import accounts, onboarding
+from firm_runtime import accounts, fleet, onboarding
 from firm_runtime.errors import FirmError
 from firm_runtime.lifecycle import validate_config
+from firm_sandbox.firm_paths import config_file
 
 
 def test_data_directory_and_derived_firm_names_are_stable_and_unique(tmp_path, monkeypatch):
@@ -30,8 +31,11 @@ def test_data_directory_and_derived_firm_names_are_stable_and_unique(tmp_path, m
 def test_generated_files_validate_and_are_owner_only_without_overwrite(tmp_path, provider):
     firm = tmp_path / "2026-10-28_my-task"
     onboarding.create_firm_files(firm, provider, "Do the user's own task.\n")
-    assert {path.name for path in firm.iterdir()} == {"mandate.md", "firm.toml", "sandbox.toml"}
-    assert all(path.stat().st_mode & 0o777 == 0o600 for path in firm.iterdir())
+    files = {"mandate.md", "firm.toml", "sandbox.toml"}
+    assert {path.name for path in firm.iterdir()} == {*files, "durable", "locks"}
+    assert all((firm / name).stat().st_mode & 0o777 == 0o600 for name in files)
+    assert all(path.stat().st_mode & 0o777 == 0o700
+               for path in (firm, firm / "durable", firm / "locks"))
     assert (firm / "mandate.md").read_text() == "Do the user's own task.\n"
     config = validate_config(__import__("tomllib").loads((firm / "firm.toml").read_text()))
     assert config["founder_profile"] == provider
@@ -39,7 +43,7 @@ def test_generated_files_validate_and_are_owner_only_without_overwrite(tmp_path,
     assert config["staffing"]["profile"] == "staffing-chooser"
     assert set(config["staffing"]["classes"]) == {"low", "medium", "high"}
     assert "subscription quota" in (firm / "firm.toml").read_text()
-    sandbox = __import__("tomllib").loads((firm / "sandbox.toml").read_text())
+    sandbox = __import__("tomllib").loads(config_file(firm).read_text())
     assert sandbox["network"] == {"egress": "observe", "allow_hosts": []}
     before = (firm / "mandate.md").read_bytes()
     with pytest.raises(FirmError, match="refusing to replace"):
@@ -52,7 +56,7 @@ def test_create_firm_files_refuses_symlink_directory(tmp_path):
     target.mkdir()
     link = tmp_path / "firm-link"
     link.symlink_to(target, target_is_directory=True)
-    with pytest.raises(FirmError, match="owner-controlled"):
+    with pytest.raises(FirmError, match="owner-only"):
         onboarding.create_firm_files(link, "codex", "Do work")
     assert not list(target.iterdir())
 
@@ -60,43 +64,107 @@ def test_create_firm_files_refuses_symlink_directory(tmp_path):
 def test_resume_fills_only_missing_files_and_lists_initialized_or_incomplete(tmp_path):
     root = tmp_path / "firms"
     incomplete = root / "2026-10-28_resume"
-    incomplete.mkdir(parents=True)
+    incomplete.mkdir(mode=0o700, parents=True)
     (incomplete / "firm.toml").write_text("owner edit\n")
     empty = root / "2026-10-28_interrupted"
-    empty.mkdir()
+    empty.mkdir(mode=0o700)
     database = root / "2026-10-28_ready"
     onboarding.create_firm_files(database, "codex", "Build a firm.")
 
     from firm_runtime.store import Store
+    from firm_sandbox.firm_paths import FirmDirectory
 
     make_runtime(
         tmp_path,
         validate_config(__import__("tomllib").loads((database / "firm.toml").read_text())),
         name=database.name, mandate="Build a firm.\n",
-        store=Store(database / "durable" / "firm.sqlite3"),
+        store=Store(FirmDirectory(database)),
     )
 
-    listing = onboarding.list_firms(root)
-    assert [(item["name"], item["state"]) for item in listing] == [
+    listing = fleet.list_firms(root)
+    assert [(item["directory"], item["state"]) for item in listing] == [
         ("2026-10-28_interrupted", "incomplete"),
         ("2026-10-28_ready", "initialized"),
         ("2026-10-28_resume", "incomplete"),
     ]
     onboarding.create_missing_files(incomplete, "codex", "Save me")
+    assert incomplete.stat().st_mode & 0o777 == 0o700
     assert (incomplete / "firm.toml").read_text() == "owner edit\n"
     assert (incomplete / "mandate.md").read_text() == "Save me\n"
+
+
+@pytest.mark.parametrize("mode", [0o755, 0o750, 0o707])
+def test_a_firm_the_owner_left_open_is_listed_for_attention_and_left_as_it_is(tmp_path, mode):
+    """Firm tightens only what it creates: the owner's own directory is checked, and
+    the listing says how to make it private rather than resuming it."""
+    root = tmp_path / "firms"
+    shared = root / "2026-10-28_shared"
+    shared.mkdir(parents=True)
+    (shared / "firm.toml").write_text("owner edit\n")
+    shared.chmod(mode)
+    notes = root / "notes"  # Not a firm: no setup files, no durable state.
+    notes.mkdir()
+    notes.chmod(0o755)
+
+    (listing,) = fleet.list_firms(root)
+
+    assert (listing["directory"], listing["state"]) == ("2026-10-28_shared", "needs attention")
+    assert f"chmod 700 {shared}" in listing["needs_attention"]
+    with pytest.raises(FirmError, match="owner-only"):
+        onboarding.create_missing_files(shared, "codex", "Save me")
+    assert shared.stat().st_mode & 0o777 == mode
+    assert {path.name for path in shared.iterdir()} == {"firm.toml"}
 
 
 def test_empty_database_is_listed_as_incomplete(tmp_path):
     root = tmp_path / "firms"
     old = root / "legacy"
-    old.mkdir(parents=True)
     onboarding.create_firm_files(old, "codex", "Legacy firm")
-    (old / "durable").mkdir()
     (old / "durable" / "firm.sqlite3").touch()
-    listing = onboarding.list_firms(root)
+    listing = fleet.list_firms(root)
     assert listing[0]["state"] == "incomplete"
-    assert listing[0]["reason"] is None
+    assert listing[0]["needs_attention"] is None
+
+
+@pytest.mark.parametrize("unsafe", ["open", "link", "unsearchable"])
+def test_guided_start_and_firm_list_share_one_listing_with_one_refusal_rule(
+    tmp_path, monkeypatch, capsys, unsafe
+):
+    """A firm whose locks/ is open or a link, or whose root cannot be searched, is the
+    same row needing attention in `firm list` as in guided start, and the other firms are
+    still listed by both."""
+    from firm_runtime.cli import main
+
+    root = tmp_path / "firms"
+    ready = root / "2026-10-28_ready"
+    onboarding.create_firm_files(ready, "codex", "Build a firm.")
+    broken = root / "2026-10-28_broken"
+    onboarding.create_firm_files(broken, "codex", "Build a firm.")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    if unsafe == "open":
+        (broken / "locks").chmod(0o755)
+    elif unsafe == "link":
+        (broken / "locks").rmdir()
+        (broken / "locks").symlink_to(elsewhere, target_is_directory=True)
+    try:
+        if unsafe == "unsearchable":
+            broken.chmod(0o600)
+        listed = fleet.list_firms(root)
+        monkeypatch.setattr(sys, "argv", ["firm", "list", str(root)])
+        main()
+        inventory = json.loads(capsys.readouterr().out)
+    finally:
+        broken.chmod(0o700)
+        if unsafe == "open":
+            (broken / "locks").chmod(0o700)
+    assert [(row["directory"], row["state"]) for row in listed] == [
+        ("2026-10-28_broken", "needs attention"), ("2026-10-28_ready", "incomplete"),
+    ]
+    assert [{key: row[key] for key in listed[0]} for row in inventory] == listed
+    if unsafe != "unsearchable":
+        assert f"chmod 700 {broken / 'locks'}" in listed[0]["needs_attention"]
+    assert list(elsewhere.iterdir()) == []
 
 
 def test_provider_login_saves_valid_credential_and_removes_temp_state(
@@ -397,7 +465,7 @@ def test_an_uppercase_directory_name_folds_to_a_lowercase_firm_id(tmp_path):
 
     firm = tmp_path / "Weekly-Planner"
     onboarding.create_firm_files(firm, "codex", "Do work")
-    assert tomllib.loads((firm / "sandbox.toml").read_text())["firm"]["id"] == "weekly-planner"
+    assert tomllib.loads(config_file(firm).read_text())["firm"]["id"] == "weekly-planner"
 
 
 def test_a_repeated_setup_token_is_one_token_but_two_tokens_are_ambiguous(monkeypatch, capsys):

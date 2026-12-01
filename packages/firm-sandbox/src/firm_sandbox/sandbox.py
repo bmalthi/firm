@@ -4,22 +4,39 @@ from __future__ import annotations
 
 import base64
 import logging
-import subprocess
 import threading
 import time
 from dataclasses import asdict, replace
 from pathlib import Path
 from uuid import uuid4
 
+from . import linux_vm_guest
 from .commands import VMStateError
 from .egress_proxy import BASELINE_HOSTS, PROVIDER_BASELINE_HOSTS
+from .errors import (
+    DISCARDED_GENERATION,
+    DISK_FULL,
+    HOST_FAILURES,
+    LEASE_NOT_HELD,
+    NEEDS_RECOVERY,
+    NOT_ENROLLED,
+    SESSION_NOT_READY,
+    STATION_BUSY,
+    Attempts,
+    RequestRefused,
+    RunUnsettled,
+    SandboxError,
+    SandboxUnavailable,
+    failing_as_unavailable,
+)
 from .events import Events
 from .file_grants import TREE
 from .file_server import SERVER_PORT, FileServer
-from .firm_paths import validate_firm_directories
+from .firm_paths import FirmDirectory
 from .guest_control import (
     MAX_FILE,
-    ControlConnectionError,
+    GuestRefused,
+    RequestNotSent,
     lifecycle,
     read_record,
     save,
@@ -32,12 +49,18 @@ from .host_network import (
     write_egress,
     write_hosts,
 )
-from .host_paths import atomic_write_bytes, private_directory
+from .host_paths import atomic_write_bytes
 from .identity import ensure_runtime_id, load_runtime_id
 from .linux_vm import LinuxVM
 from .locking import lifecycle_locked, locked
 from .log_pagination import PAGE_BYTES, pages
-from .mac_station import MacStation, lease_identifier, lease_ssh_port, station_locks
+from .mac_station import (
+    STATIONS,
+    MacStation,
+    lease_identifier,
+    lease_ssh_port,
+    station_locks,
+)
 from .mac_vm import MacVM
 from .models import Config, Layout, Run, RunSpec, VMSettings, host_entries, identifier
 from .resources import host_sample, vm_process
@@ -56,6 +79,11 @@ HOSTS_TIMEOUT = 3.0
 HOSTS_RESTORE_TIMEOUT = 1.0
 PROXY_VARIABLES = ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy")
 NO_PROXY = "localhost,127.0.0.1,::1"
+# The station refusals that move a Mac acquire on to the next station, in the order the
+# caller is told one when none grants: busy may free itself; needing recovery already
+# asks the owner to look; a full station already reclaimed and is the freshest evidence,
+# so it is reported only once nothing else explains the refusal.
+PASSED_OVER = (STATION_BUSY, NEEDS_RECOVERY, SESSION_NOT_READY, DISK_FULL)
 
 
 def proxied(url, env, secrets, secret_env):
@@ -77,17 +105,19 @@ class Sandbox:
     """The firm's execution infrastructure, with one optional shared ``mac`` VM.
 
     ``linux_vm_factory(settings)`` and ``mac_vm_factory(settings, image)`` build the two
-    VMs; they default to ``LinuxVM`` and ``MacVM``.
+    VMs; they default to ``LinuxVM`` and ``MacVM``. Building one reads the firm's host
+    records; a record the host cannot read is ``SandboxUnavailable``.
     """
 
     def __init__(self, config: Config, *, linux_vm_factory=None, mac_vm_factory=None):
+        with failing_as_unavailable("The firm's sandbox records cannot be read"):
+            self._build(config, linux_vm_factory or LinuxVM, mac_vm_factory or MacVM)
+
+    def _build(self, config, linux_vm_factory, mac_vm_factory):
         self.config = config
         self._events = Events(config)
-        private_directory(config.root)
-        validate_firm_directories(config.root)
+        FirmDirectory(config.root, create=True)
         ensure_runtime_id(config)
-        linux_vm_factory = linux_vm_factory or LinuxVM
-        mac_vm_factory = mac_vm_factory or MacVM
         self.linux = linux_vm_factory(
             VMSettings(
                 config.durable / "linux",
@@ -123,8 +153,6 @@ class Sandbox:
         self._runtime_port = None
         self._runtime_tunnel = None
         self._mac_stations = {}
-        # Which station holds a lease this process granted; the records answer after a crash.
-        self._lease_stations = {}
         self._force_stopped = threading.Event()
         self._launch_condition = threading.Condition()
         self._pending_launches = 0
@@ -181,14 +209,18 @@ class Sandbox:
 
     def _check_admission(self):
         if self._force_stopped.is_set():
-            raise RuntimeError("Firm was force-stopped; start a fresh lifecycle before admission")
+            raise RequestRefused("Firm was force-stopped; start a fresh lifecycle before admission")
 
     def mac_station(self, station):
         """The lease surface of one station, built on first use."""
         if self.mac is None:
-            raise RuntimeError(NO_MAC)
+            raise RequestRefused(NO_MAC)
         if type(station) is not int or station not in self.mac.stations:
             raise ValueError(f"This firm has no Mac station {station}")
+        return self._station(station)
+
+    def _station(self, station):
+        """Station ``station``'s lease surface, whatever the Mac's record says it has."""
         if station not in self._mac_stations:
             # Two first uses racing keep one object, and with it one held lease.
             return self._mac_stations.setdefault(
@@ -201,11 +233,20 @@ class Sandbox:
             )
         return self._mac_stations[station]
 
-    def _station_locks(self, *, skip_busy=False):
-        """Hold all account locks before a whole-machine operation touches the Mac."""
-        return station_locks(
-            self.firm_locks, self.mac.stations if self.mac else (), skip_busy=skip_busy
-        )
+    def _station_locks(self, *, skip_busy=False, every=False):
+        """Hold all account locks before a whole-machine operation touches the Mac.
+
+        A station another holder has leased refuses the operation (``RequestRefused``
+        coded ``STATION_BUSY``, as a lease's own acquire is refused). With ``every``, the
+        lock of every station number a Mac can have: for an operation that stops or
+        removes the Mac, which never reads how many stations the record it may be about
+        to remove names, so a record that names none it can read still has a way out.
+        """
+        if self.mac is None:
+            stations = ()
+        else:
+            stations = STATIONS if every else self.mac.stations
+        return station_locks(self.firm_locks, stations, skip_busy=skip_busy)
 
     def _restates_sessions_only(self):
         """Whether ``up`` would write nothing outside the station accounts themselves.
@@ -224,7 +265,7 @@ class Sandbox:
                 and self.mac.controller_installed()
                 and self.mac.boot_script_installed()
             )
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        except (SandboxError, *HOST_FAILURES):
             return False
 
     def identity(self):
@@ -234,11 +275,21 @@ class Sandbox:
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("Runtime port must be between 1 and 65535")
         if self._runtime_port not in (None, port):
-            raise RuntimeError("Stop the execution host before changing its runtime port")
+            raise RequestRefused("Stop the execution host before changing its runtime port")
         self._runtime_port = port
+
+    # ---- VM lifecycle ------------------------------------------------------------
+    #
+    # ``up``, ``down`` and ``force_down`` refuse what does not apply to the firm as it
+    # stands as ``RequestRefused``; any other failure of theirs is ``SandboxUnavailable``
+    # naming what failed, with the step's own error as its cause.
 
     @lifecycle(exclusive=True)
     def up(self):
+        with failing_as_unavailable("The firm's VMs did not start"):
+            return self._up()
+
+    def _up(self):
         if self.mac is not None and self._mac_stopped():
             # A force stop under a lease powers the Mac off but leaves this process
             # holding the station's lock, which would refuse this start as leased. The
@@ -249,9 +300,9 @@ class Sandbox:
             self._require_retained()
             with self._launch_condition:
                 if self._emergency_shutdowns:
-                    raise RuntimeError("Emergency shutdown is still in progress")
+                    raise RequestRefused("Emergency shutdown is still in progress")
                 if self._pending_launches:
-                    raise RuntimeError("Wait for pending launches before restarting the firm")
+                    raise RequestRefused("Wait for pending launches before restarting the firm")
                 self._pending_boots += 1
                 self._force_stopped.clear()
             try:
@@ -275,8 +326,8 @@ class Sandbox:
                 self._events.write("firm.started")
                 return result
             except BaseException as exc:
-                for error in self._power_off_resources():
-                    exc.add_note(f"Startup cleanup failed: {error}")
+                cleanup = self._power_off_resources(Attempts("Startup cleanup failed"))
+                cleanup.finish(after=exc)
                 raise
             finally:
                 with self._launch_condition:
@@ -301,7 +352,8 @@ class Sandbox:
     def down(self, *, expected_runs=None, force=False):
         if force:
             return self.force_down()
-        return self._down(expected_runs=expected_runs)
+        with failing_as_unavailable("The firm's VMs did not stop"):
+            return self._down(expected_runs=expected_runs)
 
     def force_down(self):
         # Emergency power-off must not wait for an in-flight guest RPC lock.
@@ -309,7 +361,8 @@ class Sandbox:
             self._emergency_shutdowns += 1
             self._force_stopped.set()
         try:
-            return self._force_down()
+            with failing_as_unavailable("Firm emergency shutdown requires attention"):
+                return self._force_down()
         finally:
             with self._launch_condition:
                 self._emergency_shutdowns -= 1
@@ -318,23 +371,27 @@ class Sandbox:
     def _force_down(self):
         with self._launch_condition:
             startup_possible = bool(self._pending_launches or self._pending_boots)
-        errors = self._power_off_resources()
-        with self._launch_condition:
+        attempts = self._power_off_resources(
+            Attempts("Firm emergency shutdown requires attention")
+        )
+        with attempts.step(), self._launch_condition:
             if not self._launch_condition.wait_for(
                 lambda: not self._pending_launches and not self._pending_boots, 10
             ):
-                errors.append(RuntimeError("Pending VM startup has not settled after shutdown"))
+                raise SandboxUnavailable("Pending VM startup has not settled after shutdown")
         if startup_possible:
             # A boot may have crossed its start boundary before cancellation.
             # Confirm shutdown again after every setup call settles.
-            errors.extend(self._power_off_resources())
-        if errors:
-            raise RuntimeError("Firm emergency shutdown requires attention: " + str(errors[0]))
+            self._power_off_resources(attempts)
+        attempts.finish()
         self._events.write("firm.stopped", forced=True)
         return {"running": False}
 
-    def _power_off_resources(self):
-        errors = []
+    def _power_off_resources(self, attempts):
+        """Power off every VM and close the host's forwards, each a step of ``attempts``.
+
+        Returns ``attempts``; the caller adds its own remaining steps, then finishes it.
+        """
         # The Linux VM goes down before the file server stops: a wedged guest call may
         # hold the file server's lock, and powering the guest off is what releases it.
         actions = [
@@ -344,15 +401,13 @@ class Sandbox:
             self._close_runtime_tunnel,
         ]
         for action in actions:
-            try:
+            with attempts.step():
                 action()
-            except Exception as exc:
-                errors.append(exc)
-        return errors
+        return attempts
 
     @lifecycle(exclusive=True)
     def _down(self, *, expected_runs=None):
-        with self._station_locks():
+        with self._station_locks(every=True):
             try:
                 running = self.linux._running()
             except VMStateError:
@@ -360,7 +415,7 @@ class Sandbox:
                 self.linux.force_down()
             if running and not self.linux.network.ready():
                 if expected_runs is not None:
-                    raise RuntimeError(
+                    raise RequestRefused(
                         "Cannot verify active execution; use force-down for shutdown"
                     )
                 with self._launch_condition:
@@ -371,9 +426,7 @@ class Sandbox:
                 flushed = self.linux.flush()
                 # The exclusive lock keeps queued launches outside setup; they observe
                 # cancellation when it is released. Do not wait for them here.
-                errors = self._power_off_resources()
-                if errors:
-                    raise RuntimeError("Firm shutdown requires attention: " + str(errors[0]))
+                self._power_off_resources(Attempts("Firm shutdown requires attention")).finish()
                 self._events.write("firm.stopped", forced=True, flushed=flushed)
                 return {"running": False}
             if running:
@@ -382,21 +435,25 @@ class Sandbox:
                     if any(
                         run not in expected and self.status(run)["running"] for run in self.runs()
                     ):
-                        raise RuntimeError(
+                        raise RequestRefused(
                             "Refusing VM shutdown with unrecognized active execution"
                         )
                 for run in self.runs():
                     if self.status(run)["running"]:
                         self.stop(run)
-            try:
-                # Guest mounts are gone with their runs; close the forwards before the
-                # VM that serves them powers off.
-                self.file_server.stop()
-                self._close_runtime_tunnel()
-                if self.mac is not None:
-                    self.mac.down()
-            finally:
-                self.linux.down()
+            # Guest mounts are gone with their runs; close the forwards before the VM that
+            # serves them powers off. Every step is attempted, whatever an earlier one
+            # raised: a forward that would not close never leaves a VM running.
+            stopping = Attempts("The firm's VMs did not stop")
+            for label, action in (
+                ("file server", self.file_server.stop),
+                ("runtime tunnel", self._close_runtime_tunnel),
+                *((("Mac", self.mac.down),) if self.mac is not None else ()),
+                ("Linux VM", self.linux.down),
+            ):
+                with stopping.step(label):
+                    action()
+            stopping.finish()
             self._events.write("firm.stopped", forced=False)
             return {"running": False}
 
@@ -437,12 +494,21 @@ class Sandbox:
         }
 
     def infrastructure_status(self):
+        """The firm's VMs together: ``running``, ``state`` and each VM's failure to say.
+
+        A VM that cannot say whether it runs (Lima did not answer, its records cannot be
+        read) is that VM's entry in ``errors`` and the firm's ``recovery_required``.
+        """
+        with failing_as_unavailable("The firm's state is unavailable"):
+            return self._infrastructure_status()
+
+    def _infrastructure_status(self):
         errors = {}
 
         def observe(name, vm):
             try:
                 return vm._running()
-            except (OSError, ValueError, RuntimeError) as exc:
+            except (SandboxError, *HOST_FAILURES) as exc:
                 errors[name] = str(exc)
                 return None
 
@@ -478,21 +544,23 @@ class Sandbox:
         path = self.linux.root / "scratch" / "network.json"
         if not live or not path.exists():
             return self.config.egress_mode, self.config.allow_hosts, self.config.tooling_hosts
+        unreadable = "Live VM network policy record is unreadable"
         try:
             record = read_record(path)
-            if (
-                not isinstance(record, dict)
-                or record.get("mode") not in {"enforce", "observe"}
-                or type(record.get("tooling_hosts", True)) is not bool
-            ):
-                raise ValueError("invalid network configuration record")
-            return (
-                record["mode"],
-                host_entries(record.get("allow_hosts", ())),
-                record.get("tooling_hosts", True),
-            )
-        except (OSError, ValueError, TypeError) as exc:
-            raise RuntimeError("Live VM network policy record is unreadable") from exc
+        except (SandboxUnavailable, OSError) as exc:
+            raise SandboxUnavailable(unreadable) from exc
+        if (
+            not isinstance(record, dict)
+            or record.get("mode") not in {"enforce", "observe"}
+            or type(record.get("tooling_hosts", True)) is not bool
+        ):
+            raise SandboxUnavailable(unreadable)
+        hosts = record.get("allow_hosts", ())
+        try:
+            hosts = host_entries(hosts)
+        except ValueError as exc:  # not a list of allowlist entries
+            raise SandboxUnavailable(unreadable) from exc
+        return record["mode"], hosts, record.get("tooling_hosts", True)
 
     def network_status(self):
         """The firm's egress: ``enabled``, the owner's cutoff (true only while every VM is
@@ -501,13 +569,16 @@ class Sandbox:
         names the machine; the Mac's are all role ``mac``), ``live`` only while every proxy
         answered, else from the last saved tallies. ``vms`` keeps each machine's own switch,
         proxy summary and packet-filter ``traffic``; a record neither live nor saved reads
-        ``available: false``.
+        ``available: false``. A view that cannot be put together is ``SandboxUnavailable``.
         """
+        with failing_as_unavailable("The network status is unavailable"):
+            return self._network_status()
 
+    def _network_status(self):
         def observe(read):
             try:
                 return read()
-            except RuntimeError:
+            except SandboxUnavailable:
                 return {"live": False, "available": False}
 
         vms = {}
@@ -548,12 +619,10 @@ class Sandbox:
         ``baseline`` (shipped; the model providers alone under ``tooling_hosts = false``),
         ``config`` (``[network] allow_hosts``) or ``granted``."""
         if allow_hosts is None or tooling_hosts is None:
-            live = False
-            if hasattr(self.linux.network, "traffic"):
-                try:
-                    live = bool(self.linux.network.traffic().get("live"))
-                except RuntimeError:
-                    live = False
+            try:
+                live = bool(self.linux.network.traffic().get("live"))
+            except SandboxUnavailable:
+                live = False
             _, active_hosts, active_tooling = self._active_network_policy(live)
             allow_hosts = active_hosts if allow_hosts is None else allow_hosts
             tooling_hosts = active_tooling if tooling_hosts is None else tooling_hosts
@@ -576,20 +645,23 @@ class Sandbox:
         Entries use the allowlist syntax (``name.example`` or ``*.example.com``). A stopped
         VM's proxy reads its ``hosts.json`` when it starts. The change is all or nothing:
         if any VM fails to take it, every VM's previous file is put back and its proxy
-        asked to reload (best effort), and the event records ``applied: false``.
+        asked to reload (best effort), the event records ``applied: false``, and the call
+        is ``SandboxUnavailable``.
 
         Callers hold a database write while this runs, so it is bounded to a few seconds.
         It takes the shared lifecycle lock: runs and observations go on beside it, while
         ``up``, ``down``, ``replace``, ``discard`` and the cutoff, which hold the lock
         exclusively, never overlap it. Behind one of those it waits ``HOSTS_LOCK_WAIT``
-        seconds and is then refused (``LockBusy``) with nothing changed. A filter that does
-        not confirm within ``HOSTS_TIMEOUT`` in all fails the call and triggers the restore.
+        seconds and is then refused (``LockBusy``, a ``RequestRefused``) with nothing
+        changed. A filter that does not confirm within ``HOSTS_TIMEOUT`` in all fails the
+        call and triggers the restore.
         """
         hosts = host_entries(hosts)
         # Two callers (the runtime and the owner's CLI) share the lifecycle lock; this one
         # orders their read-write-restore of the files.
         with locked(self.firm_locks, "hosts", timeout=HOSTS_LOCK_WAIT):
-            return self._set_allowed_hosts(hosts)
+            with failing_as_unavailable("The granted hosts could not be changed"):
+                return self._set_allowed_hosts(hosts)
 
     def _set_allowed_hosts(self, hosts):
         vms = self._vms()
@@ -608,27 +680,22 @@ class Sandbox:
                 if remaining <= 0:
                     raise TimeoutError("No time was left to confirm the change")
                 vm.network.reload_hosts(timeout=remaining)
-            except (OSError, ValueError, RuntimeError) as exc:
+            except (SandboxError, *HOST_FAILURES) as exc:
                 failures.append(f"{name}: {exc}")
                 break
         unrestored = [
             name for name, vm in vms.items()
             if failures and not self._restore_hosts(vm, previous[name])
         ]
-        try:
-            # A record of what happened, not part of it: the result reflects the files.
-            self._events.write(
-                "network.hosts_changed", hosts=list(hosts), failures=failures,
-                applied=not failures,
-            )
-        except OSError as exc:
-            LOGGER.warning("The hosts change was not recorded in the event log: %s", exc)
+        self._events.write(
+            "network.hosts_changed", hosts=list(hosts), failures=failures, applied=not failures,
+        )
         if failures:
             outcome = (
                 f"the previous hosts file could not be put back on {', '.join(unrestored)}"
                 if unrestored else "the previous hosts files were restored"
             )
-            raise RuntimeError(
+            raise SandboxUnavailable(
                 "Allowed hosts change incomplete: " + "; ".join(failures) + f"; {outcome}"
             )
         return {"hosts": list(hosts)}
@@ -651,14 +718,19 @@ class Sandbox:
             return False
         try:
             vm.network.reload_hosts(timeout=HOSTS_RESTORE_TIMEOUT)
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (SandboxError, *HOST_FAILURES) as exc:
             LOGGER.warning("A restored hosts file was not confirmed by its proxy: %s", exc)
         return True
 
-    @lifecycle(exclusive=True)
     def set_network_enabled(self, enabled):
+        """Switch every VM's egress on or off; ``SandboxUnavailable`` unless all took it."""
         if type(enabled) is not bool:
             raise ValueError("Egress control requires a boolean")
+        with failing_as_unavailable("Network change incomplete"):
+            return self._set_network_enabled(enabled)
+
+    @lifecycle(exclusive=True)
+    def _set_network_enabled(self, enabled):
         results, failures = {}, []
 
         def change(name, vm):
@@ -668,14 +740,14 @@ class Sandbox:
                     if vm._running()
                     else vm.network.prepare_egress(enabled)
                 )
-            except (OSError, ValueError, RuntimeError) as exc:
+            except (SandboxError, *HOST_FAILURES) as exc:
                 failures.append(f"{name}: {exc}")
 
         for name, vm in self._vms().items():
             change(name, vm)
         self._events.write("network.egress_changed", enabled=enabled, failures=failures)
         if failures:
-            raise RuntimeError("Network change incomplete: " + "; ".join(failures))
+            raise SandboxUnavailable("Network change incomplete: " + "; ".join(failures))
         return results
 
     def host_address(self):
@@ -732,7 +804,7 @@ class Sandbox:
         return {"tunnel_closed": closed}
 
     @lifecycle()
-    def mac_acquire(self, role_id, activation_id, *, station=None):
+    def mac_acquire(self, role_id, activation_id, *, station=None, commit=None):
         """Lease one free station to an activation; the key reaches only the role's run.
 
         Stations are tried in order, and a busy, unrecovered or full one moves the
@@ -744,14 +816,15 @@ class Sandbox:
         The runtime never sees key material: the private half is written through the
         Linux guest controller as the role, create-only and 0600, under the role's
         credentials directory, and the returned ``key_path`` names it.
+
+        The tunnel, the key file and then ``commit(granted)`` (the caller's record of
+        the grant) are the last steps of the station's lease, run under its lock. A
+        failure in any of them unwinds the whole lease before the lock is let go, and
+        the failure itself is what is raised; once ``commit`` returns, the lease is
+        granted. The ``mac.acquired`` event that follows records the grant and is not
+        a step of it.
         """
         from .mac_station import (  # noqa: PLC0415 - tests patch mac_station.generate_key_pair
-            HelperNotReady,
-            StationBusy,
-            StationDiskFull,
-            StationNeedsRecovery,
-            StationNotEnrolled,
-            StationSessionNotReady,
             generate_key_pair,
         )
 
@@ -759,7 +832,9 @@ class Sandbox:
         if self.mac is None:
             return {"status": "unavailable", "reason": "no_mac"}
         if not self.mac.stations:
-            raise StationNotEnrolled("The Mac has no station accounts; run mac-prepare")
+            raise RequestRefused(
+                "The Mac has no station accounts; run mac-prepare", code=NOT_ENROLLED
+            )
         if station is not None and station not in self.mac.stations:
             raise ValueError(f"This Mac has stations {self.mac.stations}, not station {station}")
         stations = self.mac.stations if station is None else [station]
@@ -770,67 +845,57 @@ class Sandbox:
         # whichever station grants the lease.
         lease_id = uuid4().hex
         private_key, public_key = generate_key_pair()
-        busy = needs_recovery = disk_full = not_ready = None
+        # The latest refusal of each passed-over kind, by code.
+        refused = {}
         # Every station found too full on the way, whatever this acquire comes to: the
         # reply or the refusal carries them, so none is lost to the one that was granted
         # or to the refusal that outranks it.
         disk_refusals = []
+
+        def grant(lease, disk, disk_reclaimed):
+            # Each of these is undone by the station's verified release: it closes the
+            # tunnel, and the key file is worthless once the key is off the station.
+            self._lease_tunnel(lease_id, lease.station).start()
+            written = self.linux._rpc(
+                "write-credential",
+                role_id=role_id,
+                name=f"mac-{lease_id}",
+                data=base64.b64encode(private_key).decode(),
+            )
+            granted = {
+                **asdict(lease), "key_path": written["path"], "disk": disk,
+                "disk_reclaimed": disk_reclaimed, "disk_refusals": disk_refusals,
+            }
+            if commit is not None:
+                commit(granted)
+            # Announced only once the caller has recorded the grant, so a lease unwound
+            # by its commit leaves no acquisition without a release in the event log;
+            # past the commit nothing can unwind it.
+            self._events.write(
+                "mac.acquired", lease_id=lease_id, role_id=role_id, station=lease.station
+            )
+            return granted
+
         try:
             for station in stations:
                 try:
-                    lease, disk, disk_reclaimed = self.mac_station(station).acquire(
+                    return self.mac_station(station).acquire(
                         lease_id,
                         role_id,
                         drive,
                         public_key,
                         address=address,
                         activation_id=activation_id,
+                        grant=grant,
                     )
-                except (StationSessionNotReady, HelperNotReady) as exc:
-                    not_ready = exc
-                    continue
-                except StationBusy as exc:
-                    busy = exc
-                    continue
-                except StationNeedsRecovery as exc:
-                    needs_recovery = exc
-                    continue
-                except StationDiskFull as exc:
-                    disk_full = exc
-                    disk_refusals.append(exc.evidence())
-                    self._events.write("mac.refused", role_id=role_id, **exc.evidence())
-                    continue
-                except BaseException:
-                    # A mount or key install that fails after the station wrote its record
-                    # and marker would leave the station dirty with nobody holding the
-                    # lease. A failure before the record leaves none: the release is gone.
-                    self.mac_station(station).release(lease_id)
-                    raise
-                try:
-                    self._lease_tunnel(lease_id, station).start()
-                    written = self.linux._rpc(
-                        "write-credential",
-                        role_id=role_id,
-                        name=f"mac-{lease_id}",
-                        data=base64.b64encode(private_key).decode(),
-                    )
-                    self._events.write(
-                        "mac.acquired", lease_id=lease_id, role_id=role_id, station=station
-                    )
-                    self._lease_stations[lease_id] = station
-                except BaseException:
-                    # The lease is unusable without its endpoint and key, and unrecorded
-                    # without its event; a failed release keeps the marker.
-                    self.mac_station(station).release(lease_id)
-                    raise
-                return {
-                    **asdict(lease), "key_path": written["path"], "disk": disk,
-                    "disk_reclaimed": disk_reclaimed, "disk_refusals": disk_refusals,
-                }
-            # Busy may free itself; needing recovery already asks the owner to look; a
-            # full station already reclaimed and is freshest evidence of the three, so it
-            # is reported only once neither of the other two explains the refusal.
-            raise busy or needs_recovery or not_ready or disk_full
+                except RequestRefused as exc:
+                    if exc.code not in PASSED_OVER:
+                        raise
+                    refused[exc.code] = exc
+                    if exc.code == DISK_FULL:
+                        disk_refusals.append(exc.evidence())
+                        self._events.write("mac.refused", role_id=role_id, **exc.evidence())
+            raise next(refused[code] for code in PASSED_OVER if code in refused)
         except BaseException as exc:
             # Whatever ends this acquire, a refusal or a lost connection to a later
             # station, the full stations found on the way travel with it.
@@ -843,7 +908,6 @@ class Sandbox:
         if station is None:
             return {"status": "ok", "lease_id": lease_id, "gone": True}
         result = self.mac_station(station).release(lease_id)
-        self._lease_stations.pop(lease_id, None)
         if not result.get("gone"):
             # A clean release forgets its record, so what reclaim left and which
             # simulator step timed out are kept here for the owner.
@@ -857,7 +921,7 @@ class Sandbox:
         """Whether the Mac is known to be powered off; an unreadable state is not an answer."""
         try:
             return not self.mac._running()
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        except (SandboxError, *HOST_FAILURES):
             return False
 
     def mac_status(self):
@@ -866,12 +930,14 @@ class Sandbox:
         ``stations`` carries one status per station, in station order. On a stopped Mac
         each station reports its ``helper`` and ``awake`` as stopped: nothing is asked of
         a helper or a guest that is not running, so silence that only means the VM is off
-        is never reported as a relay or network fault.
+        is never reported as a relay or network fault. Station records the host cannot
+        read are ``SandboxUnavailable``.
         """
-        stations = (
-            [self.mac_station(station).status() for station in self.mac.stations]
-            if self.mac else []
-        )
+        with failing_as_unavailable("The Mac stations' status is unavailable"):
+            stations = (
+                [self.mac_station(station).status() for station in self.mac.stations]
+                if self.mac else []
+            )
         if stations and self._mac_stopped():
             stations = [
                 {**row, "helper": {"status": "stopped"}, "awake": {"status": "stopped"}}
@@ -886,19 +952,17 @@ class Sandbox:
     def mac_connect(self, lease_id):
         station = self._lease_station(lease_id)
         if station is None:
-            raise OSError("The Mac lease is not held")
+            raise RequestRefused("The Mac lease is not held", code=LEASE_NOT_HELD)
         return self.mac_station(station).connect(lease_id)
 
     def _lease_station(self, lease_id):
         """The station a lease belongs to, or ``None`` when no station knows it.
 
-        This process remembers what it granted; after a crash the lease record left on
-        a station answers instead.
+        The station whose lease this process holds answers, or after a crash the one
+        whose lease record names it.
         """
         if self.mac is None:
-            raise RuntimeError(NO_MAC)
-        if lease_id in self._lease_stations:
-            return self._lease_stations[lease_id]
+            raise RequestRefused(NO_MAC)
         return next(
             (
                 station
@@ -909,6 +973,12 @@ class Sandbox:
         )
 
     # ---- runs ----------------------------------------------------------------------
+    #
+    # Every run operation fails with one of the named errors in ``errors``: a run still
+    # running past a stop or wait, or a cleanup the guest did not confirm, is
+    # ``RunUnsettled``; a VM, control channel or forward that did not answer is
+    # ``SandboxUnavailable``; and a request refused for this run or role as it stands
+    # is ``RequestRefused``.
 
     def start(self, spec: RunSpec):
         with self._launch_condition:
@@ -941,16 +1011,22 @@ class Sandbox:
 
     @lifecycle()
     def stop(self, run: Run, timeout=STOP_TIMEOUT):
+        """Stop the run and return its settled status: not running, cleanup resolved.
+
+        ``RunUnsettled`` when the guest answers but the run is still running after
+        ``timeout`` or its cleanup failed or stays unresolved; the run is then as the
+        guest left it and another stop may settle it.
+        """
         result = self._stop_run(run, timeout=timeout)
         self._events.write("run.stopped", run, exit_code=result.get("exit_code"))
         return result
 
     @lifecycle()
     def remove(self, run):
-        self.linux._check_run(run)
+        self._check_run(run)
         state = self.linux.rpc("status", run_id=run.run_id)
         if state.get("running") or state.get("unresolved"):
-            raise ValueError("Stop and resolve a run before removing it")
+            raise RequestRefused("Stop and resolve a run before removing it")
         self.linux.rpc("remove", run_id=run.run_id)
 
     @lifecycle()
@@ -964,7 +1040,7 @@ class Sandbox:
             row["role_id"] == role_id and (row.get("running") or row.get("unresolved"))
             for row in self.states()
         ):
-            raise ValueError("Stop and resolve a role's runs before disposal")
+            raise RequestRefused("Stop and resolve a role's runs before disposal")
         return self.linux.dispose(role_id)
 
     @lifecycle()
@@ -974,13 +1050,24 @@ class Sandbox:
             row["role_id"] == role_id and (row.get("running") or row.get("unresolved"))
             for row in self.states()
         ):
-            raise ValueError("Stop and resolve a role's runs before retirement")
+            raise RequestRefused("Stop and resolve a role's runs before retirement")
         self.linux.rpc("retire", role_id=role_id)
         self.file_server.retire_role(role_id)
 
+    def _check_run(self, run):
+        """Refuse a run of a discarded VM generation: its run ID may name another run.
+
+        A run ID that is no identifier is the caller's error (``ValueError``), never sent.
+        """
+        identifier(run.run_id)
+        if run.vm_generation != self.linux._state()["generation"]:
+            raise RequestRefused(
+                "Run belongs to a discarded VM generation", code=DISCARDED_GENERATION
+            )
+
     @lifecycle()
     def status(self, run, *, timeout=120):
-        self.linux._check_run(run)
+        self._check_run(run)
         result = self.linux.rpc("status", run_id=run.run_id, timeout=timeout)
         return {**result, "observation": "guest-controller"}
 
@@ -1013,11 +1100,11 @@ class Sandbox:
         identifier(role_id)
         runs = [run for run in self.runs() if run.role_id == role_id]
         if not runs:
-            raise ValueError(f"No invocation exists for role {role_id}")
+            raise RequestRefused(f"No invocation exists for role {role_id}")
         states = [(run, self.status(run)) for run in runs]
         live = [run for run, state in states if state["running"]]
         if len(live) > 1:
-            raise RuntimeError("Multiple live runs exist for one role")
+            raise RequestRefused("Multiple live runs exist for one role")
         if live:
             return live[0]
         return max(
@@ -1029,6 +1116,8 @@ class Sandbox:
         )[0]
 
     def wait(self, run, timeout=None):
+        """The run's status once it is not running; ``RunUnsettled`` if it still is at
+        ``timeout``."""
         deadline = time.monotonic() + timeout if timeout is not None else None
         while True:
             remaining = max(0, deadline - time.monotonic()) if deadline is not None else 120
@@ -1036,7 +1125,7 @@ class Sandbox:
             if not state["running"]:
                 return state
             if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError("Role is still running")
+                raise RunUnsettled("Role is still running")
             time.sleep(
                 min(0.2, max(0, deadline - time.monotonic())) if deadline is not None else 0.2
             )
@@ -1081,11 +1170,13 @@ class Sandbox:
                 if not vm._state().get("ready") or not vm._running():
                     return None
                 return {**vm.rpc("sample", timeout=SAMPLE_TIMEOUT), **vm_process(vm)}
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            except (SandboxError, *HOST_FAILURES) as exc:
                 LOGGER.warning("Resource sample unavailable (%s)", type(exc).__name__)
                 return None
 
-        return {"host": host_sample(), **{name: observe(vm) for name, vm in self._vms().items()}}
+        with failing_as_unavailable("The resource sample is unavailable"):
+            host = host_sample()
+        return {"host": host, **{name: observe(vm) for name, vm in self._vms().items()}}
 
     def events(self):
         return self._events.read()
@@ -1099,38 +1190,45 @@ class Sandbox:
         With ``boot``, a stopped Linux VM boots for the copy, without the file server or
         the Mac VM, and stops again; the caller guarantees no execution host starts
         meanwhile. Without it the Linux VM must already be running. Returns the member
-        names the host's extraction filter refused.
+        names the host's extraction filter refused. A host failure on the way (the
+        destination volume, the copy's own process) is ``SandboxUnavailable``.
         """
         self._require_retained()
-        if not boot:
-            # Shared: runs go on beside the copy, but no stop lands between check and copy.
-            with lifecycle_locked(self.firm_locks):
-                if not self.linux._running():
-                    raise RuntimeError("The Linux VM is stopped, and this export may not boot it")
-                return self.linux.export(destination, root=TREE, homes=homes)
-        with lifecycle_locked(self.firm_locks, exclusive=True):
-            # An unfinished first boot has no role data to export.
-            if self.linux._state().get("ready") is not True:
-                (destination / "drive").mkdir(parents=True, exist_ok=True)
-                return []
-            started = not self.linux._running()
-            if started:
-                self.linux.up()
-            try:
-                return self.linux.export(destination, root=TREE, homes=homes)
-            finally:
+        with failing_as_unavailable("The export did not finish"):
+            if not boot:
+                # Shared: runs go on beside the copy, but no stop lands between check and
+                # copy.
+                with lifecycle_locked(self.firm_locks):
+                    if not self.linux._running():
+                        raise RequestRefused(
+                            "The Linux VM is stopped, and this export may not boot it"
+                        )
+                    return self.linux.export(destination, root=TREE, homes=homes)
+            with lifecycle_locked(self.firm_locks, exclusive=True):
+                # An unfinished first boot has no role data to export.
+                if self.linux._state().get("ready") is not True:
+                    (destination / "drive").mkdir(parents=True, exist_ok=True)
+                    return []
+                started = not self.linux._running()
                 if started:
-                    self.linux.down()
+                    self.linux.up()
+                try:
+                    return self.linux.export(destination, root=TREE, homes=homes)
+                finally:
+                    if started:
+                        self.linux.down()
 
     def _configured_mac_image(self) -> Path:
         """The image a Mac replacement clones; a retained Mac outlives its ``[mac]`` table."""
         if self.config.mac_image is None:
-            raise ValueError("Name the Mac station image in [mac] image before replacing the Mac")
+            raise RequestRefused(
+                "Name the Mac station image in [mac] image before replacing the Mac"
+            )
         return Path(self.config.mac_image).resolve()
 
     def _require_retained(self):
         if (self.config.durable / DISCARDED).exists():
-            raise RuntimeError(
+            raise RequestRefused(
                 "This firm's VMs were discarded; its host records remain, but it cannot boot"
             )
 
@@ -1139,8 +1237,8 @@ class Sandbox:
         """Restart the shared Mac and restore account sessions, keeping Linux running."""
         self._require_retained()
         if self.mac is None:
-            raise ValueError("This firm has no Mac")
-        with self._station_locks():
+            raise RequestRefused(NO_MAC)
+        with failing_as_unavailable("The Mac did not restart"), self._station_locks():
             self.mac.down()
             result = self.mac.up()
             self.file_server.reconnect()
@@ -1156,8 +1254,11 @@ class Sandbox:
     def replace(self):
         """Discard both guest disks and account state, then clone the configured image."""
         self._require_retained()
-        with self._station_locks():
-            stations = [self.mac_station(n) for n in self.mac.stations] if self.mac else []
+        with (
+            failing_as_unavailable("The firm's VMs were not replaced"),
+            self._station_locks(every=True),
+        ):
+            stations = [self._station(n) for n in STATIONS] if self.mac else []
             if self.mac is not None:
                 image = self._configured_mac_image()
                 self.mac._image_base(image)
@@ -1180,14 +1281,16 @@ class Sandbox:
         """
         self._require_retained()
         if self.mac is None:
-            raise ValueError("This firm has no Mac")
+            raise RequestRefused(NO_MAC)
         state = self.state()
         if state != "stopped":
-            raise RuntimeError(f"Stop the firm before adopting a new Mac image; state is {state}")
-        with self._station_locks():
+            raise RequestRefused(
+                f"Stop the firm before adopting a new Mac image; state is {state}"
+            )
+        with failing_as_unavailable("The Mac was not replaced"), self._station_locks(every=True):
             image = self._configured_mac_image()
             self.mac._image_base(image)
-            stations = [self.mac_station(n) for n in self.mac.stations]
+            stations = [self._station(n) for n in STATIONS]
             for station in stations:
                 for record_path in station._records():
                     self._close_recorded_lease_tunnel(read_record(record_path)["lease_id"])
@@ -1209,8 +1312,13 @@ class Sandbox:
         """
         state = self.state()
         if state not in {"stopped", "discarded"}:
-            raise RuntimeError(f"Stop the firm's VMs before discarding them; state is {state}")
-        with self._station_locks():
+            raise RequestRefused(
+                f"Stop the firm's VMs before discarding them; state is {state}"
+            )
+        with (
+            failing_as_unavailable("The firm's VMs were not discarded"),
+            self._station_locks(every=True),
+        ):
             save(self.config.durable / DISCARDED, {"discarded_at": time.time()})
             if self.mac is not None:
                 self.mac.remove()
@@ -1227,7 +1335,7 @@ class Sandbox:
     def _admit(self, spec: RunSpec, drive=None):
         run_id = spec.run_id or "run-" + uuid4().hex[:16]
         if not self.linux._state()["ready"]:
-            raise RuntimeError("Call up() before starting roles")
+            raise RequestRefused("Call up() before starting roles")
         env, secrets, secret_env = proxied(
             self.linux.network.proxy_url(spec.role_id), spec.env, spec.secrets, spec.secret_env
         )
@@ -1248,39 +1356,58 @@ class Sandbox:
         # at each send, so a retry never carries a stale one.
         try:
             self.linux._rpc("start", **payload, host_time=time.time())
-        except (TimeoutError, OSError, ControlConnectionError):
+        except SandboxUnavailable as first:
             # A lost reply is not a failed launch. The guest reconciles the same
             # immutable request by run ID, without executing it twice.
             try:
                 self.linux._rpc("start", **payload, host_time=time.time())
-            except Exception as exc:
-                raise ControlConnectionError(
-                    f"Launch outcome unknown for {run_id}; recover with ps/stop or down"
+            except SandboxUnavailable as exc:
+                if isinstance(first, RequestNotSent) and isinstance(exc, RequestNotSent):
+                    # Neither attempt reached the guest: nothing was launched.
+                    raise SandboxUnavailable(f"{run_id} was not launched: {exc}") from exc
+                raise SandboxUnavailable(
+                    f"Launch outcome unknown for {run_id}; recover with ps/stop or down: {exc}"
                 ) from exc
         return Run(spec.role_id, run_id, self.linux._state()["generation"])
 
     def _stop_run(self, run, timeout):
-        """Terminate immediately; timeout bounds the guest acknowledgement and exit wait."""
-        if not isinstance(timeout, (int, float)) or not 0 <= timeout < float("inf"):
-            raise ValueError("Stop timeout must be finite and nonnegative")
+        """Terminate immediately; timeout bounds the guest acknowledgement and exit wait.
+
+        The guest answers a stop only once it has settled the slice or spent its own
+        settlement budget (``linux_vm_guest.SETTLE_TIMEOUT``), so a bound below that budget
+        could never be answered and is the caller's error.
+        """
+        budget = linux_vm_guest.SETTLE_TIMEOUT
+        if not isinstance(timeout, (int, float)) or not budget <= timeout < float("inf"):
+            raise ValueError(
+                f"Stop timeout must be finite and at least the guest's {budget} s to settle"
+            )
         deadline = time.monotonic() + timeout
-        self.linux._check_run(run)
-        result = self.linux.rpc("stop", run_id=run.run_id, timeout=timeout)
+        self._check_run(run)
+        try:
+            result = self.linux.rpc("stop", run_id=run.run_id, timeout=timeout)
+        except GuestRefused as exc:
+            if exc.code != linux_vm_guest.UNSETTLED:
+                raise
+            # The guest answered: its settlement of this run failed, and the run is as
+            # it was, still running or awaiting cleanup.
+            raise RunUnsettled(f"The guest did not settle the run: {exc}") from exc
         while result.get("running"):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("Role is still running")
+                raise RunUnsettled("Role is still running")
             result = self.linux.rpc("status", run_id=run.run_id, timeout=remaining)
             if result.get("running"):
                 time.sleep(min(0.2, max(0, deadline - time.monotonic())))
         if result.get("unresolved"):
-            raise RuntimeError("Role cleanup remains unresolved; restart or replace the VM")
+            raise RunUnsettled("Role cleanup remains unresolved; restart or replace the VM")
         return result
 
     @lifecycle()
     def _log_chunk(self, run, *, offset=0, limit=PAGE_BYTES):
-        self.linux._check_run(run)
+        self._check_run(run)
         if offset < 0 or not 0 <= limit <= MAX_FILE:
             raise ValueError("Invalid log range")
-        result = self.linux.rpc("logs", run_id=run.run_id, offset=offset, limit=limit)
-        return base64.b64decode(result["data"], validate=True)
+        # Checked as base64 where it entered (guest_results).
+        return base64.b64decode(self.linux.rpc("logs", run_id=run.run_id, offset=offset,
+                                                limit=limit)["data"])

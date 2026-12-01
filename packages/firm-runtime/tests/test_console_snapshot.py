@@ -66,7 +66,8 @@ def test_snapshot_carries_one_row_per_mac_station_with_its_holder(tmp_path):
         },
     ]
     runtime.mac.open(
-        acquire=lambda employee_id, activation_id: lease,
+        # The runtime's record of the grant is the sandbox lease's last step.
+        acquire=lambda employee_id, activation_id, *, commit: commit(lease) or lease,
         release=lambda lease_id: {"status": "ok", "clean": True, "checks": {}},
         status=lambda: {"configured": True, "enrolled": True, "stations": stations},
         connect=lambda lease_id: None,

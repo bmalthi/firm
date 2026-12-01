@@ -10,7 +10,6 @@ and the guest's provider output, never credentials.
 import argparse
 import json
 import os
-import sys
 import tomllib
 import uuid
 from pathlib import Path
@@ -23,15 +22,16 @@ from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import OWNER, Store
 from firm_sandbox import Config, Sandbox
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import probe  # noqa: E402
-from provider_checks.acceptance_common import (  # noqa: E402
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance import probe
+from tools.acceptance.provider_checks.acceptance_common import (
     PROVIDERS,
     agy_output_evidence,
     capture_agy_launches,
+    preflight,
     selected_profile,
 )
+from tools.acceptance.verdict import Verdict, shut_down
 
 MANDATE = "Validate isolated summary and hiring-level turns. Do no other work."
 HIRE_MANDATE = (
@@ -77,9 +77,8 @@ def main():
             profile["provider"], {"model": profile["model"], "effort": profile["effort"]}
         )},
     }
-    sandbox_config = args.root / "sandbox.toml"
     os.umask(0o077)
-    box = Sandbox(Config.load(sandbox_config))
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
     # This check builds its own runtime database under --evidence, and a file
     # server may only ever serve one. A firm that has already run rejects it.
     if box.file_server.database_identity() is not None:
@@ -87,15 +86,17 @@ def main():
             f"{args.root} has already served a runtime database; this check needs a firm "
             "directory whose file server is unbound (a fresh disposable firm)"
         )
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
+    preflight(config)
+    with Verdict(args.evidence, provider=profile["provider"]) as result:
+        run_check(args, profile, config, box, result)
+
+
+def run_check(args, profile, config, box, result):
     launches = capture_agy_launches(box, args.evidence)
     outputs = {}
     runtime = Runtime(Store.scratch(args.evidence / "firm.sqlite3"))
     founder = runtime.lifecycle.initialize("vm-summary-live", MANDATE, config)["founder"]
     providers = Providers(runtime)
-    preflight = providers.preflight()
-    if preflight["failures"]:
-        raise RuntimeError(f"Provider preflight failed: {preflight['failures']}")
 
     # Keep each isolated turn's guest output before the reusable slot serves another call.
     follow = box.follow
@@ -128,7 +129,6 @@ def main():
             allowed_origins=[f"http://127.0.0.1:{port}"],
         )
     )
-    result = {"passed": False}
     try:
         with server:
             box.configure_runtime(server.port)
@@ -205,28 +205,16 @@ def main():
                             and outputs[key]["model_matches"] and outputs[key]["tool_steps"] == 0
                             for key, launch in launches.items()
                         )
-                # The verdict counts only once the runtime has stopped its work.
-                result = {**checked, "passed": False}
+                passed = checked.pop("passed")
+                result.update(checked)
                 probe.drain(runtime, dispatcher)
-                result["passed"] = checked["passed"]
-    except BaseException as error:
-        result["passed"] = False
-        result["error"] = f"{type(error).__name__}: {error}"
-        raise
+                unsummarized = [
+                    f"{run['kind']} run {run['run_id']} was {run['state']} ({run['reason']})"
+                    for run in runs if run["state"] != "summarized"
+                ]
+                assert passed, f"The summary evidence did not pass: {unsummarized}"
     finally:
-        try:
-            (args.evidence / "result.json").write_text(json.dumps(result, indent=2))
-        finally:
-            box.down(force=True)
-    print(json.dumps(result))
-    if not result["passed"]:
-        for run in result["runs"]:
-            if run["state"] != "summarized":
-                print(
-                    f"{run['kind']} run {run['run_id']} was {run['state']} "
-                    f"({run['reason']}); evidence is in {args.evidence}"
-                )
-        raise SystemExit(1)
+        shut_down(result, box, force=True)
 
 
 if __name__ == "__main__":

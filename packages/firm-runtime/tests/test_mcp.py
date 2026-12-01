@@ -11,10 +11,11 @@ from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store
 from firm_sandbox import Config
 from firm_sandbox.file_server import FileServer
+from firm_sandbox.firm_paths import FirmDirectory
 
 
 def test_mcp_authentication_and_real_tool_call(tmp_path):
-    runtime = Runtime(Store(tmp_path / "durable" / "firm.sqlite3"))
+    runtime = Runtime(Store(FirmDirectory(tmp_path)))
     founder = runtime.lifecycle.initialize(
         "test",
         "Build",

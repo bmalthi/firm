@@ -1,12 +1,13 @@
 """Read-only, account-level Claude subscription capability."""
 
-import json
-import math
 from datetime import datetime
 from pathlib import Path
 
+from firm_sandbox.strict_json import json_value, mapping, number, text
+
 from .claude_auth import read_auth
 from .provider_contract import SubscriptionPollResult, SubscriptionWindow
+from .remote_http import RemoteRefused, RemoteUnavailable
 from .subscription_http import read_quota, unavailable
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -27,6 +28,17 @@ def stream_windows(windows: list[SubscriptionWindow]) -> list[SubscriptionWindow
     ]
 
 
+def _instant(value: str | None) -> float | None:
+    """An ISO 8601 time with its zone as a POSIX timestamp, else None."""
+    if value is None:
+        return None
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return moment.timestamp() if moment.tzinfo is not None else None
+    except (ValueError, OverflowError):
+        return None
+
+
 def _read_subscription(auth_file) -> SubscriptionPollResult:
     """Read the same subscription endpoint used by Claude Code, with bounded I/O.
 
@@ -36,8 +48,8 @@ def _read_subscription(auth_file) -> SubscriptionPollResult:
     kind, raw = read_auth(Path(auth_file))
     if kind == "oauth-token":
         return SubscriptionPollResult("stream_only")
-    token = json.loads(raw).get("claudeAiOauth", {}).get("accessToken")
-    if not isinstance(token, str) or not token.strip():
+    token = text(mapping(json_value(raw), "claudeAiOauth"), "accessToken")
+    if not token or not token.strip():
         raise ValueError("Claude OAuth token unavailable")
     data = read_quota(
         USAGE_URL,
@@ -48,18 +60,10 @@ def _read_subscription(auth_file) -> SubscriptionPollResult:
     )
     windows: list[SubscriptionWindow] = []
     for key, label in WINDOWS.items():
-        value = data.get(key)
-        if not isinstance(value, dict):
-            continue
-        used = value.get("utilization")
-        if type(used) not in (int, float) or not math.isfinite(used) or not 0 <= used <= 100:
-            continue
-        try:
-            reset = datetime.fromisoformat(value["resets_at"].replace("Z", "+00:00"))
-            if reset.tzinfo is None:
-                continue
-            resets_at = reset.timestamp()
-        except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+        value = mapping(data, key)
+        used = number(value, "utilization")
+        resets_at = _instant(text(value, "resets_at"))
+        if used is None or not 0 <= used <= 100 or resets_at is None:
             continue
         windows.append(
             {"window": key, "label": label, "used_percent": used, "resets_at": resets_at}
@@ -70,8 +74,12 @@ def _read_subscription(auth_file) -> SubscriptionPollResult:
 
 
 def poll_subscription(auth_file) -> SubscriptionPollResult:
-    """Read current auth mode on every refresh; never renew credentials."""
+    """Read current auth mode on every refresh; never renew credentials.
+
+    A credential that cannot be read, a refused or unusable reply and a reply with no
+    supported window are all one fixed unavailable reason.
+    """
     try:
         return _read_subscription(auth_file)
-    except Exception as exc:
+    except (RemoteRefused, RemoteUnavailable, OSError, ValueError) as exc:
         return unavailable(exc)

@@ -16,6 +16,9 @@ from firm_sandbox import Organization, RunSpec
 from firm_sandbox.commands import mac_sudo_command
 from firm_sandbox.mac_vm import PYTHON
 
+# Every check's verdict is the one all acceptance checks share.
+from tools.acceptance.verdict import Verdict, shut_down  # noqa: F401 - re-exported for the checks
+
 # The iOS fixture a role publishes on its drive for the leased station to clone.
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "LeaseProbeApp"
 # Helper operations that post input: their replies acknowledge posting, not consumption.
@@ -419,81 +422,64 @@ def release_if_still_held(firm, lease):
         firm.mac_release(lease["lease_id"])
 
 
+def stop_role_runs(firm, role):
+    """Stop every run of this role that is still running."""
+    for run in firm.runs():
+        if run.role_id == role and firm.status(run).get("running"):
+            firm.stop(run)
+
+
 def cleanup_release(box, report, lease):
-    """Release a lease the check still holds, and report what that release failed to do."""
+    """Release a lease the check still holds; a release not verified clean fails the verdict."""
     if lease is None:
-        return []
-    try:
-        report["cleanup_release"] = box.mac_release(lease["lease_id"])
-        if not report["cleanup_release"].get("clean"):
-            return ["Mac lease cleanup is unverified"]
-    except Exception as exc:
-        return [f"Mac release: {exc}"]
-    return []
+        return
+
+    def release():
+        report["cleanup_release"] = released = box.mac_release(lease["lease_id"])
+        if not released.get("clean"):
+            raise RuntimeError("Mac lease cleanup is unverified")
+
+    report.cleanup("Mac release", release)
 
 
 def cleanup_worker(box, evidence, report, run):
     """Stop the check's Linux worker and keep its log, whatever the stop did."""
     if run is None:
-        return []
-    errors = []
-    try:
-        report["role_stop"] = box.stop(run)
-        assert not report["role_stop"].get("unresolved"), report["role_stop"]
-    except Exception as exc:
-        errors.append(f"Role stop: {exc}")
-    try:
-        (evidence / "role.log").write_bytes(box.logs(run))
-    except Exception as exc:
-        errors.append(f"Role log: {exc}")
-    return errors
+        return
+
+    def stop():
+        report["role_stop"] = stopped = box.stop(run)
+        if stopped.get("unresolved"):
+            raise RuntimeError(f"The role's run is unresolved: {stopped}")
+
+    report.cleanup("role stop", stop)
+    report.cleanup("role log", lambda: (evidence / "role.log").write_bytes(box.logs(run)))
 
 
 def close_out(box, evidence, report, *, station, role, run, lease, acquire_started,
               client=None):
-    """Disconnect `client`, release the lease, stop the worker, and write `result.json`.
+    """Disconnect `client`, release the lease and stop the worker, each a cleanup step.
 
     A check that began acquiring, has no lease reply and made no release of its own asks
     the station whether it was granted one. Every step is attempted; any that fails
-    fails the report.
+    fails the verdict.
     """
-    errors = []
     if client is not None:
-        try:
-            client.close()
-        except Exception as exc:
-            errors.append(f"Helper disconnect: {exc}")
+        report.cleanup("helper disconnect", client.close)
     if acquire_started and lease is None and "release" not in report:
-        try:
-            lease = held_lease(box, station, role)
-        except Exception as exc:
-            errors.append(f"Partial acquisition status: {exc}")
-    errors += cleanup_release(box, report, lease)
-    errors += cleanup_worker(box, evidence, report, run)
-    if errors:
-        report.update(passed=False, cleanup_errors=errors)
-    write_json(evidence / "result.json", report)
+        lease = report.cleanup("partial acquisition status", held_lease, box, station, role)
+    cleanup_release(box, report, lease)
+    cleanup_worker(box, evidence, report, run)
 
 
-def cleanup_probe(firm, probe, log_name=None):
+def cleanup_probe(report, firm, probe, log_name=None):
     """Stop a lease probe's Linux holder, keeping its log under `log_name` when asked."""
     if probe is None or probe.run is None:
-        return []
-    try:
-        if log_name is not None:
-            (probe.evidence / log_name).write_bytes(firm.logs(probe.run))
-        firm.stop(probe.run)
-    except Exception as exc:
-        return [str(exc)]
-    return []
-
-
-def raise_failures(failure, report, evidence):
-    """The check's own failure first; a cleanup that failed alone is its own error."""
-    if failure is not None:
-        raise failure
-    if not report["passed"]:
-        raise RuntimeError(f"Acceptance cleanup failed; inspect {evidence / 'result.json'}")
+        return
+    if log_name is not None:
+        report.cleanup(f"{probe.role} log",
+                       lambda: (probe.evidence / log_name).write_bytes(firm.logs(probe.run)))
+    report.cleanup(f"{probe.role} stop", firm.stop, probe.run)
 
 
 def await_output(box, run, prefix, evidence, timeout):
@@ -577,6 +563,12 @@ def capture_logs(box, evidence):
         path.chmod(0o600)
         captured[run.role_id] = run.run_id
     return captured
+
+
+def failure_evidence(box, runtime, evidence, report):
+    """What a dispatcher check keeps when it fails: activations, lease tables, run logs."""
+    report.update(activations=rows(runtime), lease_tables=lease_tables(runtime))
+    report["runs"] = capture_logs(box, evidence)
 
 
 class Probe:
@@ -676,9 +668,23 @@ class Probe:
         )
 
 
+def reconcile(box, holder):
+    """Release again, from the sandbox's record, a lease a holder may still hold."""
+    status = station_status(box, holder.station)
+    if status["holder"] == holder.role and status["lease_id"]:
+        result = box.mac_release(status["lease_id"])
+        assert result["clean"], result
+    assert not station_status(box, holder.station)["dirty"]
+
+
 @contextmanager
-def station_holders(box, evidence):
-    """Real Linux workers on a disposable firm; all accounts must start free and clean."""
+def station_holders(box, evidence, report):
+    """Real Linux workers on a disposable firm; all accounts must start free and clean.
+
+    These holders are what the check measures, so each cleanup step is one of the
+    verdict's: a partial acquire or a release that left the station held is released
+    again from the sandbox's record, and the worker is stopped whatever its log did.
+    """
     holders = {}
     try:
         for number in box.mac.stations:
@@ -693,40 +699,18 @@ def station_holders(box, evidence):
             holder.acquire("initial")
             holder.command("printf lease-probe-initial")
         yield holders
-        body_failed = False
-    except BaseException:
-        body_failed = True
-        raise
     finally:
-        # These holders are what the check measures, so a cleanup that fails fails the
-        # check; but never in place of the check's own failure, and every step is
-        # attempted on its own: a partial acquire or a release that left the station held
-        # is released again from the sandbox's record, and the worker is stopped whatever
-        # its log did.
-        errors = []
         for holder in reversed(list(holders.values())):
-            own = []
-            for step in ("release", "reconcile", "log", "stop"):
-                try:
-                    if step == "release" and holder.lease is not None:
-                        holder.release()
-                    elif step == "reconcile":
-                        status = station_status(box, holder.station)
-                        if status["holder"] == holder.role and status["lease_id"]:
-                            result = box.mac_release(status["lease_id"])
-                            assert result["clean"], result
-                        assert not station_status(box, holder.station)["dirty"]
-                    elif step == "log" and holder.run is not None:
-                        (holder.evidence / "role.log").write_bytes(box.logs(holder.run))
-                    elif step == "stop" and holder.run is not None:
-                        box.stop(holder.run)
-                except Exception as exc:
-                    own.append(f"{step}: {exc}")
-            errors.extend(f"Station {holder.station} {error}" for error in own)
-            try:
-                write_json(holder.evidence / "result.json",
-                           {"leases": holder.records, "errors": own})
-            except OSError as exc:
-                errors.append(f"Station {holder.station} evidence: {exc}")
-        if errors and not body_failed:
-            raise RuntimeError(f"Station cleanup failed: {errors}")
+            name = f"Station {holder.station}"
+            if holder.lease is not None:
+                report.cleanup(f"{name} release", holder.release)
+            report.cleanup(f"{name} reconcile", reconcile, box, holder)
+            if holder.run is not None:
+                report.cleanup(
+                    f"{name} log",
+                    lambda holder=holder: (holder.evidence / "role.log").write_bytes(
+                        box.logs(holder.run)),
+                )
+                report.cleanup(f"{name} stop", box.stop, holder.run)
+            report.cleanup(f"{name} evidence", write_json,
+                           holder.evidence / "leases.json", {"leases": holder.records})

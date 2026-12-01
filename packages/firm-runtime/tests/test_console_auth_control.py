@@ -351,3 +351,37 @@ def test_console_without_an_execution_host_row_reads_stopped_and_allows_resume(t
     assert status["can_resume"] is True and status["can_close"] is True
     assert resumed.status_code == 202 and resumed.json() == {"status": "starting"}
     assert started == [True]
+
+
+def test_console_resume_refuses_a_sandbox_whose_firm_directory_is_unsafe(tmp_path):
+    """The host would start the sandbox's firm, so a firm directory other users may
+    write is refused before the start is asked for, and nothing is recorded."""
+    runtime, _, _, _ = _system(tmp_path)
+    unsafe = tmp_path / "shared-firm"
+    unsafe.mkdir()
+    unsafe.chmod(0o777)
+    started = []
+
+    class Control:
+        def startup_error(self):
+            return None
+
+        def request_start(self):
+            started.append(True)
+
+    class Box:
+        config = type("Config", (), {"root": unsafe})()
+        file_server = None
+
+    app = build_console_app(runtime, allowed_host=HOST, sandbox=Box(), control=Control())
+    with _login(app) as client:
+        refused = _post(client, "/api/control/resume", {"operation_id": "op-resume"})
+        assert refused.status_code == 409, refused.text
+        error = refused.json()["error"]
+        assert error["code"] == "unsafe_firm_directory"
+        assert str(unsafe) in error["message"] and "chmod 700" in error["message"]
+        assert started == []
+        unsafe.chmod(0o700)
+        # The refusal recorded no operation: the same request now goes ahead.
+        resumed = _post(client, "/api/control/resume", {"operation_id": "op-resume"})
+    assert resumed.status_code == 202 and started == [True]

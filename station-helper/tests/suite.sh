@@ -6,7 +6,17 @@ suite_name=$(basename -- "$0" .sh)
 suite_name=${suite_name#test-}
 # A short /private/tmp path keeps the suites' Unix socket paths under the 104-byte limit.
 suite_build=$(mktemp -d "/private/tmp/firm-station-$suite_name.XXXXXX")
-trap 'rm -rf "$suite_build"' EXIT HUP INT TERM
+trap 'rm -rf "$suite_build"' EXIT
+# A trapped signal would otherwise resume the suite after removing its build. Remove
+# the build, then die of the same signal, so the suite fails as the signal meant.
+suite_signalled() {
+  rm -rf "$suite_build"
+  trap - EXIT "$1"
+  kill -s "$1" $$
+}
+for suite_signal in HUP INT TERM; do
+  trap "suite_signalled $suite_signal" "$suite_signal"
+done
 mkdir -p "$suite_build/module-cache"
 
 # suite_compile OUTPUT [SWIFTC-ARGUMENT | SOURCE]...

@@ -2,10 +2,17 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 from types import SimpleNamespace
 
 import pytest
 
+from firm_sandbox.errors import (
+    NEEDS_RECOVERY,
+    SESSION_NOT_READY,
+    RequestRefused,
+    SandboxUnavailable,
+)
 from firm_sandbox.mac_enrollment import (
     AUTO_LOGIN_SCRIPT,
     install_helper,
@@ -218,9 +225,183 @@ def test_install_helper_refuses_any_station_with_unverified_cleanup(tmp_path):
     dirty = vm.root / "stations/2" / DIRTY_MARKER
     dirty.parent.mkdir(parents=True)
     dirty.write_bytes(DIRTY_MARKER_CONTENT)
-    with pytest.raises(RuntimeError, match="cleanup is unverified"):
+    with pytest.raises(RequestRefused, match="cleanup is unverified") as refused:
+        install_helper(vm, app)
+    assert refused.value.code == NEEDS_RECOVERY
+    assert calls == []
+
+
+def helper_vm(tmp_path, *, running=True, shell=None):
+    tmp_path.chmod(0o700)
+    app = tmp_path / "Firm Station Helper.app"
+    app.mkdir()
+    calls = []
+
+    def run(*args, **kwargs):
+        # Every guest command succeeds; ``shell`` says what one writes to stdout.
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, shell(args) if shell else b"", b"")
+
+    vm = SimpleNamespace(
+        root=tmp_path / "mac",
+        record=tmp_path / "mac" / "vm.json",
+        firm_locks=tmp_path / "locks",
+        stations=(),
+        network=SimpleNamespace(ready=lambda: True),
+        _running=lambda: running,
+        _state=lambda: {},
+        _shell=run,
+        _lima=lambda *args, **kwargs: calls.append(args),
+    )
+    vm.root.mkdir(mode=0o700)
+    return vm, app, calls
+
+
+def test_install_helper_refuses_a_stopped_mac_before_reaching_it(tmp_path):
+    vm, app, calls = helper_vm(tmp_path, running=False)
+    with pytest.raises(RequestRefused, match="Start the isolated Mac VM"):
         install_helper(vm, app)
     assert calls == []
+
+
+def test_a_preparation_reporting_other_stations_is_the_guests_failure(tmp_path, monkeypatch):
+    import firm_sandbox.mac_enrollment as enrollment
+
+    def shell(args):
+        # mac-station-prepare.py's report, naming one station where two were asked for.
+        stations = [{"station": 1, "user": "firmstation1", "uid": 502}]
+        return json.dumps({"stations": stations}).encode()
+
+    vm, app, calls = helper_vm(tmp_path, shell=shell)
+    monkeypatch.setattr(enrollment.subprocess, "run", lambda *args, **kwargs: None)
+    with pytest.raises(SandboxUnavailable, match="station-prepare result is not one"):
+        install_helper(vm, app, mode="prepare", stations=2)
+    assert not vm.record.exists()
+    assert calls[-1][:2] == ("/bin/rm", "-rf")
+
+
+@pytest.mark.parametrize(
+    ("step", "arguments", "printed"),
+    [
+        ("_select_automatic_login", ("firmstation1",), {"automatic_login": "firmstation2"}),
+        ("_select_automatic_login", ("firmstation1",), "not json"),
+        ("_select_automatic_login", ("firmstation1",), ["firmstation1"]),
+        ("_close_su", (), {"su_closed": "yes"}),
+        ("_close_su", (), {"su_closed": True}),
+        ("_close_su", (), {"su_closed": False, "reason": 1}),
+        ("_close_su", (), "not json"),
+        ("_close_su", (), [True]),
+        ("_control_credentials", (), {}),
+        ("_control_credentials", (), "not json"),
+        ("_control_credentials", (), {"administrator": 12345678}),
+        ("_control_credentials", (), {"administrator": "1\nStation password: 2"}),
+        ("_control_credentials", (1,), {"administrator": "12345678"}),
+        ("_control_credentials", (1,), [{"administrator": "12345678", "station": "1"}]),
+    ],
+)
+def test_a_guest_script_that_does_not_answer_as_asked_is_its_failure(
+    tmp_path, step, arguments, printed
+):
+    """Checked where it enters: never a KeyError, or a ValueError the CLI prints as the
+    owner's malformed argument."""
+    import firm_sandbox.mac_enrollment as enrollment
+
+    output = printed.encode() if isinstance(printed, str) else json.dumps(printed).encode()
+    vm = SimpleNamespace(
+        root=tmp_path,
+        _shell=lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, output, b""),
+    )
+    with pytest.raises(SandboxUnavailable, match="result is not") as failed:
+        getattr(enrollment, step)(vm, *arguments)
+    assert not isinstance(failed.value, RequestRefused)
+    assert not (tmp_path / "enrollment-credentials.txt").exists()
+
+
+@pytest.mark.parametrize(
+    "printed",
+    [
+        "not json",
+        [],
+        {"stations": "two"},
+        {"stations": [{"station": 1, "user": "firmstation1", "uid": 502},
+                      {"station": True, "user": "firmstation2", "uid": 503}]},
+        {"stations": [{"station": 1, "user": "firmstation1", "uid": 502},
+                      {"station": 2, "user": "firmstation2", "uid": 503, "admin": True}]},
+        {"stations": [{"station": 1, "user": "firmstation1", "uid": 502},
+                      {"station": 2, "user": "firmstation2", "uid": 503}], "next": 7},
+    ],
+)
+def test_a_preparation_report_that_is_not_one_is_the_guests_failure(
+    tmp_path, monkeypatch, printed
+):
+    import firm_sandbox.mac_enrollment as enrollment
+
+    def shell(args):
+        if "mac-station-prepare.py" in " ".join(args):
+            return printed.encode() if isinstance(printed, str) else json.dumps(printed).encode()
+        return b""
+
+    vm, app, calls = helper_vm(tmp_path, shell=shell)
+    monkeypatch.setattr(enrollment.subprocess, "run", lambda *args, **kwargs: None)
+    with pytest.raises(SandboxUnavailable, match="station-prepare result is not"):
+        install_helper(vm, app, mode="prepare", stations=2)
+    assert not vm.record.exists()
+    assert calls[-1][:2] == ("/bin/rm", "-rf")
+
+
+def test_a_preparation_reporting_the_stations_asked_for_is_recorded(tmp_path, monkeypatch):
+    import firm_sandbox.mac_enrollment as enrollment
+
+    report = {
+        "stations": [{"station": 1, "user": "firmstation1", "uid": 502},
+                     {"station": 2, "user": "firmstation2", "uid": 503}],
+        "next": "Complete each console turn.",
+    }
+
+    def shell(args):
+        return json.dumps(report).encode() if "mac-station-prepare.py" in " ".join(args) else b""
+
+    vm, app, _ = helper_vm(tmp_path, shell=shell)
+    monkeypatch.setattr(enrollment.subprocess, "run", lambda *args, **kwargs: None)
+    assert install_helper(vm, app, mode="prepare", stations=2) == report
+    assert json.loads(vm.record.read_text()) == {"stations": 2, "enrolled": False}
+
+
+@pytest.mark.parametrize(
+    "printed",
+    [
+        b"not a plist",
+        b"<plist version='1.0'><dict><key>a</key>",
+        b"<?xml version='1.0'?><plist version='1.0'><date>x</date></plist>",
+        b"<?xml version='1.0'?><plist version='1.0'><array/></plist>",
+        b"<?xml version='1.0'?><plist version='1.0'><dict><key>IOConsoleUsers</key>"
+        b"<string>firmvm</string></dict></plist>",
+    ],
+)
+def test_a_console_listing_that_is_not_one_is_the_guests_failure(printed):
+    import firm_sandbox.mac_enrollment as enrollment
+
+    vm = SimpleNamespace(_shell=lambda *args, **kwargs: SimpleNamespace(stdout=printed))
+    with pytest.raises(SandboxUnavailable, match="console-users result is not one"):
+        enrollment.console_user(vm)
+
+
+def test_the_console_user_is_the_session_on_the_console():
+    import plistlib
+
+    import firm_sandbox.mac_enrollment as enrollment
+
+    def listing(sessions):
+        printed = plistlib.dumps({"IOConsoleUsers": sessions})
+        return SimpleNamespace(_shell=lambda *args, **kwargs: SimpleNamespace(stdout=printed))
+
+    assert enrollment.console_user(listing([
+        {"kCGSSessionUserNameKey": "firmstation1", "kCGSSessionOnConsoleKey": False},
+        {"kCGSSessionUserNameKey": "firmvm", "kCGSSessionOnConsoleKey": True},
+    ])) == "firmvm"
+    # A session that names no user is nobody's on the console.
+    assert enrollment.console_user(listing([{"kCGSSessionOnConsoleKey": True}])) == ""
+    assert enrollment.console_user(listing([])) == ""
 
 
 class EnrollmentVM:
@@ -450,10 +631,118 @@ def test_prepare_refuses_to_enroll_a_clone_of_an_enrolled_image_again(tmp_path, 
     monkeypatch.setattr(
         enrollment, "_control_credentials", lambda vm, station=None: {"administrator": "firmvm"}
     )
-    with pytest.raises(RuntimeError, match="already enrolled"):
+    with pytest.raises(RequestRefused, match="already enrolled"):
         prepare(vm, app, SimpleNamespace(stations=2, sha256="recipe-hash"))
     assert vm.rpcs == [] and vm.reboots == 0
     assert "enrollment_progress" not in vm._state()
+
+
+def enrollment_at(tmp_path, monkeypatch, phase, target="firmstation1"):
+    """An enrollment VM two stations in, whose progress is at ``phase``."""
+    import firm_sandbox.mac_enrollment as enrollment
+
+    vm = EnrollmentVM(tmp_path / "mac")
+    vm.record.write_text(json.dumps({
+        "stations": 2,
+        "enrolled": False,
+        "enrollment_progress": {
+            "stations": 2, "recipe_sha256": "recipe-hash", "completed": [],
+            "phase": phase, "target": target,
+        },
+    }))
+    app = tmp_path / "Firm Station Helper.app"
+    app.mkdir()
+    monkeypatch.setattr(
+        enrollment, "_control_credentials", lambda vm, station=None: {"administrator": "firmvm"}
+    )
+    monkeypatch.setattr(
+        enrollment, "_select_automatic_login", lambda vm, user: setattr(vm, "login", user)
+    )
+    return vm, lambda: prepare(vm, app, SimpleNamespace(stations=2, sha256="recipe-hash"))
+
+
+def test_prepare_refuses_a_stopped_enrollment_vm(tmp_path, monkeypatch):
+    vm, advance = enrollment_at(tmp_path, monkeypatch, "console")
+    vm._running = lambda: False
+    with pytest.raises(RequestRefused, match="Start the isolated enrollment VM"):
+        advance()
+    assert vm.rpcs == [] and vm.reboots == 0
+
+
+def test_prepare_refuses_to_advance_before_the_console_turn_is_taken(tmp_path, monkeypatch):
+    # firmstation1's turn, while firmvm is still the one on the console.
+    vm, advance = enrollment_at(tmp_path, monkeypatch, "console")
+    with pytest.raises(RequestRefused, match="Finish the console turn for firmstation1"):
+        advance()
+    assert vm.rpcs == [] and vm.reboots == 0
+
+
+@pytest.mark.parametrize(
+    ("recipe", "refusal"),
+    [
+        (SimpleNamespace(stations=3, sha256="recipe-hash"),
+         "The Mac has 2 stations and the recipe names 3"),
+        (SimpleNamespace(stations=2, sha256="another-recipe"),
+         "Continue enrollment with the same image recipe"),
+    ],
+)
+def test_prepare_refuses_a_recipe_the_enrollment_was_not_begun_with(
+    tmp_path, monkeypatch, recipe, refusal
+):
+    """The Mac's state, not a malformed argument: the CLI prints it as a refusal."""
+    vm, _ = enrollment_at(tmp_path, monkeypatch, "console")
+    app = vm.root.parent / "Firm Station Helper.app"
+    with pytest.raises(RequestRefused, match=refusal):
+        prepare(vm, app, recipe)
+    assert vm.reboots == 0
+    assert vm._state()["enrollment_progress"]["recipe_sha256"] == "recipe-hash"
+
+
+def test_a_progress_record_of_no_known_phase_is_the_hosts_failure(tmp_path, monkeypatch):
+    vm, advance = enrollment_at(tmp_path, monkeypatch, "sealed")
+    with pytest.raises(SandboxUnavailable, match="invalid enrollment progress"):
+        advance()
+    assert vm.reboots == 0
+
+
+@pytest.mark.parametrize("unready", ["session", "awake"])
+def test_a_station_not_ready_to_leave_the_console_is_refused(tmp_path, monkeypatch, unready):
+    vm, advance = enrollment_at(tmp_path, monkeypatch, "console")
+    vm.login = vm.console = "firmstation1"
+    answer = vm._rpc
+
+    def rpc(operation, **payload):
+        reply = answer(operation, **payload)
+        if unready == "session" and operation == "station-session-ensure":
+            return {**reply, "ready": False}
+        if unready == "awake" and operation == "station-awake-status":
+            return {**reply, "screen_lock": "screenLock delay is 300 seconds"}
+        return reply
+
+    vm._rpc = rpc
+    with pytest.raises(RequestRefused, match="Station 1") as refused:
+        advance()
+    assert refused.value.code == SESSION_NOT_READY
+    assert vm.reboots == 0
+    assert vm._state()["enrollment_progress"]["completed"] == []
+
+
+def test_a_mac_that_comes_back_without_the_turns_account_is_its_failure(
+    tmp_path, monkeypatch
+):
+    import firm_sandbox.mac_enrollment as enrollment
+
+    vm, advance = enrollment_at(tmp_path, monkeypatch, "new", target=None)
+    # The guest took the selection, and the Mac still boots to firmvm's session.
+    monkeypatch.setattr(enrollment, "_select_automatic_login", lambda vm, user: None)
+    clock = iter(range(0, 10_000, 30))
+    monkeypatch.setattr(
+        enrollment, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None)
+    )
+    with pytest.raises(SandboxUnavailable, match="did not return with firmstation1"):
+        advance()
+    assert vm.reboots == 1
+    assert vm._state()["enrollment_progress"]["phase"] == "selecting"
 
 
 def test_automatic_login_script_reads_guest_secrets_and_never_accepts_one_in_argv():

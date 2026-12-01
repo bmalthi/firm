@@ -8,7 +8,6 @@ default thread pool, which is bounded, and use neither limiter, so a slow tool (
 summarized read can take 30 seconds) cannot starve token checks either.
 """
 
-import json
 from collections.abc import Sequence
 from functools import partial
 
@@ -21,6 +20,8 @@ from mcp.server.transport_security import TransportSecurityMiddleware, Transport
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
+
+from firm_sandbox.strict_json import flag, json_value, text
 
 from .credential_store import CredentialStore
 from .errors import AuthError, FirmError
@@ -110,11 +111,52 @@ async def _read_json_body(request: Request, max_bytes: int) -> dict | None:
     if not chunks:
         return {}
     try:
-        parsed = json.loads(chunks.decode("utf-8"))
-    except (ValueError, RecursionError):
-        # ValueError covers bad UTF-8, bad JSON and an integer past the digit limit.
+        # Strict UTF-8: a body that is not text is refused, not repaired.
+        parsed = json_value(chunks.decode("utf-8"))
+    except ValueError:
         return None
     return parsed if isinstance(parsed, dict) else None
+
+
+REQUIRED = object()
+
+
+def _whole(value: object, key: str) -> int | None:
+    """``value[key]`` when it is a JSON integer of either sign, as an exit status is."""
+    item = value.get(key) if isinstance(value, dict) else None
+    return item if type(item) is int else None
+
+
+def _fields(payload: dict | None, members: dict) -> dict | None:
+    """Each member of a role's body read by its typed accessor, or None if any is malformed.
+
+    ``members`` maps a name to ``(accessor, default)``. A member that is absent or null
+    takes its default unless the default is ``REQUIRED``; a member its accessor refuses
+    makes the whole body invalid, so nothing ill-typed reaches the service.
+    """
+    if payload is None:
+        return None
+    fields = {}
+    for key, (read, default) in members.items():
+        if default is not REQUIRED and payload.get(key) is None:
+            fields[key] = default
+            continue
+        value = read(payload, key)
+        if value is None:
+            return None
+        fields[key] = value
+    return fields
+
+
+# The members of each body a role's LLM CLI posts, as ``_fields`` reads them.
+LLM_START = {"provider": (text, REQUIRED), "effort": (text, None), "resumed": (flag, False)}
+LLM_HEARTBEAT = {"progress": (flag, False)}
+LLM_FINISH = {
+    "exit_code": (_whole, REQUIRED),
+    "logs": (text, REQUIRED),
+    "reason": (text, None),
+    "resumed": (flag, False),
+}
 
 
 def build_http_app(
@@ -268,16 +310,16 @@ def build_http_app(
         token, rejection = await admitted(request)
         if rejection is not None:
             return rejection
-        payload = await _read_json_body(request, 64 * 1024)
-        if payload is None or not isinstance(payload.get("provider"), str):
+        body = _fields(await _read_json_body(request, 64 * 1024), LLM_START)
+        if body is None:
             return _invalid_request()
         return await respond(
             lambda: in_net(
                 runtime.llm_service.start,
                 token,
-                payload["provider"],
-                effort=payload.get("effort"),
-                resumed=payload.get("resumed", False),
+                body["provider"],
+                effort=body["effort"],
+                resumed=body["resumed"],
             )
         )
 
@@ -286,13 +328,11 @@ def build_http_app(
         token, rejection = await admitted(request)
         if rejection is not None:
             return rejection
-        payload = await _read_json_body(request, 16 * 1024)
-        if payload is None:
+        body = _fields(await _read_json_body(request, 16 * 1024), LLM_HEARTBEAT)
+        if body is None:
             return _invalid_request()
         return await respond(
-            lambda: in_db(
-                runtime.llm_service.heartbeat, token, progress=payload.get("progress", False)
-            )
+            lambda: in_db(runtime.llm_service.heartbeat, token, progress=body["progress"])
         )
 
     @server.custom_route("/llm/finish", methods=["POST"])
@@ -300,17 +340,17 @@ def build_http_app(
         token, rejection = await admitted(request)
         if rejection is not None:
             return rejection
-        payload = await _read_json_body(request, 1024 * 1024)
-        if payload is None:
+        body = _fields(await _read_json_body(request, 1024 * 1024), LLM_FINISH)
+        if body is None:
             return _invalid_request()
         return await respond(
             lambda: in_db(
                 runtime.llm_service.finish,
                 token,
-                exit_code=payload.get("exit_code"),
-                logs=payload.get("logs"),
-                reason=payload.get("reason"),
-                resumed=payload.get("resumed", False),
+                exit_code=body["exit_code"],
+                logs=body["logs"],
+                reason=body["reason"],
+                resumed=body["resumed"],
             )
         )
 

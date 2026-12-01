@@ -10,7 +10,8 @@ from pathlib import Path
 
 from . import mac_enrollment, mac_image
 from .commands import CommandError
-from .firm_paths import validate_firm_directories
+from .errors import HOST_FAILURES, RequestRefused, SandboxError
+from .firm_paths import FirmDirectory
 from .models import Config, RunSpec
 from .sandbox import NO_MAC, Sandbox
 
@@ -66,16 +67,15 @@ def _network(sandbox, mode):
     return sandbox.set_network_enabled(mode == "on")
 
 
-def _load_config(path: Path) -> Config:
-    """``sandbox.toml`` at ``path``, its firm directory checked before anything is read.
-
-    Both the directory as named and the one it resolves to: the firm's own records live
-    beside the resolved file, and a linked directory must not hide where they go.
-    """
+def _load_config(path: Path | None) -> Config:
+    """The configuration at ``path``, for the firm in the directory that names it, checked
+    before anything is read; without ``path``, the configuration of the firm in the
+    working directory. The file may be a link; the firm's records stay in that
+    directory wherever the link points."""
+    if path is None:
+        return Config.load(FirmDirectory(Path.cwd()))
     path = path.expanduser()
-    for directory in dict.fromkeys((path.absolute().parent, path.resolve().parent)):
-        validate_firm_directories(directory)
-    return Config.load(path)
+    return Config.load(FirmDirectory(path.absolute().parent), path)
 
 
 @contextmanager
@@ -97,7 +97,9 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Operate one firm's execution infrastructure: its Linux VM, where every "
         "role lives, and its optional Mac stations."
     )
-    parser.add_argument("--config", type=Path, default=Path("sandbox.toml"))
+    parser.add_argument(
+        "--config", type=Path, help="the firm's sandbox.toml; by default the working directory's"
+    )
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser(
         "init", help="Prepare a sandbox-only firm without starting VMs"
@@ -277,7 +279,7 @@ def _cmd_mac_status(sandbox, args):
                 continue
             try:
                 row[name] = probe()
-            except (OSError, ValueError, RuntimeError) as exc:
+            except (SandboxError, *HOST_FAILURES) as exc:
                 row[name] = {"error": str(exc)}
     return result
 
@@ -299,16 +301,16 @@ def _cmd_mac_install_helper(sandbox, args):
 def _cmd_mac_prepare(sandbox, args):
     try:
         result = mac_enrollment.prepare(sandbox.mac, args.app, mac_image.Recipe.load(args.recipe))
-    except BaseException:
+    except BaseException as exc:
         # A turn reboots the Mac, which drops the file server's forward into it,
         # and can fail afterwards (a station that does not come back ready): the
         # next thing the owner runs is the drive handoff, which needs the forward.
-        # The turn's own failure is what is reported.
+        # The turn's own failure is what is reported, a failed reconnect noted on it.
         try:
             if sandbox.mac._running():
                 sandbox.file_server.reconnect()
-        except Exception:
-            pass
+        except (SandboxError, *HOST_FAILURES) as failed:
+            exc.add_note(f"The file server's forward into the Mac was not reopened: {failed}")
         raise
     sandbox.file_server.reconnect()
     return result
@@ -428,7 +430,7 @@ def _run_command(args):
         return command(args)
     sandbox = Sandbox(_load_config(args.config))
     if args.action in MAC_ACTIONS and sandbox.mac is None:
-        raise RuntimeError(NO_MAC)
+        raise RequestRefused(NO_MAC)
     return _SANDBOX_COMMANDS[args.action](sandbox, args)
 
 
@@ -445,8 +447,19 @@ def main() -> None:
         parser.exit(1, "error: sandbox operation timed out\n")
     except KeyboardInterrupt:
         parser.exit(130, "interrupted\n")
-    except (ValueError, RuntimeError, OSError, CommandError) as exc:
-        parser.exit(1, f"error: {exc}\n")
+    except RequestRefused as exc:
+        # The refusal's code, when it has one, is what a script decides by.
+        parser.exit(1, f"refused{f' [{exc.code}]' if exc.code else ''}: {_said(exc)}\n")
+    except (ValueError, SandboxError, *HOST_FAILURES) as exc:
+        # An argument of the owner's refused as malformed, or a failure the sandbox named
+        # or the host reported. Anything else is a bug and keeps its traceback.
+        parser.exit(1, f"error: {_said(exc)}\n")
+
+
+def _said(exc):
+    """What the owner reads of an error: its message, then what was noted on it (where a
+    failed boot left its logs, what a cleanup could not finish)."""
+    return "\n".join((str(exc), *getattr(exc, "__notes__", ())))
 
 
 if __name__ == "__main__":

@@ -19,8 +19,18 @@ from uuid import uuid4
 import pytest
 import yaml
 
-from firm_sandbox import guest_control, linux_base, linux_vm
+from firm_sandbox import (
+    RequestRefused,
+    SandboxUnavailable,
+    guest_control,
+    linux_base,
+    linux_vm,
+    strict_json,
+)
 from firm_sandbox import lima_paths as paths_module
+from firm_sandbox.guest_control import GuestRefused
+from firm_sandbox.host_paths import UnsafeDirectory, UnsafePrivateFile
+from firm_sandbox.linux_vm_guest import UNSETTLED
 from firm_sandbox.models import VMSettings
 
 
@@ -68,7 +78,7 @@ def test_image_policy_reads_only_an_owner_controlled_file_never_a_link(image, tm
         path.symlink_to(image)
     else:
         image.chmod(0o666)
-    with pytest.raises(ValueError, match="owner-controlled regular file"):
+    with pytest.raises(UnsafePrivateFile, match="Unsafe host record"):
         linux_vm._validate_image(path)
 
 
@@ -82,7 +92,8 @@ def test_vm_root_resolves_its_parent_but_keeps_a_linked_leaf_refusable(tmp_path)
     (real / "durable" / "linux").symlink_to(tmp_path, target_is_directory=True)
     linked = settings(real / "durable" / "linux", tmp_path)
     assert linked.root.is_symlink()
-    with pytest.raises(ValueError, match="must not be a symlink"):
+    # The firm's directory as the host finds it: refused as host state, never a bug.
+    with pytest.raises(UnsafeDirectory, match="not a link"):
         linux_vm.LinuxVM(linked, limactl="/usr/local/bin/limactl")
 
 
@@ -115,6 +126,20 @@ def test_moved_vm_keeps_recorded_network(vm, tmp_path):
     moved = linux_vm.LinuxVM(settings(destination, tmp_path), limactl=vm.lima)
     moved._validate_existing()
     assert moved.subnet == moved.network.subnet == "192.168.68.0/24"
+
+
+@pytest.mark.parametrize(
+    "record",
+    [{"firm_id": "firm"}, {"subnet": 5}, ["subnet"], {"subnet": "not-a-subnet"},
+     {"subnet": "10.1.2.0/16"}, {"subnet": "10.1.0.0/16"}, {"subnet": "8.8.8.0/24"}],
+    ids=["missing", "not-text", "not-an-object", "not-a-network", "host-bits",
+         "not-a-24", "public"],
+)
+def test_a_record_naming_no_subnet_is_unavailable_where_it_is_read(vm, tmp_path, record):
+    vm.root.mkdir(parents=True)
+    vm.record.write_text(json.dumps(record))
+    with pytest.raises(SandboxUnavailable, match="names no private IPv4 /24 subnet"):
+        linux_vm.LinuxVM(settings(vm.root, tmp_path), limactl=vm.lima)
 
 
 
@@ -206,6 +231,78 @@ def test_force_down_powers_off_before_cleanup_without_lifecycle_lock(vm, monkeyp
     assert result["running"] is False
 
 
+def forced_stop_steps(vm, monkeypatch, lima, verify, network):
+    """Run ``force_down`` with each of its steps standing in; return the steps it ran."""
+    vm.paths.prepare()
+    vm.paths.instance.mkdir(mode=0o700)
+    calls = []
+
+    def step(name, failure):
+        def run(*args, **kwargs):
+            calls.append(name)
+            if failure is not None:
+                raise failure
+        return run
+
+    monkeypatch.setattr(vm, "_lima", step("lima-stop", lima))
+    monkeypatch.setattr(vm.paths, "verify_stopped", step("verify-stopped", verify))
+    monkeypatch.setattr(vm.paths, "mark_stopped", step("mark-stopped", None))
+    monkeypatch.setattr(vm.network, "stop", step("filter-stop", network))
+    return calls
+
+
+@pytest.mark.parametrize(
+    "defect", [TypeError("a programming error in the power-off"), KeyboardInterrupt()],
+    ids=["bug", "interrupt"],
+)
+def test_a_defect_in_a_forced_stop_surfaces_as_itself_after_every_step(vm, monkeypatch, defect):
+    """Neither a bug nor Ctrl-C is an outage, and neither skips the steps after it."""
+    calls = forced_stop_steps(vm, monkeypatch, defect, None,
+                              SandboxUnavailable("Host network boundary did not stop"))
+    with pytest.raises(type(defect)) as raised:
+        vm.force_down()
+    assert raised.value is defect
+    assert calls == ["lima-stop", "verify-stopped", "mark-stopped", "filter-stop"]
+    assert any("boundary did not stop" in note for note in raised.value.__notes__)
+
+
+def test_every_failed_step_of_a_forced_stop_is_named_in_one_outage(vm, monkeypatch):
+    calls = forced_stop_steps(
+        vm, monkeypatch, subprocess.TimeoutExpired(["limactl"], 60),
+        SandboxUnavailable("VM host process is still running"),
+        SandboxUnavailable("Host network boundary did not stop"),
+    )
+    with pytest.raises(SandboxUnavailable) as raised:
+        vm.force_down()
+    assert calls == ["lima-stop", "verify-stopped", "filter-stop"]
+    message = str(raised.value)
+    assert message.startswith("Linux VM emergency shutdown requires attention: ")
+    for failure in ("timed out after 60 seconds", "still running", "boundary did not stop"):
+        assert failure in message
+
+
+def test_the_sandbox_reports_a_defect_in_the_linux_power_off_as_itself(tmp_path, monkeypatch):
+    """Through the real Sandbox: the VM's own forced stop no longer names a bug an outage
+    before the sandbox sorts what its steps raised."""
+    from firm_sandbox.linux_stand_in import simulated_sandbox  # noqa: PLC0415
+
+    with simulated_sandbox(tmp_path, monkeypatch) as (box, machine):
+        vm = box.linux
+        monkeypatch.setattr(vm.paths, "has_live_processes", lambda: True)
+        monkeypatch.setattr(vm.paths, "verify_stopped", lambda running: None)
+        monkeypatch.setattr(vm.paths, "mark_stopped", lambda: None)
+        monkeypatch.setattr(vm.network, "paths", {"pid": tmp_path / "pid"}, raising=False)
+
+        def bug(*args, **kwargs):
+            raise TypeError("a programming error in the power-off")
+
+        monkeypatch.setattr(vm, "_lima", bug)
+        monkeypatch.setattr(vm, "force_down", lambda: linux_vm.LinuxVM.force_down(vm))
+        with pytest.raises(TypeError, match="programming error") as raised:
+            box.force_down()
+        assert not isinstance(raised.value, SandboxUnavailable)
+
+
 @pytest.mark.parametrize(
     "operation",
     [
@@ -295,6 +392,35 @@ def test_down_recovers_a_broken_lima_vm_with_force_stop(vm, monkeypatch):
     assert calls == [
         (("stop", "--force", "--tty=false", "linux"), {"timeout": 120, "check": False}),
     ]
+
+
+@pytest.mark.parametrize("graceful", ["fails", "unconfirmed", "bug"])
+def test_down_forces_only_a_stop_lima_did_not_finish_or_confirm(vm, monkeypatch, graceful):
+    """A graceful stop that failed, or one not confirmed, is followed by a forced one; a
+    bug on the way is raised as itself, never taken for a stop that failed."""
+    calls, filter_stops = [], []
+    # Running, then (for the first confirmation) still running when unconfirmed.
+    running = [True, graceful == "unconfirmed"]
+    monkeypatch.setattr(vm, "_running", lambda: running.pop(0) if running else False)
+
+    def lima(*args, **kwargs):
+        calls.append(args[:2])
+        if args[:2] == ("stop", "--tty=false"):
+            if graceful == "fails":
+                raise linux_vm.CommandError("limactl failed (1): guest did not answer")
+            if graceful == "bug":
+                raise TypeError("a bug in the stop")
+
+    monkeypatch.setattr(vm, "_lima", lima)
+    monkeypatch.setattr(vm.network, "stop", lambda: filter_stops.append(True))
+    if graceful == "bug":
+        with pytest.raises(TypeError, match="a bug in the stop"):
+            vm.down()
+        assert calls == [("stop", "--tty=false")]
+    else:
+        assert vm.down()["running"] is False
+        assert calls == [("stop", "--tty=false"), ("stop", "--force")]
+    assert filter_stops == [True]
 
 
 def test_status_reports_broken_lima_as_recovery_required(vm, monkeypatch):
@@ -478,7 +604,7 @@ def first_boot(vm, monkeypatch, *, ready=False, start_fails=None, verify_fails=N
     def verify(*, require_provision_marker):
         calls.append("verify")
         if verify_fails:
-            raise RuntimeError(verify_fails)
+            raise SandboxUnavailable(verify_fails)
 
     def shell(*args, **kwargs):
         calls.append(("shell", args))
@@ -557,6 +683,38 @@ def test_a_failing_power_off_after_a_first_boot_failure_keeps_where_its_logs_wen
     assert failed.value.args == ("filter did not stop",)
     note = "\n".join(failed.value.__notes__)
     assert "provisioning did not complete" in note and str(vm.provision_log) in note
+    assert vm.provision_log.read_bytes() == b"E: Failed to fetch gcc-15\n"
+
+
+def test_every_failed_power_off_step_after_a_first_boot_failure_is_noted_on_it(
+    vm, monkeypatch
+):
+    """Each step of the power-off is attempted, and none hides another or the boot's own
+    failure: Lima's stop and the filter's both fail here, and both are named on it."""
+    calls = first_boot(vm, monkeypatch, verify_fails="Linux guest provisioning did not complete")
+    shell = vm._lima
+
+    def lima(*args, **kwargs):
+        if args[0] == "stop":
+            calls.append("stop")
+            raise OSError("limactl is gone")
+        return shell(*args, **kwargs)
+
+    stops = []
+
+    def stop():
+        stops.append("filter-stop")
+        if len(stops) == 2:  # the first stop precedes the boot; the second one fails
+            raise SandboxUnavailable("Host network boundary did not stop")
+
+    monkeypatch.setattr(vm, "_lima", lima)
+    monkeypatch.setattr(vm.network, "stop", stop)
+    with pytest.raises(SandboxUnavailable, match="provisioning did not complete") as failed:
+        vm.up()
+    assert str(failed.value).endswith("; retry firm start")
+    (note,) = failed.value.__notes__
+    assert note.startswith("The failed boot's power-off did not finish: ")
+    assert "limactl is gone" in note and "Host network boundary did not stop" in note
     assert vm.provision_log.read_bytes() == b"E: Failed to fetch gcc-15\n"
 
 
@@ -664,7 +822,7 @@ def test_create_applies_resources_and_records_the_generation(vm, monkeypatch, tm
 
     other = linux_vm.LinuxVM(settings(vm.root, tmp_path, firm_id="other"), limactl=vm.lima)
     monkeypatch.setattr(other, "_lima", lima)
-    with pytest.raises(ValueError, match="another firm"):
+    with pytest.raises(RequestRefused, match="another firm"):
         other._prepare()
 
 
@@ -673,11 +831,11 @@ def test_installed_sudoers_matches_the_rpc_command(vm, monkeypatch):
     vm.root.mkdir(parents=True)
     guest_control.save(vm.record, {"ready": False})
 
-    installed = [
-        hashlib.sha256(
-            Path(linux_vm.__file__).with_name("linux_vm_guest.py").read_bytes()
-        ).hexdigest()
-    ]
+    # The controller, and beside it the decoder it loads by path.
+    installed = {
+        linux_vm.CONTROLLER: Path(linux_vm.__file__).with_name("linux_vm_guest.py").read_bytes(),
+        "/usr/local/libexec/strict_json.py": Path(strict_json.__file__).read_bytes(),
+    }
 
     def shell(*args, **kwargs):
         if args[0] == "/usr/bin/mktemp":
@@ -687,9 +845,12 @@ def test_installed_sudoers_matches_the_rpc_command(vm, monkeypatch):
             assert args[1:] == ("-rf", "--", "/tmp/firm-controller.A1b2C3d4E5")
             return SimpleNamespace(stdout=b"")
         if args[0] == "/usr/bin/sha256sum":
-            return SimpleNamespace(
-                returncode=0, stdout=f"{installed[0]}  {linux_vm.CONTROLLER}\n".encode()
+            assert list(args[1:]) == list(installed)
+            listing = "".join(
+                f"{hashlib.sha256(content).hexdigest()}  {path}\n"
+                for path, content in installed.items()
             )
+            return SimpleNamespace(returncode=0, stdout=listing.encode())
         scripts.append(args[-1])
         return SimpleNamespace(stdout=b"")
 
@@ -704,14 +865,21 @@ def test_installed_sudoers_matches_the_rpc_command(vm, monkeypatch):
 
     monkeypatch.setattr(guest_control.subprocess, "Popen", request)
     monkeypatch.setattr(vm.network, "boundary", lambda **_: guest_control.Boundary.ENFORCED)
-    vm._rpc("status")
+    vm._rpc("initialize")
     argv = commands[0]
     sudo = argv.index("/usr/bin/sudo")
     assert argv[sudo + 1] == "-n" and "sudo" not in argv
     command = " ".join(argv[sudo + 2 :])
     assert f'NOPASSWD: {command}" \\' in scripts[0]
     assert "${SUDO_USER:?}" in scripts[0] and "visudo -cf /etc/sudoers.d/firm" in scripts[0]
-    assert "rm -f /tmp/firm-controller.A1b2C3d4E5/controller.py" in scripts[0]
+    staging = "/tmp/firm-controller.A1b2C3d4E5"
+    for path, content in installed.items():
+        staged = f"{staging}/{Path(path).name}"
+        assert f"'{hashlib.sha256(content).hexdigest()}  {staged}'" in scripts[0]
+        mode = 755 if path == linux_vm.CONTROLLER else 644
+        assert f"\ninstall -m {mode} -o root -g root {staged} {path}\n" in scripts[0]
+    assert scripts[0].index("sha256sum --check") < scripts[0].index("install -m")
+    assert (f"rm -f {staging}/firm-controller.py {staging}/strict_json.py\n") in scripts[0]
     # The guest's sudo-rs refuses !syslog and !pam_session, so nothing quiets it in
     # sudoers; the rsyslog rule below narrows to the exact successful controller call.
     assert "Defaults" not in scripts[0]
@@ -740,14 +908,18 @@ def test_installed_sudoers_matches_the_rpc_command(vm, monkeypatch):
     scripts.clear()
     vm._install_controller()
     assert scripts == []
-    # A boot that failed after the install powered the VM off before the file reached
-    # its disk: an empty controller is installed again although the digest is recorded,
-    # and without asking it about runs it could not answer.
-    installed[0] = hashlib.sha256(b"").hexdigest()
+    # A boot that failed after the install powered the VM off before the files reached
+    # its disk: an empty controller or decoder is installed again although the digest is
+    # recorded, and without asking it about runs it could not answer.
     guest_control.save(vm.record, {**json.loads(vm.record.read_text()), "ready": True})
     monkeypatch.setattr(vm, "_rpc", lambda *a, **k: pytest.fail("asked an empty controller"))
-    vm._install_controller()
-    assert len(scripts) == 1
+    for path in list(installed):
+        kept = installed[path]
+        installed[path] = b""
+        vm._install_controller()
+        assert len(scripts) == 1
+        scripts.clear()
+        installed[path] = kept
 
 
 def test_quiet_controller_sudo_equals_only_the_exact_successful_call():
@@ -778,40 +950,37 @@ def test_controller_update_waits_for_stopped_roles(vm, monkeypatch):
 def test_controller_copy_uses_snapshot_and_refuses_corruption(vm, monkeypatch):
     vm.root.mkdir(parents=True)
     guest_control.save(vm.record, {"ready": False})
-    copied = []
+    copied = {}
+    sources = {
+        "firm-controller.py": Path(linux_vm.__file__).with_name("linux_vm_guest.py"),
+        "strict_json.py": Path(strict_json.__file__),
+    }
 
     def copy(*args, **kwargs):
         assert args[0] == "copy"
-        copied.append(Path(args[1]).read_bytes())
-        assert args[2] == "linux:/tmp/firm-controller.A1b2C3d4E5/controller.py"
-        assert Path(args[1]) != Path(linux_vm.__file__).with_name("linux_vm_guest.py")
+        staging, _, name = args[2].rpartition("/")
+        assert staging == "linux:/tmp/firm-controller.A1b2C3d4E5"
+        copied[name] = Path(args[1]).read_bytes()
+        assert Path(args[1]) != sources[name]
 
     def shell(*args, **kwargs):
-        import hashlib
-
         if args[0] == "/usr/bin/mktemp":
             return SimpleNamespace(stdout=b"/tmp/firm-controller.A1b2C3d4E5\n")
         if args[0] == "/bin/rm":
             assert args[-1] == "/tmp/firm-controller.A1b2C3d4E5"
             return SimpleNamespace(stdout=b"")
         script = args[-1]
-        assert hashlib.sha256(copied[0]).hexdigest() in script
-        assert script.index("sha256sum --check") < script.index("install -m 755")
+        for content in copied.values():
+            assert hashlib.sha256(content).hexdigest() in script
+        assert script.index("sha256sum --check") < script.index("install -m")
         raise RuntimeError("checksum mismatch")
 
     monkeypatch.setattr(vm, "_lima", copy)
     monkeypatch.setattr(vm, "_shell", shell)
     with pytest.raises(RuntimeError, match="checksum mismatch"):
         vm._install_controller()
-    assert copied[0] == Path(linux_vm.__file__).with_name("linux_vm_guest.py").read_bytes()
+    assert copied == {name: source.read_bytes() for name, source in sources.items()}
     assert "controller_digest" not in json.loads(vm.record.read_text())
-
-
-def test_run_from_old_generation_is_rejected(vm):
-    vm.root.mkdir(parents=True)
-    guest_control.save(vm.record, {"generation": "new"})
-    with pytest.raises(ValueError, match="discarded VM generation"):
-        vm._check_run(SimpleNamespace(vm_generation="old"))
 
 
 # ---- the control channel -------------------------------------------------------------
@@ -870,7 +1039,7 @@ def test_rpc_drains_and_bounds_control_diagnostics(ready, monkeypatch):
             **kwargs,
         ),
     )
-    with pytest.raises(guest_control.ControlConnectionError, match="control failed") as error:
+    with pytest.raises(SandboxUnavailable, match="control failed") as error:
         ready._rpc("status")
     assert len(str(error.value)) < 17000
 
@@ -885,7 +1054,7 @@ def test_rpc_honors_short_deadline(ready, monkeypatch):
         ),
     )
     started = time.monotonic()
-    with pytest.raises(TimeoutError, match="deadline"):
+    with pytest.raises(SandboxUnavailable, match="deadline"):
         ready._rpc("stop", timeout=0.1, run_id="run-one")
     assert time.monotonic() - started < 2
 
@@ -900,7 +1069,7 @@ def test_rpc_normalizes_timeout_after_streams_close(ready, monkeypatch):
             **kwargs,
         ),
     )
-    with pytest.raises(TimeoutError, match="deadline"):
+    with pytest.raises(SandboxUnavailable, match="deadline"):
         ready._rpc("stop", timeout=0.2, run_id="run-one")
 
 
@@ -914,12 +1083,12 @@ def test_successful_rpc_surfaces_guest_diagnostics(ready, monkeypatch, caplog):
                 sys.executable,
                 "-c",
                 'import sys; print("cgroup still draining", file=sys.stderr); '
-                'print(\'{"ok":true,"result":{}}\')',
+                'print(\'{"ok":true,"result":[]}\')',
             ],
             **kwargs,
         ),
     )
-    assert ready._rpc("runs") == {}
+    assert ready._rpc("runs") == []
     assert "cgroup still draining" in caplog.text
 
 
@@ -970,7 +1139,7 @@ def test_rpc_aborts_at_once_when_the_boundary_answers_that_it_is_not_enforcing(v
         guest_control.subprocess, "Popen", lambda *args, **kwargs: stubbed_process(closed)
     )
     monkeypatch.setattr(guest_control.os, "killpg", lambda pid, sig: closed.append((pid, sig)))
-    with pytest.raises(guest_control.ControlConnectionError, match="boundary is unavailable"):
+    with pytest.raises(SandboxUnavailable, match="boundary is unavailable"):
         vm._rpc("status", run_id="run-one")
     assert closed == ["stdout", "stderr", (12345, guest_control.signal.SIGKILL), "wait"]
 
@@ -1001,7 +1170,7 @@ def test_rpc_survives_a_probe_that_cannot_be_answered(vm, monkeypatch):
             **kwargs,
         ),
     )
-    assert vm._rpc("status") == {}
+    assert vm._rpc("initialize") == {}
     assert len(asked) > 3  # The tolerated silence did not stop the call or the probing.
 
 
@@ -1020,10 +1189,118 @@ def test_rpc_fails_closed_once_the_boundary_has_been_silent_too_long(vm, monkeyp
     )
     monkeypatch.setattr(guest_control.os, "killpg", lambda pid, sig: closed.append((pid, sig)))
     started = time.monotonic()
-    with pytest.raises(guest_control.ControlConnectionError, match="stopped answering"):
+    with pytest.raises(SandboxUnavailable, match="stopped answering"):
         vm._rpc("status", run_id="run-one")
     assert 0.2 <= time.monotonic() - started < 5
     assert closed == ["stdout", "stderr", (12345, guest_control.signal.SIGKILL), "wait"]
+
+
+def replying_process(output, code=0):
+    """A guest controller that has already written ``output`` and exited with ``code``."""
+    streams = []
+    for data in (output, b""):
+        read, write = os.pipe()
+        os.write(write, data)
+        os.close(write)
+        streams.append(SimpleNamespace(fileno=lambda read=read: read,
+                                       close=lambda read=read: os.close(read)))
+    return SimpleNamespace(pid=12345, stdout=streams[0], stderr=streams[1],
+                           poll=lambda: code, wait=lambda timeout=None: code)
+
+
+@pytest.mark.parametrize(
+    ("output", "code", "error"),
+    [
+        (b'{"ok": false, "error": "Stop and resolve a run before removing it"}', 0,
+         GuestRefused),
+        (b'{"ok": false, "error": "Stop and resolve a run before removing it",'
+         b' "code": "unsettled"}', 0, GuestRefused),
+        # Only the codes this controller defines: not the host's own, not the Mac's.
+        (b'{"ok": false, "error": "refused", "code": "station_busy"}', 0, SandboxUnavailable),
+        (b'{"ok": false, "error": "refused", "code": "disk_full"}', 0, SandboxUnavailable),
+        (b'{"ok": false, "error": "refused", "code": "busy"}', 0, SandboxUnavailable),
+        # A controller that failed exits non-zero, whatever it wrote.
+        (b'{"ok": false, "error": "Stop and resolve a run before removing it"}', 1,
+         SandboxUnavailable),
+        (b'{"ok": true, "result": {}}', 1, SandboxUnavailable),
+        (b"", 0, SandboxUnavailable),
+        (b"not json", 0, SandboxUnavailable),
+        (b"[]", 0, SandboxUnavailable),
+        (b'"ok"', 0, SandboxUnavailable),
+        (b"null", 0, SandboxUnavailable),
+        (b"{}", 0, SandboxUnavailable),
+        (b'{"ok": true}', 0, SandboxUnavailable),
+        (b'{"ok": 1, "result": {}}', 0, SandboxUnavailable),
+        (b'{"ok": false}', 0, SandboxUnavailable),
+        (b'{"ok": false, "error": ["refused"]}', 0, SandboxUnavailable),
+    ],
+)
+def test_every_end_of_a_guest_call_is_a_reply_or_one_named_error(
+    ready, monkeypatch, output, code, error
+):
+    """The guest's own refusal is GuestRefused, with a code only the controller defines;
+    anything that is not a reply is SandboxUnavailable, never a builtin a caller would have
+    to interpret."""
+    monkeypatch.setattr(
+        guest_control.subprocess, "Popen", lambda *args, **kwargs: replying_process(output, code)
+    )
+    with pytest.raises(error) as raised:
+        ready._rpc("status", run_id="run-one")
+    assert type(raised.value) is error
+    if error is GuestRefused:
+        assert str(raised.value) == "Stop and resolve a run before removing it"
+        assert raised.value.code in (None, UNSETTLED)
+
+
+def test_mutated_guest_replies_end_only_in_a_result_or_a_named_error(ready, monkeypatch):
+    import random
+
+    generator = random.Random(8)
+    seeds = [
+        b'{"ok": true, "result": {"running": false, "exit_code": 0, "log_bytes": 12}}',
+        b'{"ok": false, "error": "Role slice stop did not complete"}',
+        b'{"ok": true, "result": [{"role_id": "r-a", "run_id": "run-a", "running": true}]}',
+    ]
+    for _ in range(3000):
+        data = bytearray(generator.choice(seeds))
+        for _ in range(generator.randint(1, 4)):
+            spot = generator.randrange(len(data) + 1)
+            action = generator.randrange(3)
+            if action == 0:
+                del data[spot:spot + generator.randint(1, 8)]
+            elif action == 1:
+                data[spot:spot] = bytes([generator.randrange(256)])
+            elif data:
+                data[min(spot, len(data) - 1)] = generator.randrange(256)
+        monkeypatch.setattr(
+            guest_control.subprocess, "Popen",
+            lambda *args, data=bytes(data), **kwargs: replying_process(data),
+        )
+        try:
+            ready._rpc("status", run_id="run-one")
+        except (RequestRefused, SandboxUnavailable):
+            pass
+
+
+def test_a_guest_call_that_cannot_be_made_is_unavailable_and_an_oversized_one_refused(
+    ready, monkeypatch
+):
+    def missing(*_args, **_kwargs):
+        raise FileNotFoundError("limactl")
+
+    monkeypatch.setattr(guest_control.subprocess, "Popen", missing)
+    # Neither reached the guest, and each says so.
+    with pytest.raises(guest_control.RequestNotSent, match="limactl"):
+        ready._rpc("status", run_id="run-one")
+    monkeypatch.setattr(guest_control, "MAX_FILE", 8)
+    with pytest.raises(RequestRefused, match="size limit"):
+        ready._rpc("start", argv=["/bin/true"] * 10)
+    monkeypatch.setattr(
+        ready.paths, "verify_runtime",
+        lambda: (_ for _ in ()).throw(SandboxUnavailable("foreign")),
+    )
+    with pytest.raises(guest_control.RequestNotSent, match="foreign"):
+        ready._rpc("status", run_id="run-one")
 
 
 def test_rpc_retries_an_unanswerable_precondition_once_before_refusing_to_start(vm, monkeypatch):
@@ -1034,7 +1311,7 @@ def test_rpc_retries_an_unanswerable_precondition_once_before_refusing_to_start(
         guest_control.subprocess, "Popen", lambda *args, **kwargs: launched.append(args)
     )
     boundary_answers(vm, monkeypatch, [guest_control.Boundary.UNREACHABLE])
-    with pytest.raises(RuntimeError, match="boundary is unavailable; stop the VM"):
+    with pytest.raises(SandboxUnavailable, match="boundary is unavailable; stop the VM"):
         vm._rpc("status", run_id="run-one")
     assert not launched
 
@@ -1050,7 +1327,7 @@ def test_rpc_retries_an_unanswerable_precondition_once_before_refusing_to_start(
             [sys.executable, "-c", 'print(\'{"ok":true,"result":{}}\')'], **kwargs
         ),
     )
-    assert vm._rpc("status") == {}
+    assert vm._rpc("initialize") == {}
     assert len(asked) >= 2
 
 
@@ -1095,7 +1372,10 @@ def test_export_unpacks_the_guest_stream_and_refuses_escaping_members(ready, mon
     destination = tmp_path / "export"
     destination.mkdir()
     refused = ready.export(destination, root="/srv/firm", homes=True)
-    assert refused == ["drive/escape", "drive/org/up"]
+    assert refused == [
+        {"name": name, "reason": "link may point outside the export"}
+        for name in ("drive/escape", "drive/org/up")
+    ]
     assert (destination / "drive" / "org" / "notes.md").read_text() == "work"
     assert not (destination / "drive" / "escape").exists()
     assert commands == [
@@ -1187,39 +1467,60 @@ def test_export_stops_before_the_host_volume_fills(ready, monkeypatch, tmp_path)
     assert launched[0].poll() is not None  # The guest's stream is not left running.
 
 
-def test_export_refuses_a_later_member_that_differs_only_in_case(ready, monkeypatch, tmp_path):
+def test_export_never_lets_a_newer_unicode_case_pair_steer_members_out(
+    ready, monkeypatch, tmp_path
+):
+    # U+1C89 and U+1C8A: a case pair the volume folds and Python's Unicode tables predate.
     script = """
 import io, json, sys, tarfile
 json.load(sys.stdin)
+upper, lower = chr(0x1C89), chr(0x1C8A)
 with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
-    for name, data in (("homes/r/work/Makefile", b"first"), ("homes/r/work/makefile", b"second"),
-                       ("homes/r/work/Caf\u00e9", b"composed"),
-                       ("homes/r/work/cafe\u0301", b"decomposed")):
-        member = tarfile.TarInfo(name)
-        member.size = len(data)
-        archive.addfile(member, io.BytesIO(data))
+    root = tarfile.TarInfo("drive")
+    root.type, root.mode = tarfile.DIRTYPE, 0o755
+    archive.addfile(root)
+    link = tarfile.TarInfo("drive/" + upper)
+    link.type, link.linkname = tarfile.SYMTYPE, ".."
+    archive.addfile(link)
+    for name in ("events.jsonl", "inputs/activation.txt", "firm.sqlite3-wal"):
+        planted = tarfile.TarInfo(f"drive/{lower}/{name}")
+        planted.size = 7
+        archive.addfile(planted, io.BytesIO(b"planted"))
 """
     popen = guest_control.subprocess.Popen
     monkeypatch.setattr(
         linux_vm.subprocess, "Popen",
         lambda argv, **kwargs: popen([sys.executable, "-c", script], **kwargs),
     )
-    refused = ready.export(tmp_path, root="/srv/firm", homes=True)
-    assert refused == ["homes/r/work/makefile", "homes/r/work/cafe\u0301"]
-    work = tmp_path / "homes" / "r" / "work"
-    assert sorted(os.listdir(work)) == sorted(["Makefile", "Caf\u00e9"])
-    assert (work / "Makefile").read_bytes() == b"first"
+    destination = tmp_path / "export"
+    destination.mkdir()
+    refused = ready.export(destination, root="/srv/firm", homes=False)
+    lower = chr(0x1C8A)
+    assert refused == [
+        {"name": f"drive/{lower}/{name}", "reason": "under a link or a file"}
+        for name in ("events.jsonl", "inputs/activation.txt", "firm.sqlite3-wal")
+    ]
+    assert os.listdir(destination) == ["drive"]
+    assert os.listdir(destination / "drive") == [chr(0x1C89)]
 
 
-def test_export_keeps_directories_and_their_times(ready, monkeypatch, tmp_path):
+def test_export_refuses_a_name_the_volume_refuses_and_goes_on(ready, monkeypatch, tmp_path):
+    # U+0378 is unassigned and U+FFFF a noncharacter: valid UTF-8 that APFS refuses.
     script = """
 import io, json, sys, tarfile
 json.load(sys.stdin)
 with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
-    directory = tarfile.TarInfo("drive/org")
-    directory.type, directory.mode, directory.mtime = tarfile.DIRTYPE, 0o755, 1_000_000
-    archive.addfile(directory)
-    member = tarfile.TarInfo("drive/org/notes.md")
+    for name in ("drive/a/before.md", "drive/a/x" + chr(0x378) + "y.md", "drive/a/after.md"):
+        member = tarfile.TarInfo(name)
+        member.size = 4
+        archive.addfile(member, io.BytesIO(b"work"))
+    link = tarfile.TarInfo("drive/a/l" + chr(0xFFFF))
+    link.type, link.linkname = tarfile.SYMTYPE, "before.md"
+    archive.addfile(link)
+    hard = tarfile.TarInfo("drive/h")
+    hard.type, hard.linkname = tarfile.LNKTYPE, "drive/missing"
+    archive.addfile(hard)
+    member = tarfile.TarInfo("drive/last.md")
     member.size = 4
     archive.addfile(member, io.BytesIO(b"work"))
 """
@@ -1228,66 +1529,14 @@ with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
         linux_vm.subprocess, "Popen",
         lambda argv, **kwargs: popen([sys.executable, "-c", script], **kwargs),
     )
-    assert ready.export(tmp_path, root="/srv/firm", homes=True) == []
-    assert (tmp_path / "drive" / "org").stat().st_mtime == 1_000_000
-    assert (tmp_path / "drive" / "org" / "notes.md").read_text() == "work"
-
-
-@pytest.mark.parametrize("first", ["link", "file"])
-def test_export_refuses_what_lies_under_a_refused_case_collision(
-    ready, monkeypatch, tmp_path, first
-):
-    script = """
-import io, json, sys, tarfile
-json.load(sys.stdin)
-with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
-    first = tarfile.TarInfo("homes/a/work/Foo")
-    if FIRST == "link":
-        first.type, first.linkname = tarfile.SYMTYPE, "../../.."
-        archive.addfile(first)
-    else:
-        first.size = 1
-        archive.addfile(first, io.BytesIO(b"x"))
-    directory = tarfile.TarInfo("homes/a/work/foo")
-    directory.type, directory.mode = tarfile.DIRTYPE, 0o755
-    archive.addfile(directory)
-    planted = tarfile.TarInfo("homes/a/work/foo/events.jsonl")
-    planted.size = 7
-    archive.addfile(planted, io.BytesIO(b"planted"))
-""".replace("FIRST", repr(first))
-    popen = guest_control.subprocess.Popen
-    monkeypatch.setattr(
-        linux_vm.subprocess, "Popen",
-        lambda argv, **kwargs: popen([sys.executable, "-c", script], **kwargs),
-    )
-    refused = ready.export(tmp_path, root="/srv/firm", homes=True)
-    assert refused == ["homes/a/work/foo", "homes/a/work/foo/events.jsonl"]
-    assert not (tmp_path / "events.jsonl").exists()
-    assert os.listdir(tmp_path / "homes" / "a" / "work") == ["Foo"]
-
-
-def test_export_keeps_what_it_unpacked_before_a_later_case_collision(
-    ready, monkeypatch, tmp_path
-):
-    script = """
-import io, json, sys, tarfile
-json.load(sys.stdin)
-with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
-    for name in ("homes/a/work/Foo", "homes/a/work/Foo/sub"):
-        directory = tarfile.TarInfo(name)
-        directory.type, directory.mode, directory.mtime = tarfile.DIRTYPE, 0o755, 1_000_000
-        archive.addfile(directory)
-    later = tarfile.TarInfo("homes/a/work/foo")
-    later.size = 1
-    archive.addfile(later, io.BytesIO(b"x"))
-"""
-    popen = guest_control.subprocess.Popen
-    monkeypatch.setattr(
-        linux_vm.subprocess, "Popen",
-        lambda argv, **kwargs: popen([sys.executable, "-c", script], **kwargs),
-    )
-    assert ready.export(tmp_path, root="/srv/firm", homes=True) == ["homes/a/work/foo"]
-    assert (tmp_path / "homes" / "a" / "work" / "Foo" / "sub").stat().st_mtime == 1_000_000
+    refused = ready.export(tmp_path, root="/srv/firm", homes=False)
+    assert refused == [
+        {"name": "drive/a/x" + chr(0x378) + "y.md", "reason": "Illegal byte sequence"},
+        {"name": "drive/a/l" + chr(0xFFFF), "reason": "Illegal byte sequence"},
+        {"name": "drive/h", "reason": "not a file, directory or link"},
+    ]
+    assert sorted(os.listdir(tmp_path / "drive" / "a")) == ["after.md", "before.md"]
+    assert (tmp_path / "drive" / "last.md").read_text() == "work"
 
 
 def test_export_bounds_the_guest_exit_and_tolerates_a_group_already_gone(

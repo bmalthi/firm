@@ -9,7 +9,9 @@ from pathlib import Path
 import pytest
 
 from firm_sandbox import host_paths
+from firm_sandbox.errors import RequestRefused
 from firm_sandbox.host_paths import (
+    UnsafeDirectory,
     UnsafePrivateFile,
     atomic_write_bytes,
     atomic_write_json,
@@ -42,7 +44,8 @@ def test_read_text_file_rejects_invalid_utf8(tmp_path: Path):
 
 @pytest.mark.parametrize("operation", [
     "from firm_sandbox.host_paths import read_text_file; read_text_file(path)",
-    "from firm_sandbox import Config; Config.load(path)",
+    "from firm_sandbox import Config; from firm_sandbox.firm_paths import FirmDirectory; "
+    "Config.load(FirmDirectory(path.parent), path)",
 ])
 def test_control_file_readers_reject_fifo_without_blocking(tmp_path: Path, operation):
     path = tmp_path / "pipe"
@@ -109,15 +112,12 @@ def test_private_text_can_be_read_whole_past_the_default_limit(tmp_path: Path):
     assert len(read_private_text(path, limit=None)) == host_paths.TEXT_FILE_LIMIT + 1
 
 
-def test_atomic_writes_are_owner_only_and_leave_no_staging(tmp_path: Path):
+def test_atomic_writes_are_owner_only_and_leave_no_staging(tmp_path: Path, umask):
     path = tmp_path / "file-server.json"
     path.write_text("old")
     path.chmod(0o644)
-    previous = os.umask(0)
-    try:
-        atomic_write_json(path, {"password": "secret"}, indent=2)
-    finally:
-        os.umask(previous)
+    umask(0)
+    atomic_write_json(path, {"password": "secret"}, indent=2)
     assert json.loads(path.read_text()) == {"password": "secret"}
     assert path.stat().st_mode & 0o777 == 0o600
     assert sorted(entry.name for entry in tmp_path.iterdir()) == ["file-server.json"]
@@ -150,23 +150,62 @@ def test_a_failed_atomic_write_keeps_the_old_file_and_no_staging(tmp_path: Path,
 
 def test_private_directory_creates_an_owner_only_directory(tmp_path: Path):
     path = tmp_path / "a" / "b"
-    private_directory(path)
+    assert private_directory(path) is True
     assert stat.S_IMODE(path.stat().st_mode) == 0o700
-    private_directory(path)  # An existing private directory is accepted as it is.
+    # The parents it had to make are owner-only too, though only the leaf is checked.
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert private_directory(path) is True  # An existing private directory is accepted.
+    shared = tmp_path / "shared"
+    shared.mkdir(mode=0o755)
+    assert private_directory(shared / "state") is True
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o755  # An existing parent is left alone.
 
 
-@pytest.mark.parametrize("unsafe", ["link", "group-readable"])
-def test_private_directory_refuses_a_link_or_a_shared_directory(tmp_path: Path, unsafe):
+def test_a_directory_others_may_read_is_still_never_writable_by_them(tmp_path: Path):
+    path = tmp_path / "firms"
+    assert private_directory(path, others_may_read=True) is True
+    assert stat.S_IMODE(path.stat().st_mode) == 0o700  # What Firm makes is still private.
+    path.chmod(0o755)
+    assert private_directory(path, others_may_read=True) is True
+    for mode in (0o775, 0o757):
+        path.chmod(mode)
+        with pytest.raises(UnsafeDirectory):
+            private_directory(path, others_may_read=True)
+        assert stat.S_IMODE(path.stat().st_mode) == mode
+
+
+def test_private_directory_without_create_only_checks(tmp_path: Path):
+    path = tmp_path / "state"
+    assert private_directory(path, create=False) is False
+    assert not path.exists()
+    path.mkdir(mode=0o700)
+    assert private_directory(path, create=False) is True
+
+
+@pytest.mark.parametrize("create", [True, False])
+@pytest.mark.parametrize("unsafe", ["link", "group-readable", "world-writable", "file"])
+def test_private_directory_refuses_and_never_changes_what_exists(tmp_path: Path, unsafe, create):
     elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir(mode=0o700)
+    elsewhere.mkdir()
+    elsewhere.chmod(0o755)
     path = tmp_path / "state"
     if unsafe == "link":
         path.symlink_to(elsewhere, target_is_directory=True)
+    elif unsafe == "file":
+        path.write_text("")
     else:
         path.mkdir(mode=0o700)
-        path.chmod(0o750)
-    with pytest.raises(RuntimeError, match="Unsafe host state directory"):
-        private_directory(path)
+        path.chmod(0o750 if unsafe == "group-readable" else 0o703)
+    before = path.lstat()
+    with pytest.raises((UnsafeDirectory, FileExistsError)) as error:
+        private_directory(path, create=create)
+    if unsafe != "file" or not create:
+        assert error.type is UnsafeDirectory
+    after = path.lstat()
+    # Firm tightens only what it creates: an existing directory is refused as it is.
+    assert (after.st_mode, after.st_mtime_ns) == (before.st_mode, before.st_mtime_ns)
+    assert stat.S_IMODE(elsewhere.stat().st_mode) == 0o755
+    assert list(elsewhere.iterdir()) == []
 
 
 def test_create_if_absent_creates_once_and_never_replaces_or_follows(tmp_path: Path):
@@ -243,10 +282,27 @@ def test_a_directory_is_never_moved_over_an_occupied_destination(
             (destination / "keep").write_text("someone else's")
         else:
             destination.chmod(0o777)
-    with pytest.raises(RuntimeError, match="already exists"):
+    # A refusal, so an operation's failing_as_unavailable lets it pass as itself.
+    with pytest.raises(RequestRefused, match="already exists"):
         move_durably(source, destination)
     assert (source / "lima.yaml").read_text() == "os: Darwin\n"
     assert staging_left(tmp_path) == []
+
+
+@pytest.mark.parametrize("where", ["source", "inside"])
+def test_a_special_file_is_refused_and_the_source_left_whole(tmp_path: Path, cross_volume, where):
+    if where == "source":
+        source = tmp_path / "fifo"
+        os.mkfifo(source)
+    else:
+        source = instance_tree(tmp_path / "workspace")
+        os.mkfifo(source / "nested" / "fifo")
+    destination = tmp_path / "durable" / "moved"
+    destination.parent.mkdir()
+    with pytest.raises(RequestRefused, match="special file"):
+        move_durably(source, destination)
+    assert os.path.lexists(source) and not destination.exists()
+    assert staging_left(destination.parent) == []
 
 
 def test_a_file_moves_across_volumes_over_an_existing_regular_file(tmp_path: Path, cross_volume):
@@ -269,7 +325,7 @@ def test_a_file_is_never_moved_over_a_directory(tmp_path: Path, cross_volume):
     source = tmp_path / "lima.yaml"
     source.write_text("metadata")
     (tmp_path / "durable").mkdir()
-    with pytest.raises(RuntimeError, match="already exists"):
+    with pytest.raises(RequestRefused, match="already exists"):
         move_durably(source, tmp_path / "durable")
     assert source.read_text() == "metadata"
 

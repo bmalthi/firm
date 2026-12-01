@@ -17,9 +17,12 @@ survives failures. Run from the repository root with `uv run`.
 import json
 from uuid import uuid4
 
-from acceptance_common import (
+from firm_sandbox import Config, Sandbox
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance.mac.acceptance_common import (
     AWAIT_LEASE,
     STATION_COMMAND,
+    Verdict,
     acceptance_parser,
     await_output,
     cleanup_release,
@@ -34,10 +37,7 @@ from acceptance_common import (
     station_preamble,
     station_status,
     station_uid,
-    write_json,
 )
-
-from firm_sandbox import Config, Sandbox
 
 ROLE = "parallel-tester"
 READY = "PARALLEL_ROLE_READY"
@@ -178,16 +178,31 @@ def workload_after_release(box, lease, running):
                          user=lease["user"], timeout=300)
 
 
+def left_free(box, station):
+    final = station_status(box, station)
+    if final["held"] or final["dirty"]:
+        raise RuntimeError(f"The station is left held={final['held']} dirty={final['dirty']}")
+
+
 def main():
     parser = acceptance_parser(__doc__)
     args = parser.parse_args()
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
     args.station = select_station(box, args.station)
     role = f"{ROLE}-{args.station}"
+    with Verdict(args.evidence, role=role, probe="parallel-" + uuid4().hex[:12]) as report:
+        run_check(args, box, role, report)
+
+
+def run_check(args, box, role, report):
     run, lease = None, None
-    report = {"passed": False, "role": role, "probe": "parallel-" + uuid4().hex[:12]}
-    failure = None
+
+    def keep_log_and_stop():
+        # The log first: this check's worker is stopped while its SSH call may still
+        # be open, and the log is the evidence of what it had reached.
+        (args.evidence / "role.log").write_bytes(box.logs(run))
+        report["role_stop"] = box.stop(run)
+
     try:
         require_free_station(box, args.station)
         run = start_worker(
@@ -227,43 +242,14 @@ def main():
         assert after["default_set"] == [] and after["testing_set"] == [], after
         assert after["processes"] == [] and after["testing_set_entries"] == [], after
         assert not after["derived_data_retained"] and not after["source_retained"], after
-        report["passed"] = True
-    except BaseException as exc:
-        failure = exc
-        report["error"] = {"type": type(exc).__name__, "message": str(exc)}
     finally:
-        cleanup_errors = []
         if lease is None and "release" not in report:
-            try:
-                lease = held_lease(box, args.station, role)
-            except Exception as exc:
-                cleanup_errors.append(f"Partial acquisition status: {exc}")
-        cleanup_errors += cleanup_release(box, report, lease)
-        try:
-            final = station_status(box, args.station)
-            if final["held"] or final["dirty"]:
-                cleanup_errors.append(
-                    f"The station is left held={final['held']} dirty={final['dirty']}"
-                )
-        except Exception as exc:
-            cleanup_errors.append(f"Final station status: {exc}")
+            lease = report.cleanup("partial acquisition status",
+                                   held_lease, box, args.station, role)
+        cleanup_release(box, report, lease)
+        report.cleanup("final station status", left_free, box, args.station)
         if run is not None:
-            # The log first: this check's worker is stopped while its SSH call may still
-            # be open, and the log is the evidence of what it had reached.
-            try:
-                (args.evidence / "role.log").write_bytes(box.logs(run))
-                report["role_stop"] = box.stop(run)
-            except Exception as exc:
-                cleanup_errors.append(f"Role stop: {exc}")
-        if cleanup_errors:
-            report["passed"] = False
-            report["cleanup_errors"] = cleanup_errors
-        write_json(args.evidence / "result.json", report)
-    print(json.dumps({"passed": report["passed"], "evidence": str(args.evidence)}))
-    if failure is not None:
-        raise failure
-    if not report["passed"]:
-        raise SystemExit(1)
+            report.cleanup("role log and stop", keep_log_and_stop)
 
 
 if __name__ == "__main__":

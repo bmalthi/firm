@@ -1,26 +1,31 @@
 """Launching roles: the launch request, provider setup failures and provider outcomes."""
 
 import json
-from types import SimpleNamespace
+from contextlib import contextmanager
 from uuid import uuid4
 
 import dispatcher_test_support
 import pytest
-from dispatcher_test_support import host, launch
+from dispatcher_test_support import dispatcher_runtime, host, launch
 from runtime_test_support import (
     AGY_FIXTURES,
     AGY_QUOTA_SENTENCE,
+    FakeProvider,
     agy_quota_stream,
     agy_stream,
     encode,
+    provider_error,
 )
 
 from firm_runtime.errors import FirmError
-from firm_runtime.provider_contract import ProviderSetupError
+from firm_runtime.provider_contract import ProviderResult, ProviderSetupError
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher, _offered_catalog
 from firm_runtime.store import OWNER
 from firm_runtime.workspaces import grants_for, sandbox_role_id, sandbox_run_id
-from firm_sandbox import Layout
+from firm_sandbox import Config, Layout, Sandbox, SandboxUnavailable
+from firm_sandbox.linux_stand_in import SimulatedLinuxVM, simulated_sandbox
+from firm_sandbox.mac_stand_in import CAPTURE, SimulatedMacVM, simulated_firm
+from firm_sandbox.sandbox import TREE
 
 # The shared fixture, bound here so pytest collects it for this module.
 system = dispatcher_test_support.system
@@ -105,6 +110,34 @@ def test_launch_handoff_shutdown_and_real_session_resume(system):
         assert not box.live
 
 
+@pytest.mark.parametrize("stop_cause", [None, "owner_stop"])
+def test_a_resumed_run_naming_another_conversation_fails_only_itself(system, stop_cause):
+    runtime, box, provider = system
+    with host(system) as dispatcher:
+        dispatcher.start()
+        first = launch(dispatcher, runtime)
+        box.complete(sandbox_run_id(first.activation_id))
+        dispatcher.tick()
+        runtime.owner.send_mail(OWNER, ["founder"], "New work", request_id="mail")
+        second = launch(dispatcher, runtime)
+        assert provider.resumed == [None, "native-session"]
+        # The role writes the log, so it can name any conversation it likes.
+        box.complete(sandbox_run_id(second.activation_id), session="other-session")
+        with runtime.store.transaction() as db:
+            db.execute("UPDATE sandbox_runs SET stop_cause=? WHERE activation_id=?",
+                       (stop_cause, second.activation_id))
+        dispatcher.tick()
+        with runtime.store.read() as db:
+            result = runtime.activation(db, second.activation_id)
+            role = runtime.store.role(db, second.employee_id)
+        assert result["state"] == ("interrupted" if stop_cause else "failed")
+        if not stop_cause:
+            assert result["failure"] == "provider: invalid_output resume_id_mismatch"
+        assert role["session_id"] != second.session_id
+        dispatcher.stop(force=True)
+        dispatcher.tick()
+
+
 def test_role_launch_request_carries_catalog_and_llm_capabilities(system):
     runtime, box, provider = system
     with runtime.store.transaction() as db:
@@ -166,8 +199,8 @@ def with_account(runtime):
 
 
 def auth_failure(code):
-    error = SimpleNamespace(kind="result_error", category="auth", code=code)
-    return lambda *_: SimpleNamespace(provider_session_id="native-1", success=False, error=error)
+    error = provider_error("result_error", category="auth", code=code)
+    return lambda *_: ProviderResult("native-1", False, None, error)
 
 
 def activations(runtime):
@@ -220,9 +253,7 @@ def test_cleared_auth_incident_lets_the_same_session_and_account_finish_the_work
         for _ in range(2):
             assert dispatcher.tick() == [] and len(activations(runtime)) == 1
         runtime.accounts.clear(OWNER, incident["incident_id"])
-        provider.parse_result = lambda *_: SimpleNamespace(
-            provider_session_id=None, success=True, error=None
-        )
+        provider.parse_result = lambda *_: ProviderResult(None, True, None, None)
         second = launch(dispatcher, runtime)
         assert second.session_id == first.session_id and provider.resumed[-1] == "native-1"
         with runtime.store.read() as db:
@@ -289,55 +320,75 @@ def test_missing_execution_profile_uses_safe_setup_failure_path(system):
         assert runtime.status()["state"] == "stopped"
 
 
-def test_mac_lease_reaches_the_sandbox_by_role_id_and_the_relay_by_lease_id(system):
+@contextmanager
+def real_system(tmp_path, monkeypatch, mac):
+    """The dispatcher's ``system`` over the real sandbox and its stand-in VMs.
+
+    ``mac`` is ``"none"`` (a firm without one), ``"image"`` (a booted firm whose
+    ``[mac]`` names a two-station image) or ``"durable_vm"`` (a firm whose ``[mac]`` is
+    gone but whose retained Mac VM is not).
+    """
+    runtime, provider = dispatcher_runtime(tmp_path), FakeProvider()
+    if mac == "none":
+        with simulated_sandbox(tmp_path / "vms", monkeypatch) as (box, _guest):
+            yield runtime, box, provider
+        return
+    with simulated_firm(tmp_path / "vms", monkeypatch, stations=2) as firm:
+        box = firm.box
+        if mac == "durable_vm":
+            box = Sandbox(
+                Config(box.config.root),
+                linux_vm_factory=lambda settings: SimulatedLinuxVM(settings, firm.linux),
+                mac_vm_factory=lambda settings, image: SimulatedMacVM(settings, image, firm.mac),
+            )
+            assert box.config.mac_image is None and box.mac is not None
+        box.mac_guest = firm.mac
+        yield runtime, box, provider
+
+
+def test_mac_lease_reaches_the_sandbox_by_role_id_and_the_relay_by_lease_id(
+    tmp_path, monkeypatch
+):
     """Captures land in the role's workspace through the sandbox's file server."""
-    runtime, box, _ = system
-    acquired, connected = [], []
+    with real_system(tmp_path, monkeypatch, "image") as system:
+        runtime, box, _ = system
+        acquired, connected = [], []
+        acquire, connect = box.mac_acquire, box.mac_connect
 
-    class Connection:
-        def usable(self):
-            return True
+        def mac_acquire(role_id, activation_id, **options):
+            acquired.append((role_id, activation_id))
+            return acquire(role_id, activation_id, **options)
 
-        def request(self, op, **arguments):
-            if op == "capture_window":
-                return {"status": "ok", "png_base64": "iVBORw0K", **arguments}
-            if op == "list_apps":
-                return {"status": "ok", "apps": [{"pid": 7, "name": "TextEdit"}]}
-            return {"status": "ok", "ready": True}
+        def mac_connect(lease_id):
+            connected.append(lease_id)
+            return connect(lease_id)
 
-        def close(self):
-            pass
-
-    def mac_acquire(role_id, activation_id):
-        acquired.append((role_id, activation_id))
-        return {"lease_id": "lease-1", "station": 2, "ssh_host": "127.0.0.1",
-                "ssh_port": 2223, "user": "firmstation2",
-                "drive": "/Users/firmstation2/drive",
-                "project_dir": "/Users/firmstation2/drive/org/founder/work",
-                "scratch": "/Users/firmstation2/scratch"}
-
-    def mac_connect(lease_id):
-        connected.append(lease_id)
-        return Connection()
-
-    box.mac_acquire, box.mac_connect = mac_acquire, mac_connect
-    with host(system) as dispatcher:
-        dispatcher.start()
-        invocation = launch(dispatcher, runtime)
-        granted = runtime.mac.acquire(invocation.token)
-        assert granted["status"] == "granted" and granted["station"] == 2
-        assert runtime.mac.call(invocation.token, "status")["ready"] is True
-        assert acquired == [(sandbox_role_id(invocation.employee_id), invocation.activation_id)]
-        assert sandbox_role_id(invocation.employee_id) != invocation.employee_id
-        assert connected == ["lease-1"]
-        captured = runtime.mac.call(invocation.token, "capture_window", pid=7, window_id=3)
-        workspace = box.file_server.workspace_path(sandbox_role_id(invocation.employee_id))
-        assert captured["drive_path"].startswith(workspace + "/captures/")
-        assert captured["drive_path"].endswith("-textedit.png")
-        assert captured["mac_path"] == "/Users/firmstation2/drive/" + captured["drive_path"]
-        assert (box.file_server.tree / captured["drive_path"]).read_bytes() == b"\x89PNG\r\n"
-        dispatcher.stop(force=True)
-        dispatcher.tick()
+        monkeypatch.setattr(box, "mac_acquire", mac_acquire)
+        monkeypatch.setattr(box, "mac_connect", mac_connect)
+        with host(system) as dispatcher:
+            dispatcher.start()
+            invocation = launch(dispatcher, runtime)
+            role = sandbox_role_id(invocation.employee_id)
+            granted = runtime.mac.acquire(invocation.token)
+            station = granted["station"]
+            assert granted["status"] == "granted" and granted["user"] == f"firmstation{station}"
+            assert runtime.mac.call(invocation.token, "status")["ready"] is True
+            assert acquired == [(role, invocation.activation_id)]
+            assert role != invocation.employee_id
+            (lease_id,) = connected
+            assert box.mac_station(station)._lease.lease_id == lease_id
+            # An application the lease opened, which the capture is named after.
+            box.mac_guest.desktops[station].apps.append({"pid": 7, "name": "TextEdit"})
+            captured = runtime.mac.call(invocation.token, "capture_window", pid=7, window_id=3)
+            workspace = box.file_server.workspace_path(role)
+            assert captured["drive_path"].startswith(workspace + "/captures/")
+            assert captured["drive_path"].endswith("-textedit.png")
+            drive = f"/Users/firmstation{station}/drive"
+            assert captured["mac_path"] == f"{drive}/{captured['drive_path']}"
+            saved = box.linux.guest.tree / TREE.lstrip("/") / captured["drive_path"]
+            assert saved.read_bytes() == CAPTURE
+            dispatcher.stop(force=True)
+            dispatcher.tick()
 
 
 def test_grants_separate_private_workspace_and_name_no_other_line(system):
@@ -405,18 +456,14 @@ def test_launch_adds_github_helper_and_identity_only_with_github(system, monkeyp
 
 
 @pytest.mark.parametrize("mac_source", ["none", "image", "durable_vm"])
-def test_launch_describes_the_mac_available_to_the_sandbox(system, mac_source):
-    from dataclasses import replace
-
-    runtime, box, provider = system
+def test_launch_describes_the_mac_available_to_the_sandbox(tmp_path, monkeypatch, mac_source):
     configured = mac_source != "none"
-    box.config = replace(
-        box.config, mac_image=str(box.config.root / "image") if mac_source == "image" else None
-    )
-    box.mac = object() if configured else None
-    with host(system) as dispatcher:
+    with real_system(tmp_path, monkeypatch, mac_source) as system, host(system) as dispatcher:
+        runtime, _, provider = system
         dispatcher.start()
         invocation = launch(dispatcher, runtime)
+        dispatcher.stop(force=True)
+        dispatcher.tick()
     assert invocation.context["capabilities"]["mac"] is configured
     offered = provider.requests[-1].offered_tools
     assert ("mac_acquire" in offered) is configured
@@ -504,9 +551,7 @@ def test_agy_model_quota_refusal_pauses_the_profile_until_the_stated_reset(syste
         assert len(activations(runtime)) == count
         assert len(runtime.accounts.status()["incidents"]) == 1
         clock[0] = started + 381717
-        provider.parse_result = lambda *_: SimpleNamespace(
-            provider_session_id=None, success=True, error=None
-        )
+        provider.parse_result = lambda *_: ProviderResult(None, True, None, None)
         launch(dispatcher, runtime)
         assert len(activations(runtime)) == count + 1
         assert runtime.accounts.status()["incidents"] == []
@@ -628,7 +673,7 @@ def test_failed_launch_calls_are_logged_and_reconciled_once_per_tick(system, cap
         launched = dispatcher.tick()
         assert len(launched) == 2
         for future in dispatcher._launches.values():
-            with pytest.raises(OSError):
+            with pytest.raises(SandboxUnavailable):
                 future.result(timeout=2)
         calls = []
         reconcile = dispatcher.reconcile

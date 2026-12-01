@@ -8,10 +8,13 @@ import yaml
 from firm_sandbox.commands import (
     CommandError,
     Commands,
+    VMStateError,
     lima_status,
     parse_lima_list,
     resize_instance,
 )
+from firm_sandbox.errors import SandboxUnavailable
+from firm_sandbox.host_paths import UnsafePrivateFile
 
 FAIL = ["/bin/sh", "-c", "echo progress; echo the-reason >&2; exit 3"]
 
@@ -48,9 +51,10 @@ def test_lima_lists_decode_as_records(raw):
     assert parse_lima_list(raw) == [{"name": "linux", "status": "Running"}]
 
 
-@pytest.mark.parametrize("raw", [b"", b"[]", b"[1]", b"not json"])
-def test_lima_lists_without_records_are_refused(raw):
-    with pytest.raises(ValueError):
+@pytest.mark.parametrize("raw", [b"", b"[]", b"[1]", b"not json", b"\xff", b"{}\nnot json"])
+def test_lima_lists_without_records_are_the_hosts_lima_not_answering(raw):
+    """Never a builtin: ``up`` and status pass only named failures and host failures."""
+    with pytest.raises(SandboxUnavailable, match="limactl list --json"):
         parse_lima_list(raw)
 
 
@@ -78,6 +82,20 @@ def test_a_resize_never_follows_a_linked_definition(tmp_path):
     instance = tmp_path / "instance"
     instance.mkdir()
     (instance / "lima.yaml").symlink_to(elsewhere)
-    with pytest.raises(ValueError):
+    with pytest.raises(UnsafePrivateFile, match="must not be a link"):
         resize_instance(instance, 8, 24)
     assert elsewhere.read_text() == "cpus: 2\n"
+
+
+def test_a_failed_host_command_and_a_vm_needing_recovery_are_unavailable():
+    # Both are facts about a dependency the sandbox runs, so every operation reports
+    # them as SandboxUnavailable without translating a builtin.
+    assert issubclass(CommandError, SandboxUnavailable)
+    assert issubclass(VMStateError, SandboxUnavailable)
+
+
+def test_an_unreadable_definition_is_unavailable(tmp_path):
+    (tmp_path / "lima.yaml").write_text("cpus: [\n")
+    (tmp_path / "lima.yaml").chmod(0o600)
+    with pytest.raises(SandboxUnavailable, match="Unreadable Lima instance definition"):
+        resize_instance(tmp_path, 8, 24)

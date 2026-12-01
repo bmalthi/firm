@@ -92,6 +92,20 @@ def ipv4(frame: bytes):
     return ip[12:16], ip[16:20], protocol, payload
 
 
+def usernet_subnet(value) -> str:
+    """``value`` as the private IPv4 /24 a VM's usernet is; anything else is ValueError.
+
+    The one rule for it, wherever a subnet enters: the filter's configuration, the policy
+    it enforces and a VM's own record of the network its guest keeps.
+    """
+    if not isinstance(value, str):
+        raise ValueError("A usernet subnet is written as text")
+    network = ipaddress.ip_network(value, strict=True)
+    if network.version != 4 or network.prefixlen != 24 or not network.is_private:
+        raise ValueError("A usernet subnet must be a private IPv4 /24")
+    return str(network)
+
+
 class PacketPolicy:
     """Deny by default: the guest may lease its address, answer the host's management
     SSH and, while ``egress`` is on, open TCP to the egress proxy at the usernet
@@ -103,9 +117,7 @@ class PacketPolicy:
     """
 
     def __init__(self, proxy_port, *, egress=True, subnet="192.168.5.0/24"):
-        network = ipaddress.ip_network(subnet, strict=True)
-        if network.version != 4 or network.prefixlen != 24 or not network.is_private:
-            raise ValueError("Packet policy requires a private IPv4 /24 subnet")
+        network = ipaddress.ip_network(usernet_subnet(subnet))
         if type(proxy_port) is not int or not 1 <= proxy_port <= 65535:
             raise ValueError("Packet policy requires the egress proxy's port")
         self.network_prefix = network.network_address.packed[:3]

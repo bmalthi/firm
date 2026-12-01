@@ -8,10 +8,10 @@ evidence directory each time. The selected profile must match `--provider`; its
 accounts need `max_active >= 2` for full 2-way concurrency checks. It uses
 `[llm.PROVIDER]` model/effort from the provider config, or runtime `[llm]` defaults,
 and runs fresh, resumed, concurrent/refused, and cleanup checks via the installed guest
-CLI shims. `--timeout` sets each CLI call's deadline (minimum 30 seconds). It prints
-sanitized JSON evidence (`passed: true/false`) and exits nonzero on failure.
+CLI shims. `--timeout` sets each CLI call's deadline (minimum 30 seconds). It writes
+sanitized evidence to `result.json` and exits nonzero on failure.
 
-`result.json` records sanitized boolean checks (`fresh_ok`, `recalled`,
+`result.json` records sanitized boolean `probe_checks` (`fresh_ok`, `recalled`,
 `session_present`, `concurrent_succeeded`, `concurrent_refused`, `cleanup_clean`,
 `session_persisted`, `completed_runs`) and hashed `summary_runs` (`kind = "llm"`)
 telemetry, never raw answers, nonces, or credentials. It verifies that ephemeral `/run`
@@ -94,16 +94,16 @@ these checks create their own runtime databases:
 for case in provider summary llm-cli; do
   uv run firm-sandbox --config "$agy_acceptance/$case/sandbox.toml" init
 done
-uv run tools/acceptance/provider.py --root "$agy_acceptance/provider" \
+uv run python -m tools.acceptance.provider --root "$agy_acceptance/provider" \
   --evidence "$agy_acceptance/provider-evidence" --provider agy \
   --provider-config "$agy_acceptance/firm.toml" --profile agy
-uv run tools/acceptance/provider.py --root "$agy_acceptance/provider" \
+uv run python -m tools.acceptance.provider --root "$agy_acceptance/provider" \
   --evidence "$agy_acceptance/provider-evidence" --provider agy \
   --provider-config "$agy_acceptance/firm.toml" --profile agy --resume
-uv run tools/acceptance/summary.py --root "$agy_acceptance/summary" \
+uv run python -m tools.acceptance.summary --root "$agy_acceptance/summary" \
   --evidence "$agy_acceptance/summary-evidence" --provider agy \
   --provider-config "$agy_acceptance/firm.toml" --profile agy
-uv run tools/acceptance/llm_cli.py --root "$agy_acceptance/llm-cli" \
+uv run python -m tools.acceptance.llm_cli --root "$agy_acceptance/llm-cli" \
   --evidence "$agy_acceptance/llm-cli-evidence" --provider agy \
   --provider-config "$agy_acceptance/firm.toml" --profile agy --timeout 120
 ```

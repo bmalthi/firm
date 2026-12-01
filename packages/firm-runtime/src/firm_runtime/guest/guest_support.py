@@ -2,11 +2,14 @@
 
 Inside the sandbox this file is staged as ``guest-support`` beside the launchers in
 ``FIRM_CREDENTIALS_DIR`` and loaded by path; on the host it is an ordinary module.
-It must never import ``firm_runtime``: guest code has no host package.
+It must never import ``firm_runtime``: guest code has no host package. Untrusted JSON is
+read only through ``strict_json``, the sandbox package's one decoder: imported on the
+host, and in the guest loaded from ``strict-json``, staged beside this file.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
@@ -19,7 +22,13 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
+
+if __package__:
+    from firm_sandbox import strict_json
+else:  # Run by path in the guest, where no package is installed.
+    strict_json = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("strict-json"))))
 
 GATE_TIMEOUT = 10
 # AGY reads its token once at startup; generation must end before that token expires.
@@ -125,16 +134,55 @@ _AGY_ENVIRONMENT = (
 )
 AGY_MODES = ("role", "llm", "tool_free")
 
+# The largest token counter read from any provider stream: far above any real session,
+# and far enough below SQLite's signed 64-bit INTEGER that summing a session's
+# activations cannot overflow it either.
+MAX_TOKEN_COUNT = 2**50
+# The longest reply read from the host runtime; a longer one is no reply.
+MAX_HOST_REPLY_BYTES = 1024 * 1024
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Refuse every redirect, so a bearer token is never forwarded to another URL."""
 
     def redirect_request(self, *_args, **_kwargs):
         return None
 
 
-def open_without_redirects(request, *, timeout):
-    return urllib.request.build_opener(NoRedirect).open(request, timeout=timeout)
+def call_host(
+    url: str, token: str, *, payload: object = None, method: str = "GET", timeout: float
+) -> tuple[int | None, dict | None]:
+    """Send one request to the host runtime; return its status and its JSON object reply.
+
+    The host is the guest's gateway, reached directly: no proxy the environment names
+    (``http_proxy``, ``all_proxy``) is consulted, whatever ``no_proxy`` covers, and no
+    redirect is followed, so the bearer ``token`` reaches only ``url``. ``payload`` is
+    sent as JSON. The status is None when the host could not be reached; the reply is
+    None unless it is a JSON object within ``MAX_HOST_REPLY_BYTES``.
+    """
+    headers = {"Authorization": f"Bearer {token}"}
+    data = None if method == "GET" else b""
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = strict_json.json_text(payload).encode()
+    request = urllib.request.Request(url, data=data, method=method, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        try:
+            response = opener.open(request, timeout=timeout)
+        except urllib.error.HTTPError as refusal:
+            response = refusal
+        with response:
+            status, raw = response.status, response.read(MAX_HOST_REPLY_BYTES + 1)
+    except (OSError, http.client.HTTPException):
+        return None, None
+    if len(raw) > MAX_HOST_REPLY_BYTES:
+        return status, None
+    try:
+        reply = strict_json.json_value(raw)
+    except ValueError:
+        return status, None
+    return status, reply if isinstance(reply, dict) else None
 
 
 def safe_directory(path: Path) -> Path:
@@ -190,7 +238,12 @@ def runtime_session_uuid(value: str) -> str:
 
 
 def launch_command(variable: str, message: str) -> list[str]:
-    """The provider command list in JSON environment variable ``variable``."""
+    """The provider command list in JSON environment variable ``variable``.
+
+    The host's provider adapter encodes this list and sets it in the run's environment
+    before the launcher starts; no role can write it, so it is trusted JSON and read
+    with the standard decoder. Its shape is still checked.
+    """
     command = json.loads(os.environ[variable])
     if (
         not isinstance(command, list)
@@ -216,7 +269,7 @@ def emit_launch_failed(kind: str, code: str | None = None) -> None:
     event = {"type": "firm.launch_failed", "kind": kind}
     if code is not None:
         event["code"] = code
-    print(json.dumps(event), flush=True)
+    print(strict_json.json_text(event), flush=True)
 
 
 def safe_http_code(value: object) -> str | None:
@@ -230,19 +283,12 @@ def begin_gate(url: str, token: str) -> bool:
     if not url or not token:
         emit_launch_failed("activation_gate")
         return False
-    request = urllib.request.Request(
-        url, data=b"", method="POST", headers={"Authorization": f"Bearer {token}"}
+    status, _ = call_host(url, token, method="POST", timeout=GATE_TIMEOUT)
+    if status == 200:
+        return True
+    emit_launch_failed(
+        "activation_gate", "connection" if status is None else safe_http_code(status)
     )
-    try:
-        with open_without_redirects(request, timeout=GATE_TIMEOUT) as response:
-            if response.status == 200:
-                return True
-            emit_launch_failed("activation_gate", safe_http_code(response.status))
-    except urllib.error.HTTPError as exc:
-        exc.close()
-        emit_launch_failed("activation_gate", safe_http_code(exc.code))
-    except (OSError, urllib.error.URLError):
-        emit_launch_failed("activation_gate", "connection")
     return False
 
 
@@ -296,15 +342,22 @@ def agy_environment(home: Path, source: dict[str, str], mode: str) -> dict[str, 
 
 
 def agy_print_timeout(auth_path: Path, margin: int = AGY_STARTUP_MARGIN) -> int:
-    """Whole seconds AGY may generate before the token it read at startup expires."""
+    """Whole seconds AGY may generate before the token it read at startup expires.
+
+    The auth file is the role's AGY session file, so it is read as untrusted JSON;
+    anything unusable in it raises ValueError.
+    """
+    value = strict_json.json_value(Path(auth_path).read_bytes())
+    stamp = strict_json.text(strict_json.mapping(value, "token"), "expiry")
+    if stamp is None:
+        raise ValueError("AGY token expiry is unreadable")
+    expiry = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    if expiry.tzinfo is None:
+        raise ValueError("AGY token expiry requires timezone")
     try:
-        value = json.loads(Path(auth_path).read_bytes())
-        expiry = datetime.fromisoformat(value["token"]["expiry"].replace("Z", "+00:00"))
-        if expiry.tzinfo is None:
-            raise ValueError("AGY token expiry requires timezone")
         timeout = math.floor(expiry.timestamp() - time.time() - margin - 1)
-    except (KeyError, TypeError, AttributeError, OverflowError) as exc:
-        raise ValueError("AGY token expiry is unreadable") from exc
+    except OverflowError:  # An expiry that leaves the datetime range once in UTC.
+        raise ValueError("AGY token expiry is unreadable") from None
     if timeout < 1:
         raise ValueError("AGY token has insufficient startup headroom")
     return timeout
@@ -321,6 +374,24 @@ def safe_call_id(value: object) -> str | None:
     return None
 
 
+def codex_image_call_id(payload: dict) -> str | None:
+    """The bounded identifier of a Codex image generation call, if it reports one."""
+    return safe_call_id(strict_json.text(payload, "call_id")) or safe_call_id(
+        strict_json.text(payload, "id")
+    )
+
+
+def codex_image_generation(record_type: str | None, payload: dict | None) -> bool:
+    """Whether a rollout record of ``record_type`` with ``payload`` is an image generation."""
+    payload_type = strict_json.text(payload, "type")
+    if record_type == "response_item":
+        return payload_type == "image_generation_call" or (
+            payload_type == "function_call"
+            and strict_json.text(payload, "name") in ("image_gen", "image_gen.generation")
+        )
+    return record_type == "event_msg" and payload_type == "image_generation_end"
+
+
 def _codex_image_generation(payload: dict) -> dict:
     """Project a secret-free image generation tool call telemetry record."""
     event: dict[str, object] = {
@@ -328,7 +399,7 @@ def _codex_image_generation(payload: dict) -> dict:
         "provider": "codex",
         "tool_call": "image_generation",
     }
-    call_id = safe_call_id(payload.get("call_id")) or safe_call_id(payload.get("id"))
+    call_id = codex_image_call_id(payload)
     if call_id is not None:
         event["call_id"] = call_id
     return event
@@ -343,73 +414,49 @@ def safe_limit_id(value: object) -> str | None:
     return None
 
 
-def codex_rate_limits(value: object) -> dict | None:
+def codex_rate_limits(value: dict | None) -> dict | None:
     """Copy only Codex's numeric rollout allowance windows into bounded telemetry."""
-    if not isinstance(value, dict):
+    if value is None:
         return None
     result: dict[str, object] = {}
-    limit_id = safe_limit_id(value.get("limit_id"))
+    limit_id = safe_limit_id(strict_json.text(value, "limit_id"))
     if limit_id is not None:
         result["limit_id"] = limit_id
     for name in ("primary", "secondary"):
-        source = value.get(name)
-        if not isinstance(source, dict):
-            continue
-        used, reset = source.get("used_percent"), source.get("resets_at")
-        if type(used) not in (int, float) or type(reset) not in (int, float):
-            continue
-        try:
-            used, reset = float(used), float(reset)
-        except OverflowError:
-            continue
-        if (
-            not math.isfinite(used)
-            or used < 0
-            or not math.isfinite(reset)
-            or not 0 < reset <= 253402300799
-        ):
+        source = strict_json.mapping(value, name)
+        used = strict_json.number(source, "used_percent")
+        reset = strict_json.number(source, "resets_at")
+        if used is None or used < 0 or reset is None or not 0 < reset <= 253402300799:
             continue
         result[name] = {"used_percent": used, "resets_at": reset}
     return result if "primary" in result or "secondary" in result else None
 
 
-def codex_usage_event(record: object) -> dict | None:
+def codex_usage_event(record: dict) -> dict | None:
     """Project Codex usage, tool and model identity; never emit transcript content."""
-    if not isinstance(record, dict):
+    payload = strict_json.mapping(record, "payload")
+    if payload is None:
         return None
-    payload = record.get("payload")
-    if not isinstance(payload, dict):
-        return None
-    record_type = record.get("type")
+    record_type = strict_json.text(record, "type")
+    payload_type = strict_json.text(payload, "type")
     if record_type == "turn_context":
-        model = payload.get("model")
-        if isinstance(model, str) and model.strip():
+        model = strict_json.text(payload, "model")
+        if model and model.strip():
             return {"type": "firm.telemetry", "provider": "codex", "model": model}
         return None
-    if record_type == "response_item":
-        if payload.get("type") == "image_generation_call" or (
-            payload.get("type") == "function_call"
-            and payload.get("name") in {"image_gen", "image_gen.generation"}
-        ):
-            return _codex_image_generation(payload)
-        return None
+    if codex_image_generation(record_type, payload):
+        return _codex_image_generation(payload)
     if record_type != "event_msg":
         return None
-    if payload.get("type") == "image_generation_end":
-        return _codex_image_generation(payload)
-    if payload.get("type") == "context_compacted":
+    if payload_type == "context_compacted":
         return {"type": "firm.telemetry", "provider": "codex", "native_compaction": True}
-    if payload.get("type") != "token_count":
+    if payload_type != "token_count":
         return None
-    info = payload.get("info")
-    if not isinstance(info, dict):
-        info = {}
+    info = strict_json.mapping(payload, "info")
 
-    def counters(value: object) -> dict:
-        if not isinstance(value, dict):
-            return {}
+    def counters(value: dict | None) -> dict:
         return {
-            key: value[key]
+            key: count
             for key in (
                 "input_tokens",
                 "cached_input_tokens",
@@ -417,16 +464,16 @@ def codex_usage_event(record: object) -> dict | None:
                 "reasoning_output_tokens",
                 "total_tokens",
             )
-            if type(value.get(key)) is int and value[key] >= 0
+            if (count := strict_json.integer(value, key, MAX_TOKEN_COUNT)) is not None
         }
 
     usage: dict[str, object] = {
-        "last_token_usage": counters(info.get("last_token_usage")),
-        "total_token_usage": counters(info.get("total_token_usage")),
+        "last_token_usage": counters(strict_json.mapping(info, "last_token_usage")),
+        "total_token_usage": counters(strict_json.mapping(info, "total_token_usage")),
     }
-    rate_limits = codex_rate_limits(payload.get("rate_limits"))
-    window = info.get("model_context_window")
-    if type(window) is int and window > 0:
+    rate_limits = codex_rate_limits(strict_json.mapping(payload, "rate_limits"))
+    window = strict_json.integer(info, "model_context_window", MAX_TOKEN_COUNT)
+    if window:
         usage["model_context_window"] = window
     if not usage["last_token_usage"] and not usage["total_token_usage"] and not rate_limits:
         return None
@@ -459,10 +506,7 @@ def codex_scan_rollouts(root: Path, offsets: dict[Path, int], emit) -> None:
             offsets[path] = offset
             continue
         offsets[path] = end - len(remainder)
-        for line in complete.splitlines():
-            try:
-                event = codex_usage_event(json.loads(line))
-            except (ValueError, RecursionError):
-                continue
+        for _, record in strict_json.json_objects(complete):
+            event = codex_usage_event(record)
             if event is not None:
-                emit(json.dumps(event, separators=(",", ":")))
+                emit(strict_json.json_text(event))

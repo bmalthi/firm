@@ -107,7 +107,8 @@ conversations or simulator runtime. Xcode first-launch setup happens while build
 image, and so does Homebrew, below. A different Xcode, or a different disk size, means a
 new base.
 
-The destination must be new or empty. The builder finds `uv` with `shutil.which`; pass
+The destination must be new, or an empty owner-only (`chmod 700`) directory that is not
+a link; Firm makes a new one owner-only and never changes an existing one. The builder finds `uv` with `shutil.which`; pass
 `uv_binary=` when calling the Python API if it is outside `PATH`. The build works in
 `/private/tmp/firm-<uid>/image-*`. A failed build, or one interrupted with Ctrl-C or
 `SIGTERM`, stops its VM (forcing it if needed) and removes that directory and a
@@ -323,7 +324,9 @@ Before touching the guest, `mac-image-seal` checks two prerequisites:
 - **Disk size match:** Refuses if the Mac's disk size differs from the recipe (every clone's Lima config carries its base image's disk size; a different size requires a new base build, not a reseal).
 - **Simulator runtimes:** Refuses while a platform install is still running or if any simulator runtime named in the recipe is missing (run `mac-image-apply` first).
 
-It then verifies every station and system boundary before sealing:
+It then verifies every station and system boundary before sealing. A check that fails is
+printed as a refusal (`refused: ...`) saying what to put right, never as an error; an
+`error:` line means the check itself could not run:
 - **Station login & desktop state:** Every station has completed first login, holds an unlocked desktop session that will not sleep, start a screen saver, or relock at login (if refused, run `mac-restart` to restate these settings), has a 48-character password with no half-finished rotation, and has an empty helper ledger.
 - **Enrollment & console lockdown:** `su` is closed to the `firmstations` group, Screen Sharing admits only that group, Remote Management is off, and `firmvm` is configured for automatic console login.
 - **SSH & shell startup isolation:** The `sshd` lease block, command wrapper, empty key directory, and command logs are in place; `/etc/zshenv` and the root-owned `/usr/local/libexec/firm-lease-zsh` startup files match the expected bytes.

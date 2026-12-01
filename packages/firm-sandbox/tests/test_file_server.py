@@ -3,15 +3,15 @@
 import json
 import os
 import socket
-import subprocess
 import threading
 from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
-from linux_guest_sim import local_runner
 
-from firm_sandbox import Config, Organization
+from firm_sandbox import Config, Organization, RequestRefused, SandboxUnavailable
+from firm_sandbox import linux_vm_guest as guest
+from firm_sandbox.errors import INVALID_PATH
 from firm_sandbox.file_server import (
     OWNER,
     SHARE,
@@ -20,6 +20,8 @@ from firm_sandbox.file_server import (
     FileServer,
     _port_free,
 )
+from firm_sandbox.guest_control import GuestRefused
+from firm_sandbox.linux_stand_in import local_runner
 from firm_sandbox.locking import lifecycle_locked, locked
 
 
@@ -65,7 +67,7 @@ class Forward:
         self.state.events.append(("start", self.name, self.port))
         for other, names in self.state.open.items():
             if other != self.port and self.name in names:
-                raise RuntimeError(f"An existing {self.name} tunnel has a different binding")
+                raise RequestRefused(f"An existing {self.name} tunnel has a different binding")
         if self.name in self.state.open.get(self.port, {}):
             return
         listener = None
@@ -76,7 +78,7 @@ class Forward:
                 listener.bind(("127.0.0.1", self.port))
             except OSError:
                 listener.close()
-                raise RuntimeError("ssh: ExitOnForwardFailure") from None
+                raise SandboxUnavailable("ssh: ExitOnForwardFailure") from None
             listener.listen()
         self.state.open.setdefault(self.port, {})[self.name] = listener
 
@@ -84,15 +86,18 @@ class Forward:
         self.state.log.append(("close", self.port))
         self.state.events.append(("close", self.name, self.port))
         if self.name in self.state.timeouts:  # Tunnel.close checks the master first
-            raise subprocess.TimeoutExpired(["ssh", "-O", "check"], 10)
+            raise SandboxUnavailable("ssh -O check did not finish")
         self.state.drop(self.name, self.port)
 
-    def require_ready(self):
+    def ready(self):
         self.state.log.append(("ready", self.port))
         if self.name in self.state.timeouts:
-            raise subprocess.TimeoutExpired(["ssh", "-O", "check"], 10)
-        if self.name not in self.state.open.get(self.port, {}):
-            raise RuntimeError(f"{self.name} connection is unavailable; reconnect before use")
+            raise SandboxUnavailable("ssh -O check did not finish")
+        return self.name in self.state.open.get(self.port, {})
+
+    def require_ready(self):
+        if not self.ready():
+            raise SandboxUnavailable(f"{self.name} connection is unavailable; reconnect before use")
 
 
 @pytest.fixture
@@ -115,6 +120,30 @@ def server(tmp_path):
     server.tree, server.log, server.forwards_state = tree, log, forwards
     yield server
     forwards.close_all()
+
+
+@pytest.mark.parametrize(
+    ("step", "kind", "said"),
+    [
+        (lambda root, item: {"name": 5}, SandboxUnavailable, "files result is not one"),
+        (lambda root, item: {}["name"], SandboxUnavailable, "connection failed: Traceback"),
+        (lambda root, item: (_ for _ in ()).throw(guest.Refused("the name is taken")),
+         GuestRefused, "the name is taken"),
+        (lambda root, item: (_ for _ in ()).throw(guest.Refused("no", code="other")),
+         SandboxUnavailable, "a code it does not define"),
+    ],
+    ids=["another-shape", "controller-fault", "refusal", "undefined-code"],
+)
+def test_the_local_runner_reads_the_guests_answer_as_a_linux_vm_does(
+    tmp_path, monkeypatch, step, kind, said
+):
+    """A file step's reply goes the channel's way: decoded by ``control_request`` and
+    checked against the ``files`` shape, so the file server meets what a guest sends."""
+    runner = local_runner(tmp_path / "tree")
+    monkeypatch.setattr(guest, "file_step", step)
+    with pytest.raises(kind, match=said) as raised:
+        runner({"root": "/srv/firm", "steps": [{"action": "write"}]})
+    assert type(raised.value) is kind
 
 
 def provision(server, role_id):
@@ -230,7 +259,7 @@ def test_provision_creates_the_trees_and_grants_in_one_round_trip(server):
     assert server.database_identity() is None
     server.bind_identity("a" * 64)
     assert server.database_identity() == "a" * 64
-    with pytest.raises(ValueError, match="different runtime"):
+    with pytest.raises(RequestRefused, match="different runtime"):
         server.bind_identity("b" * 64)
     assert server.database_identity() == "a" * 64
     server.log.clear()
@@ -259,9 +288,9 @@ def test_provision_creates_the_trees_and_grants_in_one_round_trip(server):
     ] in grants
     assert server.role_at("founder/api") == "r-api"
     assert server._members(server._load()) == {"founder": founder, "founder/api": api}
-    with pytest.raises(ValueError, match="another role"):
+    with pytest.raises(RequestRefused, match="another role"):
         server.provision("r-other", Organization("founder/api"))
-    with pytest.raises(ValueError, match="change organization identity"):
+    with pytest.raises(RequestRefused, match="change organization identity"):
         server.provision("r-api", Organization("founder/web"))
     server.retire_role("r-founder")
     assert server._members(server._load()) == {"founder/api": api}
@@ -277,7 +306,7 @@ def test_replacement_archives_the_subtree_for_the_reporting_line_only(server):
     (server.tree / "org/founder/eng/work/notes.md").write_text("old")
     server.retire_role("r-api")
     server.retire_role("r-eng")
-    with pytest.raises(ValueError, match="another role"):
+    with pytest.raises(RequestRefused, match="another role"):
         server.provision("r-eng2", Organization("founder/eng"))
     server.log.clear()
     assert server.provision("r-eng2", Organization("founder/eng"), replace_role_id="r-eng") == (
@@ -520,7 +549,7 @@ def test_interrupted_archive_finishes_on_the_next_provision(server):
         "source": "org/founder/eng",
     }
     server._save(ledger)
-    with pytest.raises(ValueError, match="must finish"):
+    with pytest.raises(RequestRefused, match="must finish"):
         server.provision("r-other", Organization("founder/web"))
     server.provision("r-eng2", Organization("founder/eng"), replace_role_id="r-eng")
     assert (server.tree / "org/.retired/r-eng/work").is_dir()
@@ -552,20 +581,46 @@ def test_work_files_are_created_in_the_workspace_without_replacing_or_following_
     assert again == "org/one/work/captures/20260916T142305Z-app-2.png"
     assert (server.tree / first).read_bytes() == b"one"
     assert (server.tree / again).read_bytes() == b"two"
-    # A link in the role-writable tree is never followed as root.
+    # A link in the role-writable tree is never followed as root: the guest refuses it.
     elsewhere = server.tree / "elsewhere"
     elsewhere.mkdir()
     (server.tree / "org/one/work/links").symlink_to(elsewhere)
-    with pytest.raises(OSError):
+    with pytest.raises(RequestRefused, match="Not a directory"):
         server.write_work_file("r-one", "links", "a.png", b"x")
     assert list(elsewhere.iterdir()) == []
-    for directory, name in (("../x", "a.png"), ("captures", "../a.png"), ("captures", "a")):
-        with pytest.raises(ValueError):
-            server.write_work_file("r-one", directory, name, b"x")
-    with pytest.raises(ValueError, match="size limit"):
+    # The directory is checked on the host; the name only by the guest, which refuses it.
+    with pytest.raises(ValueError):
+        server.write_work_file("r-one", "../x", "a.png", b"x")
+    for name in ("../a.png", "a"):
+        with pytest.raises(RequestRefused, match="Invalid file server write"):
+            server.write_work_file("r-one", "captures", name, b"x")
+    # The contents are what a role made: too much is refused, not a bug.
+    with pytest.raises(RequestRefused, match="size limit"):
         server.write_work_file("r-one", "captures", "a.png", b"x" * (WORK_FILE_LIMIT + 1))
     with pytest.raises(RuntimeError, match="no current workspace"):
         server.write_work_file("r-two", "captures", "a.png", b"x")
+
+
+def test_a_file_step_that_fails_in_the_controller_is_no_refusal(server, monkeypatch):
+    """What the shared trees hold refuses a step; the controller's own fault (a bug, a
+    command of root's that failed) ends its process, which reaches the server as the
+    guest not answering, never as a refusal it would carry on from."""
+    import subprocess
+
+    from firm_sandbox import linux_vm_guest as guest
+
+    server.start()
+    server.provision("r-one", Organization("one"))
+    for fault in (KeyError("a key a bug reads"), subprocess.CalledProcessError(1, ["setfacl"])):
+        def failing(root, item, fault=fault):
+            raise fault
+
+        monkeypatch.setattr(guest, "file_step", failing)
+        with pytest.raises(SandboxUnavailable) as raised:
+            server.write_work_file("r-one", "captures", "a.png", b"x")
+        assert not isinstance(raised.value, RequestRefused)
+        # Its traceback on the controller's stderr is all the channel has of it.
+        assert type(fault).__name__ in str(raised.value)
 
 
 def test_the_largest_work_file_fits_one_guest_request():
@@ -669,12 +724,14 @@ def test_owner_browse_is_bounded_and_does_not_follow_guest_links(server, tmp_pat
         "size": 13,
     }
     assert server.browse_list("shared")["entries"][0]["name"] == "deliverable.txt"
-    with pytest.raises(ValueError, match="outside"):
-        server.browse_list("org/r-one/home")
-    with pytest.raises(ValueError, match="Invalid"):
-        server.browse_list(f"{root}/../shared")
-    with pytest.raises(ValueError, match="Invalid"):
-        server.browse_read(root, "../outside")
+    for refused in (
+        lambda: server.browse_list("org/r-one/home"),
+        lambda: server.browse_list(f"{root}/../shared"),
+        lambda: server.browse_read(root, "../outside"),
+    ):
+        with pytest.raises(RequestRefused, match="outside|Invalid") as raised:
+            refused()
+        assert raised.value.code == INVALID_PATH
 
 
 def test_owner_browse_rejects_symlinks_fifos_hardlinks_and_traversal(server, tmp_path):
@@ -707,14 +764,8 @@ def test_owner_browse_rejects_symlinks_fifos_hardlinks_and_traversal(server, tmp
         "symlink": "unsupported",
     }
     for path in ("../shared", "shared/../../outside"):
-        with pytest.raises(ValueError):
-            server.run(
-                {
-                    "operation": "files",
-                    "root": "/srv/firm",
-                    "steps": [{"action": "browse-list", "path": path}],
-                }
-            )
+        with pytest.raises(RequestRefused, match="Invalid browse path"):
+            server.run({"root": "/srv/firm", "steps": [{"action": "browse-list", "path": path}]})
 
 
 def test_archived_reference_permissions_follow_current_reporting_line(server, monkeypatch):
@@ -732,7 +783,7 @@ def test_archived_reference_permissions_follow_current_reporting_line(server, mo
     for role in ("r-founder", "r-new", "r-child"):
         assert server.validate_role_file(role, path, "missing.md") == (path, "missing.md")
     for role in ("r-old", "r-unknown", "r-sibling"):
-        with pytest.raises(ValueError, match="no file access|readable workspaces"):
+        with pytest.raises(RequestRefused, match="no file access|readable workspaces"):
             server.validate_role_file(role, path, "missing.md")
     assert server.validate_browse_file(path, "missing.md") == (path, "missing.md")
 

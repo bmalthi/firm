@@ -1,6 +1,6 @@
 
 import pytest
-from runtime_test_support import local_runner, make_runtime
+from runtime_test_support import make_runtime
 
 from firm_runtime.errors import FirmError
 from firm_runtime.store import Store
@@ -14,6 +14,8 @@ from firm_runtime.workspaces import (
 )
 from firm_sandbox import Config, Layout
 from firm_sandbox.file_server import FileServer
+from firm_sandbox.firm_paths import config_file
+from firm_sandbox.linux_stand_in import local_runner
 
 
 def file_server(root):
@@ -200,13 +202,32 @@ def test_workspace_ownership_cannot_be_adopted_by_a_different_runtime_database(f
     assert (original / "retained.md").read_text() == "belongs to original firm"
 
 
+def test_a_refused_lock_directory_fails_provisioning_as_a_firm_error(firm):
+    """The directory owner's refusal is one of the sandbox's named errors, so the runtime
+    reports it as it reports any other refused file server request."""
+    runtime, root = firm
+    (root / "locks").chmod(0o755)
+    try:
+        with pytest.raises(FirmError, match="workspace provisioning failed: Unsafe host"):
+            hire(runtime, "founder", "engineering")
+    finally:
+        (root / "locks").chmod(0o700)
+
+
 def test_sandbox_config_loads_the_bound_firm_or_refuses_as_a_firm_error(tmp_path):
     with pytest.raises(FirmError, match="unreadable sandbox configuration"):
         sandbox_config(tmp_path)
-    (tmp_path / "sandbox.toml").write_text('[firm]\nid = "demo"\n')
+    config_file(tmp_path).write_text('[firm]\nid = "demo"\n')
     assert sandbox_config(tmp_path).firm_id == "demo"
-    (tmp_path / "sandbox.toml").write_text("[firm]\ncpus = 0\n")
+    config_file(tmp_path).write_text("[firm]\ncpus = 0\n")
     with pytest.raises(FirmError, match="unreadable sandbox configuration"):
         sandbox_config(tmp_path)
     with pytest.raises(FirmError, match="absolute"):
         sandbox_config("relative/firm")
+    # A firm directory open to others is the directory's refusal, reported the same way.
+    tmp_path.chmod(0o755)
+    try:
+        with pytest.raises(FirmError, match="must be a real, private, owner-only directory"):
+            sandbox_config(tmp_path)
+    finally:
+        tmp_path.chmod(0o700)

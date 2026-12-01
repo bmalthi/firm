@@ -1,6 +1,5 @@
 """Host-supplied relay: only the control account can reach the signed station helper."""
 
-import json
 import os
 import select
 import socket
@@ -35,7 +34,9 @@ def main():
                 if not chunk or len(reply) + len(chunk) > 1024 * 1024:
                     raise RuntimeError("Invalid helper status reply")
                 reply += chunk
-            print(json.dumps(json.loads(reply.split(b"\n", 1)[0])))
+            # Relayed as the helper wrote it: the controller decodes it, with the one
+            # strict decoder, as it does every station reply.
+            sys.stdout.buffer.write(reply.split(b"\n", 1)[0] + b"\n")
             return
         connection.settimeout(None)
         # The host reads this before it asks anything: a relay that ends earlier failed

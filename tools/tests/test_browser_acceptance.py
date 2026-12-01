@@ -1,17 +1,12 @@
 """Browser setup evidence and offline reuse must keep failures visible and restore egress."""
 
-import importlib.util
 import json
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-PATH = Path(__file__).resolve().parents[1] / "acceptance/browser.py"
-SPEC = importlib.util.spec_from_file_location("browser_acceptance", PATH)
-browser = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(browser)
+from tools.acceptance import browser
 
 
 def test_setup_evidence_distinguishes_sdk_and_browser_failure():
@@ -50,8 +45,11 @@ def test_offline_reuse_restores_egress_and_stops_vm_when_workload_fails(
         def up(self):
             calls.append("up")
 
-        def down(self):
+        def down(self, force=False):
             calls.append("down")
+
+        def state(self):
+            return "stopped"
 
         def start(self, spec):
             assert spec.argv[:2] == ("/usr/bin/env", "FIRM_BROWSER_OFFLINE=1")
@@ -65,7 +63,7 @@ def test_offline_reuse_restores_egress_and_stops_vm_when_workload_fails(
     monkeypatch.setattr(browser.Config, "load", lambda path: SimpleNamespace(egress_mode="enforce"))
     evidence = tmp_path / "evidence"
     monkeypatch.setattr(sys, "argv", [
-        str(PATH), "--root", str(tmp_path), "--evidence", str(evidence), "--offline-reuse",
+        "browser", "--root", str(tmp_path), "--evidence", str(evidence), "--offline-reuse",
     ])
     with pytest.raises(RuntimeError, match="workload failed"):
         browser.main()

@@ -106,14 +106,14 @@ def test_station_locks_share_the_machine_but_exclude_the_same_station(tmp_path, 
     monkeypatch.setattr(guest, "LOCK_WAIT", 0.2)  # a held lock is waited for, then refused
     with guest.lock(1):
         with guest.lock(2):
-            with pytest.raises(RuntimeError, match="busy with another operation"):
+            with pytest.raises(guest.Busy, match="busy with another operation"):
                 with guest.lock():
                     pytest.fail("machine mutation entered")
-        with pytest.raises(RuntimeError, match="busy with another operation"):
+        with pytest.raises(guest.Busy, match="busy with another operation"):
             with guest.lock(1):
                 pytest.fail("second station operation entered")
     with guest.lock():
-        with pytest.raises(RuntimeError, match="busy with another operation"):
+        with pytest.raises(guest.Busy, match="busy with another operation"):
             with guest.lock(2):
                 pytest.fail("station entered during machine mutation")
     with guest.lock(1):
@@ -206,7 +206,7 @@ def test_screen_sharing_refuses_unscoped_access_or_an_untrusted_listener(
             gr_gid=700, gr_mem=["firmvm"],
         ))
         monkeypatch.setattr(guest.os, "getgrouplist", lambda user, gid: [20, 700])
-    with pytest.raises(RuntimeError):
+    with pytest.raises(guest.Refused):
         guest.screen_sharing_ready(time.monotonic() + 5)
 
 
@@ -384,7 +384,7 @@ def test_session_reset_refuses_a_station_with_a_lease_key(account, tmp_path, mon
     monkeypatch.setattr(guest, "LEASE_KEYS", tmp_path)
     (tmp_path / account["user"]).write_text("key")
     monkeypatch.setattr(guest, "station_kill_sessions", lambda *a: pytest.fail("touched lease"))
-    with pytest.raises(RuntimeError, match="Remove the station lease key"):
+    with pytest.raises(guest.Refused, match="Remove the station lease key"):
         guest.station_session_reset(account)
 
 
@@ -436,14 +436,14 @@ def test_session_reset_requires_ssh_sessions_and_mount_to_end(
     monkeypatch.setattr(guest, "unmount_drive", lambda info: None)
     monkeypatch.setattr(guest, "station_drive_mounted", lambda info: mounted)
     monkeypatch.setattr(guest, "deadline_command", lambda *a, **k: pytest.fail("ended GUI anyway"))
-    with pytest.raises(RuntimeError, match="did not end" if remaining else "did not unmount"):
+    with pytest.raises(guest.Refused, match="did not end" if remaining else "did not unmount"):
         guest.station_session_reset(account)
 
 
 def test_screen_sharing_refuses_control_primary_group_membership(sharing, monkeypatch):
     monkeypatch.setattr(guest.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=501, pw_gid=700))
     monkeypatch.setattr(guest.os, "getgrouplist", lambda user, gid: [gid])
-    with pytest.raises(RuntimeError, match="control account must not belong"):
+    with pytest.raises(guest.Refused, match="control account must not belong"):
         guest.screen_sharing_ready(time.monotonic() + 5)
 
 

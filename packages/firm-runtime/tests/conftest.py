@@ -4,6 +4,16 @@ import pytest
 
 from firm_runtime.prompt_resources import prompt, render
 
+# Every test runs in an isolated process state: see firm_sandbox.testing. The owner
+# credentials directory (``accounts.CREDENTIALS_DIR``, also used by ``github_app``) is a
+# ``~`` path expanded at use, so saved logins and App keys land in the test's own HOME.
+from firm_sandbox.testing import (  # noqa: F401
+    pytest_runtest_setup,
+    pytest_runtest_teardown,
+    temporary_home,
+    umask,
+)
+
 HEADING = re.compile(r"^(#{1,6}) +(.+?) *$", re.MULTILINE)
 IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*")
 
@@ -45,21 +55,6 @@ class MarkedPrompts:
         haystack = f" {' '.join(normalized(text))} "
         runs = (" ".join(tokens[i:i + words]) for i in range(len(tokens) - words + 1))
         return {run for run in runs if f" {run} " in haystack}
-
-
-@pytest.fixture(autouse=True)
-def temporary_home(tmp_path_factory, monkeypatch):
-    """Point HOME, and so ``Path.home()`` and ``~``, at a fresh directory for every test.
-
-    No runtime test may read or write the developer's real home. The owner credentials
-    directory (``accounts.CREDENTIALS_DIR``, also used by ``github_app``) is a ``~`` path
-    expanded at use, so saved logins and App keys land here too. A test that needs a
-    particular home sets HOME itself afterwards, which overrides this one. Module-level
-    constants computed at import time keep the value they were built with.
-    """
-    home = tmp_path_factory.mktemp("home")
-    monkeypatch.setenv("HOME", str(home))
-    return home
 
 
 @pytest.fixture

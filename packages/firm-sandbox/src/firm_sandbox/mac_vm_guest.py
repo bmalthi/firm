@@ -1,9 +1,16 @@
 """Guest controller of the Mac VM, installed root-owned; JSON over the control channel.
 
+One request on stdin, one ``ok``/``error`` reply on stdout: an error reply is only ever
+a ``Refused``, and any other failure exits non-zero with its traceback on stderr.
+
 The macOS VM holds several station accounts, each leased to one activation at a
 time. This controller binds the guest to its firm and carries out each lease's steps.
 The station's drive is mounted from the file server with the holder's own credentials.
-This module is self-contained so the image need not contain the host's environment.
+It imports only the standard library, so the image need not contain the host's
+environment: JSON a station can shape (its workers' progress, the login probe's and the
+station helper's replies) is read only through ``strict_json``, the sandbox's one
+decoder, imported on the host and in the guest loaded by path from ``strict_json.py``,
+which the install puts root-owned beside this file.
 """
 
 from __future__ import annotations
@@ -18,6 +25,7 @@ import os
 import plistlib
 import pwd
 import re
+import runpy
 import secrets
 import select
 import signal
@@ -27,9 +35,19 @@ import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
+
+if __package__:
+    from . import strict_json
+else:  # Run by path in the guest, where no package is installed.
+    strict_json = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("strict_json.py"))))
 
 STATE = Path("/var/db/firm")
+HOMES = Path("/Users")
 DATA_VOLUME = "/System/Volumes/Data"
+REMOTE_MANAGEMENT = Path(
+    "/Library/Application Support/Apple/Remote Desktop/RemoteManagement.launchd"
+)
 LIMIT = 8 * 1024 * 1024
 CONTROL_USER = "firmvm"
 CONTROL_UID = 501
@@ -71,6 +89,52 @@ DELETE_TESTING_SET = (
 )
 
 
+# ---- the privileged seam ----------------------------------------------------------------
+
+
+class Privileged:
+    """Every step this controller takes on the Mac itself rather than on a file it opens:
+    the commands it runs, the processes it starts and signals, the account directory it
+    reads, file ownership, and what the machine reports of itself.
+
+    The Mac stand-in (``mac_stand_in``) and contract tests substitute their own for
+    ``privileged``; nothing else in this file runs a command or starts a process.
+    """
+
+    def run(self, argv, **options):
+        return subprocess.run(argv, **options)
+
+    def start(self, argv, **options):
+        return subprocess.Popen(argv, **options)
+
+    def signal(self, pid, number):
+        os.kill(pid, number)
+
+    def signal_group(self, pgid, number):
+        os.killpg(pgid, number)
+
+    def account(self, name):
+        return pwd.getpwnam(name)
+
+    def group(self, name):
+        return grp.getgrnam(name)
+
+    def memberships(self, name, gid):
+        return os.getgrouplist(name, gid)
+
+    def owner(self, fd):
+        return os.fstat(fd).st_uid
+
+    def confstr(self, name):
+        return os.confstr(name)
+
+    def volume(self, path):
+        return os.statvfs(path)
+
+
+privileged = Privileged()
+
+
 def firm_identifier(value):
     if not isinstance(value, str) or len(value) > 64 or not re.fullmatch(
         r"[a-z0-9]+(?:[-_][a-z0-9]+)*", value
@@ -94,7 +158,42 @@ def station_number(value):
     return value
 
 
+class Refused(Exception):
+    """This controller's own refusal: the request does not apply to the Mac as it stands.
+
+    ``main`` replies with it as ``ok: false``: its message, and its ``code`` when the
+    host acts on which refusal it is. Anything else this controller raises is its own
+    fault, never a reply: the process exits non-zero with the traceback on stderr.
+    """
+
+    def __init__(self, message, *, code=None):
+        super().__init__(message)
+        self.code = code
+
+
 LOCK_WAIT = 10.0
+# The one refusal code of this controller; the host retries only that refusal.
+BUSY = "busy"
+
+
+class Busy(Refused):
+    """Another call held the lock past ``LOCK_WAIT``; the same request may succeed later."""
+
+    def __init__(self, message):
+        super().__init__(message, code=BUSY)
+
+
+class Unreadable(Refused):
+    """An answer about a station this controller cannot read: a listing off its shape, a
+    station worker's failure or malformed result. The station shapes these, so each is
+    that station's evidence, and the refusal of a request that needed it."""
+
+
+# What a station read or cleanup fails with when the Mac does not give it: a file,
+# process or launchd call that failed or ran out of time, or an answer this controller
+# cannot read (``Unreadable``). Each is the evidence of that part of a lease check;
+# anything else is a bug in this controller and ends the call as itself.
+EVIDENCE_FAILURES = (OSError, subprocess.SubprocessError, Unreadable)
 
 
 def acquire(handle, mode):
@@ -106,7 +205,7 @@ def acquire(handle, mode):
             return
         except BlockingIOError:
             if time.monotonic() >= deadline:
-                raise RuntimeError("The Mac is busy with another operation; try again") from None
+                raise Busy("The Mac is busy with another operation; try again") from None
             time.sleep(0.1)
 
 
@@ -130,7 +229,9 @@ def database():
 
 
 def boot():
-    return subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.boottime"]).decode().strip()
+    return privileged.run(
+        ["/usr/sbin/sysctl", "-n", "kern.boottime"], check=True, capture_output=True, text=True,
+    ).stdout.strip()
 
 
 def managed_directory(path, *, uid=0, gid=0, mode=0o700):
@@ -161,11 +262,11 @@ def managed_directory(path, *, uid=0, gid=0, mode=0o700):
 def initialize(request):
     firm_id = firm_identifier(request["firm_id"])
     proxy = validate_proxy(request["proxy"])
-    if pwd.getpwnam(CONTROL_USER).pw_uid != CONTROL_UID:
+    if privileged.account(CONTROL_USER).pw_uid != CONTROL_UID:
         raise ValueError("Unexpected control account identity")
     data = database()
     if data.get("firm_id", firm_id) != firm_id:
-        raise ValueError("This guest is already bound to another firm")
+        raise Refused("This guest is already bound to another firm")
     data["firm_id"] = firm_id
     STATE.mkdir(mode=0o700, exist_ok=True)
     save(STATE / "firm.json", data)
@@ -207,7 +308,7 @@ def configure_proxy(proxy):
     environment that curl, git, brew and other command-line tools read instead.
     """
     host, port = proxy["host"], str(proxy["port"])
-    listing = subprocess.run(
+    listing = privileged.run(
         [NETWORKSETUP, "-listallnetworkservices"], capture_output=True, text=True,
         timeout=COMMAND_SECONDS,
     )
@@ -224,7 +325,7 @@ def configure_proxy(proxy):
             ("-setproxybypassdomains", service, *NO_PROXY),
             ("-setdnsservers", service, UNREACHABLE_RESOLVER),
         ):
-            result = subprocess.run(
+            result = privileged.run(
                 [NETWORKSETUP, *arguments], capture_output=True, text=True,
                 timeout=COMMAND_SECONDS,
             )
@@ -242,7 +343,7 @@ def configure_proxy(proxy):
     temporary.chmod(0o644)
     temporary.replace(PROXY_SSH_CONFIG)
     # A configuration sshd refuses would lock the host out of the Mac: take it back.
-    if subprocess.run([SSHD, "-t"], capture_output=True, timeout=COMMAND_SECONDS).returncode:
+    if privileged.run([SSHD, "-t"], capture_output=True, timeout=COMMAND_SECONDS).returncode:
         PROXY_SSH_CONFIG.unlink(missing_ok=True)
         raise RuntimeError("sshd refused the egress proxy environment")
 
@@ -268,8 +369,8 @@ def validate_drive(request):
     return drive
 
 
-class DriveMountError(RuntimeError):
-    pass
+class DriveMountError(Refused):
+    """The station's drive did not mount: the lease that asked for it is refused."""
 
 
 def mount_drive(info, drive):
@@ -327,7 +428,7 @@ def run_with_passwords(argv, passwords, user=None, timeout=120):
         "user": user["uid"], "group": user["gid"], "extra_groups": user["groups"],
     }
     try:
-        process = subprocess.Popen(
+        process = privileged.start(
             [sys.executable, "-I", "-c", ON_TERMINAL, *argv],
             stdin=terminal, stdout=terminal, stderr=terminal, **credentials,
         )
@@ -371,7 +472,8 @@ def run_with_passwords(argv, passwords, user=None, timeout=120):
         os.close(master)
         if process.returncode is None:
             # Its own session, so its group is its pid once it got that far.
-            for kill in (lambda: os.killpg(process.pid, signal.SIGKILL), process.kill):
+            for kill in (lambda: privileged.signal_group(process.pid, signal.SIGKILL),
+                         process.kill):
                 try:
                     kill()
                 except (ProcessLookupError, PermissionError):
@@ -577,10 +679,10 @@ def drive_mounted_at(info, home):
 def station_info(n):
     n = station_number(n)
     user = f"firmstation{n}"
-    entry = pwd.getpwnam(user)
-    groups = os.getgrouplist(user, entry.pw_gid)
-    if (entry.pw_uid != 501 + n or entry.pw_dir != f"/Users/{user}"
-            or grp.getgrnam(STATION_GROUP).gr_gid not in groups):
+    entry = privileged.account(user)
+    groups = privileged.memberships(user, entry.pw_gid)
+    if (entry.pw_uid != 501 + n or entry.pw_dir != str(HOMES / user)
+            or privileged.group(STATION_GROUP).gr_gid not in groups):
         raise RuntimeError("Unexpected station identity")
     return {
         "station": n,
@@ -617,7 +719,7 @@ def station_worker(info, name, timeout, **arguments):
         "name": name, "deadline": deadline, "arguments": arguments,
         "info": {key: info[key] for key in WORKER_INFO},
     }).encode()
-    process = subprocess.Popen(
+    process = privileged.start(
         [sys.executable, "-I", os.path.abspath(__file__), STATION_WORKER],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         user=info["uid"], group=info["gid"], extra_groups=info["groups"],
@@ -654,10 +756,15 @@ def station_worker(info, name, timeout, **arguments):
                 break
             pending += chunk
             if len(pending) > LIMIT:
-                raise RuntimeError("Station worker output exceeded its limit")
+                raise Unreadable("Station worker output exceeded its limit")
             while b"\n" in pending:
                 line, pending = pending.split(b"\n", 1)
-                latest = json.loads(line)
+                try:
+                    latest = strict_json.json_value(line)
+                except ValueError:
+                    latest = None
+                if not isinstance(latest, dict):
+                    raise Unreadable("Station worker failed: malformed progress")
     finally:
         process.stdin.close()
         process.stdout.close()
@@ -669,20 +776,39 @@ def station_worker(info, name, timeout, **arguments):
                 pass
         process.wait()
     if expired:
-        return (latest or {}).get("result"), True
-    if latest is None or "error" in latest or pending or not latest.get("done"):
-        raise RuntimeError("Station worker failed: " + (latest or {}).get("error", "no reply"))
-    return latest["result"], False
+        return worker_result(name, (latest or {}).get("result"), partial=True), True
+    done = strict_json.flag(latest, "done") is True
+    if latest is None or "error" in latest or pending or not done:
+        error = strict_json.text(latest, "error") or "no reply"
+        raise Unreadable(f"Station worker failed: {error}")
+    return worker_result(name, latest.get("result"), partial=False), False
 
 
-def run_station_worker():
-    """The ``--station-worker`` side: one named worker, already the station account."""
+def worker_result(name, result, *, partial):
+    """``result``, once it has the shape the named worker reports (``WORKER_RESULTS``).
+
+    The worker runs as the station account, so what it reports is the station's to shape:
+    it is checked here, where it enters this controller, and its callers read it as it
+    is. A result of any other shape is the worker's failure. A ``partial`` one, the last
+    checkpoint of a worker killed at its deadline, may be missing.
+    """
+    if (partial and result is None) or WORKER_RESULTS[name](result):
+        return result
+    raise Unreadable(f"Station worker failed: malformed {name} result")
+
+
+def run_station_worker(requests, replies):
+    """The ``--station-worker`` side: one named worker, already the station account.
+
+    Its request is read from ``requests`` and its progress written to ``replies``, both
+    binary streams: the worker process's stdin and stdout.
+    """
     def publish(value):
-        sys.stdout.write(json.dumps(value) + "\n")
-        sys.stdout.flush()
+        replies.write((json.dumps(value) + "\n").encode())
+        replies.flush()
 
     try:
-        request = json.loads(sys.stdin.buffer.read(2 * LIMIT))
+        request = json.loads(requests.read(2 * LIMIT))
         # Only ever the account it was started as: never root, whatever asked for it.
         if os.getuid() == 0 or os.getuid() != request["info"]["uid"]:
             raise PermissionError("A station worker runs only as its station account")
@@ -944,7 +1070,7 @@ def reclaim_directory(info, path, home):
     # which release then stops, so this is where deleted simulators actually live.
     user_directories = {"DARWIN_USER_TEMP_DIR": 65537}
     if path in user_directories:
-        value = os.confstr(user_directories[path])
+        value = privileged.confstr(user_directories[path])
         if not value or not os.path.isabs(value):
             raise OSError(errno.EINVAL, "Missing Darwin user directory")
         # Darwin may return /var, whose system alias is /private/var.
@@ -1051,7 +1177,7 @@ def station_reclaim(info):
     # deliver its final counters. The supervisor enforces 60 s even on a stuck IO.
     report, timed_out = station_worker(info, "reclaim", 60)
     if report is None:
-        raise RuntimeError("Station reclaim returned no evidence")
+        raise Unreadable("Station reclaim returned no evidence")
     if timed_out:
         report.update(completed=False, timed_out=True)
     return report
@@ -1085,7 +1211,7 @@ def station_processes(info, deadline=None):
         try:
             uid, pid = int(fields[0]), int(fields[1])
         except ValueError as exc:
-            raise RuntimeError("Unexpected process listing for the station") from exc
+            raise Unreadable("Unexpected process listing for the station") from exc
         if uid == station_uid:
             processes.append((pid, " ".join(fields[2:7]), fields[7] if len(fields) > 7 else ""))
     return processes
@@ -1096,7 +1222,7 @@ def domain_services(domain, output):
     """Read only the domain's own service table, not its inherited endpoints."""
     lines = output.splitlines()
     if not lines or lines[0] != domain + " = {":
-        raise RuntimeError(f"Unexpected launchd domain listing: {domain}")
+        raise Unreadable(f"Unexpected launchd domain listing: {domain}")
     services, unparsed = {}, []
     inside = False
     for line in lines[1:]:
@@ -1113,9 +1239,9 @@ def domain_services(domain, output):
                 continue
             target = domain + "/" + fields[2]
             if target in services:
-                raise RuntimeError(f"Duplicate launchd service in {domain}")
+                raise Unreadable(f"Duplicate launchd service in {domain}")
             services[target] = int(fields[0]) or None
-    raise RuntimeError(f"Missing launchd service table in {domain}")
+    raise Unreadable(f"Missing launchd service table in {domain}")
 
 
 def station_services(info, deadline=None):
@@ -1131,7 +1257,7 @@ def station_services(info, deadline=None):
             listing = domain_services(domain, result.stdout)
             services.update(listing["services"])
             unparsed.extend(listing["unparsed"])
-        except Exception as exc:
+        except EVIDENCE_FAILURES as exc:
             errors.append(f"{domain}: {exc}")
     return {"services": services, "unparsed": unparsed, "errors": errors}
 
@@ -1161,7 +1287,7 @@ def station_crontab(info, deadline=None):
         return result.stdout
     if result.returncode == 1 and "no crontab for" in result.stderr:
         return ""
-    raise RuntimeError(f"Station crontab read failed: {result.stderr.strip()}")
+    raise Unreadable(f"Station crontab read failed: {result.stderr.strip()}")
 
 
 def station_sessions(info):
@@ -1182,7 +1308,7 @@ def station_baseline(info):
     deadline = time.monotonic() + LEASE_SWEEP_TIMEOUT
     services = station_services(info, deadline)
     if services["unparsed"] or services["errors"]:
-        raise RuntimeError(f"Station services could not be verified: {services}")
+        raise Unreadable(f"Station services could not be verified: {services}")
     return {
         "processes": [[pid, start] for pid, start, _ in station_processes(info, deadline)],
         "services": sorted(services["services"]),
@@ -1248,7 +1374,7 @@ def trusted_service_path(value, xcode):
             if path == root:
                 return True
             path = path.parent
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, Unreadable):  # RuntimeError: a link loop, before 3.13
         return False
 
 
@@ -1270,7 +1396,7 @@ def trust_fingerprint(value, xcode):
                            entry.st_mtime_ns, entry.st_ctime_ns, entry.st_uid,
                            entry.st_gid, entry.st_mode])
         return result
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError):  # RuntimeError: a link loop, before 3.13
         return None
 
 
@@ -1411,7 +1537,7 @@ def trusted_program(value, xcode=None):
         owners = XCODE_OWNERS if in_xcode else SYSTEM_OWNERS
         return (stat.S_ISREG(info.st_mode) and info.st_uid in owners
                 and not info.st_mode & 0o022 and not has_write_acl(path))
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, Unreadable):  # RuntimeError: a link loop, before 3.13
         return False
 
 
@@ -1455,7 +1581,7 @@ def checked_part(action):
     """A failed read is evidence, not permission to skip the other checks."""
     try:
         return action()
-    except Exception as exc:
+    except EVIDENCE_FAILURES as exc:
         return {"ok": False, "verified": False, "error": str(exc)}
 
 
@@ -1472,7 +1598,7 @@ def service_report(baseline, info, deadline):
         result["extra"] = sorted(set(result["extra"]) - {
             entry["target"] for entry in result["tolerated"]
         })
-    except Exception as exc:
+    except EVIDENCE_FAILURES as exc:
         listing["errors"].append(str(exc))
     result["verified"] = not listing["errors"] and not listing["unparsed"]
     result["ok"] = result["verified"] and not result["extra"]
@@ -1594,7 +1720,7 @@ def station_platform_install(info):
         entry = os.fstat(descriptor)
         if (not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.getuid()
                 or entry.st_mode & 0o022):
-            raise RuntimeError("The platform install lock is not the controller's own")
+            raise Unreadable("The platform install lock is not the controller's own")
         if not platform_install_running(descriptor):
             return None
         try:
@@ -1607,7 +1733,7 @@ def station_platform_install(info):
         return None
     pid, pgid = record.get("pid"), record.get("pgid")
     if type(pid) is not int or pid <= 1 or not (pgid is None or type(pgid) is int and pgid > 1):
-        raise RuntimeError("The platform install lock names no installer")
+        raise Unreadable("The platform install lock names no installer")
     return {"pid": pid, "pgid": pgid}
 
 
@@ -1627,10 +1753,10 @@ def reap_platform_install(installer, deadline):
         finally:
             os.close(descriptor)
 
-    forced = [(os.kill, installer["pid"], signal.SIGKILL)]
+    forced = [(privileged.signal, installer["pid"], signal.SIGKILL)]
     if installer["pgid"]:
-        forced.insert(0, (os.killpg, installer["pgid"], signal.SIGKILL))
-    for stage in ([(os.kill, installer["pid"], signal.SIGTERM)], forced):
+        forced.insert(0, (privileged.signal_group, installer["pgid"], signal.SIGKILL))
+    for stage in ([(privileged.signal, installer["pid"], signal.SIGTERM)], forced):
         for kill, target, number in stage:
             try:
                 kill(target, number)
@@ -1658,7 +1784,7 @@ def process_report(baseline, info, deadline, services):
     try:
         if entries and services.get("verified") is True:
             judge_processes(entries, baseline, info, deadline, services, verdicts)
-    except Exception as exc:
+    except EVIDENCE_FAILURES as exc:
         result.update(verified=False, error=str(exc))
     result["tolerated"] = [verdicts[(e["pid"], e["started"])] for e in entries
                            if (e["pid"], e["started"]) in verdicts]
@@ -1711,7 +1837,7 @@ def deadline_command(argv, deadline=None, **kwargs):
     Its cap is wider than a worker slice because process listings can exceed five
     seconds while concurrent stations build and boot simulators.
     """
-    return subprocess.run(argv, timeout=time_left(deadline, COMMAND_SECONDS), **kwargs)
+    return privileged.run(argv, timeout=time_left(deadline, COMMAND_SECONDS), **kwargs)
 
 
 def station_command(info, argv, timeout):
@@ -1725,7 +1851,7 @@ def station_command(info, argv, timeout):
     # What the command said is kept only for a failure, as its last few hundred bytes:
     # a simctl step that exits non-zero under load says why there and nowhere else.
     with tempfile.TemporaryFile() as output:
-        process = subprocess.Popen(
+        process = privileged.start(
             account_command(info["uid"]) + argv,
             start_new_session=True,
             stdout=output, stderr=output,
@@ -1735,7 +1861,7 @@ def station_command(info, argv, timeout):
                 code = process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 # The unreaped child still reserves its pid/process-group identity.
-                os.killpg(process.pid, signal.SIGKILL)
+                privileged.signal_group(process.pid, signal.SIGKILL)
                 process.wait()
                 return {"completed": False, "timed_out": True, "returncode": None}
             result = {"completed": code == 0, "timed_out": False, "returncode": code}
@@ -1745,7 +1871,7 @@ def station_command(info, argv, timeout):
             return result
         finally:
             if process.returncode is None:
-                os.killpg(process.pid, signal.SIGKILL)
+                privileged.signal_group(process.pid, signal.SIGKILL)
                 process.wait()
 
 
@@ -1774,7 +1900,7 @@ def kill_station_processes(info, entries, deadline, publish):
         try:
             # The kernel checks the caller's uid even if this pid was reused
             # after the parent collected the report.
-            os.kill(entry["pid"], signal.SIGKILL)
+            privileged.signal(entry["pid"], signal.SIGKILL)
         except ProcessLookupError:
             pass
         except OSError as exc:
@@ -1863,7 +1989,7 @@ def station_sweep(baseline, info, seconds=None, *, simulators=True):
             if not part["ok"] and time.monotonic() < deadline:
                 try:
                     clean_part(name, info, part, share(deadline, len(WORK_PARTS) - index))
-                except Exception as exc:
+                except EVIDENCE_FAILURES as exc:
                     part["cleanup_error"] = str(exc)
             incomplete |= part.get("cleanup_incomplete", False)
             diagnostic = {key: part[key] for key in ("error", "cleanup_error", "unparsed",
@@ -1897,7 +2023,7 @@ def station_verify(baseline, info):
     ):
         try:
             report[key] = action()
-        except Exception as exc:
+        except EVIDENCE_FAILURES as exc:
             report[key] = None
             errors[key] = str(exc)
     return {**report, "status_errors": errors}
@@ -2011,7 +2137,7 @@ def has_acl(fd):
         # Only "no list" is an answer; any other failure to look is not "none".
         error = ctypes.get_errno()
         if error != errno.ENOENT:
-            raise RuntimeError(f"Could not read the file's access control list: errno {error}")
+            raise Unreadable(f"Could not read the file's access control list: errno {error}")
         return False
     libc.acl_free.argtypes = [ctypes.c_void_p]
     libc.acl_free(acl)
@@ -2046,7 +2172,7 @@ def has_write_acl(path):
     if not acl:
         error = ctypes.get_errno()
         if error != errno.ENOENT:
-            raise RuntimeError(f"Could not read the file's access control list: errno {error}")
+            raise Unreadable(f"Could not read the file's access control list: errno {error}")
         return False
     try:
         entry, which = ctypes.c_void_p(), ACL_FIRST_ENTRY
@@ -2055,7 +2181,7 @@ def has_write_acl(path):
             tag, permset = ctypes.c_int(), ctypes.c_void_p()
             if (libc.acl_get_tag_type(entry, ctypes.byref(tag))
                     or libc.acl_get_permset(entry, ctypes.byref(permset))):
-                raise RuntimeError("Could not read an access control entry")
+                raise Unreadable("Could not read an access control entry")
             if tag.value == ACL_EXTENDED_ALLOW and any(
                 libc.acl_get_perm_np(permset, right) == 1 for right in ACL_WRITE_RIGHTS
             ):
@@ -2070,7 +2196,8 @@ def credential_fd(path, flags, *, owner=0):
     fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_nlink != 1
+        if (not stat.S_ISREG(info.st_mode) or privileged.owner(fd) != owner
+                or info.st_nlink != 1
                 or info.st_mode & 0o077 or has_acl(fd)):
             raise RuntimeError(f"Unsafe station credential file: {path}")
     except BaseException:
@@ -2213,14 +2340,21 @@ def station_keep_awake(info):
     if login_blocked(info):
         # The account has rejected its recorded password: offering it here too would be
         # one more failed login toward macOS's lockout on every boot.
-        raise RuntimeError("The station rejects its recorded password; change it first")
-    code, _ = run_with_passwords(
+        raise Refused("The station rejects its recorded password; change it first")
+    password = station_password(info)
+    code, output = run_with_passwords(
         account_command(info["uid"]) +
         ["/usr/sbin/sysadminctl", "-screenLock", "off", "-password", "-"],
-        [station_password(info)], timeout=60,
+        [password], timeout=60,
     )
     if code:
-        raise RuntimeError(f"Screen lock configuration failed ({code})")
+        # The account itself said no: it rejects the password, or it has no SecureToken.
+        # Either is the station as it stands, not this controller failing.
+        detail = output.replace(password, "***").strip().splitlines()
+        raise Refused(
+            f"The station refused to turn its screen lock off ({code}): "
+            f"{detail[-1] if detail else ''}"
+        )
     deadline_command(
         account_command(info["uid"]) +
         ["/usr/bin/defaults", "-currentHost", "write", "com.apple.screensaver",
@@ -2288,7 +2422,8 @@ def station_command_log(info):
         return {"data": ""}
     with os.fdopen(fd, "r+b") as stream:
         entry = os.fstat(stream.fileno())
-        if not stat.S_ISREG(entry.st_mode) or entry.st_uid != 0 or entry.st_nlink != 1:
+        if (not stat.S_ISREG(entry.st_mode) or privileged.owner(stream.fileno()) != 0
+                or entry.st_nlink != 1):
             raise RuntimeError("Lease command log is not a root-owned regular file")
         data = stream.read(LIMIT)
         os.ftruncate(stream.fileno(), 0)
@@ -2325,7 +2460,7 @@ print(json.dumps(result))
 
 def control_child(argv, *, data=None, timeout=20):
     """Bound and reap the unprivileged login/relay process and its process group."""
-    process = subprocess.Popen(
+    process = privileged.start(
         account_command(CONTROL_UID) + argv, start_new_session=True,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
@@ -2335,23 +2470,24 @@ def control_child(argv, *, data=None, timeout=20):
     finally:
         if process.returncode is None:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
+                privileged.signal_group(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             process.communicate()
 
 
 def screen_sharing_ready(deadline):
-    """Require plain, scoped Screen Sharing and only Apple's root listener."""
-    if Path("/Library/Application Support/Apple/Remote Desktop/RemoteManagement.launchd").exists():
-        raise RuntimeError("Remote Management must be disabled")
+    """Require plain, scoped Screen Sharing and only Apple's root listener; a Mac that is
+    not set up so refuses the login."""
+    if REMOTE_MANAGEMENT.exists():
+        raise Refused("Remote Management must be disabled")
     disabled = deadline_command(
         ["/bin/launchctl", "print-disabled", "system"], deadline,
         check=True, capture_output=True, text=True,
     ).stdout
     # The map's values are "enabled"/"disabled" on macOS 27 and were false/true before.
     if not re.search(r'"com\.apple\.screensharing"\s*=>\s*(enabled|false)\b', disabled):
-        raise RuntimeError("Screen Sharing must be enabled")
+        raise Refused("Screen Sharing must be enabled")
     group = deadline_command(
         ["/usr/bin/dscl", "-plist", ".", "-read", "/Groups/com.apple.access_screensharing"],
         deadline, check=True, capture_output=True,
@@ -2364,20 +2500,22 @@ def screen_sharing_ready(deadline):
     if (len(nested) != 2 or record.get("dsAttrTypeStandard:NestedGroups") != [nested[1]]
             or record.get("dsAttrTypeStandard:GroupMembership")
             or record.get("dsAttrTypeStandard:GroupMembers")):
-        raise RuntimeError("Screen Sharing must admit only the station group")
-    control = pwd.getpwnam(CONTROL_USER)
-    if grp.getgrnam(STATION_GROUP).gr_gid in os.getgrouplist(CONTROL_USER, control.pw_gid):
-        raise RuntimeError("The control account must not belong to the station group")
+        raise Refused("Screen Sharing must admit only the station group")
+    control = privileged.account(CONTROL_USER)
+    if privileged.group(STATION_GROUP).gr_gid in privileged.memberships(
+        CONTROL_USER, control.pw_gid
+    ):
+        raise Refused("The control account must not belong to the station group")
     listener = deadline_command(
         ["/usr/sbin/lsof", "-nP", "-a", "-iTCP:5900", "-sTCP:LISTEN"], deadline,
         check=False, capture_output=True, text=True,
     )
     rows = [line.split() for line in listener.stdout.splitlines()[1:]]
     if listener.returncode or not rows:
-        raise RuntimeError("Screen Sharing has no listener")
+        raise Refused("Screen Sharing has no listener")
     for row in rows:
         if len(row) < 3 or row[2] != "root":
-            raise RuntimeError("Untrusted Screen Sharing listener")
+            raise Refused("Untrusted Screen Sharing listener")
         if row[:2] == ["launchd", "1"]:
             continue
         executable = deadline_command(
@@ -2386,7 +2524,7 @@ def screen_sharing_ready(deadline):
         ).stdout.strip()
         if executable != ("/System/Library/CoreServices/RemoteManagement/"
                           "screensharingd.bundle/Contents/MacOS/screensharingd"):
-            raise RuntimeError("Untrusted Screen Sharing listener")
+            raise Refused("Untrusted Screen Sharing listener")
 
 
 LOGIN_ATTEMPTS = 2
@@ -2430,12 +2568,15 @@ def session_login(info, deadline):
             [SESSION_PYTHON, "-I", "-c", SESSION_LOGIN], data=payload,
             timeout=time_left(deadline, 20),
         )
-        result = json.loads(output.splitlines()[-1])
-        if code == 0 and isinstance(result, dict) and result.get("authenticated") is True:
+        # The probe's last line is its verdict; third-party output may come before it.
+        lines = output.splitlines()
+        result = strict_json.json_value(lines[-1]) if lines else None
+        verdict = strict_json.flag(result, "authenticated")
+        if code == 0 and verdict is True:
             record.unlink(missing_ok=True)
             return True
-        rejected = isinstance(result, dict) and result.get("authenticated") is False
-    except (ValueError, IndexError, subprocess.TimeoutExpired):
+        rejected = verdict is False
+    except (ValueError, subprocess.TimeoutExpired):
         # Third-party diagnostics and transcripts may contain credentials.
         pass
     if rejected and password_verdict(info, deadline) == "wrong":
@@ -2466,25 +2607,32 @@ def password_verdict(info, deadline):
 
 
 def helper_status(info, deadline):
+    """The station helper's status object through the relay, or None without one.
+
+    The helper runs in the station's session, so its reply is read with ``strict_json``
+    and its members only through the typed accessors.
+    """
     try:
         code, output = control_child(
             ["/usr/local/firm/bin/python3", "-I", RELAY, str(info["station"]), "--status"],
             timeout=time_left(deadline, 12),
         )
-        reply = json.loads(output)
-        if (code == 0 and isinstance(reply, dict) and reply.get("ok") is True
-                and isinstance(reply.get("result"), dict)):
-            return reply["result"]
+        reply = strict_json.json_value(output)
+    except (ValueError, subprocess.TimeoutExpired):
         return None
-    except (ValueError, KeyError, subprocess.TimeoutExpired):
-        return None
+    if code == 0 and strict_json.flag(reply, "ok") is True:
+        return strict_json.mapping(reply, "result")
+    return None
 
 
 def session_ready(info, state):
-    session = (state or {}).get("session", {})
-    return bool(state and state.get("ready") is True and state.get("environment") == "vm-session"
-                and session.get("uid") == info["uid"] and session.get("gui_uid") == info["uid"]
-                and session.get("login_done") is True and session.get("screen_locked") is False)
+    session = strict_json.mapping(state, "session")
+    return (strict_json.flag(state, "ready") is True
+            and strict_json.text(state, "environment") == "vm-session"
+            and strict_json.integer(session, "uid", info["uid"]) == info["uid"]
+            and strict_json.integer(session, "gui_uid", info["uid"]) == info["uid"]
+            and strict_json.flag(session, "login_done") is True
+            and strict_json.flag(session, "screen_locked") is False)
 
 
 def station_session_ensure(info, deadline=None):
@@ -2521,12 +2669,12 @@ def station_session_reset(info):
     verification's to report, so the whole deadline here goes to the new session.
     """
     if os.path.lexists(LEASE_KEYS / info["user"]):
-        raise RuntimeError("Remove the station lease key before resetting its session")
+        raise Refused("Remove the station lease key before resetting its session")
     if station_kill_sessions(info)["remaining"]:
-        raise RuntimeError("Station SSH sessions did not end")
+        raise Refused("Station SSH sessions did not end")
     unmount_drive(info)
     if station_drive_mounted(info):
-        raise RuntimeError("Station drive did not unmount")
+        raise Refused("Station drive did not unmount")
     # One deadline bounds the bootout, the wait for the session to end and the new
     # login; the host's SESSION_RESET_RPC_TIMEOUT is set above it.
     deadline = time.monotonic() + 80
@@ -2540,7 +2688,7 @@ def station_session_reset(info):
         if result.returncode:
             break
         if time.monotonic() >= ended:
-            raise RuntimeError("Station GUI session did not end")
+            raise Refused("Station GUI session did not end")
         time.sleep(0.2)
     return {**station_session_ensure(info, deadline), "reset": True}
 
@@ -2550,7 +2698,7 @@ def station_session_reset(info):
 
 def sysctl_number(name):
     try:
-        output = subprocess.run(
+        output = privileged.run(
             ["/usr/sbin/sysctl", "-n", name], capture_output=True, text=True, check=False
         )
         return int(output.stdout.strip())
@@ -2562,7 +2710,7 @@ def memory_statistics():
     """Page size, compressor pages and cumulative swapouts as ``vm_stat`` reports them."""
     page_size, values = None, {}
     try:
-        output = subprocess.run(
+        output = privileged.run(
             ["/usr/bin/vm_stat"], capture_output=True, text=True, check=False
         ).stdout
     except OSError:
@@ -2586,7 +2734,7 @@ def memory_statistics():
 
 def disk_usage(path):
     try:
-        info = os.statvfs(path)
+        info = privileged.volume(path)
     except OSError:
         return {"disk_used_bytes": None, "disk_total_bytes": None}
     return {
@@ -2696,6 +2844,79 @@ STATION_WORKERS = {
         info, entries, deadline, publish,
     ),
 }
+# No count or size a station reports exceeds a file offset's largest.
+COUNT_LIMIT = 2**63 - 1
+
+
+def tally(value):
+    """A reclaim count: entries and bytes, each a non-negative integer."""
+    return (strict_json.integer(value, "count", COUNT_LIMIT) is not None
+            and strict_json.integer(value, "bytes", COUNT_LIMIT) is not None)
+
+
+def reclaim_result(report):
+    """The reclaim report ``reclaim_station_files`` publishes, partial or final."""
+    categories = strict_json.mapping(report, "categories")
+    return (
+        all(strict_json.flag(report, key) is not None
+            for key in ("refused", "completed", "timed_out"))
+        and ("reason" not in report or strict_json.text(report, "reason") is not None)
+        and categories is not None
+        and all(
+            tally(counts) and strict_json.mapping(counts, "skipped") is not None
+            and all(tally(skipped) for skipped in counts["skipped"].values())
+            for counts in categories.values()
+        )
+    )
+
+
+def cleanup_result(result, errors):
+    """A cleanup worker's acknowledgement: whether it completed, and its ``errors``."""
+    return (strict_json.flag(result, "completed") is not None
+            and isinstance(result.get("errors"), errors))
+
+
+# What each of STATION_WORKERS reports, checked by worker_result as it enters.
+WORKER_RESULTS = {
+    "drive-mounted": lambda result: type(result) is bool,
+    "directories": lambda result: type(result) is bool,
+    "launch-agents": lambda result: (
+        isinstance(result, list) and all(isinstance(name, str) for name in result)
+    ),
+    # Whether the path is trusted, and the fingerprint a cache may keep, or None.
+    "trust": lambda result: (
+        isinstance(result, list) and len(result) == 2 and type(result[0]) is bool
+        and (result[1] is None or isinstance(result[1], list))
+    ),
+    "reclaim": reclaim_result,
+    "remove-agents": lambda result: (
+        cleanup_result(result, dict)
+        and all(isinstance(error, dict) for error in result["errors"].values())
+    ),
+    "kill": lambda result: (
+        cleanup_result(result, list) and all(isinstance(error, dict) for error in result["errors"])
+    ),
+}
+
+
+def serve(requests, replies):
+    """Answer the one request read from ``requests`` on ``replies``, both binary streams.
+
+    The reply is one ``ok``/``error`` JSON line, an error only for this controller's own
+    ``Refused``. Anything else is raised: no reply is written, and the exit status and
+    the traceback on stderr say what failed.
+    """
+    raw = requests.read(2 * LIMIT + 1)
+    if len(raw) > 2 * LIMIT:
+        raise ValueError("Request is too large")
+    try:
+        reply = {"ok": True, "result": dispatch(json.loads(raw))}
+    except Refused as exc:
+        reply = {"ok": False, "error": str(exc)}
+        if exc.code is not None:
+            reply["code"] = exc.code
+    replies.write((json.dumps(reply) + "\n").encode())
+    replies.flush()
 
 
 def main():
@@ -2704,20 +2925,11 @@ def main():
     if subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.hv_vmm_present"]).strip() != b"1":
         raise RuntimeError("Refusing to run the guest controller on a physical Mac")
     os.umask(0o077)
-    try:
-        raw = sys.stdin.buffer.read(2 * LIMIT + 1)
-        if len(raw) > 2 * LIMIT:
-            raise ValueError("Request is too large")
-        request = json.loads(raw)
-        result = dispatch(request)
-        reply = {"ok": True, "result": result}
-    except Exception as exc:
-        reply = {"ok": False, "error": str(exc)}
-    print(json.dumps(reply))
+    serve(sys.stdin.buffer, sys.stdout.buffer)
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == [STATION_WORKER]:
-        run_station_worker()
+        run_station_worker(sys.stdin.buffer, sys.stdout.buffer)
     else:
         main()

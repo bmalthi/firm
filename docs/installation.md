@@ -385,8 +385,11 @@ Firm does not fetch it through npm. The guest package pins CLI 1.5.11.
 host-owned profile. The default credential is
 `~/.config/firm-runtime/credentials/ACCOUNT-agy/home/.gemini/antigravity-cli/antigravity-oauth-token`.
 An explicit `--auth-file PATH` must be absolute and end in
-`home/.gemini/antigravity-cli/antigravity-oauth-token`; that profile's `home`
-must not be the owner's own HOME. Firm does not import ordinary AGY HOME,
+`home/.gemini/antigravity-cli/antigravity-oauth-token`. Every directory of the profile,
+from the one holding `home` down to the token's, must be owner-only: Firm creates the
+missing ones that way and refuses, never changes, one that is open to others. The
+directory holding `home` must not be or contain the owner's own HOME, however that is
+spelled. Firm does not import ordinary AGY HOME,
 `.gemini`, API keys, or keyring credentials. On macOS, host login and renewal run
 under a macOS sandbox that blocks the `security` tool, so the CLI keeps its
 credentials in the profile's token file and shows no Keychain dialog.

@@ -15,29 +15,48 @@ import re
 import shutil
 import signal
 import subprocess
-import tarfile
 import tempfile
 import time
-import unicodedata
 import uuid
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import yaml
 
 from . import linux_base
-from .commands import Commands, VMStateError, lima_status, parse_lima_list, resize_instance
-from .guest_control import GuestControl, lifecycle, read_record, save
+from .commands import (
+    CommandError,
+    Commands,
+    VMStateError,
+    lima_status,
+    parse_lima_list,
+    resize_instance,
+)
+from .errors import HOST_FAILURES, Attempts, RequestRefused, SandboxError, SandboxUnavailable
+from .export_unpack import StreamBroken, unpack
+from .guest_control import (
+    GuestControl,
+    controller_digest,
+    controller_files,
+    files_intact,
+    lifecycle,
+    read_record,
+    save,
+    staged_install,
+)
+from .guest_results import LINUX as LINUX_RESULTS
 from .host_network import HostNetwork
 from .host_paths import (
-    UnsafePrivateFile,
+    UnsafeDirectory,
     atomic_write_bytes,
     atomic_write_text,
     private_directory,
     read_private_text,
 )
 from .lima_paths import lima_paths
+from .linux_vm_guest import UNSETTLED
 from .models import VMSettings
+from .packet_policy import usernet_subnet
 from .release import release_identifier
 
 INSTANCE = "linux"
@@ -92,9 +111,9 @@ class _BoundaryStream:
     def read(self, size=-1):
         if time.monotonic() - self.checked >= EXPORT_BOUNDARY_INTERVAL:
             if not self.network.ready():
-                raise RuntimeError("VM network boundary was lost during the export")
+                raise SandboxUnavailable("VM network boundary was lost during the export")
             if shutil.disk_usage(self.destination).free < EXPORT_FREE_SPACE_RESERVE:
-                raise RuntimeError(
+                raise SandboxUnavailable(
                     f"Export stopped: less than {EXPORT_FREE_SPACE_RESERVE // 1024**3} GiB "
                     f"is free on the volume holding {self.destination}"
                 )
@@ -105,8 +124,6 @@ class _BoundaryStream:
 def _validate_image(path: Path) -> dict:
     try:
         config = yaml.safe_load(read_private_text(path))
-    except UnsafePrivateFile:
-        raise ValueError("Linux VM image must be an owner-controlled regular file") from None
     except (OSError, ValueError, yaml.YAMLError) as exc:
         raise ValueError("Unable to read the Linux VM image configuration") from exc
     if not isinstance(config, dict):
@@ -139,6 +156,8 @@ class LinuxVM(GuestControl):
 
     guest_instance = INSTANCE
     guest_controller_command = CONTROLLER_COMMAND
+    guest_codes = frozenset({UNSETTLED})
+    guest_results = LINUX_RESULTS
 
     def __init__(
         self,
@@ -147,7 +166,11 @@ class LinuxVM(GuestControl):
         limactl: str | None = None,
     ):
         if settings.root.is_symlink():
-            raise ValueError("VM root must not be a symlink")
+            # The firm's directory as the host finds it, not an argument built wrongly.
+            raise UnsafeDirectory(
+                f"Unsafe host state directory: {settings.root} must be a real directory, "
+                "not a link"
+            )
         self.settings = settings
         self.root = settings.root
         self.firm_locks = settings.firm_locks
@@ -160,13 +183,20 @@ class LinuxVM(GuestControl):
         self.provision_log = self.root / "provision.log"
         self.lima = limactl or shutil.which("limactl")
         if not self.lima:
-            raise RuntimeError("Lima is not installed")
+            raise SandboxUnavailable("Lima is not installed")
         # A stable private /24 per firm so Lima's network and the packet policy agree.
         subnet_octet = 16 + int(hashlib.sha256(str(self.root).encode()).hexdigest()[:4], 16) % 200
         self.subnet = f"192.168.{subnet_octet}.0/24"
         if self.record.exists():
             # A stopped firm can move; its retained guest keeps its original network.
-            self.subnet = self._state()["subnet"]
+            recorded = self._state()
+            subnet = recorded.get("subnet") if isinstance(recorded, dict) else None
+            try:
+                self.subnet = usernet_subnet(subnet)
+            except ValueError:
+                raise SandboxUnavailable(
+                    f"Linux VM record names no private IPv4 /24 subnet: {self.record}"
+                ) from None
         env = {**os.environ, "LIMA_HOME": str(self.paths.home), "FIRM_REAL_LIMACTL": self.lima}
         for key in tuple(env):
             if "proxy" in key.lower():
@@ -194,11 +224,11 @@ class LinuxVM(GuestControl):
     def _running(self) -> bool:
         if not self.paths.instance.exists():
             if self.paths.has_live_processes():
-                raise RuntimeError("VM runtime is missing while its host process is alive")
+                raise SandboxUnavailable("VM runtime is missing while its host process is alive")
             return False
         rows = parse_lima_list(self._lima("list", "--json", INSTANCE).stdout)
         if len(rows) != 1 or rows[0].get("name") != INSTANCE:
-            raise RuntimeError("Could not determine Linux VM state")
+            raise SandboxUnavailable("Could not determine Linux VM state")
         status = lima_status(rows[0])
         if status not in ("running", "stopped"):
             raise VMStateError(status)
@@ -214,9 +244,9 @@ class LinuxVM(GuestControl):
         # This digest records the template the retained VM was created from.
         # New VMs may use a different template.
         if state.get("firm_id") != self.settings.firm_id:
-            raise ValueError("VM record belongs to another firm identity")
+            raise RequestRefused("VM record belongs to another firm identity")
         if state.get("subnet") != self.subnet:
-            raise ValueError("Use the recorded Linux VM subnet")
+            raise RequestRefused("Use the recorded Linux VM subnet")
         if (
             state.get("cpus") != self.settings.cpus
             or state.get("memory_gib") != self.settings.memory_gib
@@ -242,18 +272,16 @@ class LinuxVM(GuestControl):
             config = yaml.safe_load(read_private_text(path))
         except FileNotFoundError:
             config = {}
-        except UnsafePrivateFile:
-            raise ValueError("Unsafe Lima network definition") from None
         except (OSError, ValueError, yaml.YAMLError) as exc:
-            raise ValueError("Invalid Lima network definition") from exc
+            raise SandboxUnavailable("Invalid Lima network definition") from exc
         if not isinstance(config, dict):
-            raise ValueError("Invalid Lima network definition")
+            raise SandboxUnavailable("Invalid Lima network definition")
         networks = config.setdefault("networks", {})
         if not isinstance(networks, dict):
-            raise ValueError("Invalid Lima network definitions")
+            raise SandboxUnavailable("Invalid Lima network definitions")
         usernet = networks.setdefault("user-v2", {})
         if not isinstance(usernet, dict):
-            raise ValueError("Invalid Lima user-v2 network definition")
+            raise SandboxUnavailable("Invalid Lima user-v2 network definition")
         usernet.update(
             {
                 "mode": "user-v2",
@@ -273,11 +301,11 @@ class LinuxVM(GuestControl):
         if self.record.exists():
             self._validate_existing()
             if not self.instance.exists():
-                raise RuntimeError("Linux VM record exists but its VM is missing")
+                raise SandboxUnavailable("Linux VM record exists but its VM is missing")
             self._prepare_network_definition()
             return
         if self.instance.exists() or self.paths.instance.exists():
-            raise RuntimeError("Incomplete Linux VM exists; inspect it before recovery")
+            raise SandboxUnavailable("Incomplete Linux VM exists; inspect it before recovery")
         base = linux_base.base_image(self.lima, checkpoint)
         self._lima(
             "create",
@@ -293,7 +321,7 @@ class LinuxVM(GuestControl):
             timeout=600,
         )
         if self._running():
-            raise RuntimeError("New Linux VM unexpectedly started during creation")
+            raise SandboxUnavailable("New Linux VM unexpectedly started during creation")
         self.paths.adopt_stopped_instance()
         self._prepare_network_definition()
         save(
@@ -315,23 +343,22 @@ class LinuxVM(GuestControl):
             },
         )
 
-    def _controller_intact(self, content: bytes) -> bool:
-        """Whether the guest still holds the controller the host recorded installing.
+    def _controller_intact(self, files: dict[str, bytes]) -> bool:
+        """Whether the guest still holds the controller files the host recorded installing.
 
         Power loss before the install reaches disk can leave an empty controller.
-        Verify the guest file before trusting the recorded digest so the next boot
+        Verify the guest files before trusting the recorded digest so the next boot
         repairs an incomplete install.
         """
-        result = self._shell("/usr/bin/sha256sum", CONTROLLER, check=False, timeout=30)
-        installed = result.stdout.decode(errors="replace").split()
-        return result.returncode == 0 and installed[:1] == [hashlib.sha256(content).hexdigest()]
+        result = self._shell("/usr/bin/sha256sum", *files, check=False, timeout=30)
+        return result.returncode == 0 and files_intact(result.stdout, files)
 
     def _install_controller(self) -> None:
-        source = Path(__file__).with_name("linux_vm_guest.py")
-        content = source.read_bytes()
-        digest = hashlib.sha256(content + Path(__file__).read_bytes()).hexdigest()
+        # The controller, and beside it the decoder it loads by path, both root-owned.
+        files = controller_files(Path(__file__).with_name("linux_vm_guest.py"), CONTROLLER)
+        digest = controller_digest(files, Path(__file__))
         recorded = self._state().get("controller_digest") == digest
-        if recorded and self._controller_intact(content):
+        if recorded and self._controller_intact(files):
             return
         # A schema/code change requires stopped roles; setup runs on a fresh VM or before
         # the next launch after guest controller updates. A controller that did not survive
@@ -341,30 +368,33 @@ class LinuxVM(GuestControl):
             and self._state().get("ready")
             and any(r["running"] for r in self._rpc("runs"))
         ):
-            raise RuntimeError("Stop running roles before updating the guest controller")
+            raise RequestRefused("Stop running roles before updating the guest controller")
         # The control user's private directory prevents another role from swapping
         # the controller between checksum verification and the privileged install.
         staging = self._shell(
             "/usr/bin/mktemp", "-d", "/tmp/firm-controller.XXXXXXXXXX", timeout=30,
         ).stdout.decode().strip()
         if not re.fullmatch(r"/tmp/firm-controller\.[A-Za-z0-9]{10}", staging):
-            raise RuntimeError("Invalid controller staging directory")
-        staged = f"{staging}/controller.py"
+            raise SandboxUnavailable("Invalid controller staging directory")
+        staged = {path: f"{staging}/{PurePosixPath(path).name}" for path in files}
         try:
-            with tempfile.NamedTemporaryFile(suffix=".py") as snapshot:
-                snapshot.write(content)
-                snapshot.flush()
-                self._lima("copy", snapshot.name, f"{INSTANCE}:{staged}")
+            for path, content in files.items():
+                with tempfile.NamedTemporaryFile(suffix=".py") as snapshot:
+                    snapshot.write(content)
+                    snapshot.flush()
+                    self._lima("copy", snapshot.name, f"{INSTANCE}:{staged[path]}")
+            installs = staged_install(
+                files, staged, checksum="sha256sum", install="install", group="root"
+            )
             script = f"""set -eu
-printf '%s\\n' '{hashlib.sha256(content).hexdigest()}  {staged}' | sha256sum --check --status
 install -d -m 755 -o root -g root /usr/local/libexec /etc/sudoers.d
-install -m 755 -o root -g root {staged} {CONTROLLER}
+{installs}
 install -d -m 700 -o root -g root /var/lib/firm
 printf '%s\\n' "${{SUDO_USER:?}} ALL=(root) NOPASSWD: {" ".join(CONTROLLER_COMMAND)}" \\
     > /etc/sudoers.d/firm
 chmod 440 /etc/sudoers.d/firm
 visudo -cf /etc/sudoers.d/firm
-rm -f {staged}
+rm -f {" ".join(staged.values())}
 # QUIET_CONTROLLER_SUDO explains what this rule drops and why sudoers cannot.
 cat > /etc/rsyslog.d/10-firm.conf <<'RSYSLOG'
 {QUIET_CONTROLLER_SUDO}
@@ -405,7 +435,7 @@ sync
                 timeout=30,
             )
             if marker.returncode:
-                raise RuntimeError("Linux guest provisioning did not complete")
+                raise SandboxUnavailable("Linux guest provisioning did not complete")
         dependencies = self._shell(
             "/bin/bash",
             "-c",
@@ -414,7 +444,7 @@ sync
             timeout=30,
         )
         if dependencies.returncode:
-            raise RuntimeError(
+            raise SandboxUnavailable(
                 "Linux VM is missing required runtime or file-server dependencies"
             )
 
@@ -433,13 +463,9 @@ sync
             if not result.stdout:
                 return "its guest logs could not be copied to the host"
             atomic_write_bytes(self.provision_log, result.stdout)
-        except (OSError, RuntimeError, subprocess.SubprocessError):
+        except (SandboxError, *HOST_FAILURES):
             return "its guest logs could not be copied to the host"
         return f"its guest logs are in {self.provision_log}"
-
-    def _check_run(self, run) -> None:
-        if run.vm_generation != self._state()["generation"]:
-            raise ValueError("Run belongs to a discarded VM generation")
 
     @lifecycle(exclusive=True)
     def up(self, *, checkpoint=lambda: None) -> dict:
@@ -453,7 +479,7 @@ sync
             # filter. Stop that NIC before rebuilding the boundary.
             self._lima("stop", "--force", "--tty=false", INSTANCE)
             if self._running():
-                raise RuntimeError("Linux VM shutdown was not confirmed")
+                raise SandboxUnavailable("Linux VM shutdown was not confirmed")
             self.paths.preserve_logs()
             running = False
         if not running:
@@ -469,34 +495,45 @@ sync
                 # Lima's own startup wait is ten minutes; never cut it shorter.
                 self._lima("start", "--tty=false", INSTANCE, timeout=600)
                 if not self._running():
-                    raise RuntimeError("Linux VM startup was not confirmed")
+                    raise SandboxUnavailable("Linux VM startup was not confirmed")
                 self.paths.mark_running()
                 self.paths.synchronize()
                 if not self.network.ready():
-                    raise RuntimeError("Linux VM network filter is not attached")
+                    raise SandboxUnavailable("Linux VM network filter is not attached")
                 self._verify_guest_ready(require_provision_marker=provisioning_pending)
             except BaseException as exc:
                 # Whatever failed a first boot, including Lima's own start timing out
                 # while provisioning still ran, its guest logs are taken before power-off.
-                # The power-off follows even when the copy itself is interrupted.
+                # Every step of the power-off is attempted, whatever an earlier one raised,
+                # the copy's own interruption included.
+                cleanup = Attempts("The failed boot's power-off did not finish")
                 kept = None
-                try:
-                    try:
-                        if started and provisioning_pending and isinstance(exc, Exception):
-                            kept = self._keep_provision_log()
-                    finally:
-                        try:
-                            self._lima("stop", "--force", "--tty=false", INSTANCE, check=False)
-                        finally:
-                            self.paths.preserve_logs()
-                            self.network.stop()
-                except BaseException as cleanup:
-                    # A failing power-off must not hide where the first boot's logs went.
-                    if kept is not None:
-                        cleanup.add_note(f"First boot failed: {exc}; {kept}")
-                    raise
+                if started and provisioning_pending and isinstance(exc, Exception):
+                    with cleanup.step():
+                        kept = self._keep_provision_log()
+                with cleanup.step():
+                    self._lima("stop", "--force", "--tty=false", INSTANCE, check=False)
+                with cleanup.step():
+                    self.paths.preserve_logs()
+                with cleanup.step():
+                    self.network.stop()
+                failure = exc
                 if kept is not None:
-                    raise RuntimeError(f"{exc}; {kept}; retry firm start") from exc
+                    if isinstance(exc, (SandboxUnavailable, *HOST_FAILURES)):
+                        failure = SandboxUnavailable(f"{exc}; {kept}; retry firm start")
+                    else:
+                        exc.add_note(f"First boot failed; {kept}")
+                try:
+                    # The power-off's failures are a note on the failed boot.
+                    cleanup.finish(after=failure)
+                except BaseException as defect:
+                    # A defect in it surfaces as itself, the failed boot its context; where
+                    # the first boot's logs went stays on it.
+                    if kept is not None:
+                        defect.add_note(f"First boot failed: {exc}; {kept}")
+                    raise
+                if failure is not exc:
+                    raise failure from exc
                 raise
             finally:
                 self.network.paths["pid"].unlink(missing_ok=True)
@@ -548,11 +585,13 @@ sync
                 else:
                     try:
                         self._lima("stop", "--tty=false", INSTANCE, timeout=120)
-                    except (RuntimeError, subprocess.TimeoutExpired):
+                    except (CommandError, subprocess.TimeoutExpired):
+                        # Lima's graceful stop failed or did not finish: power it off.
                         self._lima("stop", "--force", "--tty=false", INSTANCE, timeout=120)
             try:
                 self.paths.verify_stopped(self._running)
-            except (VMStateError, RuntimeError):
+            except SandboxError:
+                # The stop is not confirmed (Lima's Broken state among the reasons).
                 if broken:
                     raise
                 self._lima("stop", "--force", "--tty=false", INSTANCE, timeout=120, check=False)
@@ -571,7 +610,7 @@ sync
         """
         try:
             result = self._shell("/bin/sync", check=False, timeout=timeout)
-        except (OSError, RuntimeError, subprocess.SubprocessError):
+        except (SandboxError, *HOST_FAILURES):
             return False
         return result.returncode == 0
 
@@ -581,66 +620,37 @@ sync
             # Lima's stop and the filter's control socket both act on whatever the
             # runtime holds, so nothing is sent into one that may be another firm's.
             self.paths.verify_runtime()
-        except RuntimeError as exc:
-            raise RuntimeError("Linux VM emergency shutdown requires attention") from exc
-        errors = []
+        except SandboxError as exc:
+            raise SandboxUnavailable("Linux VM emergency shutdown requires attention") from exc
+        attempts = Attempts("Linux VM emergency shutdown requires attention")
         if self.paths.instance.exists() or self.paths.has_live_processes():
-            try:
+            with attempts.step():
                 # Do not let Lima consume a stale marker left by an interrupted launch.
                 self.network.paths["pid"].unlink(missing_ok=True)
                 self._lima("stop", "--force", "--tty=false", INSTANCE, timeout=60, check=False)
-            except BaseException as exc:
-                errors.append(exc)
-            try:
+            with attempts.step():
                 self.paths.verify_stopped(self._running)
                 self.paths.mark_stopped()
-            except BaseException as exc:
-                errors.append(exc)
-        try:
+        with attempts.step():
             self.network.stop()
-        except BaseException as exc:
-            errors.append(exc)
-        if errors:
-            raise RuntimeError("Linux VM emergency shutdown requires attention") from errors[0]
+        attempts.finish()
         return self.status()
 
     @lifecycle()
-    def export(self, destination: Path, *, root: str, homes: bool) -> list[str]:
+    def export(self, destination: Path, *, root: str, homes: bool) -> list[dict]:
         """Unpack the guest controller's ``export`` tar stream under ``destination``.
 
-        The guest's files are role-written, so every member passes the ``data``
-        extraction filter; a member it refuses (an absolute or escaping link, a device)
-        is skipped and its name returned. So is a later member whose name differs from an
-        earlier one only in case or Unicode normalization: on a case-insensitive host
-        volume it would overwrite that file. Anything under a refused member is refused
-        too. A stream that ends before the guest controller exits successfully is an
-        error, not a shorter export.
+        ``export_unpack`` makes every write: only ``drive/`` (and ``homes/`` with
+        ``homes``) is unpacked, and each member the host volume cannot store as sent is
+        refused and returned with its reason. ``destination`` should hold nothing else.
+        A stream that ends before the guest controller exits successfully is an error,
+        not a shorter export.
         """
         if not self.network.ready():
-            raise RuntimeError("VM network boundary is unavailable; stop the VM")
+            raise SandboxUnavailable("VM network boundary is unavailable; stop the VM")
         # Launched directly, not through _lima, so check the runtime it acts on here.
         self.paths.verify_runtime()
-        refused, unpacked, denied = [], {}, set()
-
-        def data(member, path):
-            # extractall calls this again for each directory when it sets its times,
-            # so only a different name under the same key is a collision, and a member
-            # already unpacked stays kept whatever was refused after it.
-            key = unicodedata.normalize("NFD", member.name).casefold()
-            parents = key.split("/")[:-1]
-            if unpacked.get(key) == member.name or not any(
-                "/".join(parents[: i + 1]) in denied for i in range(len(parents))
-            ):
-                try:
-                    filtered = tarfile.data_filter(member, path)
-                except tarfile.FilterError:
-                    filtered = None
-                if filtered is not None and unpacked.setdefault(key, member.name) == member.name:
-                    return filtered
-            refused.append(member.name)
-            denied.add(key)
-            return None
-
+        trees = ("drive", "homes") if homes else ("drive",)
         argv = [
             self.lima,
             "shell",
@@ -655,7 +665,8 @@ sync
         with tempfile.TemporaryFile() as stdin, tempfile.TemporaryFile() as diagnostics:
             stdin.write(json.dumps(request).encode())
             stdin.seek(0)
-            process = subprocess.Popen(
+            # Started as every guest controller call is, through the driver's one seam.
+            process = (self.popen_factory or subprocess.Popen)(
                 argv,
                 stdin=stdin,
                 stdout=subprocess.PIPE,
@@ -663,20 +674,17 @@ sync
                 env=self.commands.env,
                 start_new_session=True,
             )
-            unreadable = None
+            refused, unreadable = [], None
             stream = _BoundaryStream(process.stdout, self.network, destination)
             try:
                 try:
-                    with tarfile.open(fileobj=stream, mode="r|") as archive:
-                        archive.extractall(destination, filter=data)
-                    while stream.read(65536):
-                        pass  # the archive's trailing record padding
-                except tarfile.ReadError as exc:
+                    refused = unpack(stream, destination, trees)
+                except StreamBroken as exc:
                     unreadable = exc  # the guest's exit status explains a broken stream
                 try:
                     code = process.wait(timeout=EXPORT_EXIT_TIMEOUT)
                 except subprocess.TimeoutExpired:
-                    raise RuntimeError("Guest export did not exit after its stream") from None
+                    raise SandboxUnavailable("Guest export did not exit after its stream") from None
             finally:
                 process.stdout.close()
                 if process.poll() is None:
@@ -686,7 +694,7 @@ sync
             if code or unreadable:
                 diagnostics.seek(0)
                 detail = diagnostics.read()[-16384:].decode(errors="replace").strip()
-                raise RuntimeError(f"Guest export failed: {detail or unreadable}")
+                raise SandboxUnavailable(f"Guest export failed: {detail or unreadable}")
         return refused
 
     @lifecycle(exclusive=True)
@@ -698,7 +706,7 @@ sync
         if self.instance.exists():
             self._lima("delete", "--force", "--tty=false", INSTANCE, timeout=120)
         if self.paths.instance.exists():
-            raise RuntimeError("Linux VM was not removed")
+            raise SandboxUnavailable("Linux VM was not removed")
         self.paths.remove_instance()
         self.record.unlink(missing_ok=True)
         return {"removed": True}

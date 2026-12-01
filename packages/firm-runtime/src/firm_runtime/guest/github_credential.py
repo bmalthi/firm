@@ -5,24 +5,26 @@ repository the command targets and execs the real gh with GH_TOKEN. The activati
 is read from the run's credentials directory, never from the environment.
 """
 
-import json
 import os
 import re
+import runpy
 import subprocess
 import sys
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
+
+if __package__:  # The host imports this module; the sandbox runs it beside its staged helper.
+    from . import guest_support
+else:
+    guest_support = SimpleNamespace(
+        **runpy.run_path(str(Path(__file__).with_name("guest-support")))
+    )
+strict_json = guest_support.strict_json
 
 GH = "/usr/bin/gh"
 REPOSITORY = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}")
 REMOTE_PREFIXES = ("https://github.com/", "ssh://git@github.com/", "git@github.com:", "github.com/")
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 def repository(value):
@@ -44,20 +46,12 @@ def fetch(repo):
     if repo is not None:
         url += "?" + urllib.parse.urlencode({"repo": repo})
     token = (Path(os.environ["FIRM_CREDENTIALS_DIR"]) / "activation-token").read_text().strip()
-    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
-    try:
-        with urllib.request.build_opener(_NoRedirect).open(request, timeout=20) as response:
-            status, raw = 200, response.read(65536)
-    except urllib.error.HTTPError as exc:
-        status, raw = exc.code, exc.read(65536)
-    except OSError:
-        return 503, {}
-    try:
-        body = json.loads(raw)
-    except ValueError:
-        body = None
-    if not isinstance(body, dict) or (status == 200 and not isinstance(body.get("token"), str)):
-        return (503 if status == 200 else status), {}
+    status, body = guest_support.call_host(url, token, timeout=20)
+    issued = status == 200 and (
+        strict_json.text(body, "token") and strict_json.number(body, "expires_at") is not None
+    )
+    if status is None or body is None or (status == 200 and not issued):
+        return (503 if status in (None, 200) else status), {}
     return status, body
 
 

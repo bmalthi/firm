@@ -11,7 +11,9 @@ import sqlite3
 from collections import Counter
 from dataclasses import dataclass
 
+from firm_sandbox import SandboxError
 from firm_sandbox.file_grants import in_line
+from firm_sandbox.strict_json import json_value
 
 from .errors import FirmError
 from .prompt_resources import render
@@ -170,8 +172,8 @@ class Discovery:
             raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
             if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != cursor:
                 raise ValueError
-            payload = json.loads(raw)
-        except (ValueError, TypeError, json.JSONDecodeError):
+            payload = json_value(raw)  # A role sent it back: untrusted.
+        except (ValueError, TypeError):
             raise FirmError("invalid discovery continuation") from None
         if not isinstance(payload, dict):
             raise FirmError("invalid discovery continuation")
@@ -230,7 +232,8 @@ class Discovery:
         elif line and references.get("drive") and self.files is not None:
             try:
                 path = workspace_path(self.files, target["employee_id"])
-            except (ValueError, OSError):
+            except SandboxError:
+                # The file server's ledger cannot be read: the path is not offered.
                 path = None
             if path is not None:
                 workspace = f"{references['drive']}/{path}"

@@ -159,14 +159,32 @@ def test_main_builds_into_a_removed_temporary_directory(monkeypatch):
     assert "Console browser acceptance" not in seen["names"]
 
 
+def test_main_gives_the_browser_check_a_new_removed_evidence_directory(monkeypatch):
+    seen = {}
+
+    def record(checks, *, root, required):
+        browser = next(item for item in checks if item.name == "Console browser acceptance")
+        seen["evidence"] = Path(browser.command[-1])
+        seen["parent"] = seen["evidence"].parent.is_dir()
+        seen["existed"] = seen["evidence"].exists()
+        return 0
+
+    monkeypatch.setattr(check, "run_checks", record)
+    assert check.main(["--browser"]) == 0
+    assert seen["parent"] and not seen["existed"]  # The check's Verdict refuses an old one.
+    assert not seen["evidence"].parent.exists()
+    assert not seen["evidence"].is_relative_to(check.ROOT)
+
+
 def test_browser_check_is_opt_in_and_probes_offline_playwright(tmp_path):
     assert "Console browser acceptance" not in {item.name for item in check._commands()}
     browser = next(
-        item for item in check._commands(browser=True) if item.name == "Console browser acceptance"
+        item for item in check._commands(browser=True, evidence_dir=tmp_path / "evidence")
+        if item.name == "Console browser acceptance"
     )
     assert browser.command == (
         "uv", "run", "--locked", "--offline", "--with", "playwright", "python",
-        "tools/acceptance/console_browser.py",
+        "-m", "tools.acceptance.console_browser", "--evidence", str(tmp_path / "evidence"),
     )
     assert browser.optional_probe[:8] == (
         "uv", "run", "--locked", "--offline", "--with", "playwright", "python", "-c",

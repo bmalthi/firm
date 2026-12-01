@@ -696,6 +696,23 @@ def test_llm_routes_refuse_malformed_or_oversized_bodies_before_the_service(
                 ("not-an-object", b"[]", {}),
                 ("long-integer", b'{"n":' + b"9" * 5000 + b"}", {}),
                 ("deep-nesting", b"[" * 10000 + b"]" * 10000, {}),
+                # Valid to a plain decoder, refused by the one for untrusted JSON.
+                ("nan", b'{"provider":"claude","exit_code":0,"logs":"","n":NaN}', {}),
+                ("overflow", b'{"provider":"claude","exit_code":0,"logs":"","n":1e999}', {}),
+                ("duplicate-key",
+                 b'{"provider":"claude","provider":"codex","exit_code":0,"logs":"",'
+                 b'"logs":""}', {}),
+                # Each member is read by its typed accessor before the service sees it.
+                ("ill-typed", {
+                    "/llm/start": b'{"provider":"claude","resumed":"yes"}',
+                    "/llm/heartbeat": b'{"progress":1}',
+                    "/llm/finish": b'{"exit_code":0,"logs":"","reason":[]}',
+                }[path], {}),
+                ("lone-surrogate", {
+                    "/llm/start": b'{"provider":"\\ud800"}',
+                    "/llm/heartbeat": b'{"progress":"\\ud800"}',
+                    "/llm/finish": b'{"exit_code":0,"logs":"\\ud800"}',
+                }[path], {}),
             ):
                 response = await client.post(
                     path, content=content, headers={**auth, **headers}
@@ -788,7 +805,7 @@ def test_route_errors_are_classified_by_type_not_message(tmp_path, monkeypatch, 
                 ("GET", "/github/token", None),
                 ("POST", "/llm/start", {"provider": "claude"}),
                 ("POST", "/llm/heartbeat", {}),
-                ("POST", "/llm/finish", {}),
+                ("POST", "/llm/finish", {"exit_code": 0, "logs": ""}),
             ):
                 response = await client.request(method, path, headers=headers, json=body)
                 assert response.status_code == status, path

@@ -9,11 +9,10 @@ execution profiles and can override any choice by routing the role.
 from __future__ import annotations
 
 import copy
-import json
 import logging
 import threading
-from collections.abc import Callable
-from typing import Any
+
+from firm_sandbox.strict_json import json_prefix
 
 from . import analysis_history, guidance
 from .errors import FirmError
@@ -260,14 +259,14 @@ def _extract_json_object(text: str) -> dict:
 
     Models wrap the object in prose or a code fence and sometimes quote an example
     first, so each ``{`` is decoded on its own rather than spanning first to last brace.
+    The reply is untrusted model output, decoded only by ``json_prefix``.
     """
-    decoder = json.JSONDecoder()
     first = None
     index = text.find("{")
     while index != -1:
         try:
-            value, end = decoder.raw_decode(text, index)
-        except json.JSONDecodeError:
+            value, end = json_prefix(text, index)
+        except ValueError:
             index = text.find("{", index + 1)
             continue
         if _REPLY_KEYS & value.keys():
@@ -309,8 +308,6 @@ class Levels:
 
     def __init__(self, runtime):
         self.runtime, self.store = runtime, runtime.store
-        # A provider-free chooser for controlled execution and tests.
-        self.chooser: Callable[[str], dict[str, Any]] | None = None
         self._inflight: set[str] = set()
         self._threads: set[threading.Thread] = set()
         # Uncharged waits for an isolated slot: when each began, and when to try again.
@@ -347,7 +344,7 @@ class Levels:
         )
 
     def can_select(self) -> bool:
-        return self.chooser is not None or self.runtime.summary_service.provider is not None
+        return self.runtime.summary_service.provider is not None
 
     @staticmethod
     def _due(record, now):
@@ -373,8 +370,6 @@ class Levels:
         Called under ``self._lock``. A decision that has already waited out the
         pending-age cap still starts, so that it either gets a slot or falls back.
         """
-        if self.chooser is not None:
-            return candidates
         overdue = [
             e for e in candidates
             if now - self._busy_since.get(e, now) >= MAX_CHOOSER_PENDING_SECONDS
@@ -522,15 +517,22 @@ class Levels:
 
         ``_assess`` handles the failures it expects. Anything else (a SQLite error in the
         settling transaction) rolls back with nothing charged, so without this wait every
-        tick would start a fresh, account-reserving chooser turn.
+        tick would start a fresh, account-reserving chooser turn. The decision stays in
+        flight, and this thread stays one ``close(wait=True)`` joins, until the wait is set.
         """
+        failed = False
         try:
             self._assess(employee_id)
         except Exception:
             LOGGER.exception("hiring level assessment failed for %s", employee_id)
-            # Set after _assess returns: its own cleanup clears the wait.
+            failed = True
+        finally:
             with self._lock:
-                self._busy_until[employee_id] = self.store.clock() + RETRY_DELAY_SECONDS
+                if failed:
+                    # Set after _assess returns: its own cleanup clears the wait.
+                    self._busy_until[employee_id] = self.store.clock() + RETRY_DELAY_SECONDS
+                self._inflight.discard(employee_id)
+                self._threads.discard(threading.current_thread())
 
     def _assess(self, employee_id: str) -> None:
         level_request = guide_request = None
@@ -599,8 +601,6 @@ class Levels:
                 if not waiting:
                     self._busy_since.pop(employee_id, None)
                     self._busy_until.pop(employee_id, None)
-                self._inflight.discard(employee_id)
-                self._threads.discard(threading.current_thread())
 
     @staticmethod
     def _parse_reply(value, level_request, guide_request):
@@ -736,30 +736,23 @@ class Levels:
 
     def _choose(self, prompt: str) -> dict:
         check_prompt_size(prompt, MAX_STAFFING_PROMPT_BYTES)
-        if self.chooser is not None:
-            value = self.chooser(prompt)
-            text = encoded(value)
-        else:
-            outcome = self.runtime.summary_service.run_isolated(
-                prompt,
-                kind="staffing",
-                instructions=level_instructions(),
-                reserve=self.runtime.accounts.reserve_staffing,
-                max_input_bytes=MAX_STAFFING_PROMPT_BYTES,
-                timeout=CHOOSER_TIMEOUT_SECONDS,
-            )
-            if outcome.get("reason") == "input_limit":
-                raise SummaryInputTooLarge(
-                    "staffing prompt exceeds the isolated runner's input limit"
-                )
-            if outcome.get("reason") == "slot_busy":
-                raise _ChooserBusy
-            if outcome["status"] != "completed":
-                # Includes busy: a refused account reservation is charged, so a
-                # persistently held account defaults through the bounded retries.
-                raise FirmError(outcome["reason"])
-            text = outcome["text"]
-        return _extract_json_object(text)
+        outcome = self.runtime.summary_service.run_isolated(
+            prompt,
+            kind="staffing",
+            instructions=level_instructions(),
+            reserve=self.runtime.accounts.reserve_staffing,
+            max_input_bytes=MAX_STAFFING_PROMPT_BYTES,
+            timeout=CHOOSER_TIMEOUT_SECONDS,
+        )
+        if outcome.get("reason") == "input_limit":
+            raise SummaryInputTooLarge("staffing prompt exceeds the isolated runner's input limit")
+        if outcome.get("reason") == "slot_busy":
+            raise _ChooserBusy
+        if outcome["status"] != "completed":
+            # Includes busy: a refused account reservation is charged, so a
+            # persistently held account defaults through the bounded retries.
+            raise FirmError(outcome["reason"])
+        return _extract_json_object(outcome["text"])
 
     def _apply(self, employee_id, model_class, effort, reason, *, request, db) -> None:
         now = self.store.clock()

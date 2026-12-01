@@ -10,13 +10,15 @@ from runtime_test_support import CONSOLE_ORIGIN as ORIGIN
 from runtime_test_support import console_login as _login
 from runtime_test_support import console_post as _post
 from runtime_test_support import console_system as _system
-from runtime_test_support import local_runner
 
 from firm_runtime.console import build_console_app
 from firm_runtime.errors import FirmError
 from firm_runtime.messaging import MAX_BODY_BYTES
 from firm_runtime.requests import MAX_REASON
 from firm_runtime.store import OWNER
+from firm_sandbox import RequestRefused, SandboxUnavailable
+from firm_sandbox.errors import INVALID_PATH
+from firm_sandbox.linux_stand_in import local_runner
 
 
 def test_owner_inbox_filters_before_paging_and_dismissal_replays(tmp_path):
@@ -592,7 +594,7 @@ def test_console_browses_bounded_files_as_attachments_without_starting_a_vm(tmp_
     root = tmp_path / "guest-tree"
     root.mkdir()
     firm_root = tmp_path / "sandbox-firm"
-    (firm_root / "locks").mkdir(parents=True)
+    (firm_root / "locks").mkdir(mode=0o700, parents=True)
     server = FileServer(
         Config(firm_root, firm_id="test"),
         local_runner(root),
@@ -648,6 +650,45 @@ def test_console_browses_bounded_files_as_attachments_without_starting_a_vm(tmp_
         ]
 
 
+def test_a_refused_lock_directory_makes_the_file_routes_unavailable(tmp_path):
+    """The directory owner's refusal is a named sandbox error, so a file route answers
+    503 as for any refused file server call, never an unhandled 500."""
+    from firm_sandbox import Config, Organization
+    from firm_sandbox.file_server import FileServer
+    from firm_sandbox.locking import lifecycle_locked
+
+    runtime, _, _, _ = _system(tmp_path)
+    root = tmp_path / "guest-tree"
+    root.mkdir()
+    firm_root = tmp_path / "sandbox-firm"
+    (firm_root / "locks").mkdir(mode=0o700, parents=True)
+    guest = local_runner(root)
+
+    def controller(request):
+        # The Linux VM's controller call holds the firm-wide lifecycle lock in locks/.
+        with lifecycle_locked(firm_root / "locks"):
+            return guest(request)
+
+    server = FileServer(Config(firm_root, firm_id="test"), controller, forwards=lambda port: [])
+    server._save({"port": 445, "database_identity": None, "owner_password": "owner",
+                  "accounts": {}, "roles": {}, "addresses": {}, "pending_archive": None})
+    server.provision("r-analyst", Organization("founder/analyst"))
+    work = server.workspace_path("r-analyst")
+    (firm_root / "locks").chmod(0o755)
+
+    class Box:
+        file_server = server
+
+    app = build_console_app(runtime, allowed_host=HOST, sandbox=Box())
+    try:
+        with _login(app) as client:
+            listing = client.get("/api/files/list", params={"path": work})
+    finally:
+        (firm_root / "locks").chmod(0o700)
+    assert listing.status_code == 503
+    assert listing.json()["error"]["code"] == "files_unavailable"
+
+
 def _file_console(tmp_path):
     from firm_runtime.workspaces import sandbox_role_id
     from firm_sandbox import Config, Organization
@@ -657,7 +698,7 @@ def _file_console(tmp_path):
     root = tmp_path / "guest-tree"
     root.mkdir()
     firm_root = tmp_path / "sandbox-firm"
-    (firm_root / "locks").mkdir(parents=True)
+    (firm_root / "locks").mkdir(mode=0o700, parents=True)
     server = FileServer(
         Config(firm_root, firm_id="test"), local_runner(root), forwards=lambda port: []
     )
@@ -968,7 +1009,7 @@ def test_console_file_browser_reports_stopped_vm_without_booting_it(tmp_path):
 
     class Files:
         def require_ready(self):
-            raise RuntimeError("VM is stopped")
+            raise SandboxUnavailable("VM is stopped")
 
     class Box:
         file_server = Files()
@@ -977,6 +1018,29 @@ def test_console_file_browser_reports_stopped_vm_without_booting_it(tmp_path):
     with _login(app) as client:
         response = client.get("/api/files/roots")
         assert response.json() == {"available": False, "roots": [], "reason": "VM is stopped"}
+
+
+def test_only_a_refused_path_is_the_requests_fault(tmp_path):
+    """A busy or unsafe file server is unavailable (503); a refused path is a 400."""
+    runtime, _, _, _ = _system(tmp_path)
+    failures = []
+
+    class Files:
+        def browse_list(self, path):
+            raise failures[-1]
+
+    class Box:
+        file_server = Files()
+
+    app = build_console_app(runtime, allowed_host=HOST, sandbox=Box())
+    with _login(app) as client:
+        for failure, status in (
+            (RequestRefused("Invalid file browser path", code=INVALID_PATH), 400),
+            (RequestRefused("The firm is busy with a lifecycle operation; try again"), 503),
+            (SandboxUnavailable("files-mac connection is unavailable"), 503),
+        ):
+            failures.append(failure)
+            assert client.get("/api/files/list", params={"path": "x"}).status_code == status
 
 
 def test_waiting_file_requests_do_not_starve_snapshot_control_or_session(tmp_path):

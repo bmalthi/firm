@@ -17,17 +17,16 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
-try:  # The host imports this module; the sandbox runs it beside its staged helper.
+if __package__:  # The host imports this module; the sandbox runs it beside its staged helper.
     from . import guest_support
-except ImportError:
+else:
     guest_support = SimpleNamespace(
         **runpy.run_path(str(Path(__file__).with_name("guest-support")))
     )
+strict_json = guest_support.strict_json
 
 PROVIDERS = ("claude", "codex", "agy")
 NATIVE_ID = guest_support.AGY_NATIVE_ID
@@ -688,21 +687,12 @@ def _validate_and_parse(provider: str, args: list[str]) -> dict | int:
 def _http_json(
     url: str, token: str, payload: dict | None = None, *, timeout: float = 30.0
 ) -> tuple[int, dict]:
-    data = json.dumps(payload).encode("utf-8") if payload is not None else b""
-    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-    request = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    try:
-        with guest_support.open_without_redirects(request, timeout=timeout) as response:
-            body = json.loads(response.read(1024 * 1024 + 1))
-            return response.status, body
-    except urllib.error.HTTPError as exc:
-        try:
-            body = json.loads(exc.read(65536))
-        except Exception:
-            body = {}
-        return exc.code, body if isinstance(body, dict) else {}
-    except (OSError, TimeoutError, urllib.error.URLError, ValueError):
+    status, body = guest_support.call_host(
+        url, token, payload=payload, method="POST", timeout=timeout
+    )
+    if status is None or (status == 200 and body is None):
         return 503, {}
+    return status, body or {}
 
 
 def _format_refusal(provider: str, response: dict, requested_effort: str | None) -> str:
@@ -786,52 +776,49 @@ class _TelemetryBuffer:
             return b"".join(self._lines).decode("utf-8", errors="replace")
 
 
-def _compact(value: object) -> str:
-    """One telemetry line: ``value`` as JSON without spaces."""
-    return json.dumps(value, separators=(",", ":"))
+_compact = strict_json.json_text
+_text = strict_json.text
+
+
+def _members(source: dict, keys: tuple[str, ...]) -> dict:
+    """The members of a decoded object named in ``keys``, copied as the host will read them."""
+    return {key: source[key] for key in keys if key in source}
 
 
 def _project_claude_event(event: dict, telemetry: _TelemetryBuffer, state: dict) -> None:
     """Keep Claude's session, usage and error fields; take the answer from a successful result."""
-    etype = event.get("type")
+    etype = _text(event, "type")
     if etype == "firm.launch_failed":
         telemetry.add(_compact(event))
         return
-    projected: dict[str, object] = {}
-    for key in ("type", "subtype", "is_error", "session_id", "uuid", "model_context_window",
-                "context_window"):
-        if key in event:
-            projected[key] = event[key]
+    projected = _members(
+        event,
+        ("type", "subtype", "is_error", "session_id", "uuid", "model_context_window",
+         "context_window"),
+    )
     if etype == "assistant":
-        msg = event.get("message")
-        if isinstance(msg, dict):
-            projected["message"] = {
-                k: msg[k]
-                for k in ("id", "model", "usage", "stop_reason")
-                if k in msg
-            }
-        for key in ("error", "code", "error_code"):
-            if key in event:
-                projected[key] = event[key]
+        message = strict_json.mapping(event, "message")
+        if message is not None:
+            projected["message"] = _members(message, ("id", "model", "usage", "stop_reason"))
+        projected.update(_members(event, ("error", "code", "error_code")))
         telemetry.add(_compact(projected))
     elif etype == "result":
-        res_text = event.get("result")
-        if event.get("is_error") is False and event.get("subtype") == "success":
-            if isinstance(res_text, str):
+        res_text = _text(event, "result")
+        if strict_json.flag(event, "is_error") is False and _text(event, "subtype") == "success":
+            if res_text is not None:
                 state["answer"] = res_text
             elif "structured_output" in event:
                 state["answer"] = json.dumps(event["structured_output"])
             projected["result"] = ""
-        else:
-            if isinstance(res_text, str):
-                projected["result"] = res_text[:512]
-            elif res_text is not None:
-                projected["result"] = res_text
-        for key in ("usage", "model", "modelUsage", "error", "code", "error_code"):
-            if key in event:
-                projected[key] = event[key]
+        elif res_text is not None:
+            projected["result"] = res_text[:512]
+        elif event.get("result") is not None:
+            projected["result"] = event["result"]
+        projected.update(
+            _members(event, ("usage", "model", "modelUsage", "error", "code", "error_code"))
+        )
         telemetry.add(_compact(projected))
-    elif etype in {"rate_limit_event", "error", "turn.failed", "system"}:
+    elif etype in ("rate_limit_event", "error", "turn.failed", "system"):
         telemetry.add(_compact(event))
     elif "session_id" in event:
         telemetry.add(_compact(projected))
@@ -839,16 +826,16 @@ def _project_claude_event(event: dict, telemetry: _TelemetryBuffer, state: dict)
 
 def _project_codex_event(event: dict, telemetry: _TelemetryBuffer, state: dict) -> None:
     """Keep Codex's thread, turn and error events; take the answer from an agent message."""
-    etype = event.get("type")
-    if etype in {"firm.launch_failed", "firm.telemetry", "thread.started", "turn.completed",
-                 "turn.failed", "error"}:
+    etype = _text(event, "type")
+    if etype in ("firm.launch_failed", "firm.telemetry", "thread.started", "turn.completed",
+                 "turn.failed", "error"):
         telemetry.add(_compact(event))
     elif etype == "item.completed":
-        item = event.get("item")
-        if isinstance(item, dict) and item.get("type") == "agent_message":
-            text = item.get("text")
-            if isinstance(text, str):
-                state["answer"] = text
+        item = strict_json.mapping(event, "item")
+        if _text(item, "type") == "agent_message":
+            answer = _text(item, "text")
+            if answer is not None:
+                state["answer"] = answer
                 telemetry.add(
                     _compact(
                         {
@@ -863,12 +850,12 @@ def _project_codex_event(event: dict, telemetry: _TelemetryBuffer, state: dict) 
 
 def _project_agy_event(event: dict, telemetry: _TelemetryBuffer, state: dict) -> None:
     """Keep AGY's init, response-step and result events; take the answer from the result."""
-    if event.get("type") in {"firm.launch_failed", "error"}:
+    if _text(event, "type") in ("firm.launch_failed", "error"):
         telemetry.add(_compact(event))
         return
-    kind = event.get("event")
-    payload = event.get(kind) if isinstance(kind, str) else None
-    if not isinstance(payload, dict):
+    kind = _text(event, "event")
+    payload = strict_json.mapping(event, kind) if kind is not None else None
+    if payload is None:
         return
     if kind == "init":
         telemetry.add(
@@ -880,51 +867,46 @@ def _project_agy_event(event: dict, telemetry: _TelemetryBuffer, state: dict) ->
                 }
             )
         )
-    elif kind == "step_update" and payload.get("step_type") == "agent_response":
+    elif kind == "step_update" and _text(payload, "step_type") == "agent_response":
         telemetry.add(
             _compact(
                 {
                     "event": "step_update",
-                    "step_update": {
-                        k: payload[k]
-                        for k in ("conversation_id", "step_index", "step_type", "usage")
-                        if k in payload
-                    },
+                    "step_update": _members(
+                        payload, ("conversation_id", "step_index", "step_type", "usage")
+                    ),
                 }
             )
         )
     elif kind == "result":
-        if payload.get("status") == "SUCCESS" and isinstance(payload.get("response"), str):
-            state["answer"] = payload["response"]
-        projected_payload = {
-            k: payload[k]
-            for k in ("conversation_id", "status", "finished_reason", "usage")
-            if k in payload
-        }
-        if "response" in payload:
-            projected_payload["response"] = (
-                "" if isinstance(payload["response"], str) else payload["response"]
-            )
-        if "error" in payload and isinstance(payload["error"], str):
-            projected_payload["error"] = payload["error"][:512]
+        response = _text(payload, "response")
+        if _text(payload, "status") == "SUCCESS" and response is not None:
+            state["answer"] = response
+        projected_payload = _members(
+            payload, ("conversation_id", "status", "finished_reason", "usage", "response")
+        )
+        if response is not None:
+            projected_payload["response"] = ""
+        error = _text(payload, "error")
+        if error is not None:
+            projected_payload["error"] = error[:512]
         elif "error" in payload:
             projected_payload["error"] = payload["error"]
         telemetry.add(_compact({"event": "result", "result": projected_payload}))
 
 
-def _project_event(
-    provider: str, event: dict, telemetry: _TelemetryBuffer, state: dict
-) -> None:
-    if provider == "claude":
-        _project_claude_event(event, telemetry, state)
-        return
+_PROJECTIONS = {
+    "claude": _project_claude_event,
+    "codex": _project_codex_event,
+    "agy": _project_agy_event,
+}
 
-    if provider == "codex":
-        _project_codex_event(event, telemetry, state)
-        return
 
-    # agy
-    _project_agy_event(event, telemetry, state)
+def _project_line(provider: str, line: bytes, telemetry: _TelemetryBuffer, state: dict) -> None:
+    """Relay the telemetry one line of the child's output carries; other lines are dropped."""
+    event = strict_json.json_object(line)
+    if event is not None:
+        _PROJECTIONS[provider](event, telemetry, state)
 
 
 def _stage_credentials(provider: str, creds: dict, run_dir: Path, env: dict[str, str]) -> Path:
@@ -1284,13 +1266,7 @@ def _agy_command(
     popen_stdin = subprocess.PIPE
     if parsed["resume_id"]:
         telemetry.add(
-            json.dumps(
-                {
-                    "type": "firm.agy_expected_session",
-                    "conversation_id": parsed["resume_id"],
-                },
-                separators=(",", ":"),
-            )
+            _compact({"type": "firm.agy_expected_session", "conversation_id": parsed["resume_id"]})
         )
     command = [
         real_exe,
@@ -1573,17 +1549,15 @@ def _run_managed(
                 telemetry=telemetry,
             ) as (process, mark_progress, stop_reason):
                 assert process.stdout is not None
-                for raw_line in iter(process.stdout.readline, b""):
+                # A line over the limit arrives in pieces; none of them is read.
+                inside_long_line = False
+                for piece in iter(
+                    lambda: process.stdout.readline(strict_json.MAX_JSON_LINE_BYTES + 1), b""
+                ):
                     mark_progress()
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line:
-                        continue
-                    try:
-                        event = json.loads(line)
-                    except (ValueError, RecursionError):
-                        continue
-                    if isinstance(event, dict):
-                        _project_event(provider, event, telemetry, state)
+                    if not inside_long_line:
+                        _project_line(provider, piece, telemetry, state)
+                    inside_long_line = not piece.endswith(b"\n")
                 exit_code = process.wait()
 
             if provider == "codex":

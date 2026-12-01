@@ -16,6 +16,10 @@ from types import SimpleNamespace
 import pytest
 
 from firm_sandbox import mac_image as image
+from firm_sandbox import mac_vm
+from firm_sandbox.commands import CommandError
+from firm_sandbox.errors import NEEDS_RECOVERY, RequestRefused, SandboxUnavailable
+from firm_sandbox.host_paths import UnsafeDirectory
 from firm_sandbox.mac_station import ASSETS, DIRTY_MARKER
 from firm_sandbox.release import release_identifier
 
@@ -84,7 +88,10 @@ class FakeLima:
         argv = list(argv)
         self.calls.append((argv, dict(env or {})))
         if self.fail_at and self.fail_at in argv:
-            raise AssertionError(f"fake failure at {self.fail_at}")
+            # As a failed command ends: a non-zero exit with what it said.
+            return subprocess.CompletedProcess(
+                argv, 1, b"", f"fake failure at {self.fail_at}".encode()
+            )
         if argv[:2] == ["limactl", "create"]:
             (Path(env["LIMA_HOME"]) / "base").mkdir(parents=True)
             self.status = "Stopped"
@@ -319,11 +326,29 @@ def test_build_refuses_when_homebrew_does_not_report_a_version(monkeypatch, tmp_
         return result
 
     monkeypatch.setattr(image.subprocess, "run", run)
-    with pytest.raises(RuntimeError, match="Homebrew did not report its version"):
+    with pytest.raises(SandboxUnavailable, match="Homebrew did not report its version"):
         image.build_base_image(
             tmp_path / "image",
             image.Recipe(disk_gib=64, stations=2, applications=(app,)),
             uv_binary=uv,
+        )
+    assert not (tmp_path / "image" / "image.json").exists()
+
+
+def test_build_fails_when_the_guest_reports_no_macos_build(monkeypatch, tmp_path, inputs):
+    uv, _ = inputs
+    fake = FakeLima()
+
+    def run(argv, **kwargs):
+        result = fake(argv, **kwargs)
+        if argv[-2:] == ["/usr/bin/sw_vers", "-buildVersion"]:
+            result.stdout = b"\n"
+        return result
+
+    monkeypatch.setattr(image.subprocess, "run", run)
+    with pytest.raises(SandboxUnavailable, match="did not report a macOS build"):
+        image.build_base_image(
+            tmp_path / "image", image.Recipe(disk_gib=64, stations=2), uv_binary=uv
         )
     assert not (tmp_path / "image" / "image.json").exists()
 
@@ -399,14 +424,36 @@ def test_failed_build_stops_and_removes_its_vm_and_the_destination_it_created(
     fake = FakeLima(fail_at="/usr/bin/sw_vers")
     monkeypatch.setattr(image.subprocess, "run", fake)
 
-    with pytest.raises(RuntimeError, match="build VM was stopped and removed: fake failure"):
+    with pytest.raises(CommandError, match="fake failure") as failed:
         image.build_base_image(
             tmp_path / "image", image.Recipe(disk_gib=64, stations=2), uv_binary=uv
         )
+    # The failure is raised as itself; what became of its build VM is noted on it.
+    assert failed.value.__notes__ == ["Image build failed; its build VM was stopped and removed"]
 
     calls = [argv for argv, _ in fake.calls]
     assert calls[-2:] == [STOP, ["limactl", "list", "--json", "base"]]
     assert FORCE_STOP not in calls
+    assert list(workspace_parent.iterdir()) == []
+    assert not (tmp_path / "image").exists()
+
+
+def test_a_bug_in_a_build_is_raised_as_itself_after_the_same_cleanup(
+    monkeypatch, tmp_path, inputs, workspace_parent
+):
+    """A defect is never reported as the build's failure, and still leaves nothing."""
+    uv, _ = inputs
+    monkeypatch.setattr(image.subprocess, "run", FakeLima())
+
+    def broken(workspace, recipe, *, uv_binary):
+        raise TypeError("a bug in the build")
+
+    monkeypatch.setattr(image, "_build_base_image", broken)
+    with pytest.raises(TypeError, match="a bug in the build") as failed:
+        image.build_base_image(
+            tmp_path / "image", image.Recipe(disk_gib=64, stations=2), uv_binary=uv
+        )
+    assert failed.value.__notes__ == ["Image build failed; its build VM was stopped and removed"]
     assert list(workspace_parent.iterdir()) == []
     assert not (tmp_path / "image").exists()
 
@@ -460,7 +507,7 @@ def test_failed_build_forces_a_stuck_vm_and_keeps_an_owner_created_destination(
 ):
     uv, _ = inputs
     destination = tmp_path / "image"
-    destination.mkdir()
+    destination.mkdir(mode=0o700)
     fake = FakeLima(fail_at="/usr/bin/sw_vers", stops=2)
     monkeypatch.setattr(image.subprocess, "run", fake)
 
@@ -494,10 +541,22 @@ def test_failed_build_keeps_a_vm_it_cannot_confirm_stopped(
 def test_refuses_nonempty_or_top_level_symlink_inputs(tmp_path, inputs):
     uv, app = inputs
     destination = tmp_path / "image"
-    destination.mkdir()
+    destination.mkdir(mode=0o700)
     (destination / "existing").write_text("x")
-    with pytest.raises(ValueError, match="empty"):
+    # What the destination holds is the host's state, not a malformed argument.
+    with pytest.raises(RequestRefused, match="empty"):
         image.build_base_image(destination, image.Recipe(disk_gib=64, stations=2), uv_binary=uv)
+
+    # An empty destination the owner left open, or a link to one, is refused as it is:
+    # the owner's refusal of an unsafe host path, never a bad argument.
+    shared = tmp_path / "shared-image"
+    shared.mkdir(mode=0o755)
+    linked = tmp_path / "linked-image"
+    linked.symlink_to(shared, target_is_directory=True)
+    for refused in (shared, linked):
+        with pytest.raises(UnsafeDirectory, match=f"chmod 700 {refused}"):
+            image.build_base_image(refused, image.Recipe(disk_gib=64, stations=2), uv_binary=uv)
+    assert shared.stat().st_mode & 0o777 == 0o755 and list(shared.iterdir()) == []
 
     symlink = tmp_path / "app-link.app"
     symlink.symlink_to(app, target_is_directory=True)
@@ -710,11 +769,14 @@ def test_a_pinned_version_is_written_as_simctl_reports_it(version):
         image.Simulator("iOS", version)
 
 
-def test_runtime_listing_refuses_invalid_simctl_output():
-    with pytest.raises(RuntimeError, match="runtime listing"):
-        image._runtime_listing("not json")
-    with pytest.raises(RuntimeError, match="runtime listing"):
-        image._runtime_listing(json.dumps({"runtimes": "not a list"}))
+@pytest.mark.parametrize(
+    "listing",
+    ["not json", b"\xff", '{"runtimes": [], "runtimes": []}', "[]",
+     json.dumps({"runtimes": "not a list"}), json.dumps({"devices": []})],
+)
+def test_runtime_listing_refuses_invalid_simctl_output(listing):
+    with pytest.raises(SandboxUnavailable, match="simctl-runtimes result"):
+        image._runtime_listing(listing)
 
 
 def test_every_available_runtime_records_every_platform_and_version():
@@ -845,7 +907,7 @@ def test_apply_adds_the_current_runtime_beside_older_ones(tmp_path):
 def test_apply_fails_when_an_install_leaves_its_runtime_missing(tmp_path):
     vm = FakeApplyVM(tmp_path / "mac", installs=False)
 
-    with pytest.raises(RuntimeError, match="still lacks the iOS 26.0 simulator runtime"):
+    with pytest.raises(SandboxUnavailable, match="still lacks the iOS 26.0 simulator runtime"):
         image.apply_recipe(vm, recipe_with(image.Simulator("iOS", "26.0")))
     # The copied installer is removed whatever happened.
     assert [call for call in vm.calls if call[1][0] == "/bin/rm"]
@@ -854,7 +916,7 @@ def test_apply_fails_when_an_install_leaves_its_runtime_missing(tmp_path):
 def test_apply_refuses_when_xcode_does_not_report_its_sdk(tmp_path):
     vm = FakeApplyVM(tmp_path / "mac", sdk_version="error: SDK not found")
 
-    with pytest.raises(RuntimeError, match="did not report its iOS SDK version"):
+    with pytest.raises(SandboxUnavailable, match="did not report its iOS SDK version"):
         image.apply_recipe(vm, recipe_with(image.Simulator("iOS")))
     assert _install_commands(vm) == []
 
@@ -904,7 +966,7 @@ def test_apply_requests_a_pinned_version(tmp_path):
 def test_apply_refuses_when_the_vm_is_not_running(tmp_path):
     vm = FakeApplyVM(tmp_path / "mac")
     vm.running = False
-    with pytest.raises(RuntimeError, match="Start the isolated Mac VM"):
+    with pytest.raises(RequestRefused, match="Start the isolated Mac VM"):
         image.apply_recipe(vm, recipe_with(image.Simulator("iOS")))
     assert vm.calls == []
 
@@ -914,8 +976,9 @@ def test_apply_refuses_unverified_cleanup(tmp_path):
     dirty = vm.root / "stations/2" / DIRTY_MARKER
     dirty.parent.mkdir(parents=True)
     dirty.write_text("unverified")
-    with pytest.raises(RuntimeError, match="unverified cleanup"):
+    with pytest.raises(RequestRefused, match="unverified cleanup") as refused:
         image.apply_recipe(vm, recipe_with(image.Simulator("iOS")))
+    assert refused.value.code == NEEDS_RECOVERY
     assert vm.calls == []
 
 
@@ -969,9 +1032,13 @@ class FakeVM:
         self.commands = SimpleNamespace(env={}, run=self.copy)
         self.lima = "/fake/limactl"
         self.running = True
-        self.rejection = None
+        # How the seal script's root run ends when it does not succeed: its exit status
+        # and what it wrote to stderr, as mac_vm.root_script receives them.
+        self.ended = None
         self.calls = []
-        # What the guest inspection reports back; tests override pieces of it.
+        # What the guest inspection reports back; tests override pieces of it, or all of
+        # what it prints with ``report``.
+        self.report = None
         self.checked = {
             "os_build": "test-build",
             "enrollment": {
@@ -1013,16 +1080,24 @@ class FakeVM:
         self.calls.append(args)
         return SimpleNamespace(stdout=b"limactl version 2.2.0\n")
 
-    def _shell(self, *args, **kwargs):
+    def refuse(self, reason):
+        """The seal script refuses, as its ``run`` ends: REFUSED, the reason last."""
+        self.ended = (seal_module().REFUSED, f"a warning first\n{reason}\n")
+
+    def _shell(self, *args, check=True, **kwargs):
         self.calls.append(args)
         if args[0] == "/bin/rm":
             return SimpleNamespace(stdout=b"")
         reply = _guest_reply(self, args)
         if reply is not None:
             return reply
-        if self.rejection:
-            raise RuntimeError(self.rejection)
-        return SimpleNamespace(stdout=json.dumps(self.checked).encode())
+        # The seal script, run as root; it ends as Commands.run reports a guest command.
+        assert args[:2] == ("/bin/zsh", "-c")
+        status, said = self.ended or (0, "")
+        if check and status:
+            raise CommandError(f"{self.lima} failed ({status}): {said.strip()}")
+        stdout = b"" if status else self.report or json.dumps(self.checked).encode()
+        return subprocess.CompletedProcess(args, status, stdout, said.encode())
 
     def copy(self, argv, **kwargs):
         assert self.running is False, "Never copy disks while the source VM is running"
@@ -1104,8 +1179,8 @@ def test_a_failed_seal_keeps_the_console_passwords(tmp_path, station):
     vm = FakeVM(tmp_path / "source")
     credentials = vm.root / "enrollment-credentials.txt"
     credentials.write_text("Administrator password: 12345678\n")
-    vm.rejection = "station 2 has an unfinished application ledger"
-    with pytest.raises(RuntimeError, match="unfinished application ledger"):
+    vm.refuse("firmstation2 has an unfinished application ledger")
+    with pytest.raises(RequestRefused, match="unfinished application ledger"):
         image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", RECIPE)
     assert credentials.exists()
 
@@ -1189,7 +1264,7 @@ def test_a_base_image_clone_must_finish_its_console_turns_before_sealing(
 ):
     vm = FakeVM(tmp_path / "source")
     vm.state = {"enrolled": False, "enrollment_progress": progress}
-    with pytest.raises(RuntimeError, match="Finish every mac-prepare console turn"):
+    with pytest.raises(RequestRefused, match="Finish every mac-prepare console turn"):
         image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", RECIPE)
     assert vm.calls == [] and vm.running is True
     assert not (tmp_path / "image").exists()
@@ -1210,7 +1285,7 @@ def test_an_enrolled_image_clone_still_needs_every_station_released(tmp_path, st
     vm = FakeVM(tmp_path / "source")
     vm.state = {"enrolled": True}
     station[1]["lease_bound"] = True
-    with pytest.raises(RuntimeError, match="station 1"):
+    with pytest.raises(RequestRefused, match="station 1"):
         image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", RECIPE)
     assert vm.running is True
     assert not (tmp_path / "image").exists()
@@ -1224,7 +1299,7 @@ def test_seal_refuses_a_guest_missing_a_named_runtime(tmp_path, station):
         applications=(Path("/Applications/Xcode-beta.app"),),
         simulators=(image.Simulator("iOS", "26.0"),),
     )
-    with pytest.raises(RuntimeError, match="lacks the iOS 26.0 simulator runtime"):
+    with pytest.raises(RequestRefused, match="lacks the iOS 26.0 simulator runtime"):
         image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", recipe)
     assert vm.running is True
     assert not (tmp_path / "image").exists()
@@ -1241,7 +1316,7 @@ def test_seal_refuses_a_disk_of_another_size_than_the_recipe_names(tmp_path, sta
     recipe = image.Recipe(
         disk_gib=192, stations=2, applications=(Path("/Applications/Xcode-beta.app"),)
     )
-    with pytest.raises(RuntimeError, match="disk is 64GiB and the recipe names 192GiB"):
+    with pytest.raises(RequestRefused, match="disk is 64GiB and the recipe names 192GiB"):
         image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", recipe)
     # Refused on the host's own record, before anything reached the guest.
     assert vm.calls == [] and vm.running is True
@@ -1251,8 +1326,9 @@ def test_seal_refuses_a_disk_of_another_size_than_the_recipe_names(tmp_path, sta
 def test_seal_refuses_while_an_install_outlives_its_apply(tmp_path, station):
     """A lost mac-image-apply leaves its bounded install running; seal asks before it lists."""
     vm = FakeVM(tmp_path / "source")
-    vm.rejection = "A simulator platform install is still running; wait for it before sealing"
-    with pytest.raises(RuntimeError, match="install is still running"):
+    vm.refuse("A simulator platform install is still running; wait for it before sealing")
+    # The owner's to wait out, not an outage.
+    with pytest.raises(RequestRefused, match="^A simulator platform install is still running"):
         image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", RECIPE)
     assert vm.running is True and not (tmp_path / "image").exists()
     assert not [call for call in vm.calls if call[0] == "/usr/bin/xcrun"]
@@ -1268,7 +1344,7 @@ def test_seal_refuses_older_runtimes_standing_in_for_this_xcodes_own(tmp_path, s
         applications=(Path("/Applications/Xcode-beta.app"),),
         simulators=(image.Simulator("iOS"), image.Simulator("iOS", "26.0")),
     )
-    with pytest.raises(RuntimeError, match="lacks the iOS 27.0 simulator runtime"):
+    with pytest.raises(RequestRefused, match="lacks the iOS 27.0 simulator runtime"):
         image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", recipe)
 
 
@@ -1286,20 +1362,156 @@ def test_an_image_without_xcode_seals_without_asking_for_runtimes(tmp_path, stat
 def test_missing_consent_does_not_stop_or_publish(tmp_path, station):
     vm = FakeVM(tmp_path / "source")
     station[2]["ready"] = False
-    with pytest.raises(RuntimeError, match="station 2"):
+    with pytest.raises(RequestRefused, match="station 2"):
         image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", RECIPE)
     assert vm.running is True
+    assert not (tmp_path / "image").exists()
+
+
+def test_seal_refuses_a_stopped_enrollment_vm(tmp_path, station):
+    vm = FakeVM(tmp_path / "source")
+    vm.running = False
+    with pytest.raises(RequestRefused, match="Start the isolated enrollment VM"):
+        image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", RECIPE)
+    assert vm.calls == [] and not (tmp_path / "image").exists()
+
+
+def test_seal_refuses_a_station_with_unverified_cleanup(tmp_path, station):
+    vm = FakeVM(tmp_path / "source")
+    dirty = vm.root / "stations/2" / DIRTY_MARKER
+    dirty.parent.mkdir(parents=True)
+    dirty.write_text("unverified")
+    with pytest.raises(RequestRefused, match="station 2 has unverified cleanup") as refused:
+        image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", RECIPE)
+    assert refused.value.code == NEEDS_RECOVERY
+    assert vm.running is True and not (tmp_path / "image").exists()
+
+
+def test_a_sealed_copy_lima_does_not_see_stopped_is_not_published(
+    tmp_path, station, monkeypatch
+):
+    vm = FakeVM(tmp_path / "source")
+    monkeypatch.setattr(
+        image,
+        "Commands",
+        lambda env: SimpleNamespace(
+            run=lambda argv: SimpleNamespace(stdout=b'{"name":"base","status":"Running"}\n')
+        ),
+    )
+    with pytest.raises(SandboxUnavailable, match="Sealed base did not report stopped"):
+        image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", RECIPE)
     assert not (tmp_path / "image").exists()
 
 
 def test_guest_refusal_keeps_the_source_running_and_publishes_nothing(tmp_path, station):
     vm = FakeVM(tmp_path / "source")
-    vm.rejection = "Image has additional ordinary accounts; create a fresh enrollment VM"
-    with pytest.raises(RuntimeError, match="additional ordinary accounts"):
+    vm.refuse("Image has additional ordinary accounts; create a fresh enrollment VM")
+    with pytest.raises(RequestRefused) as refused:
         image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", RECIPE)
+    # The script's reason as it gave it, its last line; nothing it wrote before.
+    assert str(refused.value) == (
+        "Image has additional ordinary accounts; create a fresh enrollment VM"
+    )
     assert vm.running is True
     assert not (tmp_path / "image").exists()
     assert any(call[0] == "/bin/rm" for call in vm.calls if isinstance(call, tuple))
+
+
+@pytest.mark.parametrize(
+    "garble",
+    [
+        lambda checked: "not json",
+        lambda checked: [checked],
+        lambda checked: {**checked, "os_build": 25},
+        lambda checked: {key: value for key, value in checked.items() if key != "xcode"},
+        lambda checked: {**checked, "enrollment": {**checked["enrollment"], "stations": 3}},
+        lambda checked: {**checked, "enrollment": {**checked["enrollment"], "stations": True}},
+        lambda checked: {**checked, "enrollment": "vm-session"},
+        lambda checked: {**checked, "applications": []},
+        lambda checked: {**checked, "applications": [{"name": "Other.app", "bundle_id": "x",
+                                                      "version": "1"}]},
+        lambda checked: {**checked, "xcode": {"version": "16.0"}},
+        lambda checked: {**checked, "homebrew": "/opt/homebrew"},
+        lambda checked: {**checked, "os_build": "25F84\nforged: line"},
+    ],
+)
+def test_a_seal_report_that_is_not_one_is_the_guests_failure(tmp_path, station, garble):
+    """The guest's report enters checked: never a ValueError the CLI reads as the owner's."""
+    vm = FakeVM(tmp_path / "source")
+    report = garble(vm.checked)
+    vm.report = report.encode() if isinstance(report, str) else json.dumps(report).encode()
+    with pytest.raises(SandboxUnavailable, match="seal result is not") as failed:
+        image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", RECIPE)
+    assert not isinstance(failed.value, RequestRefused)
+    # Nothing was published and the source was never stopped for a report it cannot use.
+    assert vm.running is True and not (tmp_path / "image").exists()
+
+
+def test_a_seal_script_that_fails_rather_than_refuses_is_an_outage(tmp_path, station):
+    vm = FakeVM(tmp_path / "source")
+    vm.ended = (1, "Traceback (most recent call last):\nPermissionError: [Errno 1]\n")
+    with pytest.raises(CommandError, match="failed \\(1\\): Traceback") as failed:
+        image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", RECIPE)
+    assert not isinstance(failed.value, RequestRefused)
+    assert vm.running is True and not (tmp_path / "image").exists()
+
+
+@pytest.mark.parametrize(
+    ("status", "said", "raised", "message"),
+    [
+        (mac_vm.ROOT_SCRIPT_REFUSED, b"warning\nThe Mac sleeps; run mac-restart first\n",
+         RequestRefused, "^The Mac sleeps; run mac-restart first$"),
+        (mac_vm.ROOT_SCRIPT_REFUSED, b"", RequestRefused, "The Mac refused the request"),
+        (1, b"Traceback\nKeyError: 'x'\n", CommandError, "failed \\(1\\): Traceback"),
+        (255, b"ssh: connect to host failed\n", CommandError, "failed \\(255\\)"),
+    ],
+)
+def test_a_root_script_exit_is_a_reply_a_refusal_or_a_failure(status, said, raised, message):
+    calls = []
+
+    def shell(*args, **kwargs):
+        calls.append((args, kwargs))
+        return subprocess.CompletedProcess(args, status, b"out", said)
+
+    vm = SimpleNamespace(_shell=shell)
+    with pytest.raises(raised, match=message) as ended:
+        mac_vm.root_script(vm, "/tmp/script.py", "argument", timeout=5)
+    assert isinstance(ended.value, RequestRefused) is (raised is RequestRefused)
+    [(args, kwargs)] = calls
+    assert args[:2] == ("/bin/zsh", "-c") and kwargs == {"timeout": 5, "check": False}
+    assert args[2] == mac_vm.mac_sudo_command(
+        mac_vm.PYTHON, "-I", "/tmp/script.py", "argument"
+    )
+    succeeded = SimpleNamespace(
+        _shell=lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, b"out", b"")
+    )
+    assert mac_vm.root_script(succeeded, "/tmp/script.py", timeout=5) == b"out"
+
+
+def test_the_seal_script_refuses_with_the_status_the_host_reads_as_a_refusal(
+    monkeypatch, capsys
+):
+    module = seal_module()
+    assert module.REFUSED == mac_vm.ROOT_SCRIPT_REFUSED
+
+    def refuses():
+        print("seal: a warning")
+        raise module.Refused("Remote Management must be disabled")
+
+    monkeypatch.setattr(module, "main", refuses)
+    with pytest.raises(SystemExit) as exited:
+        module.run()
+    assert exited.value.code == mac_vm.ROOT_SCRIPT_REFUSED
+    assert capsys.readouterr().err.splitlines()[-1] == "Remote Management must be disabled"
+
+    def fails():
+        raise SystemExit("Could not list the running processes")
+
+    monkeypatch.setattr(module, "main", fails)
+    with pytest.raises(SystemExit) as exited:
+        module.run()
+    # A failure ends the script as Python ends it: status 1, its message on stderr.
+    assert exited.value.code == "Could not list the running processes"
 
 
 def test_unsafe_disk_asset_never_publishes_manifest(tmp_path, station):
@@ -1307,7 +1519,7 @@ def test_unsafe_disk_asset_never_publishes_manifest(tmp_path, station):
     disk = vm.instance / "disk"
     disk.unlink()
     disk.symlink_to(vm.instance / "disk.patched")
-    with pytest.raises(ValueError, match="owner-controlled regular"):
+    with pytest.raises(RequestRefused, match="owner-controlled regular"):
         image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", RECIPE)
     assert vm.running is False
     assert not (tmp_path / "image").exists()
@@ -1335,10 +1547,37 @@ def test_existing_destination_is_not_modified(tmp_path, station):
     destination.mkdir()
     keep = destination / "keep"
     keep.write_text("unchanged")
-    with pytest.raises(ValueError, match="new image directory"):
+    with pytest.raises(RequestRefused, match="new image directory"):
         image.seal_enrolled_image(FakeSandbox(vm), destination, RECIPE)
     assert keep.read_text() == "unchanged"
     assert vm.running is True
+
+
+def test_an_image_destination_inside_the_source_vm_is_a_malformed_argument(tmp_path, station):
+    vm = FakeVM(tmp_path / "source")
+    with pytest.raises(ValueError, match="outside the source VM directory"):
+        image.seal_enrolled_image(FakeSandbox(vm), vm.root / "image", RECIPE)
+    assert vm.calls == [] and vm.running is True
+
+
+@pytest.mark.parametrize("operation", ["apply", "seal"])
+def test_a_mac_whose_station_count_is_not_the_recipes_is_refused(tmp_path, station, operation):
+    """The firm's state, not the owner's argument: the CLI prints it as a refusal."""
+    recipe = image.Recipe(disk_gib=64, stations=3)
+    vm = FakeApplyVM(tmp_path / "mac") if operation == "apply" else FakeVM(tmp_path / "source")
+    with pytest.raises(RequestRefused, match="The Mac has 2 stations and the recipe names 3"):
+        if operation == "apply":
+            image.apply_recipe(vm, recipe)
+        else:
+            image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", recipe)
+    assert vm.calls == [] and vm.running is True
+    assert not (tmp_path / "image").exists()
+
+
+def test_sealing_a_firm_without_a_mac_is_refused(tmp_path):
+    sandbox = SimpleNamespace(mac=None, firm_locks=tmp_path / "locks")
+    with pytest.raises(RequestRefused, match="has no Mac"):
+        image.seal_enrolled_image(sandbox, tmp_path / "image", RECIPE)
 
 
 def test_seal_requires_only_paths_the_installer_creates():
@@ -1479,7 +1718,7 @@ def test_seal_requires_the_root_owned_lease_shell_startup(tmp_path, monkeypatch,
     if fault is None:
         seal.verify_lease_shell_startup()
     else:
-        with pytest.raises(SystemExit):
+        with pytest.raises(seal.Refused):
             seal.verify_lease_shell_startup()
 
 
@@ -1650,7 +1889,7 @@ def test_seal_requires_group_shared_idle_homebrew(tmp_path, monkeypatch, fault):
             "loaded": "Homebrew service is loaded",
             "running": "Homebrew program is running",
         }[fault]
-        with pytest.raises(SystemExit, match=expected):
+        with pytest.raises(module.Refused, match=expected):
             module.verify_homebrew(stations)
 
 
@@ -1725,7 +1964,7 @@ def test_seal_requires_a_root_only_interpreter_tree(tmp_path, monkeypatch, fault
     if fault is None:
         seal.verify_interpreter_tree()
     else:
-        with pytest.raises(SystemExit):
+        with pytest.raises(seal.Refused):
             seal.verify_interpreter_tree()
 
 
@@ -1785,7 +2024,7 @@ def test_seal_refuses_a_station_that_locks_or_sleeps(monkeypatch, fault):
         expected = (
             "locks its screen .screenLock delay" if fault == "locks" else "run mac-restart first"
         )
-        with pytest.raises(SystemExit, match=expected):
+        with pytest.raises(module.Refused, match=expected):
             module.verify_station_awake(station)
     assert calls[0][:7] == [
         "/bin/launchctl",
@@ -1862,7 +2101,7 @@ def test_seal_requires_plain_screen_sharing_scoped_to_only_station_accounts(
     if fault is None:
         module.verify_access_scope(stations)
     else:
-        with pytest.raises(SystemExit):
+        with pytest.raises(module.Refused):
             module.verify_access_scope(stations)
 
 
@@ -1896,11 +2135,18 @@ def test_seal_requires_exact_numbered_accounts_and_matching_private_inventory(
             pw_name="firmstation2", pw_uid=504, pw_dir="/Users/firmstation2"
         )
     monkeypatch.setattr(module.pwd, "getpwall", lambda: list(accounts.values()))
-    monkeypatch.setattr(module.pwd, "getpwnam", lambda name: accounts[name])
+    monkeypatch.setattr(module.pwd, "getpwnam", lambda name: accounts[name])  # KeyError, as pwd
     if fault is None:
         assert module.verify_accounts(2) == [module.station_info(1), module.station_info(2)]
     else:
-        with pytest.raises((SystemExit, KeyError)):
+        # A missing station account is the image as it stands too, never a traceback.
+        expected = {
+            "extra": "additional ordinary accounts",
+            "missing": "has no firmstation2 account",
+            "uid": "Unexpected station account identity",
+            "inventory": "inventory does not match",
+        }[fault]
+        with pytest.raises(module.Refused, match=expected):
             module.verify_accounts(2)
 
 
@@ -1924,7 +2170,7 @@ def test_seal_reads_an_applications_identity_from_its_plist(tmp_path, monkeypatc
         "bundle_id": "com.apple.dt.Xcode",
         "version": "27.0",
     }
-    with pytest.raises(SystemExit, match="no readable Info.plist"):
+    with pytest.raises(module.Refused, match="no readable Info.plist"):
         module.read_application("Missing.app")
 
 
@@ -2053,7 +2299,7 @@ def test_seal_refuses_while_a_platform_install_holds_its_lock(tmp_path, monkeypa
     monkeypatch.setattr(module, "PLATFORM_INSTALL_LOCK", str(lock))
     running = installer.install_lock(str(lock))
     try:
-        with pytest.raises(SystemExit, match="install is still running"):
+        with pytest.raises(module.Refused, match="install is still running"):
             module.exclude_platform_installs()
     finally:
         os.close(running)
@@ -2113,7 +2359,7 @@ def test_asking_whether_an_install_is_running_changes_nothing(monkeypatch):
     ]
 
 
-@pytest.mark.parametrize("outcome", ["success", "timeout", "output-error"])
+@pytest.mark.parametrize("outcome", ["success", "refused", "timeout", "output-error"])
 def test_seal_supervisor_holds_machine_and_install_locks_through_worker_reaping(
     monkeypatch, capsys, outcome
 ):
@@ -2133,6 +2379,9 @@ def test_seal_supervisor_holds_machine_and_install_locks_through_worker_reaping(
                 raise OSError("worker output failed")
             if outcome == "timeout" and timeout is not None:
                 raise module.subprocess.TimeoutExpired("seal-worker", timeout)
+            if outcome == "refused":
+                self.returncode = module.REFUSED
+                return "", "worker warning\nThe Mac sleeps; run mac-restart first\n"
             self.returncode = 0 if outcome == "success" else -9
             return "sealed output\n", "worker warning\n"
 
@@ -2180,12 +2429,20 @@ def test_seal_supervisor_holds_machine_and_install_locks_through_worker_reaping(
         with pytest.raises(OSError, match="worker output failed"):
             module.supervise('{"stations": 2}')
         assert ("wait",) in events
+    elif outcome == "refused":
+        # The worker's refusal is the script's: its status, its reason last on stderr.
+        with pytest.raises(SystemExit) as exited:
+            module.supervise('{"stations": 2}')
+        assert exited.value.code == module.REFUSED
     else:
         module.supervise('{"stations": 2}')
 
     output = capsys.readouterr()
     assert output.out == ("sealed output\n" if outcome == "success" else "")
-    assert output.err == ("worker warning\n" if outcome == "success" else "")
+    assert output.err == {
+        "success": "worker warning\n",
+        "refused": "worker warning\nThe Mac sleeps; run mac-restart first\n",
+    }.get(outcome, "")
     assert not held
     assert ("killpg", worker.pid, module.signal.SIGKILL) in events
     assert events[-2:] == [("close", "install-lock"), ("close", "machine-lock")]

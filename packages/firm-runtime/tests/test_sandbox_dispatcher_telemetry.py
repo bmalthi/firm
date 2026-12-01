@@ -2,7 +2,6 @@
 
 import json
 import sqlite3
-from types import SimpleNamespace
 from uuid import uuid4
 
 import dispatcher_test_support
@@ -12,8 +11,8 @@ from runtime_test_support import FakeProvider, FakeSandbox, make_runtime
 
 from firm_runtime import claude_provider
 from firm_runtime.errors import FirmError
-from firm_runtime.provider_contract import ProviderUsage, SubscriptionObservation
-from firm_runtime.sandbox_dispatcher import SandboxDispatcher
+from firm_runtime.provider_contract import ProviderResult, ProviderUsage, SubscriptionObservation
+from firm_runtime.sandbox_dispatcher import SandboxDispatcher, TickFailed
 from firm_runtime.store import OWNER, Store
 from firm_runtime.workspaces import sandbox_run_id
 
@@ -115,23 +114,6 @@ def test_terminal_collection_tallies_the_tools_the_work_period_called(system):
             invocation.activation_id
         }
     assert seen
-
-
-def test_a_changed_provider_log_shape_leaves_the_period_untallied(system):
-    runtime, box, provider = system
-
-    def broken(logs):
-        raise ValueError("unexpected event shape")
-
-    provider.parse_tool_calls = broken
-    with host(system) as dispatcher:
-        dispatcher.start()
-        invocation = launch(dispatcher, runtime)
-        box.complete(next(iter(box.invocations)))
-        dispatcher.tick()
-    assert tool_calls(runtime) == {}
-    with runtime.store.read() as db:
-        assert runtime.activation(db, invocation.activation_id)["state"] == "completed"
 
 
 def test_a_failed_tally_write_leaves_the_period_untallied_and_the_tick_whole(system, monkeypatch):
@@ -257,7 +239,7 @@ def test_accumulated_log_across_ticks_equals_the_full_log(system):
 
     def parse_result(logs, exit_code):
         seen.append(logs)
-        return SimpleNamespace(provider_session_id=None, success=exit_code == 0, error=None)
+        return ProviderResult(None, exit_code == 0, None, None)
 
     provider.parse_result = parse_result
     with host(system) as dispatcher:
@@ -487,30 +469,21 @@ def test_a_hostile_line_in_one_role_log_cannot_stop_the_tick(tmp_path, line):
         dispatcher.tick()
 
 
-@pytest.mark.parametrize("error", [
-    RecursionError("maximum recursion depth exceeded"),
-    ValueError("Exceeds the limit (4300 digits) for integer string conversion"),
-    OverflowError("int too large to convert to float"),
-    AttributeError("'int' object has no attribute 'replace'"),
-    KeyError("missing"),
-], ids=lambda error: type(error).__name__)
-def test_a_parser_that_raises_fails_only_the_run_whose_log_it_read(tmp_path, error):
-    runtime, box, dispatcher = _three_role_host(tmp_path, _UnreadablePoison(error))
+def test_a_parser_that_raises_holds_only_its_own_run_and_is_reported(tmp_path):
+    """The parsers are total over role logs (``test_untrusted_logs``), so one that raises
+    is a bug of the host: it is not turned into the role's failure. The run whose log it
+    read stays unsettled, every other run settles, and the pass reports what raised."""
+    runtime, box, dispatcher = _three_role_host(tmp_path, _UnreadablePoison(KeyError("x")))
     with dispatcher:
         dispatcher.start()
         healthy = json.dumps({"success": True, "session": "native-session"}).encode()
-        first, second, third_id = _one_poisoned_run(
-            runtime, box, dispatcher, b"poison", healthy
-        )
-        dispatcher.tick()
+        first, second, _ = _one_poisoned_run(runtime, box, dispatcher, b"poison", healthy)
+        with pytest.raises(TickFailed, match="KeyError") as raised:
+            dispatcher.tick()
+        assert type(raised.value.__cause__) is KeyError
         states = _activation_states(runtime)
         assert states[second.employee_id][0] == "completed"
-        assert states[third_id][0] in {"admitted", "running"}
         assert states[first.employee_id][0] == "running"
-        box.invocations[sandbox_run_id(first.activation_id)][1:] = [False, b"poison", 0]
-        dispatcher.tick()
-        state, failure = _activation_states(runtime)[first.employee_id]
-        assert (state, failure) == ("failed", "provider: invalid_output")
         dispatcher.stop(force=True)
         dispatcher.tick()
 

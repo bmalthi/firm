@@ -63,7 +63,7 @@ uv run pytest -q -m "not integration" packages/firm-sandbox/tests
 
 The Linux VM guide says when to use `firm-sandbox` and when the runtime's `firm`
 CLI; all VM lifecycle operations go through `Sandbox`.
-Sandbox-only `init` validates the configuration and owner-controlled state directory
+Sandbox-only `init` validates the configuration and owner-only state directory
 without creating a runtime database or starting a VM. No release marker is required.
 
 The guest recipe pins Claude Code 2.1.327, Codex CLI 0.170.0, and AGY CLI 1.5.11
@@ -87,8 +87,10 @@ Packaging alone does not establish provider acceptance.
 
 ### Operator verbs
 
-All operations use `--config PATH` (default `sandbox.toml`), except
-`mac-image-build`, which needs only its destination and `--recipe`.
+All operations use `--config PATH` (default: the working directory's `sandbox.toml`), except
+`mac-image-build`, which needs only its destination and `--recipe`. The firm is the
+directory that holds PATH; PATH may be a link to settings kept elsewhere, and the firm's
+records and locks stay in that directory.
 
 - Lifecycle: `up`, `down`, `force-down`, `replace`, `mac-replace`, `mac-restart`, `run`, `start`,
   `stop`, `wait`, `logs`, `remove`, `retire`, `dispose`.

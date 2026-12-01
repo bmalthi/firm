@@ -11,7 +11,8 @@ include mixed Device Hub downstream timing, virtual display resizing, Apple Even
 entitlement, consent prompt order and macOS session/reboot timing. Run checks on each
 enrolled account before claiming parity; scripts alone do not establish that these pass.
 
-Run from the repository root with `uv run tools/acceptance/mac/SCRIPT.py`.
+Run from the repository root with `uv run python -m tools.acceptance.mac.NAME`, where
+`NAME` is the check's file name without `.py`.
 Every executable check accepts `--root FIRM_DIR`, `--evidence DIR` (a new private
 directory per run), and `--station N`. The station option is required on a Mac
 with multiple accounts; it defaults to the sole account only on a one-account Mac.
@@ -34,11 +35,12 @@ accounts free and clean and manage their own holders, so they run alone. For
 `all_stations.py`, `--station N` names a required participant; coverage always
 includes every account. The isolation and session checks need at least two.
 
-Evidence keeps the existing role logs, captures, release reports and `result.json`
-conventions. The isolation and session checks also keep per-account subdirectories
-with baselines, lease replies and copied command logs, including on failure.
-`all_stations.py` retains dispatcher tables and role logs and writes both
-`failure.json` and `result.json` on failure. Evidence contains private paths and role
+Evidence keeps the existing role logs, captures, release reports and the shared
+`result.json` verdict, which every cleanup step, lease releases included, must pass
+before it reads `true`. The isolation and session checks also keep per-account
+subdirectories with baselines, lease replies (`leases.json`) and copied command logs,
+including on failure. `dispatcher_lease.py` and `all_stations.py` retain dispatcher
+tables and role logs in `result.json` on failure too. Evidence contains private paths and role
 output: keep it private. Run the checks on a fresh clone for each release candidate,
 including ordinary application checks on both stations while another account works.
 
@@ -65,23 +67,23 @@ shared text of the programs a role and a station run.
 | `station_sessions.py` | Session restoration, reset contention and recovery | `--root FIRM_DIR --evidence DIR --station N` |
 
 ```sh
-uv run tools/acceptance/mac/project_handoff.py \
+uv run python -m tools.acceptance.mac.project_handoff \
   --root /PRIVATE/CLONED-FIRM --station 1 --evidence /PRIVATE/NEW-EVIDENCE
 
-uv run tools/acceptance/mac/helper_smoke.py \
+uv run python -m tools.acceptance.mac.helper_smoke \
   --root /PRIVATE/CLONED-FIRM --station 1 --evidence /PRIVATE/NEW-BROWSER-EVIDENCE \
   --browser '/Applications/Google Chrome.app'
 
-uv run tools/acceptance/mac/lease_cleanup.py \
+uv run python -m tools.acceptance.mac.lease_cleanup \
   --root /PRIVATE/CLONED-FIRM --station 1 --evidence /PRIVATE/NEW-CLEANUP-EVIDENCE
 
-uv run tools/acceptance/mac/xcode_build.py \
+uv run python -m tools.acceptance.mac.xcode_build \
   --root /PRIVATE/CLONED-FIRM --station 1 --evidence /PRIVATE/NEW-XCODE-EVIDENCE
 
-uv run tools/acceptance/mac/station_self_service.py \
+uv run python -m tools.acceptance.mac.station_self_service \
   --root /PRIVATE/CLONED-FIRM --station 1 --evidence /PRIVATE/NEW-SELF-SERVICE-EVIDENCE
 
-uv run tools/acceptance/mac/ui_test_play.py \
+uv run python -m tools.acceptance.mac.ui_test_play \
   --root /PRIVATE/CLONED-FIRM --station 1 --evidence /PRIVATE/NEW-UI-TEST-EVIDENCE \
   --gesture-seconds 30
 ```
@@ -200,7 +202,7 @@ names the enrolled image. That firm must never have been bound to another runtim
 database:
 
 ```sh
-uv run tools/acceptance/mac/dispatcher_lease.py \
+uv run python -m tools.acceptance.mac.dispatcher_lease \
   --root /PRIVATE/FRESH-FIRM --station 1 --evidence /PRIVATE/NEW-DISPATCHER-EVIDENCE
 ```
 
@@ -209,7 +211,7 @@ Playwright. Playwright is not a project dependency, so add it for that run with
 `uv run --with playwright`:
 
 ```sh
-uv run --with playwright tools/acceptance/mac/dispatcher_lease.py \
+uv run --with playwright python -m tools.acceptance.mac.dispatcher_lease \
   --root /PRIVATE/FRESH-FIRM --station 1 --evidence /PRIVATE/NEW-DISPATCHER-EVIDENCE \
   --browser '/HOST/CHROMIUM/Contents/MacOS/Google Chrome for Testing'
 ```
@@ -224,13 +226,13 @@ owns the firm's organization binding.
 check. All accounts participate regardless of the selected station:
 
 ```sh
-uv run tools/acceptance/mac/all_stations.py \
+uv run python -m tools.acceptance.mac.all_stations \
   --root /PRIVATE/FRESH-FIRM --station 1 --evidence /PRIVATE/ALL-STATIONS-EVIDENCE
 
-uv run tools/acceptance/mac/station_isolation.py \
+uv run python -m tools.acceptance.mac.station_isolation \
   --root /PRIVATE/CLONED-FIRM --station 1 --evidence /PRIVATE/ISOLATION-EVIDENCE
 
-uv run tools/acceptance/mac/station_sessions.py \
+uv run python -m tools.acceptance.mac.station_sessions \
   --root /PRIVATE/CLONED-FIRM --station 1 --evidence /PRIVATE/SESSIONS-EVIDENCE
 ```
 

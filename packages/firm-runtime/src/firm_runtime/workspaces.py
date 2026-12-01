@@ -4,7 +4,8 @@ import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from firm_sandbox import Config, Layout, Organization
+from firm_sandbox import Config, Layout, Organization, RequestRefused, SandboxError
+from firm_sandbox.firm_paths import FirmDirectory
 from firm_sandbox.models import identifier
 
 from .errors import FirmError
@@ -83,11 +84,10 @@ def sandbox_config(sandbox_root: str | Path) -> Config:
     root = Path(sandbox_root)
     if not root.is_absolute():
         raise FirmError("sandbox root must be absolute")
-    path = root / "sandbox.toml"
     try:
-        return Config.load(path)
-    except (OSError, ValueError) as exc:
-        raise FirmError(f"unreadable sandbox configuration {path}: {exc}") from exc
+        return Config.load(FirmDirectory(root))
+    except (OSError, ValueError, RequestRefused) as exc:
+        raise FirmError(f"unreadable sandbox configuration in {root}: {exc}") from exc
 
 
 def provision_runtime_role(
@@ -106,7 +106,7 @@ def provision_runtime_role(
         grant = organization_for(store, employee_id)
         try:
             files.bind_identity(database_identity(db))
-        except (ValueError, OSError, RuntimeError) as exc:
+        except SandboxError as exc:
             raise FirmError(f"workspace provisioning failed: {exc}") from exc
         role_id = sandbox_role_id(employee_id)
         previous = files.role_at(grant.address)
@@ -150,7 +150,7 @@ def provision_runtime_role(
                     )
         try:
             return files.provision(role_id, grant, replace_role_id=previous)
-        except (ValueError, OSError, RuntimeError) as exc:
+        except SandboxError as exc:
             raise FirmError(f"workspace provisioning failed: {exc}") from exc
 
 

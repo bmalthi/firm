@@ -224,7 +224,9 @@ help, and asks whether to resume. `server_error` uses Firm's bounded transient r
 
 An explicit absolute `auth_file` (`~` is expanded) overrides the default. Pointing it at a
 CLI's own login, such as `~/.codex/auth.json` or an export of Claude Code's Keychain item,
-works but shares that login's refresh token as described above.
+works but shares that login's refresh token as described above. Firm makes a missing
+directory for it owner-only, and refuses to save into one that is a link or that other
+users can write, since they could replace the credential.
 
 ### Provider differences
 
@@ -1280,8 +1282,13 @@ uv run firm discard-vms firms/2026-09-09_demo --confirm 2026-09-09_demo
 uv run firm delete firms/2026-09-09_demo --confirm 2026-09-09_demo
 ```
 
-`firm list` reports state and durable size for each immediate subdirectory with a
-`durable/firm.sqlite3` firm database, so an initialized firm appears before its first start.
+`firm list` lists the same firms guided `firm start` offers to resume: each immediate
+subdirectory that is an initialized firm (`state` `initialized`, so it appears before its
+first start) or a setup not yet initialized (`incomplete`), with its sandbox state and
+durable size once it has a database. A subdirectory with a `durable` entry or setup files
+that Firm refuses as a firm directory, because it, its `durable` or its `locks` is open to
+other users or a link, or that cannot be inspected, is listed as `needs attention` with
+`needs_attention` saying what to do; nothing in it is read or written.
 
 `firm export` saves what is worth keeping from a run in `firms/<id>/export/`: the runtime
 database as `firm.sqlite3`, `events.jsonl`, the captured `inputs/`, the Mac lease records and
@@ -1293,11 +1300,12 @@ refuses to replace a directory that is not an export. A stopped firm boots only 
 for the copy and stops it again; a firm running under `firm start` is copied from its running
 VM. The detached host remains available while a firm is stopped; close it from the console
 when you want to release its ports. Each export is
-verified and then replaces the previous one whole. Links that would point outside the export
-and special files are skipped and listed as `refused` in the manifest. So is a later file or
-directory whose name differs from an earlier one only in case or Unicode normalization, such as
-`Makefile` after `makefile`, together with everything under it: on a case-insensitive host
-volume it would overwrite the earlier one.
+verified and then replaces the previous one whole. Only files, directories and links leave the
+VM, and nothing is ever overwritten: a link that could point outside the export, a special
+file, a name the host volume cannot store, and a later entry whose name the volume takes as an
+earlier one's (on a case-insensitive volume, `makefile` after `Makefile`) are skipped and
+listed under `refused` in the manifest, each with a reason. So is everything under a skipped
+link or file; what lies under a skipped directory lands in the earlier directory of that name.
 
 `firm discard-vms` keeps a finished run without its VMs. It requires what deletion requires,
 exports afresh, and only after the export verifies discards both VMs and every guest disk. Its

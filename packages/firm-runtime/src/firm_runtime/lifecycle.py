@@ -5,13 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import re
 import sqlite3
 from collections.abc import Callable
 from copy import deepcopy
 from typing import Any
 
 from firm_sandbox import Layout
+from firm_sandbox.firm_paths import firm_identifier
 
 from . import analysis_history, github, github_app, guidance
 from .accounts import validate_accounts
@@ -33,7 +33,14 @@ from .workspaces import grants_for, sandbox_role_id
 FOUNDER_ID = "founder"
 MAX_REASON_BYTES = 8 * 1024
 MAX_MANDATE_BYTES = 128 * 1024
-FIRM_ID = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*")
+
+
+def require_firm_id(firm_id) -> str:
+    """``firm_id`` if it is one under the sandbox's firm ID grammar, else a FirmError."""
+    try:
+        return firm_identifier(firm_id)
+    except ValueError:
+        raise FirmError(f"invalid firm_id: {firm_id!r}") from None
 
 
 class Lifecycle:
@@ -56,8 +63,7 @@ class Lifecycle:
 
     def initialize(self, firm_id: str, mandate: str, config: dict) -> dict:
         """Create a stopped firm and its one founder birth opportunity."""
-        if not isinstance(firm_id, str) or len(firm_id) > 64 or FIRM_ID.fullmatch(firm_id) is None:
-            raise FirmError(f"invalid firm_id: {firm_id!r}")
+        require_firm_id(firm_id)
         _require_mandate(mandate)
         normalized_config = validate_config(config)
         config_json = encoded(normalized_config)

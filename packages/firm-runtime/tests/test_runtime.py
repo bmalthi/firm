@@ -2,21 +2,24 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from runtime_test_support import FakeProvider, FakeSandbox, make_runtime
+from runtime_test_support import FakeProvider, FakeSandbox, make_runtime, use_chooser
 from simulation_support import ControlledExecutor, SimulationDispatcher
 
 from firm_runtime.errors import AuthError, FirmError
+from firm_runtime.fleet import runtime_owner_lock
 from firm_runtime.lifecycle import FOUNDER_ID
 from firm_runtime.role_output import person, render_tool_result
 from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import OWNER, Store, encoded
+from firm_sandbox.firm_paths import FirmDirectory
 
 
 @pytest.fixture
 def system(tmp_path):
+    """A firm in ``tmp_path`` on a settable clock: a firm's store, so a host can serve it."""
     now = [1000.0]
-    runtime = make_runtime(tmp_path, clock=lambda: now[0])
+    runtime = make_runtime(tmp_path, store=Store(FirmDirectory(tmp_path), clock=lambda: now[0]))
     return runtime, FOUNDER_ID, now
 
 
@@ -397,7 +400,7 @@ def test_host_restart_reconciles_reservation_and_preserves_delay(system):
     runtime, founder, now = system
     runtime.start()
     first = run(runtime)
-    reopened = Runtime(Store.scratch(runtime.store.path, clock=lambda: now[0]))
+    reopened = Runtime(Store(runtime.store.directory, clock=lambda: now[0]))
     with SimulationDispatcher(reopened, ControlledExecutor()) as dispatcher:
         assert reopened.status()["active"] == []
         assert dispatcher.tick() == []
@@ -409,6 +412,25 @@ def test_host_restart_reconciles_reservation_and_preserves_delay(system):
         assert recovered.context["recovery"]["cause"] == "host_restart"
         assert recovered.context["recovery"]["time_is_detection"]
         assert recovered.session_id == first.session_id
+
+
+def test_the_simulated_host_holds_the_one_host_lock_of_its_firm(system, tmp_path):
+    """While it runs, what must not meet a host (an export that boots, a discard, a
+    delete) sees it, and a second host is refused; scratch state has no host at all."""
+    runtime, _, _ = system
+    firm = runtime.store.directory
+    with SimulationDispatcher(runtime, ControlledExecutor()):
+        with runtime_owner_lock(firm) as free:
+            assert free is False
+        with pytest.raises(FirmError, match="another execution host owns this firm"):
+            SimulationDispatcher(Runtime(Store(firm)), ControlledExecutor()).__enter__()
+    with runtime_owner_lock(firm) as free:
+        assert free is True
+        with pytest.raises(FirmError, match="another execution host owns this firm"):
+            SimulationDispatcher(runtime, ControlledExecutor()).__enter__()
+    scratch = make_runtime(tmp_path / "scratch")
+    with pytest.raises(FirmError, match="not scratch state"):
+        SimulationDispatcher(scratch, ControlledExecutor()).__enter__()
 
 
 def test_wake_priority_is_outstanding_opportunity_not_old_mail(system):
@@ -511,7 +533,7 @@ def test_restart_before_launch_does_not_spend_attempt_budget(system):
     reserved = runtime.admit()
     with runtime.store.read() as db:
         assert runtime.store.role(db, founder)["attempt_count"] == 0
-    reopened = Runtime(Store.scratch(runtime.store.path, clock=lambda: now[0]))
+    reopened = Runtime(Store(runtime.store.directory, clock=lambda: now[0]))
     with SimulationDispatcher(reopened, ControlledExecutor()) as dispatcher:
         (launched,) = dispatcher.tick()
         assert launched.activation_id != reserved.activation_id
@@ -551,7 +573,7 @@ def test_host_crash_during_drain_is_not_an_owner_hard_stop(system):
     runtime.start()
     run(runtime)
     runtime.stop()
-    reopened = Runtime(Store.scratch(runtime.store.path, clock=lambda: now[0]))
+    reopened = Runtime(Store(runtime.store.directory, clock=lambda: now[0]))
     with SimulationDispatcher(reopened, ControlledExecutor()) as dispatcher:
         assert reopened.status()["state"] == "stopped"
         with reopened.store.read() as db:
@@ -886,7 +908,8 @@ def test_guidance_initial_wait_is_only_for_unborn_roles_with_staffing_and_select
             db.execute("UPDATE firm SET config_json=?", (json.dumps(config),))
             guidance.register(db, founder)
             db.execute("UPDATE roles SET birth_delivered=?", (born,))
-    runtime.levels.chooser = (lambda _: {}) if selector else None
+    if selector:
+        use_chooser(runtime, lambda _: {})
     runtime.start()
     admitted = runtime.admit()
     waits = staffing and selector and not born
@@ -908,10 +931,10 @@ def test_ordinary_events_reuse_guidance_without_an_assessment(tmp_path, event):
         mandate="Build",
     )
     calls = []
-    runtime.levels.chooser = lambda p: calls.append(p) or {
+    use_chooser(runtime, lambda p: calls.append(p) or {
         "model_class": "low", "effort": "low", "scope_guidance": None,
         "functional_guidance": ["legal"],
-    }
+    })
     runtime.start()
     runtime.levels.tick(background=False)
     founder = run(runtime)
@@ -977,7 +1000,7 @@ def test_hire_birth_waits_for_guidance_after_its_level_succeeds(tmp_path):
     )
     runtime.owner.set_guidance(OWNER, "founder", "firm-leader", [], "founder")
     employee = runtime.lifecycle.hire("founder", "worker", "Work", request_id="hire")["employee_id"]
-    runtime.levels.chooser = lambda _: {"model_class": "low", "effort": "low"}
+    use_chooser(runtime, lambda _: {"model_class": "low", "effort": "low"})
     runtime.start()
     runtime.levels.tick(background=False)
     first = run(runtime)

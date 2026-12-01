@@ -55,11 +55,17 @@ def _station_helper_tests(root: Path) -> tuple[list[Path], list[Path]]:
 
 
 def _commands(
-    root: Path | None = None, *, build_dir: Path | None = None, browser: bool = False
+    root: Path | None = None,
+    *,
+    build_dir: Path | None = None,
+    browser: bool = False,
+    evidence_dir: Path | None = None,
 ) -> tuple[Check, ...]:
     root = ROOT if root is None else Path(root)
     if build_dir is None:
         build_dir = Path(tempfile.gettempdir()) / "firm-check-build"
+    if evidence_dir is None:
+        evidence_dir = Path(tempfile.gettempdir()) / "firm-check-console-browser"
     checks = [
         Check("Ruff", ("uv", "run", "--locked", "ruff", "check", ".")),
         Check(
@@ -102,7 +108,10 @@ def _commands(
         checks.append(
             Check(
                 "Console browser acceptance",
-                (*BROWSER_RUN, "tools/acceptance/console_browser.py"),
+                (
+                    *BROWSER_RUN, "-m", "tools.acceptance.console_browser",
+                    "--evidence", str(evidence_dir),
+                ),
                 optional_probe=(*BROWSER_RUN, "-c", BROWSER_PROBE),
             )
         )
@@ -190,8 +199,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Also run the console browser acceptance check with offline Playwright",
     )
     args = parser.parse_args(argv)
-    with tempfile.TemporaryDirectory(prefix="firm-check-build-") as build_dir:
-        checks = _commands(ROOT, build_dir=Path(build_dir), browser=args.browser)
+    with (
+        tempfile.TemporaryDirectory(prefix="firm-check-build-") as build_dir,
+        tempfile.TemporaryDirectory(prefix="firm-check-console-") as console,
+    ):
+        # The browser check refuses an existing evidence directory, so it gets a new one.
+        checks = _commands(
+            ROOT, build_dir=Path(build_dir), browser=args.browser,
+            evidence_dir=Path(console) / "evidence",
+        )
         return run_checks(checks, root=ROOT, required=args.required)
 
 

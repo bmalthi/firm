@@ -8,18 +8,19 @@ import base64
 import json
 import logging
 import re
-import subprocess
 import threading
 import time
 from datetime import UTC, datetime
 
-from firm_sandbox.mac_station import (
+from firm_sandbox import RequestRefused, SandboxError, SandboxUnavailable
+from firm_sandbox.errors import (
+    DISK_FULL,
+    LEASE_NOT_HELD,
+    NEEDS_RECOVERY,
+    NOT_ENROLLED,
+    SESSION_NOT_READY,
+    STATION_BUSY,
     HelperNotReady,
-    StationBusy,
-    StationDiskFull,
-    StationNeedsRecovery,
-    StationNotEnrolled,
-    StationSessionNotReady,
 )
 
 from . import analysis_history
@@ -82,6 +83,12 @@ ROLE_MESSAGES = {
 }
 # Helper rejections whose message describes the role's own request.
 REQUEST_REJECTIONS = {"invalid_request", "operation_failed"}
+# The station refusals only the owner can lift, by the sandbox's refusal code.
+OWNER_CAUSES = {
+    NEEDS_RECOVERY: "mac_needs_recovery",
+    NOT_ENROLLED: "mac_not_enrolled",
+    SESSION_NOT_READY: "mac_session_not_ready",
+}
 
 
 def intended_ms(arguments):
@@ -252,16 +259,13 @@ class MacLease:
             **{key: value for key, value in evidence.items() if value is not None},
         )
 
-    def _record_refusals(self, employee_id, activation_id, refusals):
+    def _record_refusals(self, db, employee_id, activation_id, refusals):
         """Every station found too full on the way, whatever the acquire came to."""
-        if not refusals:
-            return
-        with self.runtime.store.transaction() as db:
-            for refusal in refusals:
-                self._record_disk(
-                    db, employee_id, activation_id, None, refusal["station"], "refused",
-                    refusal["disk"], refusal["disk_reclaimed"], refusal.get("reclaim"),
-                )
+        for refusal in refusals:
+            self._record_disk(
+                db, employee_id, activation_id, None, refusal["station"], "refused",
+                refusal["disk"], refusal["disk_reclaimed"], refusal.get("reclaim"),
+            )
 
     def _address(self, db, employee_id):
         return self.runtime.store.role(db, employee_id)["address"]
@@ -330,51 +334,29 @@ class MacLease:
                     # The row outlived the relay's memory of the lease; the Mac is still
                     # held and the caller cannot be given its endpoint back.
                     return self._busy(employee_id, aid)
-            # The sandbox's acquire is slow; other station holders keep working meanwhile.
-            try:
-                lease = dict(self._acquire(employee_id, aid))
-            except BaseException as exc:
-                # The sandbox attaches every station it found too full to whatever it
-                # raises, so they are kept before deciding what this failure is.
-                self._record_refusals(employee_id, aid, getattr(exc, "disk_refusals", ()))
-                # A lease tunnel that timed out is a Mac that could not be reached.
-                if not isinstance(
-                    exc, (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
-                ):
-                    raise
-                LOGGER.warning("Mac acquire for %s failed: %s", employee_id, exc)
-                if isinstance(exc, StationBusy):
-                    return self._busy(employee_id, aid)
-                if isinstance(exc, StationNeedsRecovery):
-                    return self._ask_owner(actor, "mac_needs_recovery")
-                if isinstance(exc, StationNotEnrolled):
-                    return self._ask_owner(actor, "mac_not_enrolled")
-                if isinstance(exc, StationSessionNotReady):
-                    return self._ask_owner(actor, "mac_session_not_ready")
-                if isinstance(exc, StationDiskFull):
-                    return self._disk_full(exc)
-                return unavailable("mac_unavailable")
-            if lease.get("status") == "unavailable":
-                # The firm has no Mac; nothing was granted, so nothing is recorded.
-                return lease
-            try:
-                # A full station passed over on the way to this one is not part of the
-                # lease, but its disk evidence is still durable acquire state. Keep it
-                # under the same compensation boundary as the grant record.
-                self._record_refusals(employee_id, aid, lease.pop("disk_refusals", ()))
+            granted = {}
+
+            def commit(lease):
+                """The grant's last step, under the station's lock: record it, or unwind it.
+
+                The sandbox's acquire is slow and may outlive the work period that asked
+                for it, so the activation is checked again in the transaction that records
+                the grant. A refusal or a failed write here unwinds the station lease.
+                """
+                lease = dict(lease)
+                refusals = lease.pop("disk_refusals", ())
                 with self.lock:
                     with self.runtime.store.transaction() as db:
+                        self.runtime.require_live_activation(db, aid, employee_id)
+                        # A full station passed over on the way to this one is not part of
+                        # the lease, but its evidence is recorded with it.
+                        self._record_refusals(db, employee_id, aid, refusals)
                         db.execute(
                             "INSERT INTO mac_leases"
                             "(lease_id,station,activation_id,employee_id,acquired_at) "
                             "VALUES(?,?,?,?,?)",
-                            (
-                                lease["lease_id"],
-                                lease["station"],
-                                aid,
-                                employee_id,
-                                self.runtime.store.clock(),
-                            ),
+                            (lease["lease_id"], lease["station"], aid, employee_id,
+                             self.runtime.store.clock()),
                         )
                         self._event(
                             db, "granted", employee_id, aid, lease["lease_id"], lease["station"]
@@ -383,26 +365,58 @@ class MacLease:
                             db, employee_id, aid, lease["lease_id"], lease["station"], "acquire",
                             lease.get("disk"), lease.get("disk_reclaimed"),
                         )
-                    self.leases[lease["lease_id"]] = {
-                        **lease, "activation_id": aid, "employee_id": employee_id,
-                    }
-                    holder = self.leases[lease["lease_id"]]
-            except BaseException:
-                self._release_unrecorded(lease["lease_id"])
-                raise
+                    granted.update(lease, activation_id=aid, employee_id=employee_id)
+                    self.leases[lease["lease_id"]] = granted
+
+            # The sandbox's acquire is slow; other station holders keep working meanwhile.
+            # The commit is the lease's last step: a failure is never a recorded grant.
             try:
-                # The external acquire may outlive the activation that requested it.
-                # Keep the physical grant durable first, then refuse an expired caller
-                # and run the same verified cleanup used by housekeeping.
-                self.runtime.authenticate(token)
-            except BaseException:
-                self._release(holder)
-                raise
+                try:
+                    lease = self._acquire(employee_id, aid, commit=commit)
+                except BaseException as exc:
+                    self._record_full_stations(actor, exc)
+                    raise
+            except SandboxError as exc:
+                return self._refused(actor, exc)
+            if lease.get("status") == "unavailable":
+                # The firm has no Mac; nothing was granted, so nothing is recorded.
+                return lease
             # From this call's own record: a concurrent housekeeping release may already
             # have dropped the lease from self.leases.
-            return self._granted(holder)
+            return self._granted(granted)
         finally:
             self._done(aid)
+
+    def _record_full_stations(self, actor, exc):
+        """Record the stations an acquire that ended in ``exc`` found too full.
+
+        The sandbox unwound the lease and attaches every station it passed over as too
+        full to whatever it raises, so their evidence is kept whatever the failure.
+        """
+        refusals = getattr(exc, "disk_refusals", ())
+        if refusals:
+            with self.runtime.store.transaction() as db:
+                self._record_refusals(
+                    db, actor["employee_id"], actor["activation_id"], refusals
+                )
+
+    def _refused(self, actor, exc):
+        """What a role is told when the sandbox granted no station.
+
+        A station's refusal code says why; any other of the sandbox's errors is a Mac
+        that could not be leased. Anything else (the runtime's own failures, a work
+        period that ended, a bug) is raised by the caller as it is.
+        """
+        aid, employee_id = actor["activation_id"], actor["employee_id"]
+        LOGGER.warning("Mac acquire for %s failed: %s", employee_id, exc)
+        code = exc.code if isinstance(exc, RequestRefused) else None
+        if code == STATION_BUSY:
+            return self._busy(employee_id, aid)
+        if code in OWNER_CAUSES:
+            return self._ask_owner(actor, OWNER_CAUSES[code])
+        if code == DISK_FULL:
+            return self._disk_full(exc)
+        return unavailable("mac_unavailable")
 
     def _ask_owner(self, actor, cause):
         """Only the owner can lift this refusal: open the role's request and say so.
@@ -442,16 +456,6 @@ class MacLease:
     def _disk_full(self, exc):
         """Every station tried was too full; _record_refusals already kept the evidence."""
         return unavailable("mac_disk_full", disk=exc.disk, disk_reclaimed=exc.disk_reclaimed)
-
-    def _release_unrecorded(self, lease_id):
-        """Compensate a physical grant that could not be made durable."""
-        try:
-            result = dict(self._release_station(lease_id))
-        except BaseException as exc:
-            LOGGER.warning("Unrecorded Mac lease %s could not be released: %s", lease_id, exc)
-            return
-        if result.get("clean") is not True and result.get("gone") is not True:
-            LOGGER.warning("Unrecorded Mac lease %s was not released cleanly", lease_id)
 
     @staticmethod
     def _endpoint(holder):
@@ -517,7 +521,9 @@ class MacLease:
                 self._close_connection(lease_id)
             try:
                 result = dict(self._release_station(lease_id))
-            except (OSError, ValueError, RuntimeError) as exc:
+            except SandboxError as exc:
+                # Not verified clean, whatever the sandbox could not do: the station
+                # keeps its record until a release or the owner's recovery verifies it.
                 result = {"status": "ok", "lease_id": lease_id, "clean": False,
                           "checks": {}, "errors": [str(exc)]}
             if result.get("errors"):
@@ -600,9 +606,15 @@ class MacLease:
             probe = self._status if self.attached else None
         if probe is None:
             return
+        try:
+            stations = probe().get("stations", [])
+        except SandboxError as exc:
+            # Nothing is noticed this pass; the failed releases wait for the next one.
+            LOGGER.warning("Mac station status unavailable for recovery: %s", exc)
+            return
         clean = {
             entry["station"]
-            for entry in probe().get("stations", [])
+            for entry in stations
             if not entry.get("dirty") and not entry.get("held")
         }
         if not clean:
@@ -790,9 +802,9 @@ class MacLease:
                     raise FirmError("Mac lease ended")
             try:
                 result = connection.request(op, **arguments)
-            except ValueError as exc:
-                # Request encoding/validation failures are local to this
-                # healthy connection; expose them as a controlled result.
+            except RequestRefused as exc:
+                # The role's own request, refused before it was sent; the connection
+                # stays healthy.
                 LOGGER.warning("Desktop %s request rejected: %s", op, exc)
                 return unavailable("invalid_request")
             result = role_helper_result(op, result)
@@ -800,27 +812,36 @@ class MacLease:
                 result = {**result, "app": self._app_name(connection, arguments.get("pid"))}
             if op == "release" and result.get("clean") is True:
                 try:
-                    if connection.bind_lease().get("lease_bound") is not True:
-                        raise ValueError("The desktop lease could not be rebound")
-                except (OSError, ValueError, RuntimeError) as exc:
+                    bound = connection.bind_lease().get("lease_bound") is True
+                except SandboxUnavailable as exc:
                     LOGGER.warning("Desktop lease rebinding failed: %s", exc)
+                    bound = False
+                if not bound:
                     self._close_connection(lease_id)
                     return unavailable("desktop_lease_unavailable")
             return result
         except HelperNotReady as exc:
+            # Nothing was asked of the helper: it is not ready, or no relay reached it.
             LOGGER.warning("Desktop %s refused: %s", op, exc)
             self._close_connection(lease_id)
             return unavailable("desktop_not_ready")
-        except OSError as exc:
+        except SandboxUnavailable as exc:
             LOGGER.warning("Desktop %s lost its relay: %s", op, exc)
             self._close_connection(lease_id)
             return unavailable("helper_disconnected")
+        except RequestRefused as exc:
+            if exc.code != LEASE_NOT_HELD:
+                raise
+            # The sandbox no longer holds the lease this row names; releasing settles it.
+            LOGGER.warning("Desktop %s found its lease gone: %s", op, exc)
+            self._close_connection(lease_id)
+            raise FirmError("Mac lease ended") from exc
 
     def _app_name(self, connection, pid):
         """The tracked application's name, for the capture's file name; None if unknown."""
         try:
             listed = connection.request("list_apps")
-        except (OSError, ValueError) as exc:
+        except SandboxUnavailable as exc:
             LOGGER.warning("Desktop capture could not name its application: %s", exc)
             return None
         for app in listed.get("apps", []) if listed.get("status") == "ok" else []:
@@ -833,13 +854,21 @@ class MacLease:
         when = datetime.fromtimestamp(self.runtime.store.clock(), UTC)
         name = capture_name(when, result.get("app"), arguments.get("window_id"))
         try:
+            # The helper's image, decoded where the runtime receives it.
             data = base64.b64decode(result["png_base64"], validate=True)
+        except ValueError as exc:
+            return self._capture_not_saved(employee_id, result, exc)
+        try:
             drive_path = self._write_work_file(employee_id, CAPTURES, name, data)
-        except (OSError, ValueError, RuntimeError) as exc:
-            LOGGER.warning("Desktop capture for %s was not saved: %s", employee_id, exc)
-            return {**result, "save_reason": "capture_not_saved",
-                    "save_message": ROLE_MESSAGES["capture_not_saved"]}
+        except SandboxError as exc:
+            return self._capture_not_saved(employee_id, result, exc)
         return {**result, "drive_path": drive_path, "mac_path": f"{lease['drive']}/{drive_path}"}
+
+    @staticmethod
+    def _capture_not_saved(employee_id, result, exc):
+        LOGGER.warning("Desktop capture for %s was not saved: %s", employee_id, exc)
+        return {**result, "save_reason": "capture_not_saved",
+                "save_message": ROLE_MESSAGES["capture_not_saved"]}
 
 
 def capture_name(when, app, window_id):

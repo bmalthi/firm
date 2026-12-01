@@ -1,6 +1,7 @@
 import json
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from runtime_test_support import make_runtime
@@ -92,9 +93,10 @@ def test_dispatcher_reports_new_preflight_failures_once_and_reports_local_repair
     tmp_path, caplog
 ):
     runtime, broken = runtime_with_accounts(tmp_path)
+    # The firm the advice names is the sandbox's, the one the host serves.
     dispatcher = SandboxDispatcher(
         runtime,
-        object(),
+        SimpleNamespace(config=SimpleNamespace(root=tmp_path)),
         Providers(runtime),
         mcp_url="http://127.0.0.1:9000/mcp",
     )

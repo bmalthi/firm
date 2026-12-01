@@ -9,6 +9,8 @@ from uuid import uuid4
 import pytest
 
 from firm_sandbox import lima_paths as paths_module
+from firm_sandbox.errors import SandboxUnavailable
+from firm_sandbox.host_paths import UnsafeDirectory
 
 
 @pytest.mark.parametrize("projected", [False, True])
@@ -136,7 +138,7 @@ def test_a_running_record_that_is_a_link_is_refused(projection, tmp_path):
     outside.write_text(json.dumps({"runtime": str(paths.runtime), "pids": [99999]}))
     paths.running_record.symlink_to(outside)
     reloaded = paths_module.lima_paths(paths.root, instance="linux")
-    with pytest.raises(RuntimeError, match="Unsafe host state record"):
+    with pytest.raises(RuntimeError, match="Unsafe host record: .* must not be a link"):
         reloaded.verify_runtime()
 
 
@@ -274,7 +276,8 @@ def test_a_stop_refuses_a_runtime_that_is_a_link_to_another_directory(projection
     elsewhere.mkdir(mode=0o700)
     paths_module.RUNTIME_PARENT.mkdir(mode=0o700, parents=True)
     paths.runtime.symlink_to(elsewhere, target_is_directory=True)
-    with pytest.raises(RuntimeError, match="runtime is unsafe"):
+    # An unsafe host path is the owner's refusal, saying how to fix it.
+    with pytest.raises(UnsafeDirectory, match=f"{paths.runtime} must be a real directory"):
         paths.verify_runtime()
 
 
@@ -284,7 +287,7 @@ def test_a_runtime_that_cannot_be_read_is_refused_not_an_os_error(projection):
     paths.prepare()
     paths.runtime.chmod(0o000)
     try:
-        with pytest.raises(RuntimeError, match="runtime is unsafe|cannot be checked"):
+        with pytest.raises(SandboxUnavailable, match="cannot be checked"):
             paths.verify_runtime()
     finally:
         paths.runtime.chmod(0o700)
@@ -393,9 +396,11 @@ def test_a_recorded_runtime_under_a_hostile_parent_is_refused(projection, tmp_pa
     paths._record(paths.running_record, {"runtime": str(paths.runtime), "pids": [99999]})
 
     reloaded = paths_module.lima_paths(paths.root, instance="linux")
-    with pytest.raises(RuntimeError, match="runtime parent is unsafe"):
+    # The owner's refusal, kept by construction and raised as itself each time.
+    unsafe = f"{parent} must be a real directory"
+    with pytest.raises(UnsafeDirectory, match=unsafe):
         reloaded.verify_runtime()
-    with pytest.raises(RuntimeError, match="runtime parent is unsafe"):
+    with pytest.raises(UnsafeDirectory, match=unsafe):
         reloaded.prepare()
 
 

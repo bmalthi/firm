@@ -4,12 +4,13 @@ This executor has no child processes or provider sessions. A production adapter 
 supply process reconciliation and confirmed termination before using these transitions.
 """
 
-import fcntl
 from dataclasses import dataclass
 
 from firm_runtime.errors import FirmError
 from firm_runtime.provider_contract import Invocation
 from firm_runtime.runtime import Runtime
+from firm_sandbox.firm_paths import HOST_LOCK
+from firm_sandbox.locking import LockBusy, hold
 
 
 @dataclass(frozen=True)
@@ -41,7 +42,12 @@ class ControlledExecutor:
 
 
 class SimulationDispatcher:
-    """Holds a local host lock for its full lifetime. All execution here is offline."""
+    """An execution host of the firm whose store ``runtime`` holds; all execution is offline.
+
+    It holds the firm's one host lock (``HOST_LOCK`` in its ``locks/``) for its whole
+    life, as ``SandboxDispatcher`` does, so a real host, an export or a removal meets it.
+    Scratch state is no firm's and has no host.
+    """
 
     def __init__(self, runtime: Runtime, executor: ControlledExecutor):
         self.runtime = runtime
@@ -51,13 +57,13 @@ class SimulationDispatcher:
     def __enter__(self):
         if self._lock is not None:
             raise FirmError("dispatcher is already open")
-        handle = self.runtime.store.path.with_suffix(".host.lock").open("a")
+        firm = self.runtime.store.directory
+        if firm is None:
+            raise FirmError("an execution host serves a firm's store, not scratch state")
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            handle.close()
-            raise FirmError("another dispatcher owns this firm") from exc
-        self._lock = handle
+            self._lock = hold(firm.locks, HOST_LOCK, timeout=0)
+        except LockBusy:
+            raise FirmError("another execution host owns this firm") from None
         try:
             # Controlled executions cannot survive their host; terminate any same-instance
             # handles before reconciling the durable reservations left by an earlier host.
@@ -130,8 +136,7 @@ class SimulationDispatcher:
 
     def _release(self):
         if self._lock is not None:
-            fcntl.flock(self._lock, fcntl.LOCK_UN)
-            self._lock.close()
+            self._lock.release()
             self._lock = None
 
     def __exit__(self, exc_type, exc, traceback):

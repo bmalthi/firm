@@ -2,10 +2,9 @@
 
 import hashlib
 import json
-import os
 from pathlib import Path
 
-from firm_sandbox.host_paths import atomic_write_bytes
+from firm_sandbox.host_paths import atomic_write_bytes, private_directory
 
 from .mcp_server import build_server, registered_tools
 
@@ -14,8 +13,7 @@ def record_inputs(root: Path, identifier: str, spec, *, kind: str, metadata: dic
     if not identifier or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-_" for c in identifier):
         raise ValueError("invalid input record identifier")
     directory = root / kind / identifier
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(directory, 0o700)
+    private_directory(directory)
     key = "role-instructions" if kind == "activations" else "summary-instructions"
     input_name = "activation.txt" if kind == "activations" else "sources.txt"
     payloads = {input_name: spec.stdin or b""}

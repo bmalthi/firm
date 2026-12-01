@@ -10,6 +10,12 @@ channels. The owner account is a Samba admin user, so Finder sees the whole tree
 The ledger lives on the host and is written before each guest side effect; every
 remote step is repeatable, so an interrupted operation converges on the next call.
 The steps themselves are the ``files`` operation of the Linux guest controller.
+
+Failures are the sandbox's named errors: a request that does not apply to the role or
+its address as they stand is ``RequestRefused``; a server that is not started, a
+ledger that cannot be read or written, a forward that does not answer (its tunnel says
+so itself), or a guest step that did not reply is ``SandboxUnavailable``. A malformed
+argument (a path, a name, a size) is a ``ValueError``.
 """
 
 from __future__ import annotations
@@ -18,9 +24,15 @@ import base64
 import contextlib
 import secrets
 import socket
-import subprocess
 from dataclasses import dataclass
 
+from .errors import (
+    INVALID_PATH,
+    RequestRefused,
+    SandboxError,
+    SandboxUnavailable,
+    failing_as_unavailable,
+)
 from .file_grants import (
     GROUP,
     TREE,
@@ -43,9 +55,6 @@ SERVER_PORT = 445
 # The host loopback port the drive is forwarded to: below macOS's and Linux's ephemeral
 # ranges, so an outgoing connection never takes it between firm starts.
 PORT_RANGE = range(41000, 49000)
-# What a forward's readiness check or teardown can raise: ``ssh -O`` timing out is a
-# ``SubprocessError``, a changed or unreadable record a ``RuntimeError`` or ``ValueError``.
-FORWARD_ERRORS = (RuntimeError, OSError, ValueError, subprocess.SubprocessError)
 LEDGER = "file-server.json"
 PROFILE_LIMIT = 1024 * 1024
 # Base64 in one guest request (at most 2 * MAX_FILE); covers the station helper's
@@ -125,7 +134,7 @@ def _free_port() -> int:
         port = PORT_RANGE[(start + offset) % len(PORT_RANGE)]
         if _port_free(port):
             return port
-    raise RuntimeError("No free loopback port for the file server")
+    raise SandboxUnavailable("No free loopback port for the file server")
 
 
 class FileServer:
@@ -147,7 +156,9 @@ class FileServer:
 
     def _load(self) -> dict:
         if self.record.exists():
-            return read_record(self.record)
+            # A ledger whose bytes are not a record is already SandboxUnavailable.
+            with failing_as_unavailable("The file server's ledger is unreadable"):
+                return read_record(self.record)
         return {
             "port": None,
             "database_identity": None,
@@ -159,8 +170,10 @@ class FileServer:
         }
 
     def _save(self, ledger: dict) -> None:
-        private_directory(self.config.durable)
-        save(self.record, ledger)
+        # An unsafe directory or ledger is refused as it is.
+        with failing_as_unavailable("The file server's ledger was not written"):
+            private_directory(self.config.durable)
+            save(self.record, ledger)
 
     def _remote(self, *steps: dict) -> list[dict]:
         try:
@@ -252,16 +265,15 @@ class FileServer:
         if not forwards:
             return False
         try:
-            forwards[0].require_ready()
-        except (RuntimeError, ValueError):
+            return forwards[0].ready()
+        except RequestRefused:
             return False
-        except (OSError, subprocess.SubprocessError):
+        except SandboxUnavailable:
             return True
-        return True
 
     def _close_forwards(self, port: int) -> None:
         for tunnel in self.forwards(port):
-            with contextlib.suppress(*FORWARD_ERRORS):
+            with contextlib.suppress(SandboxError):
                 tunnel.close()
 
     def stop(self) -> None:
@@ -269,7 +281,7 @@ class FileServer:
             self._ready_roles.clear()
             if not self.record.exists():
                 return
-            port = read_record(self.record)["port"]
+            port = self._load()["port"]
             if port is not None:
                 for tunnel in self.forwards(port):
                     tunnel.close()
@@ -279,14 +291,14 @@ class FileServer:
         with self._lock():
             port = self._load()["port"]
             if port is None:
-                raise RuntimeError("File server is not started")
+                raise SandboxUnavailable("File server is not started")
             for tunnel in self.forwards(port):
                 tunnel.start()
 
     def require_ready(self) -> None:
         port = self._load()["port"]
         if port is None:
-            raise RuntimeError("File server is not started")
+            raise SandboxUnavailable("File server is not started")
         for tunnel in self.forwards(port):
             tunnel.require_ready()
 
@@ -299,7 +311,7 @@ class FileServer:
     def owner_access(self) -> dict:
         ledger = self._load()
         if ledger["port"] is None:
-            raise RuntimeError("File server is not started")
+            raise SandboxUnavailable("File server is not started")
         # macOS keeps one SMB session per server name and user, not per port: a second
         # firm's drive at 127.0.0.1 would be refused while the first is mounted. Every
         # *.localhost name is loopback, so a name per firm's port keeps them apart.
@@ -318,7 +330,7 @@ class FileServer:
         ledger = self._load()
         entry = ledger["accounts"].get(role_id)
         if not self._login(entry):
-            raise RuntimeError(f"Role {role_id} has no file server login")
+            raise RequestRefused(f"Role {role_id} has no file server login")
         return Credentials(entry["account"], entry["password"], ledger["port"])
 
     @staticmethod
@@ -330,12 +342,12 @@ class FileServer:
 
     def _account(self, ledger, role_id) -> dict:
         if ledger["port"] is None:
-            raise RuntimeError("Start the file server before provisioning roles")
+            raise SandboxUnavailable("Start the file server before provisioning roles")
         entry = ledger["accounts"].get(role_id)
         if entry is not None and (entry.get("retired") or entry.get("retiring")):
-            raise RuntimeError("File server role has been retired")
+            raise RequestRefused("File server role has been retired")
         if entry is not None and not entry.get("password"):
-            raise RuntimeError("File server login was revoked with its archived workspace")
+            raise RequestRefused("File server login was revoked with its archived workspace")
         if entry is None:
             used = {item.get("uid") for item in ledger["accounts"].values()}
             account, uid = allocate_identity(
@@ -450,7 +462,7 @@ class FileServer:
             ledger = self._load()
             bound = ledger["database_identity"]
             if bound is not None and bound != identity:
-                raise ValueError("File server belongs to a different runtime database")
+                raise RequestRefused("File server belongs to a different runtime database")
             ledger["database_identity"] = identity
             self._save(ledger)
 
@@ -467,7 +479,7 @@ class FileServer:
         identifier(role_id)
         record = self._load()["roles"].get(role_id)
         if record is None:
-            raise RuntimeError(f"Role {role_id} has no organization address")
+            raise RequestRefused(f"Role {role_id} has no organization address")
         return record["address"]
 
     def workspace_path(self, role_id: str) -> str | None:
@@ -493,14 +505,18 @@ class FileServer:
         return roots
 
     def _browse_path(self, path: str) -> str:
+        """The owner's or a role's path, refused (``INVALID_PATH``) unless it is one."""
         if not isinstance(path, str) or not path or path.startswith("/"):
-            raise ValueError("Invalid file browser path")
+            raise RequestRefused("Invalid file browser path", code=INVALID_PATH)
         parts = path.split("/")
         if any(not part or part in {".", ".."} or "\\" in part or "\x00" in part for part in parts):
-            raise ValueError("Invalid file browser path")
+            raise RequestRefused("Invalid file browser path", code=INVALID_PATH)
         roots = {root["path"] for root in self.browse_roots()}
         if not any(path == root or path.startswith(root + "/") for root in roots):
-            raise ValueError("File browser path is outside role workspaces and shared files")
+            raise RequestRefused(
+                "File browser path is outside role workspaces and shared files",
+                code=INVALID_PATH,
+            )
         return path
 
     def validate_browse_file(self, path: str, name: str) -> tuple[str, str]:
@@ -514,7 +530,7 @@ class FileServer:
             or "\\" in name
             or "\x00" in name
         ):
-            raise ValueError("Invalid file browser name")
+            raise RequestRefused("Invalid file browser name", code=INVALID_PATH)
         return relative, name
 
     def validate_role_file(self, role_id: str, path: str, name: str) -> tuple[str, str]:
@@ -523,7 +539,7 @@ class FileServer:
         ledger = self._load()
         record = ledger["roles"].get(role_id)
         if record is None or record["archived"] or not self._login(ledger["accounts"].get(role_id)):
-            raise ValueError("Attachment sender has no file access")
+            raise RequestRefused("Attachment sender has no file access", code=INVALID_PATH)
         roots = ["shared"]
         workspaces = [(address, "org/" + address) for address in self._members(ledger)]
         workspaces.extend(self._vacated(ledger))
@@ -532,7 +548,9 @@ class FileServer:
             if in_line(record["address"], address)
         )
         if not any(relative == root or relative.startswith(root + "/") for root in roots):
-            raise ValueError("Attachment is outside the sender's readable workspaces")
+            raise RequestRefused(
+                "Attachment is outside the sender's readable workspaces", code=INVALID_PATH
+            )
         return relative, name
 
     def browse_list(self, path: str) -> dict:
@@ -597,12 +615,14 @@ class FileServer:
             pending = ledger["pending_archive"]
             if pending:
                 if pending["replacement"] != role_id or pending["role"] != replace_role_id:
-                    raise ValueError("An organization replacement must finish before provisioning")
+                    raise RequestRefused(
+                        "An organization replacement must finish before provisioning"
+                    )
                 self._finish_archive(ledger)
             current = ledger["addresses"].get(grant.address)
             if current is not None and current != role_id:
                 if current != replace_role_id:
-                    raise ValueError("Organization address belongs to another role")
+                    raise RequestRefused("Organization address belongs to another role")
                 ledger["pending_archive"] = {
                     "role": current,
                     "replacement": role_id,
@@ -613,7 +633,7 @@ class FileServer:
             record = ledger["roles"].get(role_id)
             if record is not None:
                 if record["address"] != grant.address or record["archived"]:
-                    raise ValueError("Role storage cannot change organization identity")
+                    raise RequestRefused("Role storage cannot change organization identity")
             else:
                 record = {
                     "address": grant.address,
@@ -717,11 +737,14 @@ class FileServer:
         """
         identifier(role_id)
         identifier(directory)
-        if not isinstance(data, bytes) or len(data) > WORK_FILE_LIMIT:
-            raise ValueError("Work file exceeds its size limit")
+        if not isinstance(data, bytes):
+            raise ValueError("A work file's contents are bytes")
+        if len(data) > WORK_FILE_LIMIT:
+            # The contents come from what a role made (a desktop capture): a refusal.
+            raise RequestRefused("Work file exceeds its size limit")
         record = self._load()["roles"].get(role_id)
         if record is None or record["archived"]:
-            raise RuntimeError(f"Role {role_id} has no current workspace")
+            raise RequestRefused(f"Role {role_id} has no current workspace")
         path = f"{record['directory']}/work/{directory}"
         (reply,) = self._remote(
             {

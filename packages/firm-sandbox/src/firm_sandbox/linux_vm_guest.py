@@ -1,23 +1,31 @@
 """Guest controller of the firm's Linux VM, installed root-owned; JSON over the control channel.
 
 One request on stdin, one ``ok``/``error`` reply on stdout, under a global lock, which
-``sample``, ``export`` and ``storage`` skip; only ``export``
-replies with a tar stream instead of JSON. Every role is a Linux account whose work
-runs inside one systemd slice; the file server's steps are the ``files`` operation of
-the same controller. This module is self-contained so the guest needs nothing but its
-Python.
+``sample``, ``export`` and ``storage`` skip; only ``export`` replies with a tar stream
+instead of JSON. An error reply is only ever a ``Refused``; any other failure exits
+non-zero with its traceback on stderr. Every role is a Linux account whose work runs
+inside one systemd slice; the file server's steps are the ``files`` operation of the
+same controller. It imports only the standard library, so the guest needs nothing but
+its Python and the decoder installed beside this file.
 
 Every privileged step (accounts, systemd, mounts, processes) goes through ``Privileged``.
-Contract tests (``tests/linux_guest_sim.py``) replace it with a recorder: those steps
-are recorded, not run, and every pure step (journal, ledger, fingerprint, subordinate
-ranges, unit files, cgroup check, the file server's trees) runs for real against a
-temporary tree. Nothing of that harness is installed with this file.
+The test suites' stand-in for the Linux VM (``firm_sandbox.linux_stand_in``) replaces it
+with a recorder: those steps are recorded, not run, and every pure step (journal, ledger,
+fingerprint, subordinate ranges, unit files, cgroup check, the file server's trees) runs
+for real against a temporary tree; requests reach this file's own ``serve``. Nothing of
+that harness is installed with this file.
+
+JSON a role can shape (its Docker settings, its daemon's replies, the file server's
+session listing) is read only through ``strict_json``, the sandbox's one decoder: imported
+on the host, and in the guest loaded by path from ``strict_json.py``, which the install
+puts root-owned beside this file.
 """
 
 from __future__ import annotations
 
 import base64
 import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -25,6 +33,7 @@ import math
 import os
 import pwd
 import re
+import runpy
 import shutil
 import stat
 import subprocess
@@ -33,7 +42,13 @@ import tarfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import quote
+
+if __package__:
+    from . import strict_json
+else:  # Run by path in the guest, where no package is installed.
+    strict_json = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("strict_json.py"))))
 
 STATE = Path("/var/lib/firm")  # ledger, run journals
 RUN_ROOT = Path("/run/firm")  # per-role state and credentials; tmpfs, gone on reboot
@@ -56,10 +71,12 @@ CLOCK_TOLERANCE = 2.0  # Guest and host clocks further apart than this are stepp
 SETTLE_TIMEOUT = 20.0
 DISPOSE_DAEMON_TIMEOUT = 15.0  # User manager, daemon and socket share this budget.
 DOCKER_PRUNE_BUDGET = 30.0
+MAX_RECLAIMED_BYTES = 2**64 - 1  # The daemon reports SpaceReclaimed as an unsigned 64-bit count.
 DISPOSE_SCRATCH_TIMEOUT = 30.0
 STORAGE_TIMEOUT = 60.0  # Fits inside the host storage RPC's 90 seconds.
 SCRATCH_REPORT_MARGIN = 0.2
 SCRATCH_MAX_DEPTH = 32  # Each level holds a directory fd and a scandir fd, plus the home fd.
+EXPORT_MAX_DEPTH = 128  # Path segments in an export member name, "drive" or "homes" first.
 ACCOUNT_PREFIX = "firmrole-"
 UID_START, UID_COUNT = 2000, 48000
 SUBID_START, SUBID_COUNT = 100000, 65536
@@ -71,6 +88,34 @@ CIFS_OPTIONS = (
     "vers=3.1.1,sec=ntlmssp,forceuid,forcegid,file_mode=0700,dir_mode=0700,"
     "noperm,mfsymlinks,actimeo=1"
 )
+
+
+# ---- refusals -------------------------------------------------------------------------
+
+
+class Refused(Exception):
+    """This controller's own refusal: the request does not apply to the guest as it stands.
+
+    ``serve`` replies with it as ``ok: false``: its message, and its ``code`` when the
+    host acts on which refusal it is. Anything else this controller raises is its own
+    fault, never a reply: the process exits non-zero with the traceback on stderr.
+    """
+
+    def __init__(self, message, *, code=None):
+        super().__init__(message)
+        self.code = code
+
+
+# The one refusal code of this controller, for the host's stop to read: a role's
+# processes were not stopped and confirmed gone, so its run or role is as it was.
+UNSETTLED = "unsettled"
+
+
+class Unsettled(Refused):
+    """A role's processes were not stopped and confirmed gone within ``SETTLE_TIMEOUT``."""
+
+    def __init__(self, message):
+        super().__init__(message, code=UNSETTLED)
 
 
 # ---- identity -------------------------------------------------------------------------
@@ -117,7 +162,7 @@ def allocate_identity(seed, *, account_prefix, uid_start, uid_count, used_uids):
         if uid not in used_uids:
             return account_prefix + digest[:12], uid
         uid = uid_start + (uid - uid_start + 1) % uid_count
-    raise RuntimeError("Identity UID range is exhausted")
+    raise Refused("Identity UID range is exhausted")
 
 
 def role_account(role_id):
@@ -239,15 +284,17 @@ def boot():
 
 
 def role_record(role):
-    identifier(role)
-    return database()["roles"][role]
+    record = database()["roles"].get(identifier(role))
+    if record is None:
+        raise Refused(f"No role {role} on this guest")
+    return record
 
 
 def initialize(request):
     firm_id = firm_identifier(request["firm_id"])
     data = database()
     if data.get("firm_id", firm_id) != firm_id:
-        raise ValueError("This guest is already bound to another firm")
+        raise Refused("This guest is already bound to another firm")
     # The guest controller owns manager lifetime. Do not let logind stop Docker after
     # its short administrative sessions end; lingering remains disabled.
     config = "[Login]\nUserStopDelaySec=infinity\n"
@@ -266,6 +313,14 @@ def initialize(request):
 
 def run_path(run_id):
     return STATE / "runs" / identifier(run_id)
+
+
+def known_run(run_id):
+    """The journal of a run this guest launched; any other run ID is refused."""
+    path = run_path(run_id)
+    if not (path / "record.json").exists():
+        raise Refused(f"No run {run_id} on this guest")
+    return path
 
 
 @contextmanager
@@ -685,8 +740,9 @@ def update_role_json(info, directories, name, update, *, create=True):
     """Apply ``update`` to a JSON object under the role's home, creating what is missing.
 
     Done as the account without following links, so the role's own home can never steer
-    a root write; the file is 0600 because it may hold the role's proxy credential. An
-    unreadable or non-object file starts from an empty object. Without ``create`` a
+    a root write; the file is 0600 because it may hold the role's proxy credential. The
+    role writes this file, so it is read with ``strict_json``: an unreadable file, or one
+    that is not a strict JSON object, starts from an empty object. Without ``create`` a
     missing file or directory is left missing.
     """
     flags = DIRECTORY_FLAGS
@@ -717,15 +773,18 @@ def update_role_json(info, directories, name, update, *, create=True):
                 fd = os.open(
                     name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
                 )
-                with os.fdopen(fd) as stream:
+                with os.fdopen(fd, "rb") as stream:
                     if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                         raise FileNotFoundError(name)  # Anything but a file counts as none.
-                    config = json.load(stream)
+                    data = stream.read(LIMIT + 1)
+                if len(data) > LIMIT:
+                    raise ValueError("Settings file is too large")
+                config = strict_json.json_value(data)
             except FileNotFoundError:
                 if not create:
                     return
                 config = {}
-            except (OSError, ValueError, RecursionError):  # RecursionError: nested too deep
+            except (OSError, ValueError):
                 config = {}
             if not isinstance(config, dict):
                 config = {}
@@ -739,7 +798,7 @@ def update_role_json(info, directories, name, update, *, create=True):
             )
             with os.fdopen(fd, "w") as stream:
                 os.fchmod(stream.fileno(), 0o600)
-                json.dump(config, stream)
+                stream.write(strict_json.json_text(config))
             os.replace(staged, name, src_dir_fd=directory, dst_dir_fd=directory)
         finally:
             os.close(directory)
@@ -781,21 +840,24 @@ def reclaim_docker(info, deadline):
     A request that times out can still be in flight until the slice is stopped below.
     """
     stop_failed = False
-    # The replies come from the role's own daemon. Whatever one holds, even JSON nested
-    # too deeply to decode, it counts as an error here and never skips the slice stop.
+    # The replies come from the role's own daemon, so they are read with strict_json.
+    # Whatever one holds, a reply that is not the documented shape counts as an error
+    # here and never skips the slice stop; so does a call that fails or cannot start.
     try:
-        containers = json.loads(docker_request(info, "containers/json", deadline, "GET").stdout)
+        containers = strict_json.json_value(
+            docker_request(info, "containers/json", deadline, "GET").stdout
+        )
         if not isinstance(containers, list):
             raise ValueError("Invalid container list")
-    except Exception:
+    except (ValueError, OSError, subprocess.SubprocessError):
         containers, stop_failed = [], True
     for container in containers:
         try:
-            container_id = container["Id"]
-            if not isinstance(container_id, str) or not re.fullmatch(r"[0-9a-f]{64}", container_id):
+            container_id = strict_json.text(container, "Id")
+            if container_id is None or not re.fullmatch(r"[0-9a-f]{64}", container_id):
                 raise ValueError("Invalid container ID")
             docker_request(info, f"containers/{container_id}/stop?t=2", deadline)
-        except Exception:
+        except (ValueError, OSError, subprocess.SubprocessError):
             stop_failed = True
     categories = {}
     for category, endpoint, field in (
@@ -813,10 +875,12 @@ def reclaim_docker(info, deadline):
             continue
         try:
             result = docker_request(info, endpoint, deadline)
-            report = json.loads(result.stdout)
-            removed = report[field] or []
-            size = report["SpaceReclaimed"]
-            if not isinstance(removed, list) or type(size) is not int or size < 0:
+            report = strict_json.json_value(result.stdout)
+            if not isinstance(report, dict) or field not in report:
+                raise ValueError("Invalid prune report")
+            removed = report[field] or []  # The daemon's null for none.
+            size = strict_json.integer(report, "SpaceReclaimed", MAX_RECLAIMED_BYTES)
+            if not isinstance(removed, list) or size is None:
                 raise ValueError("Invalid prune counters")
             categories[category] = {
                 **reclaim_counts(),
@@ -832,7 +896,7 @@ def reclaim_docker(info, deadline):
                     "docker_unavailable" if exc.returncode == 7 else "docker_error"),
                 timed_out=exc.returncode == 28,
             )
-        except Exception:
+        except (ValueError, OSError):  # A reply off its shape, or curl could not start.
             categories[category] = reclaim_skipped("docker_error")
     if stop_failed:
         categories["docker_containers"]["skipped"]["stop_failed"] = 1
@@ -1039,12 +1103,12 @@ def settle(info, *, reclaim=None):
             pass  # A daemon failure never skips the slice stop or its verification.
     timeout = deadline - time.monotonic()
     if timeout <= 0:
-        raise RuntimeError("Role slice stop deadline expired")
+        raise Unsettled("Role slice stop deadline expired")
     try:
         # Wait for the stop job itself; queued or failed stops do not authorize cleanup.
         privileged.run(["systemctl", "stop", slice_unit(info["uid"])], timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError("Role slice stop did not complete") from exc
+        raise Unsettled("Role slice stop did not complete") from exc
     while time.monotonic() < deadline:
         if slice_empty(info["uid"]):
             if reclaim is not None:
@@ -1052,7 +1116,7 @@ def settle(info, *, reclaim=None):
                     info, time.monotonic() + DISPOSE_SCRATCH_TIMEOUT)
             return
         time.sleep(min(0.05, max(0, deadline - time.monotonic())))
-    raise RuntimeError("Role slice emptiness could not be confirmed")
+    raise Unsettled("Role slice emptiness could not be confirmed")
 
 
 def install_docker(info):
@@ -1074,17 +1138,17 @@ def provision(role, *, stateless=False):
     existing = data["roles"].get(role)
     if existing is not None:
         if bool(existing.get("stateless")) != stateless:
-            raise ValueError("A role's execution profile cannot change")
+            raise Refused("A role's execution profile cannot change")
         if existing.get("retired"):
-            raise ValueError("Retired role IDs cannot be reused; use a new role ID")
+            raise Refused("Retired role IDs cannot be reused; use a new role ID")
         if existing.get("retiring"):
-            raise ValueError("Role retirement must finish before further use")
+            raise Refused("Role retirement must finish before further use")
         return existing
     pending = data.get("pending")
     if pending is not None and pending["role_id"] != role:
-        raise RuntimeError("Finish provisioning the pending role first")
+        raise Refused("Finish provisioning the pending role first")
     if pending is not None and bool(pending.get("stateless")) != stateless:
-        raise ValueError("Pending role execution profile cannot change")
+        raise Refused("Pending role execution profile cannot change")
     if pending is None:
         used = {item.get("uid") for item in data["roles"].values()}
         account, uid = allocate_identity(
@@ -1106,7 +1170,7 @@ def provision(role, *, stateless=False):
     entry = privileged.lookup(name=account)
     if entry is None:
         if privileged.lookup(uid=uid) is not None:
-            raise ValueError("Reserved role UID is occupied by an unrelated account")
+            raise Refused("Reserved role UID is occupied by an unrelated account")
         privileged.run(["groupadd", "-g", str(uid), account])
         privileged.run(
             [
@@ -1128,7 +1192,7 @@ def provision(role, *, stateless=False):
         if entry is None:
             raise RuntimeError(f"Created role account is not visible: {account}")
     if entry.pw_uid != uid or entry.pw_dir != str(home):
-        raise ValueError("Reserved role account name is occupied by an unrelated account")
+        raise Refused("Reserved role account name is occupied by an unrelated account")
     gid = entry.pw_gid
     managed_directory(home, uid, gid, 0o700)
     for name in ("work", "drive"):
@@ -1207,7 +1271,7 @@ def supervisor_identity(pid, run_id):
 
 
 def status(run_id):
-    path = run_path(run_id)
+    path = known_run(run_id)
     record = json.loads((path / "record.json").read_text())
     # A cheap stat, not a read: the dispatcher uses this to skip re-fetching a log
     # that has not grown, so it must be honest even before the log file exists.
@@ -1383,7 +1447,7 @@ def clean_run_state(info):
     role_root = RUN_ROOT / info["role_id"]
     if info.get("stateless"):
         if not slice_empty(info["uid"]):
-            raise RuntimeError("Stateless slot still has processes")
+            raise Unsettled("Stateless slot still has processes")
         if not os.path.lexists(role_root):
             return
         result = scratch_worker(
@@ -1391,7 +1455,7 @@ def clean_run_state(info):
             time.monotonic() + DISPOSE_SCRATCH_TIMEOUT, entire_home=True,
         )
         if not result["completed"] or result["skipped"]:
-            raise RuntimeError("Stateless slot run-state cleanup could not be confirmed")
+            raise Unsettled("Stateless slot run-state cleanup could not be confirmed")
         os.rmdir(role_root)  # Fails closed if the bounded worker left anything behind.
         return
     if role_root.is_symlink():
@@ -1409,16 +1473,16 @@ def clean_stateless_home(info):
     if not info.get("stateless"):
         return
     if not slice_empty(info["uid"]):
-        raise RuntimeError("Stateless slot still has processes")
+        raise Unsettled("Stateless slot still has processes")
     result = scratch_worker(
         info, time.monotonic() + DISPOSE_SCRATCH_TIMEOUT, entire_home=True,
     )
     if not result["completed"] or result["skipped"]:
-        raise RuntimeError("Stateless slot home cleanup could not be confirmed")
+        raise Unsettled("Stateless slot home cleanup could not be confirmed")
     home = os.open(info["home"], DIRECTORY_FLAGS)
     try:
         if os.listdir(home) or privileged.owner(home) != info["uid"]:
-            raise RuntimeError("Stateless slot home is not empty and owned by its account")
+            raise Unsettled("Stateless slot home is not empty and owned by its account")
     finally:
         os.close(home)
 
@@ -1493,18 +1557,18 @@ def start(request):
         try:
             record = json.loads((directory / "record.json").read_text())
         except (OSError, ValueError, KeyError) as exc:
-            raise RuntimeError(
+            raise Refused(
                 "Existing run journal is incomplete; reconcile it before reuse"
             ) from exc
         if record.get("fingerprint") != fingerprint or record.get("role_id") != role:
-            raise ValueError(f"Run ID {run_id} already exists for a different request")
+            raise Refused(f"Run ID {run_id} already exists for a different request")
         return status(run_id)
     info = provision(role, stateless=stateless)
     for existing in runs():
         if existing["role_id"] != role:
             continue
         if existing.get("running") or existing.get("unresolved"):
-            raise ValueError(f"Role already has an active or unresolved run: {existing['run_id']}")
+            raise Refused(f"Role already has an active or unresolved run: {existing['run_id']}")
     record = {
         "role_id": role,
         "run_id": run_id,
@@ -1637,7 +1701,7 @@ def unmount_drive(info):
     if not privileged.mounted(info["drive"]):
         return
     if not stat.S_ISDIR(os.lstat(info["drive"]).st_mode):
-        raise RuntimeError("The role's drive mount point is not a directory")
+        raise Unsettled("The role's drive mount point is not a directory")
     privileged.run(["umount", "-f", info["drive"]], check=False)
 
 
@@ -1681,7 +1745,7 @@ def write_credential(info, request):
     try:
         create_credentials(info, {name: data})
     except FileNotFoundError as exc:
-        raise RuntimeError("The role has no active run to hold the credential") from exc
+        raise Refused("The role has no active run to hold the credential") from exc
     return {"path": info["credentials"] + "/" + name}
 
 
@@ -1854,7 +1918,9 @@ def settle_run(info, directory):
 
 
 def stop_run(run_id):
-    directory = run_path(run_id)
+    """Settle the run and return its status; ``Unsettled`` when its processes outlive
+    the settlement, which leaves the run as it was."""
+    directory = known_run(run_id)
     # Publish intent before taking the per-run lock.  A supervisor that has
     # not spawned its child yet will observe this marker while holding the
     # same lock, and a stop racing a spawn will wait until the spawn is
@@ -1893,7 +1959,7 @@ def stop_run(run_id):
 def remove_run(run_id):
     result = status(run_id)
     if result.get("running") or result.get("unresolved"):
-        raise ValueError("Stop and resolve a run before removing it")
+        raise Refused("Stop and resolve a run before removing it")
     # Completed supervisors release both locks before another RPC may remove it.
     shutil.rmtree(run_path(run_id))
     return {"removed": run_id}
@@ -1920,7 +1986,7 @@ def retire_role(role_id):
         (run.get("running") or run.get("unresolved")) and run["role_id"] == role_id
         for run in runs()
     ):
-        raise ValueError("Stop and resolve a role's runs before retirement")
+        raise Refused("Stop and resolve a role's runs before retirement")
     data["roles"][role_id]["retiring"] = True
     save(STATE / "firm.json", data)
     settle(info)
@@ -1962,7 +2028,7 @@ def dispose_role(role_id):
         (run.get("running") or run.get("unresolved")) and run["role_id"] == role_id
         for run in runs()
     ):
-        raise ValueError("Stop and resolve a role's runs before disposal")
+        raise Refused("Stop and resolve a role's runs before disposal")
     return {"disposed": role_id, "reclaim": dispose_account(database()["roles"].get(role_id))}
 
 
@@ -2078,7 +2144,7 @@ def ensure_account(name, uid, *, extra=()):
             ]
         )
     elif uid is not None and existing.pw_uid != uid:
-        raise RuntimeError(f"Account {name} exists with another UID")
+        raise Refused(f"Account {name} exists with another UID")
 
 
 def samba_account(name, uid, password, extra=()):
@@ -2120,18 +2186,31 @@ def grant_argv(root, argv):
 
 
 def smb_session_pids(name):
-    """The smbd processes serving ``name``, from smbstatus's own JSON."""
+    """The smbd processes serving ``name``, from smbstatus's own JSON.
+
+    The listing carries what each role's client announced, so it is read with
+    ``strict_json``: a listing off its shape, or one whose duplicate keys could hide a
+    session, is no listing.
+    """
     result = privileged.run(["smbstatus", "-p", "--json"], check=False)
     try:
         if result.returncode:
             raise ValueError(result.returncode)
-        sessions = json.loads(result.stdout).get("sessions") or {}
-        return {
-            int(session["server_id"]["pid"])
-            for session in sessions.values()
-            if session.get("username") == name
-        }
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        listing = strict_json.json_value(result.stdout)
+        sessions = (listing.get("sessions") or {}) if isinstance(listing, dict) else None
+        if not isinstance(sessions, dict):
+            raise ValueError("Invalid session table")
+        pids = set()
+        for session in sessions.values():
+            if not isinstance(session, dict):
+                raise ValueError("Invalid session")
+            if strict_json.text(session, "username") == name:
+                pid = strict_json.text(strict_json.mapping(session, "server_id"), "pid")
+                if pid is None or not re.fullmatch(r"[0-9]{1,10}", pid):
+                    raise ValueError("Invalid smbd process")
+                pids.add(int(pid))
+        return pids
+    except ValueError as exc:
         raise RuntimeError("smbstatus did not report the file server's sessions") from exc
 
 
@@ -2147,7 +2226,7 @@ def end_smb_sessions(name):
             pids = smb_session_pids(name)
         if not pids:
             return
-    raise RuntimeError(f"File server sessions of {name} survived retirement")
+    raise Refused(f"File server sessions of {name} survived retirement")
 
 
 def bind_shared(root):
@@ -2179,7 +2258,7 @@ def write_new_file(root, directory, name, data):
         or not isinstance(name, str)
         or not FILE_NAME.fullmatch(name)
     ):
-        raise ValueError("Invalid file server write")
+        raise Refused("Invalid file server write")
     stem, _, suffix = name.rpartition(".")
     fd = os.open(root, DIRECTORY_FLAGS)
     try:
@@ -2212,7 +2291,7 @@ def write_new_file(root, directory, name, data):
                 os.unlink(candidate, dir_fd=fd)
                 raise
             return candidate
-        raise RuntimeError("Too many files with the same name")
+        raise Refused("Too many files with the same name")
     finally:
         os.close(fd)
 
@@ -2293,7 +2372,7 @@ def file_step(root, item):
                     os.close(fd)
             reply = {"archived": True}
         else:
-            raise RuntimeError("Organization archive source and destination are inconsistent")
+            raise Refused("Organization archive source and destination are inconsistent")
     elif action == "write":
         data = base64.b64decode(item["data"], validate=True)
         reply = {"name": write_new_file(root, item["directory"], item["name"], data)}
@@ -2342,14 +2421,14 @@ def file_step(root, item):
     elif action in {"browse-list", "browse-read"}:
         relative = item.get("path")
         if not isinstance(relative, str) or not relative or relative.startswith("/"):
-            raise ValueError("Invalid browse path")
+            raise Refused("Invalid browse path")
         parts = relative.split("/")
         if any(not part or part in {".", ".."} or "\\" in part or "\x00" in part for part in parts):
-            raise ValueError("Invalid browse path")
+            raise Refused("Invalid browse path")
         if not (
             parts[0] == "shared" or (parts[0] == "org" and "work" in parts[2:])
         ):
-            raise ValueError("Browse path is outside workspaces and shared files")
+            raise Refused("Browse path is outside workspaces and shared files")
         # The host checks the workspace prefix against its ledger. Descendants
         # traverse the same descriptor-based, no-follow boundary as the root.
 
@@ -2406,7 +2485,7 @@ def file_step(root, item):
                     or type(limit) is not int
                     or not 1 <= limit <= 6 * 1024 * 1024
                 ):
-                    raise ValueError("Invalid browse file request")
+                    raise Refused("Invalid browse file request")
                 try:
                     fd = os.open(
                         name,
@@ -2443,7 +2522,12 @@ def file_step(root, item):
 
 
 def files(request):
-    """The file server's steps; each reply carries the privileged commands it ran."""
+    """The file server's steps; each reply carries the privileged commands it ran.
+
+    The steps work in the shared trees, which the roles write over SMB: what a step
+    meets there (a link, a file where a directory was, a name taken) is the trees'
+    state, so a filesystem call that fails refuses the request.
+    """
     root = request["root"]
     if not isinstance(root, str) or not root.startswith("/"):
         raise ValueError("File server root must be an absolute path")
@@ -2452,7 +2536,10 @@ def files(request):
         replies = []
         for item in request["steps"]:
             first = len(privileged.commands)
-            reply = file_step(root, item)
+            try:
+                reply = file_step(root, item)
+            except OSError as exc:
+                raise Refused(f"File step {item['action']} failed: {exc}") from exc
             replies.append({**reply, "commands": privileged.commands[first:]})
         return replies
     finally:
@@ -2496,8 +2583,11 @@ def export_member(entry, arcname, kind):
 
 def archive_directory(archive, fd, entry, arcname):
     archive.addfile(export_member(entry, arcname, tarfile.DIRTYPE))
-    for child in sorted(os.listdir(fd)):
-        archive_tree(archive, fd, child, f"{arcname}/{child}")
+    # Each level holds a descriptor and stack frames. A directory deeper than the
+    # limit is archived but not walked, and the host lists it as refused.
+    if arcname.count("/") < EXPORT_MAX_DEPTH:
+        for child in sorted(os.listdir(fd)):
+            archive_tree(archive, fd, child, f"{arcname}/{child}")
 
 
 def archive_tree(archive, parent, name, arcname):
@@ -2518,7 +2608,9 @@ def archive_tree(archive, parent, name, arcname):
             fd = os.open(name, EXPORT_FILE_FLAGS, dir_fd=parent)
         else:
             return
-    except OSError:
+    except OSError as exc:
+        if exc.errno in (errno.EMFILE, errno.ENFILE):
+            raise  # not this entry's fault: everything after it would be left out too
         # Removed, replaced, turned into or out of a link since it was listed, or held
         # by a lease or swapped for a socket: one entry that cannot be read is left out.
         return
@@ -2659,9 +2751,20 @@ def main():
             request["info"], request["deadline"], entire_home=request.get("entire_home", False)
         )))
         return
+    serve(sys.stdin.buffer, sys.stdout.buffer)
+
+
+def serve(requests, replies):
+    """Answer the one request read from ``requests`` on ``replies``, both binary streams.
+
+    The reply is one ``ok``/``error`` JSON line, an error only for this controller's own
+    ``Refused``; ``export`` replies with its tar stream instead. Anything else, and a
+    refusal part-way through that stream, is raised: no reply is written, and the exit
+    status and the traceback on stderr say what failed.
+    """
     streaming = False
     try:
-        raw = sys.stdin.buffer.read(2 * LIMIT + 1)
+        raw = requests.read(2 * LIMIT + 1)
         if len(raw) > 2 * LIMIT:
             raise ValueError("Request is too large")
         request = json.loads(raw)
@@ -2670,7 +2773,7 @@ def main():
             # without the global lock, so a running firm's requests are not held for
             # the whole copy.
             streaming = True
-            export(request, sys.stdout.buffer)
+            export(request, replies)
             return
         if request["operation"] == "sample":
             # Read-only counters must not wait for long provisioning calls.
@@ -2686,11 +2789,13 @@ def main():
             with lock():
                 result = dispatch(request)
         reply = {"ok": True, "result": result}
-    except Exception as exc:
+    except Refused as exc:
         if streaming:
             raise  # A partial stream cannot carry a reply; the exit status and stderr do.
         reply = {"ok": False, "error": str(exc)}
-    print(json.dumps(reply))
+        if exc.code is not None:
+            reply["code"] = exc.code
+    replies.write(json.dumps(reply).encode() + b"\n")
 
 
 if __name__ == "__main__":

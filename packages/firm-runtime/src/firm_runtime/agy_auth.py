@@ -8,14 +8,13 @@ import pwd
 import re
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
-from firm_sandbox.host_paths import atomic_write_bytes
+from firm_sandbox.host_paths import UnsafeDirectory, atomic_write_bytes, private_directory
 
 from .credential_files import failure as credential_failure
 from .credential_files import read_private_credential
@@ -76,45 +75,63 @@ def access_projection(document):
     }
 
 
-def private_directory(path):
-    path.mkdir(mode=0o700, exist_ok=True)
-    details = path.lstat()
-    if (
-        not stat.S_ISDIR(details.st_mode)
-        or details.st_uid != os.getuid()
-    ):
-        raise failure("credential_profile_invalid")
-    path.chmod(0o700)
+def _private(path, *, create):
+    """``host_paths.private_directory`` for one profile directory, as setup errors."""
+    try:
+        exists = private_directory(path, create=create)
+    except UnsafeDirectory:
+        raise failure("credential_profile_invalid") from None
+    except OSError:
+        raise failure("credential_profile_unreadable") from None
+    if not exists:
+        raise failure("credential_profile_unreadable")
+
+
+def _holds_home(directory):
+    """Whether the owner's HOME is ``directory`` or inside it, compared by directory
+    identity, so no other spelling of HOME (case, a firmlink) can pass for another."""
+    try:
+        target = os.stat(directory)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise failure("credential_profile_unreadable") from None
+    home = Path.home().resolve()
+    for candidate in (home, *home.parents):
+        try:
+            if os.path.samestat(os.stat(candidate), target):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _layout(auth_file):
-    """The token path and its dedicated profile home, which is never the user's HOME."""
+    """The token path and its dedicated profile home.
+
+    The profile's own directory, the home's parent, must be private, so it must not be
+    or contain the user's HOME.
+    """
     path = Path(auth_file).expanduser()
     if len(path.parents) < 3:
         raise failure("credential_profile_invalid")
     home = path.parents[2]
     if not path.is_absolute() or path != home / TOKEN_PATH or home.name != "home":
         raise failure("credential_profile_invalid")
-    if home.resolve() == Path.home().resolve():
+    if _holds_home(home.parent):
         raise failure("credential_profile_invalid")
     return path, home
 
 
 def profile_home(auth_file):
-    """Require the dedicated native layout, never the user's ordinary HOME."""
+    """Require the dedicated native layout, never the user's ordinary HOME.
+
+    Every directory down to the token is checked unfollowed and never changed: each
+    must already be a private directory of this user. No ordinary AGY state is read.
+    """
     path, home = _layout(auth_file)
-    # Inspect ancestors without following links; no ordinary AGY state is read.
     for directory in (home.parent, home, home / ".gemini", path.parent):
-        try:
-            details = directory.lstat()
-        except OSError:
-            raise failure("credential_profile_unreadable") from None
-        if (
-            not stat.S_ISDIR(details.st_mode)
-            or details.st_uid != os.getuid()
-        ):
-            raise failure("credential_profile_invalid")
-        directory.chmod(0o700)
+        _private(directory, create=False)
     return home
 
 
@@ -129,7 +146,7 @@ def environment(home):
     result["USER"] = result["LOGNAME"] = pwd.getpwuid(os.getuid()).pw_name
     for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR"):
         path = home / key.lower()
-        private_directory(path)
+        _private(path, create=True)
         result[key] = str(path)
     return result
 
@@ -137,11 +154,11 @@ def environment(home):
 def prepare_profile(auth_file):
     path, home = _layout(auth_file)
     # The credential area's ancestors may be ordinary owner directories. Every
-    # directory inside the dedicated profile is private and cannot be a symlink.
-    home.parent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # directory inside the dedicated profile is private and cannot be a symlink: Firm
+    # makes those that are missing, ancestors included, and refuses, never changes,
+    # those that exist.
     for directory in (home.parent, home, home / ".gemini", path.parent, home / ".gemini/config"):
-        private_directory(directory)
-    profile_home(path)
+        _private(directory, create=True)
     for relative, value in (
         (".gemini/antigravity-cli/settings.json", {"useG1Credits": False}),
         (".gemini/config/config.json", {"userSettings": {"useAiCredits": False}}),

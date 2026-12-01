@@ -23,10 +23,13 @@ import json
 import time
 from uuid import uuid4
 
-from acceptance_common import (
+from firm_sandbox import Config, Sandbox
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance.mac.acceptance_common import (
     AWAIT_LEASE,
     BUILD_PROGRAM,
     STATION_COMMAND,
+    Verdict,
     acceptance_parser,
     acquire_station,
     await_output,
@@ -34,14 +37,11 @@ from acceptance_common import (
     fixture_preamble,
     helper_rpc,
     lease_probe_fixture,
-    raise_failures,
     require_free_station,
     select_station,
     start_worker,
     station_after_release,
 )
-
-from firm_sandbox import Config, Sandbox
 
 ROLE = "device-hub-tapper"
 READY = "TAP_ROLE_READY"
@@ -249,16 +249,18 @@ def main():
             f"--taps and --cadence-ms plan {burst_ms} ms of input; the helper accepts at most "
             f"{MAXIMUM_BURST_MS} ms in one request"
         )
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
     args.station = select_station(box, args.station)
     role = f"{ROLE}-{args.station}"
+    with Verdict(args.evidence, role=role, probe="taps-" + uuid4().hex[:12],
+                 cadence_ms=args.cadence_ms, taps=args.taps) as report:
+        run_check(args, box, role, burst_ms, report)
+    print(json.dumps({"evidence": str(args.evidence), **report["timing"]}, indent=2))
+
+
+def run_check(args, box, role, burst_ms, report):
     run = lease = client = None
     acquire_started = False
-    report = {"passed": False, "role": role, "probe": "taps-" + uuid4().hex[:12],
-              "cadence_ms": args.cadence_ms, "taps": args.taps}
-    failure = None
     try:
         require_free_station(box, args.station)
         # The station waits for the taps with the app up; leave the host room to launch
@@ -418,16 +420,9 @@ def main():
             f"{timing['received']} of {timing['posted']} taps reached the app: {timing}")
         if args.taps > 1:
             assert timing["cadence_held"], f"tap cadence was not held: {timing}"
-        report["passed"] = True
-    except BaseException as exc:
-        failure = exc
-        report["error"] = {"type": type(exc).__name__, "message": str(exc)}
     finally:
         close_out(box, args.evidence, report, station=args.station, role=role, run=run,
                   lease=lease, acquire_started=acquire_started, client=client)
-    raise_failures(failure, report, args.evidence)
-    print(json.dumps({"passed": True, "evidence": str(args.evidence), **report["timing"]},
-                     indent=2))
 
 
 if __name__ == "__main__":

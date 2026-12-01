@@ -7,6 +7,17 @@ from types import SimpleNamespace
 import pytest
 
 from firm_sandbox import cli
+from firm_sandbox.errors import SESSION_NOT_READY, RequestRefused, SandboxUnavailable
+from firm_sandbox.firm_paths import config_file
+
+
+@pytest.fixture(autouse=True)
+def private_working_directory(tmp_path, monkeypatch):
+    """Without ``--config`` the CLI reads the working directory's firm, checked first.
+
+    Verbs run from the test's own owner-only directory, never from the checkout.
+    """
+    monkeypatch.chdir(tmp_path)
 
 
 @pytest.mark.parametrize("option", ["--env", "--secret", "--secret-env"])
@@ -24,7 +35,7 @@ def test_assignment_options_preserve_empty_and_embedded_equals_values():
 
 
 def test_sandbox_only_init_needs_no_marker_database_or_vm(tmp_path, monkeypatch, capsys):
-    config = tmp_path / "sandbox.toml"
+    config = config_file(tmp_path)
     config.write_text('[firm]\nid = "enrollment"\n')
     monkeypatch.setattr(cli, "Sandbox", lambda _: pytest.fail("constructed a sandbox"))
     monkeypatch.setattr(sys, "argv", ["firm-sandbox", "--config", str(config), "init"])
@@ -33,10 +44,17 @@ def test_sandbox_only_init_needs_no_marker_database_or_vm(tmp_path, monkeypatch,
     assert not (tmp_path / "durable").exists()
 
 
+def test_without_a_config_option_the_working_directorys_firm_is_read(tmp_path, monkeypatch, capsys):
+    config_file(tmp_path).write_text('[firm]\nid = "enrollment"\n')
+    monkeypatch.setattr(sys, "argv", ["firm-sandbox", "init"])
+    cli.main()
+    assert Path(json.loads(capsys.readouterr().out)["directory"]) == tmp_path.resolve()
+
+
 
 
 def test_cli_loads_one_sandbox_configuration(tmp_path, monkeypatch, capsys):
-    config = tmp_path / "sandbox.toml"
+    config = config_file(tmp_path)
     config.write_text(
         '[firm]\nid = "test-firm"\ncpus = 4\nmemory_gib = 8\n[mac]\nimage = "/private/tmp/image"\n'
     )
@@ -61,7 +79,7 @@ def test_cli_loads_one_sandbox_configuration(tmp_path, monkeypatch, capsys):
 
 
 def test_emergency_down_needs_no_release_marker(tmp_path, monkeypatch, capsys):
-    config = tmp_path / "sandbox.toml"
+    config = config_file(tmp_path)
     config.write_text("[firm]\nid = 'test-firm'\n")
 
     class Box:
@@ -114,7 +132,7 @@ def test_network_cli_reads_and_cuts_off_but_never_writes_hosts(
 ):
     box = NetworkBox(["a.example"])
     monkeypatch.setattr(cli, "Sandbox", lambda config: box)
-    monkeypatch.setattr(cli.Config, "load", lambda path: object())
+    monkeypatch.setattr(cli.Config, "load", lambda firm, path=None: object())
     monkeypatch.setattr(sys, "argv", ["firm-sandbox", "network", *arguments])
     cli.main()
     assert box.changes == []
@@ -125,7 +143,7 @@ def test_network_cli_reads_and_cuts_off_but_never_writes_hosts(
 def test_granted_hosts_have_one_writer_and_it_is_not_this_cli(monkeypatch, capsys, arguments):
     box = NetworkBox(["a.example"])
     monkeypatch.setattr(cli, "Sandbox", lambda config: box)
-    monkeypatch.setattr(cli.Config, "load", lambda path: object())
+    monkeypatch.setattr(cli.Config, "load", lambda firm, path=None: object())
     monkeypatch.setattr(sys, "argv", ["firm-sandbox", "network", *arguments])
     with pytest.raises(SystemExit):
         cli.main()
@@ -184,7 +202,7 @@ def test_mac_image_apply_cli_loads_the_recipe_and_applies_to_the_shared_mac(
 
     monkeypatch.setattr(cli.mac_image, "apply_recipe", apply_recipe)
     monkeypatch.setattr(cli, "Sandbox", lambda config: SimpleNamespace(mac="the-only-mac"))
-    monkeypatch.setattr(cli.Config, "load", lambda path: object())
+    monkeypatch.setattr(cli.Config, "load", lambda firm, path=None: object())
     monkeypatch.setattr(sys, "argv", ["firm-sandbox", "mac-image-apply", str(recipe_path)])
     cli.main()
     assert seen["vm"] == "the-only-mac"
@@ -199,7 +217,7 @@ def test_mac_replace_cli_uses_loaded_configuration(monkeypatch):
         mac_replace=lambda: calls.append("mac-replace") or {"replaced": True},
     )
     monkeypatch.setattr(cli, "Sandbox", lambda config: box)
-    monkeypatch.setattr(cli.Config, "load", lambda path: object())
+    monkeypatch.setattr(cli.Config, "load", lambda firm, path=None: object())
     monkeypatch.setattr(sys, "argv", ["firm-sandbox", "mac-replace"])
     cli.main()
     assert calls == ["mac-replace"]
@@ -235,7 +253,7 @@ def test_replace_cli_uses_loaded_configuration(monkeypatch):
     calls = []
     box = SimpleNamespace(replace=lambda: calls.append("replace"))
     monkeypatch.setattr(cli, "Sandbox", lambda config: box)
-    monkeypatch.setattr(cli.Config, "load", lambda path: object())
+    monkeypatch.setattr(cli.Config, "load", lambda firm, path=None: object())
     monkeypatch.setattr(sys, "argv", ["firm-sandbox", "replace"])
     cli.main()
     assert calls == ["replace"]
@@ -275,7 +293,7 @@ def test_cli_emits_complete_sandbox_logs(tmp_path, monkeypatch, capsysbinary, ac
             return {"exit_code": 0}
 
     monkeypatch.setattr(cli, "Sandbox", Box)
-    monkeypatch.setattr(cli.Config, "load", lambda path: object())
+    monkeypatch.setattr(cli.Config, "load", lambda firm, path=None: object())
     arguments = ["logs", "analyst"] if action == "logs" else ["run", "analyst", "true"]
     if action == "logs-selected":
         arguments = ["logs", "analyst", "--run-id", "earlier"]
@@ -318,7 +336,7 @@ def test_mac_recovery_cli_reports_verified_result(tmp_path, monkeypatch, capsys,
             mac_station=lambda station: SimpleNamespace(recover=recover),
         ),
     )
-    monkeypatch.setattr(cli.Config, "load", lambda path: object())
+    monkeypatch.setattr(cli.Config, "load", lambda firm, path=None: object())
     monkeypatch.setattr(
         sys,
         "argv",
@@ -347,7 +365,7 @@ def test_mac_session_reset_cli_requires_and_routes_the_account(monkeypatch, caps
         mac_session_reset=lambda number: chosen.append(number) or {"station": number},
     )
     monkeypatch.setattr(cli, "Sandbox", lambda config: box)
-    monkeypatch.setattr(cli.Config, "load", lambda path: object())
+    monkeypatch.setattr(cli.Config, "load", lambda firm, path=None: object())
     arguments = ["mac-session-reset"] + ([] if named is None else ["--station", "2"])
     monkeypatch.setattr(sys, "argv", ["firm-sandbox", *arguments])
     if named is None:
@@ -366,7 +384,7 @@ def test_mac_restart_cli_is_machine_wide(monkeypatch):
     calls = []
     box = SimpleNamespace(mac=object(), mac_restart=lambda: calls.append("restart"))
     monkeypatch.setattr(cli, "Sandbox", lambda config: box)
-    monkeypatch.setattr(cli.Config, "load", lambda path: object())
+    monkeypatch.setattr(cli.Config, "load", lambda firm, path=None: object())
     monkeypatch.setattr(sys, "argv", ["firm-sandbox", "mac-restart"])
     cli.main()
     assert calls == ["restart"]
@@ -402,7 +420,7 @@ def test_mac_status_reports_every_station_with_its_own_probes(monkeypatch, capsy
             },
         ),
     )
-    monkeypatch.setattr(cli.Config, "load", lambda path: object())
+    monkeypatch.setattr(cli.Config, "load", lambda firm, path=None: object())
     monkeypatch.setattr(sys, "argv", ["firm-sandbox", "mac-status"])
     cli.main()
     rows = json.loads(capsys.readouterr().out)["stations"]
@@ -428,7 +446,7 @@ def test_prepare_accepts_recipe_accounts_on_one_mac(tmp_path, monkeypatch, capsy
             mac=vm, file_server=SimpleNamespace(reconnect=lambda: calls.append("reconnect"))
         ),
     )
-    monkeypatch.setattr(cli.Config, "load", lambda path: object())
+    monkeypatch.setattr(cli.Config, "load", lambda firm, path=None: object())
     monkeypatch.setattr(
         cli.mac_enrollment,
         "prepare",
@@ -457,7 +475,7 @@ def test_a_failed_prepare_turn_still_restores_the_drive_forward(
 
     def reconnect():
         calls.append("reconnect")
-        raise RuntimeError("reconnect also failed")
+        raise SandboxUnavailable("reconnect also failed")
 
     monkeypatch.setattr(
         cli,
@@ -467,10 +485,10 @@ def test_a_failed_prepare_turn_still_restores_the_drive_forward(
             file_server=SimpleNamespace(reconnect=reconnect),
         ),
     )
-    monkeypatch.setattr(cli.Config, "load", lambda path: object())
+    monkeypatch.setattr(cli.Config, "load", lambda firm, path=None: object())
 
     def prepare(machine, app, recipe):
-        raise RuntimeError("Station 1's helper session is not ready")
+        raise RequestRefused("Station 1's helper session is not ready", code=SESSION_NOT_READY)
 
     monkeypatch.setattr(cli.mac_enrollment, "prepare", prepare)
     monkeypatch.setattr(
@@ -479,8 +497,44 @@ def test_a_failed_prepare_turn_still_restores_the_drive_forward(
     with pytest.raises(SystemExit):
         cli.main()
     assert calls == (["reconnect"] if running else [])
-    # The turn's own failure is what the owner reads, not the reconnect's.
-    assert "Station 1's helper session is not ready" in capsys.readouterr().err
+    # The turn's own failure is what the owner reads first; a failed reconnect follows it.
+    said = capsys.readouterr().err
+    assert said.startswith(
+        "refused [session_not_ready]: Station 1's helper session is not ready"
+    )
+    assert ("forward into the Mac was not reopened: reconnect also failed" in said) is running
+
+
+def test_a_bug_in_the_reconnect_after_a_failed_turn_is_raised_with_the_turn_as_context(
+    tmp_path, monkeypatch
+):
+    recipe = tmp_path / "recipe.toml"
+    recipe.write_text("disk_gib = 64\nstations = 2\n")
+
+    def reconnect():
+        raise TypeError("a bug in the reconnect")
+
+    monkeypatch.setattr(
+        cli,
+        "Sandbox",
+        lambda config: SimpleNamespace(
+            mac=SimpleNamespace(stations=(1, 2), _running=lambda: True),
+            file_server=SimpleNamespace(reconnect=reconnect),
+        ),
+    )
+    monkeypatch.setattr(cli.Config, "load", lambda firm, path=None: object())
+    turn = SandboxUnavailable("Station 1's helper session is not ready")
+
+    def prepare(machine, app, recipe):
+        raise turn
+
+    monkeypatch.setattr(cli.mac_enrollment, "prepare", prepare)
+    monkeypatch.setattr(
+        sys, "argv", ["firm-sandbox", "mac-prepare", "/helper.app", "--recipe", str(recipe)]
+    )
+    with pytest.raises(TypeError, match="a bug in the reconnect") as raised:
+        cli.main()
+    assert raised.value.__context__ is turn
 
 
 @pytest.mark.parametrize(
@@ -498,7 +552,7 @@ def test_a_failed_prepare_turn_still_restores_the_drive_forward(
 )
 def test_mac_verbs_refuse_without_a_mac(monkeypatch, capsys, arguments):
     monkeypatch.setattr(cli, "Sandbox", lambda config: SimpleNamespace(mac=None))
-    monkeypatch.setattr(cli.Config, "load", lambda path: object())
+    monkeypatch.setattr(cli.Config, "load", lambda firm, path=None: object())
     monkeypatch.setattr(sys, "argv", ["firm-sandbox", *arguments])
     with pytest.raises(SystemExit) as result:
         cli.main()
@@ -507,7 +561,7 @@ def test_mac_verbs_refuse_without_a_mac(monkeypatch, capsys, arguments):
 
 
 def test_cli_dispose_prints_guest_receipt(tmp_path, monkeypatch, capsys):
-    config = tmp_path / "sandbox.toml"
+    config = config_file(tmp_path)
     config.write_text('[firm]\nid = "test-firm"\n')
     calls = []
     receipt = {"disposed": "analyst", "reclaim": {"categories": {}}}
@@ -526,7 +580,7 @@ def test_cli_dispose_prints_guest_receipt(tmp_path, monkeypatch, capsys):
 
 @pytest.mark.parametrize("role", [None, "analyst"])
 def test_cli_storage_prints_role_measurements(tmp_path, monkeypatch, capsys, role):
-    config = tmp_path / "sandbox.toml"
+    config = config_file(tmp_path)
     config.write_text('[firm]\nid = "test-firm"\n')
     calls = []
     receipt = {"roles": {"analyst": {"retired": False, "scratch": {"bytes": 0}}}}
@@ -554,8 +608,45 @@ def test_storage_help_explains_category_and_request_budgets(monkeypatch, capsys)
     assert "unknown measurements individually" in help_text
 
 
+@pytest.mark.parametrize(
+    ("raised", "said"),
+    [
+        (ValueError("--env values must use NAME=VALUE"), "error: --env values must"),
+        (SandboxUnavailable("Homebrew did not report its version"), "error: Homebrew did"),
+        (OSError(28, "No space left on device"), "error: [Errno 28] No space"),
+        (RequestRefused("Start the isolated Mac VM"), "refused: Start the isolated"),
+    ],
+)
+def test_the_error_line_is_for_malformed_arguments_and_named_failures(
+    monkeypatch, capsys, raised, said
+):
+    def build(*args, **kwargs):
+        raise raised
+
+    monkeypatch.setattr(cli.mac_image.Recipe, "load", lambda path: object())
+    monkeypatch.setattr(cli.mac_image, "build_base_image", build)
+    monkeypatch.setattr(sys, "argv", ["firm-sandbox", "mac-image-build", "/x", "--recipe", "/r"])
+    with pytest.raises(SystemExit) as result:
+        cli.main()
+    assert result.value.code == 1
+    assert capsys.readouterr().err.startswith(said)
+
+
+@pytest.mark.parametrize("bug", [RuntimeError("a bug in the build"), KeyError("stations")])
+def test_a_bug_in_a_verb_keeps_its_traceback(monkeypatch, bug):
+    def build(*args, **kwargs):
+        raise bug
+
+    monkeypatch.setattr(cli.mac_image.Recipe, "load", lambda path: object())
+    monkeypatch.setattr(cli.mac_image, "build_base_image", build)
+    monkeypatch.setattr(sys, "argv", ["firm-sandbox", "mac-image-build", "/x", "--recipe", "/r"])
+    with pytest.raises(type(bug)) as raised:
+        cli.main()
+    assert raised.value is bug
+
+
 def test_cli_refuses_durable_symlink_before_constructing_sandbox(tmp_path, monkeypatch, capsys):
-    config = tmp_path / "sandbox.toml"
+    config = config_file(tmp_path)
     config.write_text('[firm]\nid = "test-firm"\n')
     external = tmp_path / "external"
     external.mkdir()
@@ -564,15 +655,15 @@ def test_cli_refuses_durable_symlink_before_constructing_sandbox(tmp_path, monke
     monkeypatch.setattr(sys, "argv", ["firm-sandbox", "--config", str(config), "up"])
     with pytest.raises(SystemExit):
         cli.main()
-    assert "owner-controlled" in capsys.readouterr().err
+    assert "owner-only" in capsys.readouterr().err
     assert not list(external.iterdir())
 
 
 @pytest.mark.parametrize("action", ["init", "up", "down"])
 def test_cli_expands_a_home_relative_configuration(tmp_path, monkeypatch, capsys, action):
     firm = tmp_path / "firm"
-    firm.mkdir()
-    (firm / "sandbox.toml").write_text('[firm]\nid = "test-firm"\n')
+    firm.mkdir(mode=0o700)
+    config_file(firm).write_text('[firm]\nid = "test-firm"\n')
     monkeypatch.setenv("HOME", str(tmp_path))
     seen = []
 
@@ -593,19 +684,32 @@ def test_cli_expands_a_home_relative_configuration(tmp_path, monkeypatch, capsys
 
 
 @pytest.mark.parametrize("action", ["init", "up", "down", "force-down"])
-def test_cli_checks_the_directory_a_linked_configuration_resolves_to(
+def test_a_linked_configuration_keeps_the_firm_in_the_directory_that_names_it(
     tmp_path, monkeypatch, capsys, action
 ):
+    """The firm's root is the checked directory holding the link, never the directory
+    the link resolves to, so no record or lock goes beside the owner's real file."""
     firm, shared = tmp_path / "firm", tmp_path / "shared"
-    firm.mkdir()
+    firm.mkdir(mode=0o700)
     shared.mkdir()
-    shared.chmod(0o777)  # Anyone could replace the records beside the real file.
+    shared.chmod(0o755)
     (shared / "sandbox.toml").write_text('[firm]\nid = "test-firm"\n')
-    (firm / "sandbox.toml").symlink_to(shared / "sandbox.toml")
-    monkeypatch.setattr(cli, "Sandbox", lambda _: pytest.fail("Sandbox constructed"))
-    monkeypatch.setattr(sys, "argv", ["firm-sandbox", "--config", str(firm / "sandbox.toml"),
+    config_file(firm).symlink_to(shared / "sandbox.toml")
+    seen = []
+
+    class Box:
+        def __init__(self, config):
+            seen.append(config.root)
+
+        def up(self):
+            return {}
+
+        down = force_down = up
+
+    monkeypatch.setattr(cli, "Sandbox", Box)
+    monkeypatch.setattr(sys, "argv", ["firm-sandbox", "--config", str(config_file(firm)),
                                       action])
-    with pytest.raises(SystemExit):
-        cli.main()
-    assert "owner-controlled" in capsys.readouterr().err
-    assert not (shared / "durable").exists()
+    cli.main()
+    root = json.loads(capsys.readouterr().out)["directory"] if action == "init" else seen[0]
+    assert Path(root) == firm.resolve()
+    assert [path.name for path in shared.iterdir()] == ["sandbox.toml"]

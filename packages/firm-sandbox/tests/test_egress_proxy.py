@@ -8,6 +8,7 @@ plain HTTP. Nothing leaves this machine.
 import asyncio
 import base64
 import json
+import queue
 import socket
 import socketserver
 import threading
@@ -18,6 +19,7 @@ import pytest
 from firm_sandbox.egress_proxy import (
     BASELINE_HOSTS,
     PROVIDER_BASELINE_HOSTS,
+    RESOLVERS,
     TOOLING_BASELINE_HOSTS,
     EgressProxy,
     NotTLS,
@@ -32,6 +34,8 @@ from firm_sandbox.egress_proxy import (
     public_address,
     token,
 )
+from firm_sandbox.errors import SandboxUnavailable
+from firm_sandbox.firm_paths import FirmDirectory
 from firm_sandbox.models import Config
 
 KEY = bytes(range(32))
@@ -928,9 +932,9 @@ def test_an_origin_that_stops_reading_the_upload_is_closed_after_the_idle_time(
 def test_absent_egress_observes_and_explicit_enforce_still_enforces(
     start, tmp_path, setting, mode, status,
 ):
-    path = tmp_path / "sandbox.toml"
-    path.write_text(setting)
-    config = Config.load(path)
+    firm = FirmDirectory(tmp_path)
+    firm.config.write_text(setting)
+    config = Config.load(firm)
     assert config.egress_mode == mode
     proxy = start(mode=config.egress_mode)
     assert tunnel(proxy, "unlisted.example").startswith(status)
@@ -973,15 +977,64 @@ def test_the_proxy_needs_exactly_one_way_to_name_roles(tmp_path):
 
 def test_a_taken_port_fails_the_start(start):
     proxy = start()
-    with pytest.raises(RuntimeError, match="cannot listen"):
+    with pytest.raises(SandboxUnavailable, match="cannot listen") as failed:
         start(port=proxy.port)
+    assert isinstance(failed.value.__cause__, OSError)
 
 
-def test_a_connection_past_the_limit_is_answered_503_and_never_read(
-    start, tmp_path, monkeypatch
-):
-    monkeypatch.setattr("firm_sandbox.egress_proxy.MAX_CONNECTIONS", 1)
-    proxy = start()
+def test_a_bug_in_binding_the_listener_is_raised_as_itself(start):
+    with pytest.raises(TypeError):
+        start(address=None)
+
+
+def test_a_descriptor_limit_that_holds_no_connection_is_an_outage(monkeypatch):
+    import resource
+
+    from firm_sandbox.egress_proxy import PROXY_DESCRIPTORS, connection_cap
+
+    monkeypatch.setattr(resource, "getrlimit", lambda kind: (PROXY_DESCRIPTORS + 4, 1 << 20))
+    with pytest.raises(SandboxUnavailable, match="leaves the egress proxy no connection"):
+        connection_cap(0)
+
+
+def test_the_connection_cap_is_what_the_descriptor_limit_holds_beside_the_reserve(monkeypatch):
+    import resource
+
+    from firm_sandbox.egress_proxy import (
+        DESCRIPTORS_PER_CONNECTION,
+        PROXY_DESCRIPTORS,
+        connection_cap,
+    )
+
+    monkeypatch.setattr(resource, "getrlimit", lambda kind: (256, 1 << 20))
+    assert connection_cap(15) == (256 - 15 - PROXY_DESCRIPTORS) // DESCRIPTORS_PER_CONNECTION
+    # Every connection at its most, with the proxy's own and the reserve, fits the limit.
+    for reserve in range(0, 256 - PROXY_DESCRIPTORS - DESCRIPTORS_PER_CONNECTION + 1):
+        cap = connection_cap(reserve)
+        assert cap >= 1
+        assert reserve + PROXY_DESCRIPTORS + cap * DESCRIPTORS_PER_CONNECTION <= 256
+        assert reserve + PROXY_DESCRIPTORS + (cap + 1) * DESCRIPTORS_PER_CONNECTION > 256
+    with pytest.raises(RuntimeError, match="no connection"):
+        connection_cap(256 - PROXY_DESCRIPTORS - DESCRIPTORS_PER_CONNECTION + 1)
+
+
+def test_a_proxy_whose_limit_holds_no_connection_does_not_start(start):
+    import resource
+
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    with pytest.raises(RuntimeError, match="no connection"):
+        start(reserve=soft)
+
+
+def test_a_connection_past_the_limit_is_answered_503_and_never_read(start, tmp_path):
+    import resource
+
+    from firm_sandbox.egress_proxy import DESCRIPTORS_PER_CONNECTION, PROXY_DESCRIPTORS
+
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    # The reserve that leaves this process's limit room for exactly one connection.
+    proxy = start(reserve=soft - PROXY_DESCRIPTORS - DESCRIPTORS_PER_CONNECTION)
+    assert proxy.capacity == 1
     with socket.create_connection(("127.0.0.1", proxy.port), timeout=5):
         until(lambda: proxy.connections == 1)
         with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as refused:
@@ -1018,8 +1071,11 @@ def test_a_client_that_stops_reading_stays_counted_until_its_close_is_bounded(
 
 
 @pytest.mark.parametrize("where", ["exchange", "close"])
-def test_a_cancelled_connection_aborts_its_socket_and_frees_its_slot(tmp_path, where):
+def test_a_cancelled_connection_aborts_its_socket_and_frees_its_slot(
+    tmp_path, monkeypatch, where
+):
     proxy = EgressProxy(port=0, role="analyst", log=RequestLog(tmp_path / "log"))
+    proxy.capacity = 1
     events, waiting = [], None
 
     class Transport:
@@ -1043,19 +1099,28 @@ def test_a_cancelled_connection_aborts_its_socket_and_frees_its_slot(tmp_path, w
             waiting.set()
             await asyncio.Event().wait()
 
+    async def streams(*, sock, limit):
+        return None, Writer()
+
     proxy._exchange = exchange
+    monkeypatch.setattr("firm_sandbox.egress_proxy.asyncio.open_connection", streams)
+    client, peer = socket.socketpair()
 
     async def main():
         nonlocal waiting
         waiting = asyncio.Event()
-        task = asyncio.create_task(proxy._serve(None, Writer()))
+        task = proxy._admit(client)
         await asyncio.wait_for(waiting.wait(), 5)
         assert proxy.connections == 1
+        assert proxy._admit(peer) is None  # The one slot is taken.
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    finally:
+        client.close()
     assert proxy.connections == 0
     # Cancelled mid-exchange, the socket goes at once: a stop never waits on a client.
     expected = ["close", "abort"] if where == "exchange" else ["close", "wait", "abort"]
@@ -1093,6 +1158,187 @@ def test_a_name_that_resolves_only_to_ipv6_is_never_dialed(start, tmp_path):
     proxy = start(resolver=resolver, allow_hosts=("nat64.example",))
     assert tunnel(proxy, "nat64.example").startswith(b"HTTP/1.1 403")
     assert records(tmp_path)[-1]["reason"] == "private_address" and proxy.dialed == []
+
+
+class Lookups:
+    """A resolver whose lookups run on the proxy's lookup threads, as the real one's do.
+
+    A ``.slow.example`` name holds its thread until the test answers it, then fails as a
+    resolver timeout does; any other name answers from ``NAMES`` at once.
+    """
+
+    def __init__(self):
+        self.started = queue.Queue()  # each slow name, as its lookup takes a thread
+        self.lock = threading.Lock()
+        self.gates, self.over = {}, False
+        self.running = self.most = 0
+
+    def gate(self, host):
+        with self.lock:
+            gate = self.gates.setdefault(host, threading.Event())
+            if self.over:
+                gate.set()
+            return gate
+
+    def lookup(self, host):
+        if not host.endswith(".slow.example"):
+            return NAMES[host]
+        gate = self.gate(host)
+        with self.lock:
+            self.running += 1
+            self.most = max(self.most, self.running)
+        self.started.put(host)
+        try:
+            gate.wait(10)
+        finally:
+            with self.lock:
+                self.running -= 1
+        raise socket.gaierror(socket.EAI_AGAIN, "timed out")
+
+    async def resolver(self, host, port):
+        return await asyncio.get_running_loop().run_in_executor(None, self.lookup, host)
+
+    def next(self):
+        """The next slow name to take a thread."""
+        return self.started.get(timeout=5)
+
+    def answer(self, host):
+        self.gate(host).set()
+
+    def answer_all(self):
+        with self.lock:
+            self.over = True
+            for gate in self.gates.values():
+                gate.set()
+
+
+@pytest.fixture
+def lookups():
+    resolver = Lookups()
+    yield resolver
+    resolver.answer_all()
+
+
+def lookup_counts(proxy):
+    """Each role's held and waiting lookups, read on the proxy's loop."""
+    seen, done = {}, threading.Event()
+
+    def read():
+        seen.update(held=dict(proxy._held), waiting=dict(proxy._waiting))
+        done.set()
+
+    proxy._loop.call_soon_threadsafe(read)
+    assert done.wait(5)
+    return seen
+
+
+def slow_names(proxy, role, count, batch=0):
+    """``count`` CONNECTs of ``role`` to slow names, each waiting for its answer."""
+    return [
+        connect(proxy, f"{role}-{batch}-{index}.slow.example:443", credentials(role))
+        for index in range(count)
+    ]
+
+
+def in_background(work):
+    """Run ``work`` on a thread; the returned call waits for its result."""
+    result = []
+    thread = threading.Thread(target=lambda: result.append(work()), daemon=True)
+    thread.start()
+
+    def outcome():
+        thread.join(10)
+        assert result, "the work never finished"
+        return result[0]
+
+    return outcome
+
+
+def test_one_roles_slow_names_leave_name_lookups_for_every_other_role(
+    start, lookups, monkeypatch
+):
+    """A lookup holds its thread until the resolver answers, even after its request gave
+    up; a role alone may hold them all, and the next to come free goes to another role."""
+    from firm_sandbox import egress_proxy
+
+    monkeypatch.setattr(egress_proxy, "CONNECT_TIMEOUT", 1.0)
+    proxy = start(resolver=lookups.resolver, mode="observe")
+    for batch in range(2):
+        # More slow names than there are lookup threads, each past its deadline.
+        for connection in slow_names(proxy, "crawler", 2 * RESOLVERS, batch):
+            with connection:
+                assert read_head(connection).startswith(b"HTTP/1.1 502")
+        # The lookups that gave up still hold every thread: the second batch started
+        # none, and the requests that waited in vain left nothing behind.
+        assert lookups.started.qsize() == RESOLVERS
+        assert lookup_counts(proxy) == {"held": {"crawler": RESOLVERS}, "waiting": {}}
+    # From here on a request waits long enough to see who gets the next thread.
+    monkeypatch.setattr(egress_proxy, "CONNECT_TIMEOUT", 10.0)
+    analyst = in_background(lambda: tunnel(proxy, "pypi.org"))
+    until(lambda: lookup_counts(proxy)["waiting"] == {"analyst": 1})
+    lookups.answer(lookups.next())
+    assert analyst().startswith(b"HTTP/1.1 200")
+    # Once its lookups answer, the role has the threads back.
+    lookups.answer_all()
+    assert tunnel(proxy, "pypi.org", role="crawler").startswith(b"HTTP/1.1 200")
+    assert lookups.most == RESOLVERS
+
+
+def test_a_role_alone_looks_up_on_every_thread_at_once(start, lookups, monkeypatch):
+    """The Mac's one fixed role is never held to a share of the pool."""
+    from firm_sandbox import egress_proxy
+
+    monkeypatch.setattr(egress_proxy, "CONNECT_TIMEOUT", 10.0)
+    proxy = start(key=None, role="mac", resolver=lookups.resolver, mode="observe")
+    waiting = [connect(proxy, f"mac-{index}.slow.example:443") for index in range(RESOLVERS + 1)]
+    running = [lookups.next() for _ in range(RESOLVERS)]
+    until(lambda: lookup_counts(proxy) == {
+        "held": {"mac": RESOLVERS}, "waiting": {"mac": 1},
+    })
+    # The pool is the bound: the last lookup takes the first thread to come free.
+    lookups.answer(running[0])
+    lookups.answer(lookups.next())
+    lookups.answer_all()
+    for connection in waiting:
+        with connection:
+            assert read_head(connection).startswith(b"HTTP/1.1 502")
+    assert lookups.most == RESOLVERS
+
+
+def test_two_roles_with_slow_names_leave_a_third_its_turn(start, lookups, monkeypatch):
+    """Each free thread goes to the waiting role that holds the fewest: a role that asks
+    while others hold every thread has the next one, however many they have waiting."""
+    from firm_sandbox import egress_proxy
+
+    monkeypatch.setattr(egress_proxy, "CONNECT_TIMEOUT", 10.0)
+    proxy = start(resolver=lookups.resolver, mode="observe")
+    crawler = slow_names(proxy, "crawler", 2 * RESOLVERS)
+    crawling = [lookups.next() for _ in range(RESOLVERS)]
+    assert all(host.startswith("crawler-") for host in crawling)
+    scraper = slow_names(proxy, "scraper", 2 * RESOLVERS)
+    until(lambda: lookup_counts(proxy)["waiting"] == {
+        "crawler": RESOLVERS, "scraper": 2 * RESOLVERS,
+    })
+    # The newcomer takes each thread the crawler gives back until they hold the same.
+    for host in crawling[:RESOLVERS // 2]:
+        lookups.answer(host)
+        assert lookups.next().startswith("scraper-")
+    assert lookup_counts(proxy)["held"] == {
+        "crawler": RESOLVERS // 2, "scraper": RESOLVERS // 2,
+    }
+    # A third role, with both holding every thread and asking for more, waits for one
+    # lookup to end and no longer.
+    analyst = in_background(lambda: tunnel(proxy, "pypi.org"))
+    until(lambda: lookup_counts(proxy)["waiting"].get("analyst") == 1)
+    lookups.answer(crawling[RESOLVERS // 2])
+    assert analyst().startswith(b"HTTP/1.1 200")
+    # Its lookup done, the thread goes back to the slow role that now holds the fewest.
+    assert lookups.next().startswith("crawler-")
+    assert lookups.most == RESOLVERS
+    lookups.answer_all()
+    for connection in crawler + scraper:
+        with connection:
+            assert read_head(connection).startswith(b"HTTP/1.1 502")
 
 
 def test_stop_ends_the_listener(start):

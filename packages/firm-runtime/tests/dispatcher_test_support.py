@@ -7,9 +7,9 @@ from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import Store
 
 
-@pytest.fixture
-def system(tmp_path):
-    runtime = make_runtime(
+def dispatcher_runtime(tmp_path):
+    """The firm every dispatcher test hosts: two active roles on one ``codex`` profile."""
+    return make_runtime(
         tmp_path,
         {
             "max_active": 2,
@@ -20,9 +20,11 @@ def system(tmp_path):
         mandate="Do useful work",
         store=Store.scratch(tmp_path / "runtime" / "firm.sqlite3"),
     )
-    box = FakeSandbox(tmp_path / "sandbox")
-    provider = FakeProvider()
-    return runtime, box, provider
+
+
+@pytest.fixture
+def system(tmp_path):
+    return dispatcher_runtime(tmp_path), FakeSandbox(tmp_path / "sandbox"), FakeProvider()
 
 
 def host(system):

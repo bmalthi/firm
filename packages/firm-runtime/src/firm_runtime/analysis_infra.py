@@ -6,6 +6,8 @@ import json
 import statistics
 from collections import defaultdict
 
+from firm_sandbox import SandboxError
+
 from . import analysis_common
 from .analysis_common import (
     COUNTER_FIELDS,
@@ -16,6 +18,7 @@ from .analysis_common import (
     present,
 )
 from .disk_policy import disk_state
+from .errors import FirmError
 from .hosts import granted_hosts
 from .requests import pending_requests
 from .store import Store
@@ -413,7 +416,8 @@ def network(db, now, network_status=None):
     if network_status is not None:
         try:
             status = network_status()
-        except Exception as exc:  # A stopped or absent sandbox is a coverage fact.
+        except (SandboxError, FirmError) as exc:
+            # A stopped sandbox, or none to ask, is a coverage fact; a bug is not.
             error = str(exc) or type(exc).__name__
     else:
         error = "no sandbox for this firm directory"

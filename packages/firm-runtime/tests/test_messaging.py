@@ -1,7 +1,6 @@
 import json
 
 import pytest
-from runtime_test_support import local_runner
 
 from firm_runtime.errors import FirmError
 from firm_runtime.lifecycle import Lifecycle
@@ -17,6 +16,7 @@ from firm_runtime.summaries import (
 from firm_runtime.workspaces import sandbox_role_id
 from firm_sandbox import Config, Layout, Organization
 from firm_sandbox.file_server import FileServer
+from firm_sandbox.linux_stand_in import local_runner
 
 
 @pytest.fixture
@@ -60,7 +60,7 @@ def scalar(store, statement, parameters=()):
 def attachment_files(messaging, monkeypatch):
     """Provision a real ledger, then forbid guest I/O during attachment validation."""
     root = messaging.store.path.parent / "files"
-    (root / "locks").mkdir(parents=True)
+    (root / "locks").mkdir(mode=0o700, parents=True)
     files = FileServer(Config(root, firm_id="test"), local_runner(root / "guest"))
     ledger = files._load()
     ledger["port"] = 445

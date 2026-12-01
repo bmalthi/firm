@@ -22,7 +22,7 @@ import httpx
 import pytest
 from runtime_test_support import agy_account, make_runtime
 
-from firm_runtime.guest import credential_mirror, guest_support, llm_cli
+from firm_runtime.guest import credential_mirror, llm_cli, support_files
 from firm_runtime.mcp_http import build_http_app
 from firm_runtime.prompt_resources import prompt
 from firm_runtime.runtime import Runtime
@@ -218,7 +218,8 @@ def prepare_guest(
 
     shutil.copy(llm_cli.__file__, creds_dir / "llm-cli")
     shutil.copy(credential_mirror.__file__, creds_dir / "credential-mirror")
-    shutil.copy(guest_support.__file__, creds_dir / "guest-support")
+    for name, data in support_files().items():
+        (creds_dir / name).write_bytes(data)
     (creds_dir / "llm-instructions").write_text(prompt("runtime_llm.md") + "\n", encoding="utf-8")
     (creds_dir / "activation-token").write_text(activation_token + "\n", encoding="utf-8")
 

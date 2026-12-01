@@ -22,6 +22,7 @@ from firm_runtime.console import build_console_app
 from firm_runtime.errors import FirmError
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import OPERATIONS, Store
+from firm_sandbox import SandboxUnavailable
 
 
 @pytest.fixture
@@ -110,7 +111,7 @@ def test_old_schema_is_not_upgraded_or_silently_treated_as_unknown(system, table
         )
         db.execute(f"ALTER TABLE {table} DROP COLUMN resolved_model")
     before = dump(runtime)
-    Runtime(Store(runtime.store.path))
+    Runtime(Store(runtime.store.directory))
     assert dump(runtime) == before
     with pytest.raises(FirmError, match=r"no such column: (t\.)?resolved_model"):
         read(reader, "usage")
@@ -215,10 +216,21 @@ def test_resource_samples_are_recorded_once_a_minute_while_a_vm_runs(system, cap
     assert linux["cpus"] == 8 and linux["host_footprint_bytes"] == 22 << 30
     assert linux["compressed_bytes"] is None
     now[0] += 61
-    machines.samples = RuntimeError("guest control connection failed")
+    machines.samples = SandboxUnavailable("guest control connection failed")
     observer.resources()
     assert "Resource sample failed" in caplog.text
     assert len(recorded_samples(runtime)) == 3
+    # A fault the sandbox did not name is a bug, logged with its traceback; the host goes
+    # on, and the next minute's sample is recorded.
+    caplog.clear()
+    now[0] += 61
+    machines.samples = KeyError("host")
+    observer.resources()
+    assert "Resource sample failed" in caplog.text and "KeyError: 'host'" in caplog.text
+    now[0] += 61
+    machines.samples = RUNNING
+    observer.resources()
+    assert len(recorded_samples(runtime)) == 6
 
 
 def test_observer_deduplicates_and_marks_new_epoch(system):

@@ -16,6 +16,7 @@ from firm_runtime.hosts import valid_host
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store
 from firm_runtime.workspaces import sandbox_role_id
+from firm_sandbox import SandboxUnavailable
 
 
 @pytest.fixture
@@ -90,7 +91,7 @@ class PartialNetwork(FakeNetwork):
     def set_allowed_hosts(self, hosts):
         result = super().set_allowed_hosts(hosts)
         if self.fail_after_apply:
-            raise RuntimeError("Allowed hosts change incomplete: mac: not confirmed")
+            raise SandboxUnavailable("Allowed hosts change incomplete: mac: not confirmed")
         return result
 
 
@@ -239,7 +240,7 @@ def test_unavailable_network_policy_does_not_assume_open_access(tmp_path, clock,
     runtime.hosts.sandbox.mode = "observe"
 
     def unavailable():
-        raise RuntimeError("network status unavailable")
+        raise SandboxUnavailable("network status unavailable")
 
     monkeypatch.setattr(runtime.hosts.sandbox, "network_status", unavailable)
     assert runtime.tools(founder.token).request_access(
@@ -448,6 +449,32 @@ def test_network_section_groups_traffic_by_role_and_carries_its_caveats(tmp_path
     assert offline["live"] is False and offline["rows"] == []
     assert offline["allowed_hosts"] == [{"host": "npmjs.org", "source": "granted"}]
     assert "could not be read" in " ".join(offline["coverage"]["limits"])
+
+
+@pytest.mark.parametrize("failure", [
+    SandboxUnavailable("The network status is unavailable: filter gone"),
+    FirmError("an export carries no live sandbox"),
+])
+def test_a_sandbox_that_cannot_answer_is_a_coverage_fact(tmp_path, clock, failure):
+    runtime, _ = request_firm(tmp_path, clock)
+
+    def status():
+        raise failure
+
+    page = AnalysisReader(runtime.store.path, clock=clock, network_status=status).read(
+        "network"
+    )
+    assert page["live"] is False and page["rows"] == []
+
+
+def test_a_bug_reading_the_network_is_not_reported_as_a_stopped_sandbox(tmp_path, clock):
+    runtime, _ = request_firm(tmp_path, clock)
+
+    def status():
+        raise KeyError("egress")
+
+    with pytest.raises(KeyError):
+        AnalysisReader(runtime.store.path, clock=clock, network_status=status).read("network")
 
 
 def test_a_host_request_records_the_shared_payload(tmp_path, clock):

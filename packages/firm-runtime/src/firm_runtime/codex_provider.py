@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import json
-import math
 from collections import Counter
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from firm_sandbox import Layout, RunSpec
+from firm_sandbox.strict_json import flag, json_objects, mapping, number, text
 
 from . import codex_auth
 from .credential_store import access_credentials
-from .guest import codex_launch, credential_mirror, guest_support
-from .guest.guest_support import safe_call_id, safe_limit_id
+from .guest import codex_launch, credential_mirror, support_files
+from .guest.guest_support import (
+    codex_image_call_id,
+    codex_image_generation,
+    safe_call_id,
+    safe_limit_id,
+)
 from .prompt_assembly import summary_instructions
 from .provider_contract import (
     ErrorKind,
@@ -23,8 +28,6 @@ from .provider_contract import (
     RoleLaunchRequest,
     SubscriptionObservation,
     SubscriptionWindow,
-    iter_events,
-    log_text,
     model_name,
     safe_code,
     token_count,
@@ -169,7 +172,7 @@ class CodexProvider:
             },
             secrets={
                 "credential-mirror": Path(credential_mirror.__file__).read_bytes(),
-                "guest-support": Path(guest_support.__file__).read_bytes(),
+                **support_files(),
                 "activation-token": invocation.token.encode(),
                 "codex-auth": access_credentials("codex", codex_auth.read_auth(self.auth_file)),
                 "codex-launcher": launcher,
@@ -265,7 +268,7 @@ class CodexProvider:
             },
             secrets={
                 "credential-mirror": Path(credential_mirror.__file__).read_bytes(),
-                "guest-support": Path(guest_support.__file__).read_bytes(),
+                **support_files(),
                 "codex-auth": access_credentials("codex", codex_auth.read_auth(self.auth_file)),
                 "codex-launcher": Path(codex_launch.__file__).read_bytes(),
                 "summary-token": request.start_token.encode(),
@@ -297,54 +300,41 @@ def _error(
 
 
 def _event_code(event: dict) -> str | None:
-    candidates = [event.get("code"), event.get("error_code")]
-    detail = event.get("error")
-    if isinstance(detail, dict):
-        candidates.extend((detail.get("code"), detail.get("type")))
-    elif isinstance(detail, str):
-        candidates.append(detail)
+    detail = mapping(event, "error")
+    candidates = (
+        text(event, "code"),
+        text(event, "error_code"),
+        text(detail, "code"),
+        text(detail, "type"),
+        text(event, "error"),
+    )
     for value in candidates:
         if code := safe_code(value):
             return code
     return None
 
 
+def _telemetry(event: dict) -> bool:
+    return text(event, "type") == "firm.telemetry" and text(event, "provider") == "codex"
+
+
 def _usage_payload(event: dict) -> dict | None:
-    if event.get("type") == "firm.telemetry" and event.get("provider") == "codex":
-        value = event.get("usage")
-        return value if isinstance(value, dict) else None
-    if event.get("type") == "event_msg":
-        payload = event.get("payload")
-        if isinstance(payload, dict) and payload.get("type") == "token_count":
-            value = payload.get("info")
-            return value if isinstance(value, dict) else None
+    if _telemetry(event):
+        return mapping(event, "usage")
+    if text(event, "type") == "event_msg":
+        payload = mapping(event, "payload")
+        if text(payload, "type") == "token_count":
+            return mapping(payload, "info")
     return None
 
 
 def _image_generation_event(event: dict) -> tuple[bool, str | None]:
     """Return (True, call_id) when event records a Codex image generation call."""
-    event_type = event.get("type")
-    if (
-        event_type == "firm.telemetry"
-        and event.get("provider") == "codex"
-        and event.get("tool_call") == "image_generation"
-    ):
-        return True, safe_call_id(event.get("call_id"))
-    payload = event.get("payload")
-    if not isinstance(payload, dict):
-        return False, None
-    payload_type = payload.get("type")
-    is_response_img = event_type == "response_item" and (
-        payload_type == "image_generation_call"
-        or (
-            payload_type == "function_call"
-            and payload.get("name") in ("image_gen", "image_gen.generation")
-        )
-    )
-    is_end_img = event_type == "event_msg" and payload_type == "image_generation_end"
-    if is_response_img or is_end_img:
-        call_id = safe_call_id(payload.get("call_id")) or safe_call_id(payload.get("id"))
-        return True, call_id
+    if _telemetry(event) and text(event, "tool_call") == "image_generation":
+        return True, safe_call_id(text(event, "call_id"))
+    payload = mapping(event, "payload")
+    if payload is not None and codex_image_generation(text(event, "type"), payload):
+        return True, codex_image_call_id(payload)
     return False, None
 
 
@@ -357,7 +347,7 @@ def parse_tool_calls(logs: bytes | str) -> dict[str, int]:
     """
     tally: Counter[str] = Counter()
     seen: set[str] = set()
-    for _, event in iter_events(log_text(logs)):
+    for _, event in json_objects(logs):
         is_image_gen, call_id = _image_generation_event(event)
         if is_image_gen:
             if call_id is not None:
@@ -366,27 +356,27 @@ def parse_tool_calls(logs: bytes | str) -> dict[str, int]:
                 seen.add(call_id)
             tally["image_generation"] += 1
             continue
-        if event.get("type") != "item.completed":
+        if text(event, "type") != "item.completed":
             continue
-        item = event.get("item")
-        if not isinstance(item, dict) or item.get("type") not in TOOL_ITEMS:
+        item = mapping(event, "item")
+        item_type = text(item, "type")
+        if item_type not in TOOL_ITEMS:
             continue
-        identifier = item.get("id")
-        if isinstance(identifier, str):
+        identifier = text(item, "id")
+        if identifier is not None:
             if identifier in seen:
                 continue
             seen.add(identifier)
-        if item.get("type") == "mcp_tool_call":
-            server, tool = tool_name(item.get("server")), tool_name(item.get("tool"))
+        if item_type == "mcp_tool_call":
+            server, tool = tool_name(text(item, "server")), tool_name(text(item, "tool"))
             tally[f"mcp__{server}__{tool}"] += 1
         else:
-            tally[tool_name(item.get("type"))] += 1
+            tally[tool_name(item_type)] += 1
     return dict(tally)
 
 
 def parse_usage(logs: bytes | str) -> ProviderUsage | None:
     """Separate current-context facts from activation and session cumulative usage."""
-    raw = log_text(logs)
     current = window = None
     high_water = None
     session = {
@@ -403,61 +393,50 @@ def parse_usage(logs: bytes | str) -> ProviderUsage | None:
     rollout_observed = False
     observed = False
     resolved_model = None
-    for _, event in iter_events(raw):
-        if event.get("type") == "firm.telemetry" and event.get("provider") == "codex":
+    for _, event in json_objects(logs):
+        event_type = text(event, "type")
+        payload_type = text(mapping(event, "payload"), "type")
+        if _telemetry(event):
             if "model" in event or "native_compaction" in event or "usage" in event:
                 rollout_observed = True
-            if model := model_name(event.get("model")):
+            if model := model_name(text(event, "model")):
                 resolved_model = model
                 observed = True
-            if event.get("native_compaction") is True:
+            if flag(event, "native_compaction") is True:
                 compactions += 1
                 current = None
                 observed = True
-        elif event.get("type") == "turn_context":
-            payload = event.get("payload")
-            model = model_name(payload.get("model")) if isinstance(payload, dict) else None
-            if model:
+        elif event_type == "turn_context":
+            if model := model_name(text(mapping(event, "payload"), "model")):
                 resolved_model = model
                 rollout_observed = observed = True
-        elif event.get("type") == "event_msg":
-            payload = event.get("payload")
-            if isinstance(payload, dict) and payload.get("type") in (
-                "token_count",
-                "context_compacted",
-            ):
-                rollout_observed = True
-                if payload.get("type") == "context_compacted":
-                    compactions += 1
-                    current = None
-                    observed = True
+        elif event_type == "event_msg" and payload_type in ("token_count", "context_compacted"):
+            rollout_observed = True
+            if payload_type == "context_compacted":
+                compactions += 1
+                current = None
+                observed = True
         info = _usage_payload(event)
-        if info is not None:
-            last = info.get("last_token_usage")
-            total = info.get("total_token_usage")
-            if isinstance(last, dict):
-                value = token_count(last, "total_tokens")
+        value = token_count(mapping(info, "last_token_usage"), "total_tokens")
+        if value is not None:
+            current = value
+            high_water = max(high_water or 0, value)
+            observed = True
+        if native_window := token_count(info, "model_context_window"):
+            window = native_window
+        total = mapping(info, "total_token_usage")
+        for key in session:
+            value = token_count(total, key)
+            if value is not None:
+                session[key] = max(session[key] or 0, value)
+                observed = True
+        if event_type == "turn.completed":
+            turn = mapping(event, "usage")
+            for key in activation:
+                value = token_count(turn, key)
                 if value is not None:
-                    current = value
-                    high_water = max(high_water or 0, value)
+                    activation[key] = max(activation[key] or 0, value)
                     observed = True
-            native_window = token_count(info, "model_context_window")
-            if native_window is not None and native_window > 0:
-                window = native_window
-            if isinstance(total, dict):
-                for key in session:
-                    value = token_count(total, key)
-                    if value is not None:
-                        session[key] = max(session[key] or 0, value)
-                        observed = True
-        if event.get("type") == "turn.completed":
-            turn = event.get("usage")
-            if isinstance(turn, dict):
-                for key in activation:
-                    value = token_count(turn, key)
-                    if value is not None:
-                        activation[key] = max(activation[key] or 0, value)
-                        observed = True
     if not observed:
         return None
     return ProviderUsage(
@@ -481,39 +460,24 @@ def parse_usage(logs: bytes | str) -> ProviderUsage | None:
 def parse_subscription(logs: bytes | str) -> SubscriptionObservation | None:
     """Read Codex's optional rollout rate_limits attached to token_count events."""
     latest = None
-    for index, event in iter_events(log_text(logs)):
-        if event.get("type") != "firm.telemetry":
+    for index, event in json_objects(logs):
+        if not _telemetry(event):
             continue
-        if event.get("provider") != "codex":
-            continue
-        limits = event.get("rate_limits")
-        if not isinstance(limits, dict):
-            if isinstance(event.get("usage"), dict):
+        limits = mapping(event, "rate_limits")
+        if limits is None:
+            if mapping(event, "usage") is not None:
                 latest = SubscriptionObservation(event_id=f"line:{index}", windows=())
             continue
-        limit_id = limits.get("limit_id")
-        if isinstance(limit_id, str) and limit_id:
-            bucket = "".join(
-                char.lower() if char.isascii() and char.isalnum() else "_"
-                for char in limit_id
-            ).strip("_")[:24]
-            if not bucket:
-                bucket = "unknown"
-        else:
-            bucket = "unknown"
+        limit_id = text(limits, "limit_id")
+        bucket = "".join(
+            char.lower() if char.isascii() and char.isalnum() else "_"
+            for char in limit_id or ""
+        ).strip("_")[:24] or "unknown"
         windows: list[SubscriptionWindow] = []
         for slot in ("primary", "secondary"):
-            value = limits.get(slot)
-            if not isinstance(value, dict):
-                continue
-            used, reset = value.get("used_percent"), value.get("resets_at")
-            if type(used) not in (int, float) or type(reset) not in (int, float):
-                continue
-            try:
-                used, reset = float(used), float(reset)
-            except OverflowError:
-                continue
-            if not math.isfinite(used) or used < 0 or not math.isfinite(reset) or reset <= 0:
+            value = mapping(limits, slot)
+            used, reset = number(value, "used_percent"), number(value, "resets_at")
+            if used is None or used < 0 or reset is None or reset <= 0:
                 continue
             windows.append(
                 {
@@ -529,7 +493,6 @@ def parse_subscription(logs: bytes | str) -> SubscriptionObservation | None:
 
 def parse_result(logs: bytes | str, exit_code: int) -> ProviderResult:
     """Extract safe terminal evidence without copying arbitrary provider text."""
-    raw = log_text(logs)
     if isinstance(exit_code, bool) or not isinstance(exit_code, int):
         raise TypeError("exit_code must be an integer")
 
@@ -542,16 +505,16 @@ def parse_result(logs: bytes | str, exit_code: int) -> ProviderResult:
     failed_event = None
     native_failure = None
     launcher_failure = None
-    for _, event in iter_events(raw):
-        event_type = event.get("type")
+    for _, event in json_objects(logs):
+        event_type = text(event, "type")
         if event_type == "firm.launch_failed":
-            kind = event.get("kind")
+            kind = text(event, "kind")
             if kind in ("activation_gate", "launcher_setup"):
                 launcher_failure = (kind, _event_code(event))
         elif event_type == "thread.started":
-            candidate = event.get("thread_id") or event.get("session_id")
+            key = "thread_id" if event.get("thread_id") else "session_id"
             try:
-                candidate = canonical_uuid(candidate, "Codex provider session ID")
+                candidate = canonical_uuid(text(event, key), "Codex provider session ID")
             except ValueError:
                 invalid_session = True
             else:
@@ -559,11 +522,11 @@ def parse_result(logs: bytes | str, exit_code: int) -> ProviderResult:
                     invalid_session = True
                 session_id = candidate
         elif event_type == "item.completed":
-            item = event.get("item")
-            if isinstance(item, dict) and item.get("type") == "agent_message":
-                text = item.get("text")
-                if isinstance(text, str):
-                    final_text = text
+            item = mapping(event, "item")
+            if text(item, "type") == "agent_message":
+                message = text(item, "text")
+                if message is not None:
+                    final_text = message
                 else:
                     invalid_message = True
         elif event_type == "turn.completed":
@@ -576,15 +539,15 @@ def parse_result(logs: bytes | str, exit_code: int) -> ProviderResult:
 
     if launcher_failure is not None:
         kind, code = launcher_failure
-        return ProviderResult(session_id, False, None, _error(kind, exit_code, code))
+        return ProviderResult(
+            None if invalid_session else session_id, False, None, _error(kind, exit_code, code)
+        )
     if turn_failed or (native_failure is not None and not completed):
         if failed_event is None or _event_code(failed_event) is None:
             failed_event = native_failure or failed_event
         assert failed_event is not None
-        detail = failed_event.get("error")
-        evidence = [failed_event]
-        if isinstance(detail, dict):
-            evidence.insert(0, detail)
+        detail = mapping(failed_event, "error")
+        evidence = [failed_event] if detail is None else [detail, failed_event]
         return ProviderResult(
             None if invalid_session else session_id,
             False,
@@ -604,4 +567,4 @@ def parse_result(logs: bytes | str, exit_code: int) -> ProviderResult:
         return ProviderResult(session_id, False, None, _error("process_exit", exit_code))
     if not completed or invalid_message:
         return ProviderResult(session_id, False, None, _error("invalid_output", exit_code))
-    return ProviderResult(session_id, True, final_text, None, parse_usage(raw))
+    return ProviderResult(session_id, True, final_text, None, parse_usage(logs))

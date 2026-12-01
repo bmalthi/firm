@@ -18,6 +18,8 @@ from firm_runtime.cli import main
 from firm_runtime.lifecycle import validate_config
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import Store
+from firm_sandbox import RequestRefused
+from firm_sandbox.firm_paths import FirmDirectory, config_file
 
 
 @contextmanager
@@ -80,13 +82,16 @@ def _invoke(monkeypatch, capsys, directory, *, ports=None, fails=False):
     return json.loads(capsys.readouterr().out)
 
 
+CONTROLLED_CONFIG = (
+    'max_active = 1\nstaffing = false\nfounder_profile = "controlled"\n[profiles.controlled]\n'
+)
+
+
 def _write_controlled_files(directory):
-    directory.mkdir()
+    directory.mkdir(mode=0o700)
     (directory / "mandate.md").write_text("Build a useful firm.\n")
-    (directory / "firm.toml").write_text(
-        'max_active = 1\nstaffing = false\nfounder_profile = "controlled"\n[profiles.controlled]\n'
-    )
-    (directory / "sandbox.toml").write_text(f'[firm]\nid = "{directory.name}"\n')
+    (directory / "firm.toml").write_text(CONTROLLED_CONFIG)
+    config_file(directory).write_text(f'[firm]\nid = "{directory.name}"\n')
 
 
 def _checks(report):
@@ -167,14 +172,15 @@ def test_database_initialization_state_distinguishes_safe_partial_and_live_data(
 
     from firm_runtime.setup_check import database_initialization_state
 
-    database_path = tmp_path / "durable" / "firm.sqlite3"
-    assert database_initialization_state(database_path) == "missing"
-    Runtime(Store(database_path))
-    assert database_initialization_state(database_path) == "partial"
+    firm = FirmDirectory(tmp_path)
+    database_path = firm.database
+    assert database_initialization_state(firm) == "missing"
+    Runtime(Store(firm))
+    assert database_initialization_state(firm) == "partial"
     with _connect(database_path) as connection:
         connection.execute("CREATE TABLE unrecognized (value TEXT)")
         connection.execute("INSERT INTO unrecognized VALUES ('keep')")
-    assert database_initialization_state(database_path) == "invalid"
+    assert database_initialization_state(firm) == "invalid"
     with _connect(database_path) as connection:
         connection.execute("DROP TABLE unrecognized")
     make_runtime(
@@ -185,28 +191,29 @@ def test_database_initialization_state_distinguishes_safe_partial_and_live_data(
                 "[profiles.controlled]\n"
             )
         ),
-        name="demo", mandate="Build a useful firm.", store=Store(database_path),
+        name="demo", mandate="Build a useful firm.", store=Store(firm),
     )
-    assert database_initialization_state(database_path) == "initialized"
+    assert database_initialization_state(firm) == "initialized"
 
 
 def test_a_fresh_database_is_partial_whatever_its_empty_tables(tmp_path):
     from firm_runtime.setup_check import database_initialization_state
 
-    database_path = tmp_path / "durable" / "firm.sqlite3"
-    Store(database_path)
+    firm = FirmDirectory(tmp_path, create=True)
+    database_path = firm.database
+    Store(firm)
     with _connect(database_path) as connection:
         names = [row[0] for row in connection.execute("SELECT name FROM runtime_secrets")]
     assert names == ["file_server_identity"]
-    assert database_initialization_state(database_path) == "partial"
+    assert database_initialization_state(firm) == "partial"
     # Store creates missing tables on open, so the table set is not a gate; only rows are.
     with _connect(database_path) as connection:
         connection.execute("CREATE TABLE unexpected_empty(value TEXT)")
         connection.execute("DROP TABLE reminders")
-    assert database_initialization_state(database_path) == "partial"
+    assert database_initialization_state(firm) == "partial"
     with _connect(database_path) as connection:
         connection.execute("INSERT INTO runtime_secrets VALUES('unexpected','x')")
-    assert database_initialization_state(database_path) == "invalid"
+    assert database_initialization_state(firm) == "invalid"
 
 
 def _snapshot(root):
@@ -265,6 +272,53 @@ def test_check_rejects_directory_init_would_refuse(tmp_path, monkeypatch, capsys
         assert stat.S_IMODE(target.stat().st_mode) == 0o777
 
 
+@pytest.mark.parametrize("target", [".", "durable"])
+def test_check_refuses_an_initialized_firm_directory_start_would_refuse(
+    tmp_path, monkeypatch, capsys, target
+):
+    directory = tmp_path / "demo"
+    _write_controlled_files(directory)
+    (directory / "durable").mkdir(mode=0o700)
+    make_runtime(
+        tmp_path, validate_config(tomllib.loads(CONTROLLED_CONFIG)), name="demo",
+        mandate="Build a useful firm.\n", store=Store(FirmDirectory(directory)),
+    )
+    assert _invoke(monkeypatch, capsys, directory)["ok"] is True
+    path = (directory / target).absolute()
+    path.chmod(0o755)
+
+    report = _invoke(monkeypatch, capsys, directory, fails=True)
+
+    check = _checks(report)["directory"]
+    assert check["status"] == "failure"
+    assert f"`chmod 700 {path}`" in check["action"]
+    # The validation firm start runs first refuses it too, rather than the host later.
+    with pytest.raises(RequestRefused, match="owner-only"):
+        FirmDirectory(directory)
+    path.chmod(0o700)
+    assert _invoke(monkeypatch, capsys, directory)["ok"] is True
+
+
+@pytest.mark.parametrize("name", ["My Firm", "firm.v2", "x" * 70])
+def test_check_never_advises_a_firm_id_the_loader_refuses(tmp_path, name):
+    from firm_runtime.setup_check import check_setup
+    from firm_sandbox import Config
+
+    directory = tmp_path / name
+    _write_controlled_files(directory)
+    config_file(directory).write_text('[firm]\nid = "demo"\n')
+
+    check = _checks(check_setup(directory, check_ports=False))["sandbox_config"]
+
+    assert check["status"] == "failure"
+    assert f"the firm directory name {name!r} cannot be used as a firm ID" in check["message"]
+    assert "Set sandbox.toml [firm].id to" not in check["action"]
+    # The directory name itself, lower-cased, is what the loader would refuse.
+    config_file(directory).write_text(f'[firm]\nid = "{name.lower()}"\n')
+    with pytest.raises(ValueError, match="Firm IDs must"):
+        Config.load(FirmDirectory(directory))
+
+
 def test_check_holds_mandate_md_to_the_runtime_mandate_limit(tmp_path):
     from firm_runtime.lifecycle import MAX_MANDATE_BYTES
     from firm_runtime.setup_check import check_setup
@@ -318,7 +372,7 @@ def test_check_rejects_nonregular_database_path(tmp_path, monkeypatch, capsys, k
     directory = tmp_path / "demo"
     _write_controlled_files(directory)
     durable = directory / "durable"
-    durable.mkdir()
+    durable.mkdir(mode=0o700)
     database = durable / "firm.sqlite3"
     if kind == "directory":
         database.mkdir()
@@ -337,7 +391,7 @@ def test_check_initialized_firm_uses_saved_config_without_mutating_database_or_c
     tmp_path, monkeypatch, capsys
 ):
     directory = tmp_path / "demo"
-    directory.mkdir()
+    directory.mkdir(mode=0o700)
     credential = tmp_path / "codex.json"
     credential.write_text('{"tokens":{"access_token":"secret","refresh_token":"renew"}}')
     credential.chmod(0o600)
@@ -351,13 +405,13 @@ def test_check_initialized_firm_uses_saved_config_without_mutating_database_or_c
     mandate = "Build a useful firm.\n"
     (directory / "firm.toml").write_text(config_text)
     (directory / "mandate.md").write_text(mandate)
-    (directory / "sandbox.toml").write_text('[firm]\nid = "demo"\n')
-    (directory / "durable").mkdir()
+    config_file(directory).write_text('[firm]\nid = "demo"\n')
+    (directory / "durable").mkdir(mode=0o700)
 
 
     make_runtime(
         tmp_path, validate_config(tomllib.loads(config_text)), name="demo", mandate=mandate,
-        store=Store(directory / "durable" / "firm.sqlite3"),
+        store=Store(FirmDirectory(directory)),
     )
     database = directory / "durable" / "firm.sqlite3"
     database_before = database.read_bytes(), database.stat().st_mtime_ns
@@ -378,9 +432,10 @@ def test_check_initialized_firm_uses_saved_config_without_mutating_database_or_c
     directories_after = {
         path.relative_to(directory) for path in directory.rglob("*") if path.is_dir()
     }
+    # The firm directory made locks/ with durable/; the check makes nothing and takes no lock.
     assert directories_after == directories_before
+    assert list((directory / "locks").iterdir()) == []
     assert (credential.read_bytes(), credential.stat().st_mtime_ns) == credential_before
-    assert not (directory / "locks").exists()
     assert not (directory / "durable" / "console-key").exists()
 
 
@@ -427,12 +482,12 @@ def test_check_and_accounts_warn_about_a_long_lived_claude_setup_token(
     assert ("setup-token" in captured.err) is warned
     assert ("firm save-credentials personal --provider claude" in check.get("action", "")) is warned
 
-    (directory / "durable").mkdir()
+    (directory / "durable").mkdir(mode=0o700)
 
 
     make_runtime(
         tmp_path, validate_config(tomllib.loads((directory / "firm.toml").read_text())),
-        name="demo", mandate="Build.", store=Store(directory / "durable" / "firm.sqlite3"),
+        name="demo", mandate="Build.", store=Store(FirmDirectory(directory)),
     )
     monkeypatch.setattr(sys, "argv", ["firm", "accounts", str(directory)])
     main()
@@ -447,11 +502,11 @@ def test_check_reads_current_saved_configuration_from_wal(tmp_path, monkeypatch,
     directory = tmp_path / "demo"
     _write_controlled_files(directory)
     database = directory / "durable" / "firm.sqlite3"
-    database.parent.mkdir()
+    database.parent.mkdir(mode=0o700)
     initial = validate_config(tomllib.loads((directory / "firm.toml").read_text()))
     make_runtime(
         tmp_path, initial, name="demo", mandate=(directory / "mandate.md").read_text(),
-        store=Store(database),
+        store=Store(FirmDirectory(directory)),
     )
     changed_text = (directory / "firm.toml").read_text().replace("max_active = 1", "max_active = 2")
     changed = validate_config(tomllib.loads(changed_text))
@@ -479,7 +534,7 @@ def test_check_reports_unapplied_config_and_malformed_credentials_without_secret
     tmp_path, monkeypatch, capsys
 ):
     directory = tmp_path / "demo"
-    directory.mkdir()
+    directory.mkdir(mode=0o700)
     credential = tmp_path / "codex.json"
     credential.write_text("super-secret credential material")
     credential.chmod(0o600)
@@ -493,8 +548,8 @@ def test_check_reports_unapplied_config_and_malformed_credentials_without_secret
     mandate = "Build.\n"
     (directory / "mandate.md").write_text(mandate)
     (directory / "firm.toml").write_text(original_text)
-    (directory / "sandbox.toml").write_text('[firm]\nid = "demo"\n')
-    (directory / "durable").mkdir()
+    config_file(directory).write_text('[firm]\nid = "demo"\n')
+    (directory / "durable").mkdir(mode=0o700)
     make_runtime(
         tmp_path, validate_config(tomllib.loads(original_text)), name="demo", mandate=mandate,
         store=Store.scratch(directory / "durable" / "firm.sqlite3"),
@@ -518,7 +573,7 @@ def test_check_validates_an_account_only_the_llm_clis_use(
     tmp_path, monkeypatch, capsys, llm_enabled
 ):
     directory = tmp_path / "demo"
-    directory.mkdir()
+    directory.mkdir(mode=0o700)
     good = tmp_path / "codex.json"
     good.write_text(json.dumps({"tokens": {"access_token": "a", "refresh_token": "r"}}))
     good.chmod(0o600)
@@ -534,7 +589,7 @@ def test_check_validates_an_account_only_the_llm_clis_use(
         f'[accounts.reviewer]\nprovider = "codex"\nmax_active = 1\nauth_file = "{broken}"\n'
         f"[llm]\nenabled = {'true' if llm_enabled else 'false'}\n"
     )
-    (directory / "sandbox.toml").write_text('[firm]\nid = "demo"\n')
+    config_file(directory).write_text('[firm]\nid = "demo"\n')
 
     report = _invoke(monkeypatch, capsys, directory, fails=llm_enabled)
 
@@ -564,7 +619,7 @@ def test_configured_account_profiles_covers_profile_and_llm_only_accounts():
 
 def test_check_nul_credential_path_reports_safe_failure(tmp_path, monkeypatch, capsys):
     directory = tmp_path / "demo"
-    directory.mkdir()
+    directory.mkdir(mode=0o700)
     (directory / "mandate.md").write_text("Build.\n")
     (directory / "firm.toml").write_text(
         'max_active = 1\nstaffing = false\nfounder_profile = "codex"\n'
@@ -573,7 +628,7 @@ def test_check_nul_credential_path_reports_safe_failure(tmp_path, monkeypatch, c
         '[accounts.personal]\nprovider = "codex"\nmax_active = 1\n'
         'auth_file = "/tmp/\\u0000do-not-print"\n'
     )
-    (directory / "sandbox.toml").write_text('[firm]\nid = "demo"\n')
+    config_file(directory).write_text('[firm]\nid = "demo"\n')
     ports = _ports()
     monkeypatch.setattr("firm_runtime.setup_check.shutil.which", lambda command: "/usr/bin/true")
     _mock_supported_host(monkeypatch)
@@ -663,7 +718,8 @@ def test_check_port_failures_preserve_the_cause_and_appropriate_action(
 def test_database_initialization_state_rejects_a_corrupt_sidecar(tmp_path):
     from firm_runtime.setup_check import database_initialization_state
 
-    database_path = tmp_path / "durable" / "firm.sqlite3"
+    firm = FirmDirectory(tmp_path, create=True)
+    database_path = firm.database
     make_runtime(
         tmp_path,
         validate_config(
@@ -672,11 +728,11 @@ def test_database_initialization_state_rejects_a_corrupt_sidecar(tmp_path):
                 "[profiles.controlled]\n"
             )
         ),
-        name="demo", mandate="Build a useful firm.", store=Store(database_path),
+        name="demo", mandate="Build a useful firm.", store=Store(firm),
     )
-    assert database_initialization_state(database_path) == "initialized"
+    assert database_initialization_state(firm) == "initialized"
     sequence = database_path.with_name(database_path.name + ".employee-sequence")
     sequence.write_text("broken")
-    assert database_initialization_state(database_path) == "invalid"
+    assert database_initialization_state(firm) == "invalid"
     sequence.write_text("1\n")
-    assert database_initialization_state(database_path) == "initialized"
+    assert database_initialization_state(firm) == "initialized"

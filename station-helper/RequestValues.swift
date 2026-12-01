@@ -25,15 +25,16 @@ struct Tap {
 // refused rather than replaced by the default when it does not.
 
 /// A required JSON integer: a whole number, never a boolean or a fraction-typed number.
+/// It is read exactly as a 64-bit integer, or refused when it does not fit one.
 func integer(_ request: [String: Any], _ key: String) throws -> Int {
   guard let value = request[key] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
     !CFNumberIsFloatType(value),
-    value.doubleValue.isFinite, floor(value.doubleValue) == value.doubleValue,
-    let exact = Int(exactly: value.doubleValue)
+    // The 64-bit reading is the number itself only when it compares equal to it.
+    case let exact = value.int64Value, value.compare(NSNumber(value: exact)) == .orderedSame
   else {
     throw HelperError.invalid("\(key) must be an integer")
   }
-  return exact
+  return Int(exact)
 }
 
 /// A whole-number argument that may be absent or JSON null, meaning the caller gave none.

@@ -1,12 +1,17 @@
 """Sanitized evidence shared by the integrated provider acceptance checks."""
 
+import copy
 import json
 import re
-
-from agy_protocol import analyze
+import tempfile
+from pathlib import Path
 
 from firm_runtime.agy_auth import profile_home
 from firm_runtime.provider_contract import ProviderSetupError
+from firm_runtime.providers import Providers
+from firm_runtime.runtime import Runtime
+from firm_runtime.store import Store
+from tools.acceptance.agy_protocol import analyze
 
 PROVIDERS = ("codex", "claude", "agy")
 AGY_MODELS = {
@@ -33,6 +38,24 @@ def selected_profile(source, name, provider=None):
             except (ProviderSetupError, TypeError, ValueError):
                 raise ValueError("AGY acceptance requires a dedicated profile auth_file") from None
     return profile, accounts
+
+
+def preflight(config):
+    """Refuse, before any evidence exists, a run whose provider preflight fails.
+
+    This is the runtime's own `Providers.preflight`, run against a throwaway database
+    holding `config`, so the holds a failure places land nowhere the run keeps. Like the
+    other refusals it leaves nothing behind, and the same command can be retried once the
+    owner has signed in again.
+    """
+    with tempfile.TemporaryDirectory(prefix="firm-acceptance-preflight-") as scratch:
+        runtime = Runtime(Store.scratch(Path(scratch) / "firm.sqlite3"))
+        runtime.lifecycle.initialize(
+            "acceptance-preflight", "Provider preflight.", copy.deepcopy(config)
+        )
+        failures = Providers(runtime).preflight()["failures"]
+    if failures:
+        raise SystemExit(f"Provider preflight failed: {failures}; run `firm login` and retry")
 
 
 def agy_projection_evidence(raw):

@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from runtime_test_support import make_runtime
 
-from firm_runtime import github, github_app
+from firm_runtime import github, github_app, remote_http
 from firm_runtime.errors import AuthError, FirmError
 from firm_runtime.github import GitHubRefused, grants_for, validate_github
 from firm_runtime.requests import withdraw_role
@@ -362,6 +362,35 @@ def test_registration_posts_the_manifest_saves_the_app_and_waits_for_installatio
     assert "secret" not in saved and "client" not in saved
 
 
+@pytest.mark.parametrize("mode", [0o750, 0o755, 0o770, 0o777])
+def test_the_app_key_directory_follows_the_one_credential_directory_policy(credentials, mode):
+    """The App's key and every account credential share one directory and one rule:
+    others may read it, never write it. A directory refused is refused before the
+    browser opens, since GitHub creates the App once and a key that could not be saved
+    would be lost; one accepted takes the key as it takes any credential."""
+    from firm_runtime.credential_files import credential_directory
+    from firm_runtime.provider_contract import ProviderSetupError
+
+    credentials.mkdir(parents=True, exist_ok=True)
+    credentials.chmod(mode)
+    try:
+        writable = bool(mode & 0o022)
+        opened = []
+        if writable:
+            with pytest.raises(ProviderSetupError, match="renewal or login"):
+                credential_directory(credentials)
+            with pytest.raises(FirmError, match="no one else can write"):
+                github_app.register("firmery", open_browser=opened.append)
+            assert opened == []
+        else:
+            credential_directory(credentials)
+            private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            github_app.save_app("firmery", 1, "firmery-roles", pem(private).decode())
+            assert github_app.saved_app("firmery") == {"app_id": 1, "slug": "firmery-roles"}
+    finally:
+        credentials.chmod(0o700)
+
+
 def test_registration_gives_up_when_the_app_is_never_installed(
     fake, credentials, clock, monkeypatch
 ):
@@ -455,6 +484,31 @@ def test_an_unusable_key_is_reported_to_the_owner(fake, key, clock, credentials)
     )
     with pytest.raises(FirmError, match="not a usable RSA key"):
         github_app.connect(settings(), now=clock())
+
+
+@pytest.mark.parametrize(
+    "body", [b"[" * 100_000 + b"]" * 100_000, b'{"id":1e999}', b'{"id":1,"id":2}', b"{"]
+)
+def test_an_unreadable_github_reply_is_github_unavailable(monkeypatch, body):
+    class Reply:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self, _limit):
+            return body
+
+    class Opener:
+        def open(self, *_args, **_kwargs):
+            return Reply()
+
+    monkeypatch.setattr(remote_http.urllib.request, "build_opener", lambda *_: Opener())
+    with pytest.raises(github_app.GitHubUnavailable, match="GET /users/x failed"):
+        github_app._call("GET", "/users/x")
 
 
 def test_refusals_are_recorded_and_ungranted_roles_mint_nothing(tmp_path, fake, key, clock):

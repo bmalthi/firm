@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import subprocess
 import threading
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from typing import Any
+
+from firm_sandbox import SandboxError
 
 from .errors import FirmError
 from .summaries import (
@@ -147,22 +148,22 @@ class SandboxSummaryRunner:
             def perform():
                 try:
                     if action == "stop":
-                        status = self.sandbox.stop(run)
-                        if not status["running"] and not status.get("unresolved"):
-                            with self._lock:
-                                handle = self._handles.get(run.run_id)
-                                if handle:
-                                    handle.exit_confirmed = True
-                                settled = handle is None or (
-                                    not handle.launch_pending and handle.result.done()
-                                )
-                            if settled:
-                                self._maintain("retire", run)
+                        # A stop that returns is settled; anything less raises.
+                        self.sandbox.stop(run)
+                        with self._lock:
+                            handle = self._handles.get(run.run_id)
+                            if handle:
+                                handle.exit_confirmed = True
+                            settled = handle is None or (
+                                not handle.launch_pending and handle.result.done()
+                            )
+                        if settled:
+                            self._maintain("retire", run)
                     else:
                         self.sandbox.retire(run.role_id)
                         with self._lock:
                             self._retired.add(run.run_id)
-                except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+                except SandboxError:
                     # A later healthy inventory retries incomplete cleanup.
                     pass
                 finally:
@@ -176,7 +177,7 @@ class SandboxSummaryRunner:
     def wait(self, handle, timeout: float):
         try:
             return handle.result.result(timeout=timeout)
-        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+        except TimeoutError as exc:
             raise SummaryTimedOut from exc
 
     def stop(self, handle) -> bool:

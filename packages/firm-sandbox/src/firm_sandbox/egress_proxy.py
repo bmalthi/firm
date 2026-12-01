@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -25,14 +26,17 @@ import json
 import logging
 import os
 import re
+import resource
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .errors import SandboxUnavailable, failing_as_unavailable
 from .models import EGRESS_MODES, host_entries, hostname, identifier
 from .packet_policy import host_ipv4
 
@@ -75,7 +79,19 @@ CONNECT_PARALLEL = 4
 IDLE_TIMEOUT = 300
 # How often the proxy re-checks hosts.json without a request to prompt it.
 HOSTS_CHECK = 1.0
-MAX_CONNECTIONS = 512
+# Name lookups run on threads of their own, at most this many at once; the others wait
+# for one within their CONNECT_TIMEOUT. A lookup holds its thread until the resolver
+# answers, even after the request it served gave up, so roles share the threads max-min
+# fairly (EgressProxy._resolve): one role's slow names cost every other role at most a
+# wait for the next lookup to end.
+RESOLVERS = 8
+# A client connection's descriptors at their most: its own and its parallel dials.
+DESCRIPTORS_PER_CONNECTION = 1 + CONNECT_PARALLEL
+# The proxy's descriptors outside its connections, at their most: its listener (1); the
+# event loop's selector and wake-up pair (3); a client turned away at the cap (1); the
+# request log or hosts.json open (1); and each lookup thread's resolver socket and
+# configuration file (2 each).
+PROXY_DESCRIPTORS = 1 + 3 + 1 + 1 + 2 * RESOLVERS
 LOG_LIMIT = 10 * 1024 * 1024
 SUMMARY_KEYS = 512
 # Connection-scoped headers a proxy consumes (RFC 9110 section 7.6.1), as is every
@@ -84,15 +100,39 @@ SUMMARY_KEYS = 512
 HOP_BY_HOP = {"connection", "keep-alive", "host", "te", "trailer", "upgrade"}
 
 
+def connection_cap(reserve: int) -> int:
+    """The client connections this process's descriptor limit holds, each at its most,
+    beside the proxy's own descriptors and the ``reserve`` the rest of the process needs.
+
+    Past the cap a client is turned away, so the reserve is never what runs out.
+    """
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    cap = (soft - reserve - PROXY_DESCRIPTORS) // DESCRIPTORS_PER_CONNECTION
+    if cap < 1:
+        raise SandboxUnavailable(
+            f"A descriptor limit of {soft} leaves the egress proxy no connection"
+        )
+    return cap
+
+
 def read_hosts(path: Path) -> tuple[str, ...]:
-    """The owner's granted hosts in ``hosts.json``; none until the first grant."""
+    """The owner's granted hosts in ``hosts.json``; none until the first grant.
+
+    The sandbox writes the file and nothing a role can reach does, so one that is not a
+    list of allowlist entries is ``SandboxUnavailable``: the VM's network policy cannot be
+    read until a grant or revocation writes the file again.
+    """
+    rewrite = "grant or revoke a host with `firm network` to write it again"
     try:
         value = json.loads(Path(path).read_text())["hosts"]
     except FileNotFoundError:
         return ()
     except (ValueError, KeyError, TypeError) as exc:
-        raise ValueError(f"Invalid granted hosts: {path}") from exc
-    return host_entries(value)
+        raise SandboxUnavailable(f"Invalid granted hosts file {path}; {rewrite}") from exc
+    try:
+        return host_entries(value)
+    except ValueError as exc:
+        raise SandboxUnavailable(f"Invalid granted hosts file {path}: {exc}; {rewrite}") from exc
 
 
 def matches(host: str, entry: str) -> bool:
@@ -422,7 +462,7 @@ def parse_target(method: str, target: str):
     return scheme, host, port, path
 
 
-async def respond(writer, status: int, message: str, headers=()):
+def response(status: int, message: str, headers=()) -> bytes:
     body = (message + "\n").encode()
     lines = [
         f"HTTP/1.1 {status} {HTTPStatus(status).phrase}",
@@ -431,8 +471,15 @@ async def respond(writer, status: int, message: str, headers=()):
         "Connection: close",
         *(f"{name}: {value}" for name, value in headers),
     ]
-    writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body)
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body
+
+
+async def respond(writer, status: int, message: str, headers=()):
+    writer.write(response(status, message, headers))
     await writer.drain()
+
+
+AT_CAPACITY = response(503, "The egress proxy is at its connection limit")
 
 
 async def pipe(reader, writer, counts, key, activity) -> bool:
@@ -490,6 +537,15 @@ def _bounded_host(host: str) -> str:
     ones would outgrow every reader of the summary.
     """
     return re.sub(r"[^\x21-\x7e]", "?", host[:253])
+
+
+def _count(counts: dict, key, change: int) -> None:
+    """Add ``change`` to ``counts[key]``, keeping no key at zero."""
+    value = counts.get(key, 0) + change
+    if value:
+        counts[key] = value
+    else:
+        del counts[key]
 
 
 class FairTable:
@@ -664,14 +720,15 @@ class EgressProxy:
     and credential checks hold in both modes. ``baseline`` is the shipped list enforce
     mode starts from: ``PROVIDER_BASELINE_HOSTS`` alone for a firm without the tooling
     tranche. ``resolver``, ``acceptable`` and ``opener`` are the network seams tests
-    replace.
+    replace. ``reserve`` is the descriptors the rest of the process needs; the
+    connection cap is what the descriptor limit holds beside them, fixed at ``start``.
     """
 
     def __init__(
         self, *, port, log: RequestLog, mode="observe", allow_hosts=(), key=None, role=None,
         hosts_path=None, address="127.0.0.1", resolver=resolve,
         acceptable=public_address, opener=asyncio.open_connection, idle=IDLE_TIMEOUT,
-        baseline=BASELINE_HOSTS,
+        baseline=BASELINE_HOSTS, reserve=0,
     ):
         if mode not in EGRESS_MODES:
             raise ValueError(f"Unknown egress mode: {mode}")
@@ -684,7 +741,12 @@ class EgressProxy:
         self.resolver, self.acceptable, self.opener = resolver, acceptable, opener
         self.idle = idle
         self.summary = Summary()
+        self.reserve = reserve
+        self.capacity = None  # Set by start(), from the limit then in force.
         self.connections = 0
+        # The lookup threads: each role's held and waiting lookups, and the condition a
+        # waiting lookup is woken on when either changes (made on the loop).
+        self._held, self._waiting, self._turns = {}, {}, None
         self.error = None
         self._loop = self._thread = None
         # Every open relay's task and its record, so a revocation can end it.
@@ -717,7 +779,7 @@ class EgressProxy:
                 return
             try:
                 hosts = read_hosts(self.hosts_path)
-            except (OSError, ValueError) as exc:
+            except (OSError, SandboxUnavailable) as exc:
                 if str(exc) != self.hosts_error:
                     LOGGER.warning("Keeping the previous granted hosts: %s", exc)
                 self.hosts_error = str(exc)
@@ -762,22 +824,31 @@ class EgressProxy:
         return bool(self._thread and self._thread.is_alive() and self.error is None)
 
     def start(self) -> None:
+        self.capacity = connection_cap(self.reserve)
         bound = threading.Event()
 
         def run():
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
+            loop.set_default_executor(
+                ThreadPoolExecutor(max_workers=RESOLVERS, thread_name_prefix="egress-resolve")
+            )
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
-                server = loop.run_until_complete(asyncio.start_server(
-                    self._serve, self.address, self.port, limit=HEAD_LIMIT,
-                ))
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind((self.address, self.port))
+                listener.listen(socket.SOMAXCONN)
+                listener.setblocking(False)
             except BaseException as exc:
                 self.error = exc
+                listener.close()
                 loop.close()
                 bound.set()
                 return
-            self.port = server.sockets[0].getsockname()[1]
+            self.port = listener.getsockname()[1]
             self._loop = loop
+            self._held, self._waiting, self._turns = {}, {}, asyncio.Condition()
+            loop.create_task(self._accept(listener))
             # Idle tunnels make no requests: a timer keeps the grants they hold current.
             loop.create_task(self._watch_hosts())
             bound.set()
@@ -786,11 +857,11 @@ class EgressProxy:
             except BaseException as exc:
                 self.error = exc
             finally:
-                server.close()
-                tasks = asyncio.all_tasks(loop)
+                tasks = asyncio.all_tasks(loop)  # The accept loop's among them.
                 for task in tasks:
                     task.cancel()
                 loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+                listener.close()
                 # Transports the cancelled tasks closed finish closing on the next pass.
                 loop.run_until_complete(asyncio.sleep(0))
                 loop.close()
@@ -799,9 +870,11 @@ class EgressProxy:
         self._thread.start()
         bound.wait()
         if self.error is not None:
-            raise RuntimeError(
-                f"Egress proxy cannot listen on {self.address}:{self.port}: {self.error}"
-            ) from self.error
+            # A host failure (the port is taken) is this start's SandboxUnavailable; a
+            # bug in binding passes as itself.
+            where = f"{self.address}:{self.port}"
+            with failing_as_unavailable(f"Egress proxy cannot listen on {where}"):
+                raise self.error
 
     async def _watch_hosts(self) -> None:
         """Re-check ``hosts.json`` every ``HOSTS_CHECK`` seconds, as each request does."""
@@ -824,14 +897,59 @@ class EgressProxy:
 
     # ---- one connection --------------------------------------------------------------
 
-    async def _serve(self, reader, writer):
-        counted = cancelled = False
+    async def _accept(self, listener: socket.socket) -> None:
+        """Admit each client the listener queues, for as long as the proxy runs."""
+        loop = asyncio.get_running_loop()
+        while True:
+            try:
+                client, _ = await loop.sock_accept(listener)
+            except OSError as exc:
+                if exc.errno in (errno.EMFILE, errno.ENFILE):
+                    # The cap keeps the proxy inside its limit, so only the system's table,
+                    # or a limit lowered under the proxy, can be out, and nothing here
+                    # frees a descriptor. The client stays queued: take it at the next
+                    # hosts check rather than spin on it.
+                    LOGGER.warning("Out of descriptors outside the proxy's cap: %s", exc)
+                    await asyncio.sleep(HOSTS_CHECK)
+                continue  # Otherwise the client went away before its turn came.
+            self._admit(client)
+
+    def _admit(self, client: socket.socket) -> asyncio.Task | None:
+        """Serve ``client`` within the cap, or answer 503 and close it at once.
+
+        A client is counted from its accept to its socket's close, so the proxy never holds
+        more connections than its cap; one turned away is never read or waited on, so it
+        holds its descriptor only for this call.
+        """
+        if self.connections >= self.capacity:
+            client.setblocking(False)
+            try:
+                client.send(AT_CAPACITY)  # A fresh socket's buffer holds it whole.
+            except OSError:
+                pass
+            client.close()
+            return None
+        self.connections += 1
+        return asyncio.get_running_loop().create_task(self._serve(client))
+
+    async def _serve(self, client: socket.socket):
+        """One admitted client, until its socket has closed; then its slot is free."""
         try:
-            if self.connections >= MAX_CONNECTIONS:
-                await respond(writer, 503, "The egress proxy is at its connection limit")
+            try:
+                reader, writer = await asyncio.open_connection(sock=client, limit=HEAD_LIMIT)
+            except OSError:
+                client.close()
                 return
-            self.connections += 1
-            counted = True
+            except BaseException:
+                client.close()
+                raise
+            await self._converse(reader, writer)
+        finally:
+            self.connections -= 1
+
+    async def _converse(self, reader, writer):
+        cancelled = False
+        try:
             await self._exchange(reader, writer)
         except OSError:
             pass  # The client went away; its record, if any, was already written.
@@ -843,21 +961,17 @@ class EgressProxy:
             # only once the client has read what is still buffered, so a client that stops
             # reading would otherwise hold a descriptor the cap no longer sees. A slow
             # reader gets ``idle`` to take the tail of its answer, then the socket goes.
-            try:
-                writer.close()
-                if cancelled:
-                    writer.transport.abort()  # The stop must not wait on any client.
-                else:
-                    try:
-                        await asyncio.wait_for(writer.wait_closed(), self.idle)
-                    except (TimeoutError, OSError):
-                        writer.transport.abort()
-                    except asyncio.CancelledError:
-                        writer.transport.abort()
-                        raise
-            finally:
-                if counted:
-                    self.connections -= 1
+            writer.close()
+            if cancelled:
+                writer.transport.abort()  # The stop must not wait on any client.
+            else:
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), self.idle)
+                except (TimeoutError, OSError):
+                    writer.transport.abort()
+                except asyncio.CancelledError:
+                    writer.transport.abort()
+                    raise
 
     def _identity(self, headers):
         """The role named by valid credentials, or ``None``."""
@@ -892,6 +1006,47 @@ class EgressProxy:
         record["reason"] = reason
         self.summary.request(record["role"], record["host"], record["allowed"], record["listed"])
         self.log.write(record)
+
+    async def _resolve(self, role, host, port):
+        """``host``'s addresses, looked up on one of the ``RESOLVERS`` lookup threads.
+
+        Roles share the threads max-min fairly, as ``FairTable`` shares rows: a free thread
+        goes to the waiting role that holds the fewest, so one role alone may use them all,
+        and a role that asks while others hold them all has the next one to come free. A
+        thread, unlike a row, cannot be taken back: it is held until the resolver answers,
+        not until this request stops waiting, so a request that gave up still occupies one.
+        """
+        turns = self._turns
+        async with turns:
+            _count(self._waiting, role, 1)
+            try:
+                await turns.wait_for(lambda: self._may_start(role))
+            finally:
+                # Wakes the others: one gone from the waiting may leave another the fewest.
+                _count(self._waiting, role, -1)
+                turns.notify_all()
+            _count(self._held, role, 1)
+            lookup = asyncio.ensure_future(self._lookup(role, host, port))
+        # Retrieved, so a lookup no request awaits any more stays quiet.
+        lookup.add_done_callback(lambda done: done.cancelled() or done.exception())
+        return await asyncio.shield(lookup)
+
+    def _may_start(self, role) -> bool:
+        """Whether a lookup of ``role`` may take a thread: one is free, and no waiting role
+        holds fewer than ``role`` does."""
+        held = self._held.get(role, 0)
+        return sum(self._held.values()) < RESOLVERS and all(
+            self._held.get(other, 0) >= held for other in self._waiting
+        )
+
+    async def _lookup(self, role, host, port):
+        """One lookup on a thread ``role`` holds, given back when the resolver answers."""
+        try:
+            return await self.resolver(host, port)
+        finally:
+            async with self._turns:
+                _count(self._held, role, -1)
+                self._turns.notify_all()
 
     async def _deny(self, writer, record, status, reason, message, headers=()):
         self._refuse(record, reason)
@@ -948,7 +1103,9 @@ class EgressProxy:
         self._relays[task] = record
         try:
             try:
-                addresses = await asyncio.wait_for(self.resolver(host, port), CONNECT_TIMEOUT)
+                addresses = await asyncio.wait_for(
+                    self._resolve(role, host, port), CONNECT_TIMEOUT
+                )
             except (OSError, TimeoutError):
                 logged = True
                 return await self._deny(writer, record, 502, "unresolved", f"Cannot resolve {host}")

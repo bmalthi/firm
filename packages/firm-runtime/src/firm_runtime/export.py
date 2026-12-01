@@ -6,11 +6,13 @@ An export directory, ``<firm>/export/`` unless the owner names another, holds:
 - ``events.jsonl``, ``inputs/`` and ``mac/stations/<station>/leases/``: the firm's host records;
 - ``drive/``: the shared trees from the Linux VM;
 - ``homes/<role>/``: with ``homes``, each role's private ``work/`` and provider sessions;
-- ``manifest.json``: the firm ID, export time, totals, and every file's
-  size and SHA-256, so the export can be verified later.
+- ``manifest.json``: the firm ID, export time, totals, the guest members refused with
+  a reason each, and every file's size and SHA-256, so the export can be verified later.
 
 An export is written to a staging sibling, verified against its manifest, and swapped
-into place in one rename, replacing any previous export whole.
+into place in one rename, replacing any previous export whole. The guest's trees are
+unpacked into a directory of their own and moved into the staging directory by name, so
+nothing a role wrote shares a directory with the host records copied in after.
 """
 
 import ctypes
@@ -23,9 +25,9 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
-from firm_sandbox import Config, Sandbox
-from firm_sandbox.firm_paths import validate_firm_directories
-from firm_sandbox.locking import locked
+from firm_sandbox import Config, Sandbox, SandboxError, events
+from firm_sandbox.firm_paths import FirmDirectory
+from firm_sandbox.host_paths import atomic_write_bytes
 
 from .errors import FirmError
 
@@ -33,20 +35,21 @@ EXPORT = "export"
 MANIFEST = "manifest.json"
 DATABASE = "firm.sqlite3"
 HOST_RECORDS = ("inputs", "mac/stations/*/leases")  # under the firm's durable directory
+GUEST = ".guest"  # under staging: holds only what the Linux VM's export unpacked
+GUEST_TREES = ("drive", "homes")
 RENAME_SWAP = 0x2  # renamex_np: exchange two existing paths atomically
 
 
-def write(directory: Path, firm_id: str, *, destination=None, homes=False, boot=False) -> dict:
-    """Export the firm at ``directory``; ``boot`` lets a stopped Linux VM boot for the drive.
+def write(
+    firm: FirmDirectory, firm_id: str, *, destination=None, homes=False, boot=False
+) -> dict:
+    """Export the firm in ``firm``; ``boot`` lets a stopped Linux VM boot for the drive.
 
     The caller holds the execution host lock when it passes ``boot``, so no host
     starts the firm while its Linux VM runs for the copy.
     """
-    config = Config.load(directory / "sandbox.toml")
-    if config.root != directory.resolve():
-        raise FirmError("sandbox configuration belongs to a different firm directory")
-    validate_firm_directories(config.root)
-    destination = Path(destination or directory / EXPORT).absolute()
+    config = Config.load(firm)
+    destination = Path(destination or firm.root / EXPORT).absolute()
     if destination.is_symlink() or (
         os.path.lexists(destination) and not (destination / MANIFEST).is_file()
     ):
@@ -56,11 +59,17 @@ def write(directory: Path, firm_id: str, *, destination=None, homes=False, boot=
     # delete unrelated owner data or an export another process is still writing.
     staging = Path(tempfile.mkdtemp(prefix=f".{destination.name}.new-", dir=destination.parent))
     try:
+        guest = staging / GUEST
+        guest.mkdir(mode=0o700)
         try:
-            refused = Sandbox(config).export(staging, homes=homes, boot=boot)
-        except RuntimeError as exc:
+            refused = Sandbox(config).export(guest, homes=homes, boot=boot)
+        except SandboxError as exc:
             raise FirmError(str(exc)) from exc
-        _copy_host_records(config, staging)
+        for tree in GUEST_TREES:
+            if os.path.lexists(guest / tree):
+                os.rename(guest / tree, staging / tree)
+        guest.rmdir()  # fails loudly if the guest's export left anything else
+        _copy_host_records(firm, staging)
         entries = _entries(staging)
         totals = {}
         for path, entry in entries.items():
@@ -141,10 +150,10 @@ def _verify_database(
         raise FirmError("export belongs to a different firm")
 
 
-def _copy_host_records(config: Config, staging: Path) -> None:
-    durable = config.durable
+def _copy_host_records(firm: FirmDirectory, staging: Path) -> None:
+    durable, database = firm.durable, firm.database
     # The backup API copies one consistent snapshot, even while the firm runs.
-    source = sqlite3.connect((durable / DATABASE).as_uri() + "?mode=ro", uri=True, timeout=10)
+    source = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=10)
     target = sqlite3.connect(staging / DATABASE)
     try:
         source.backup(target)
@@ -154,7 +163,7 @@ def _copy_host_records(config: Config, staging: Path) -> None:
         target.close()
         source.close()
     (staging / DATABASE).chmod(0o600)
-    sequence = durable / f"{DATABASE}.employee-sequence"
+    sequence = database.with_name(database.name + ".employee-sequence")
     if not sequence.is_symlink() and sequence.is_file():
         shutil.copy2(sequence, staging / sequence.name)
     for vm_name in ("linux", "mac"):
@@ -164,9 +173,12 @@ def _copy_host_records(config: Config, staging: Path) -> None:
             shutil.copy2(
                 egress_summary, staging / vm_name / "scratch" / "egress-summary.json"
             )
-    with locked(config.locks, "events", shared=True):
-        if (durable / "events.jsonl").is_file():
-            shutil.copy2(durable / "events.jsonl", staging / "events.jsonl")
+    try:
+        log = events.read_log(firm)
+    except SandboxError as exc:  # The log or the lock directory is refused as unsafe.
+        raise FirmError(str(exc)) from exc
+    if log is not None:
+        atomic_write_bytes(staging / events.LOG, log)
     for pattern in HOST_RECORDS:
         for source in sorted(durable.glob(pattern)):
             if source.is_dir():

@@ -35,10 +35,31 @@ from .egress_proxy import (
     read_hosts,
     token,
 )
-from .host_paths import atomic_write_json, atomic_write_text, create_if_absent
+from .errors import RequestRefused, SandboxUnavailable, failing_as_unavailable
+from .host_paths import (
+    UnsafeDirectory,
+    atomic_write_json,
+    atomic_write_text,
+    create_if_absent,
+    private_directory,
+    read_private_json,
+)
 from .models import EGRESS_MODES, host_entries, identifier
 from .network_observation import Traffic
-from .packet_policy import MAX_FRAME, PacketPolicy
+from .packet_policy import MAX_FRAME, PacketPolicy, usernet_subnet
+
+# The filter loop's longest wait for a caller, between its checks for a stop, a failed
+# proxy and the next observation snapshot.
+TURN = 0.25
+# The descriptors the filter holds beside its proxy's, at their most: stdin, stdout and
+# stderr (3); the usernet child's stdin pipe (1); the control and NIC listeners (2); the
+# guest's NIC and the pair it is forwarded through (3); a control connection in hand (1);
+# a NIC handshake in hand, the descriptor it carries and the transport to usernet (3); an
+# atomic write's file and its directory (2).
+FILTER_DESCRIPTORS = 3 + 1 + 2 + 3 + 1 + 3 + 2
+# The descriptor limit the filter runs at, or its hard limit when that is lower; the proxy
+# takes its connection cap from it.
+DESCRIPTOR_LIMIT = 4096
 
 
 def hosts_file(root: Path) -> Path:
@@ -88,7 +109,7 @@ def _port_taken(port: int) -> bool:
     """
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # As asyncio binds.
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # As the proxy binds.
             probe.bind(("127.0.0.1", port))
     except OSError as exc:
         return exc.errno == errno.EADDRINUSE
@@ -103,7 +124,7 @@ def policy_id(gateway: str, port: int, mode: str, *, tooling_hosts: bool = True)
 
 
 def _write_json(path: Path, value) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_directory(path.parent)
     atomic_write_json(path, value)
 
 
@@ -113,9 +134,9 @@ def read_egress(path: Path, default=True) -> bool:
     except FileNotFoundError:
         value = default
     except (ValueError, KeyError, TypeError) as exc:
-        raise ValueError(f"Invalid persisted egress policy: {path}") from exc
+        raise SandboxUnavailable(f"Invalid persisted egress policy: {path}") from exc
     if type(value) is not bool:
-        raise ValueError(f"Invalid persisted egress policy: {path}")
+        raise SandboxUnavailable(f"Invalid persisted egress policy: {path}")
     return value
 
 
@@ -137,9 +158,9 @@ def read_proxy_key(path: Path) -> bytes:
     try:
         key = path.read_bytes()
     except FileNotFoundError:
-        raise RuntimeError(f"proxy key missing; stop and start the VM ({path})") from None
+        raise SandboxUnavailable(f"proxy key missing; stop and start the VM ({path})") from None
     if len(key) != 32:
-        raise ValueError(f"Invalid proxy key: {path}")
+        raise SandboxUnavailable(f"Invalid proxy key: {path}")
     return key
 
 
@@ -149,7 +170,7 @@ def create_proxy_key(path: Path) -> bytes:
     Only a filter's start makes it, before the proxy that will check it reads it.
     """
     if not path.exists():
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        private_directory(path.parent)
         create_if_absent(path, os.urandom(32))  # A concurrent creator's key wins.
     return read_proxy_key(path)
 
@@ -167,10 +188,15 @@ class Boundary(enum.Enum):
     UNREACHABLE = "unreachable"
 
 
+class NoReply(Exception):
+    """What holds a control path took the command and sent back no reply: more than any
+    reply, or something that is not one JSON object (nothing at all among them)."""
+
+
 def ask(path: Path, command: bytes, timeout: float = 1.0) -> dict:
     """One command on the control socket, answered within ``timeout`` seconds in all.
 
-    Raises ``OSError`` (``TimeoutError`` past the bound) or ``ValueError`` instead of
+    Raises ``OSError`` (``TimeoutError`` past the bound) or ``NoReply`` instead of
     answering.
     """
     deadline = time.monotonic() + timeout
@@ -194,16 +220,49 @@ def ask(path: Path, command: bytes, timeout: float = 1.0) -> dict:
             output.extend(chunk)
             # Bounded above the largest reply: the egress summary's 512 (role, host) rows.
             if len(output) > 512 * 1024:
-                raise ValueError("Control reply exceeded its size limit")
-        return json.loads(output)
+                raise NoReply("Control reply exceeded its size limit")
+        # The filter is the owner's own process, behind a socket in an owner-only
+        # directory, and encodes every reply itself: owner-trusted JSON.
+        try:
+            reply = json.loads(output)
+        except ValueError as exc:  # not JSON, or not UTF-8
+            raise NoReply(f"Control reply is not JSON: {exc}") from exc
+        if not isinstance(reply, dict):
+            raise NoReply("Control reply is not an object")
+        return reply
 
 
-def query(path: Path, command: bytes, timeout: float | None = None) -> dict | None:
-    """``ask`` for callers that have no use for the difference between silence and a refusal."""
+class Control(enum.Enum):
+    """Whether a filter runs at a control path: the one reading every caller acts on."""
+
+    ANSWERED = "answered"  # A filter took the command and replied.
+    ABSENT = "absent"  # No filter listens there, so one may be started in its place.
+    SILENT = "silent"  # Something holds the path and gave no answer: perhaps a busy filter.
+
+
+def control(path: Path, command: bytes, timeout: float = 1.0) -> tuple[Control, dict | None]:
+    """Send ``command`` to whatever is at ``path`` and say what that established.
+
+    ``ABSENT`` only for nothing there, a socket nobody listens on (a killed filter's), a
+    link to nothing, or a file or directory in the socket's place. A link to something
+    else is never that answer: the connection followed it, perhaps to a live filter.
+    Darwin also refuses a connection when a listener's queue is full; the filter's queue
+    is the system's largest, so a refusal is read as a socket nobody listens on.
+    """
     try:
-        return ask(path, command) if timeout is None else ask(path, command, timeout)
-    except (OSError, ValueError):
-        return None
+        return Control.ANSWERED, ask(path, command, timeout)
+    except (FileNotFoundError, ConnectionRefusedError):
+        return Control.ABSENT, None
+    except (OSError, NoReply):
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            return Control.ABSENT, None  # Gone since: whatever held it has stopped.
+        except OSError:
+            return Control.SILENT, None
+        if stat.S_ISSOCK(mode) or stat.S_ISLNK(mode):
+            return Control.SILENT, None
+        return Control.ABSENT, None
 
 
 class HostNetwork:
@@ -219,10 +278,8 @@ class HostNetwork:
         if type(tooling_hosts) is not bool:
             raise ValueError("tooling_hosts must be a boolean")
         self.settings, self.commands = settings, commands
-        network = ipaddress.ip_network(subnet, strict=True)
-        if network.version != 4 or network.prefixlen != 24 or not network.is_private:
-            raise ValueError("Host usernet subnet must be a private IPv4 /24")
-        self.subnet = str(network)
+        self.subnet = usernet_subnet(subnet)
+        network = ipaddress.ip_network(self.subnet)
         self.socket_root = socket_root
         self.paths = locations(settings.root, socket_root)
         self.gateway = str(network.network_address + 2)
@@ -233,7 +290,7 @@ class HostNetwork:
             self.gateway, self.proxy_port, settings.egress_mode, tooling_hosts=tooling_hosts,
         )
         # The control socket lives in socket_root, the VM's runtime. ``verify`` raises
-        # RuntimeError for a runtime that may be another firm's, whose filter would
+        # SandboxUnavailable for a runtime that may be another firm's, whose filter would
         # otherwise answer here, before anything is sent to it or started in it.
         self._verify = verify
         # The filter this object started, kept so stop() can collect its exit.
@@ -265,30 +322,32 @@ class HostNetwork:
         derived from stays on the host.
         """
         if self.proxy_role is not None:
+            # A bug, never a failure: only the Linux VM's runs ask, and its proxy has a key.
             raise RuntimeError("This VM's proxy takes no credentials")
         identifier(identity)
         secret = token(read_proxy_key(self.paths["key"]), identity)
         return f"http://{identity}:{secret}@{self.gateway}:{self.proxy_port}"
 
-    def _ask(self, command: bytes) -> dict:
+    def _control(self, command: bytes, timeout: float = 1.0) -> tuple[Control, dict | None]:
         self._verify()
-        return ask(self.paths["control"], command)
+        return control(self.paths["control"], command, timeout)
 
     def _query(self, command: bytes) -> dict | None:
-        self._verify()
-        return query(self.paths["control"], command)
+        """The filter's reply, or ``None`` for callers that act the same on any silence."""
+        return self._control(command)[1]
 
     def boundary(self, *, attached: bool = True) -> Boundary:
         """Whether the configured filter is enforcing, is not, or could not be asked."""
         try:
-            record = self._ask(b"status")
-        except (OSError, ValueError, RuntimeError):
-            # A refused runtime's filter is not this VM's to ask.
+            state, record = self._control(b"status")
+        except (SandboxUnavailable, UnsafeDirectory):
+            # A refused runtime's filter, an unsafe one's included, is not this VM's to
+            # ask; whatever acts through the runtime is refused by its own check.
             return Boundary.UNREACHABLE
-        enforcing = bool(
-            record
-            and record.get("policy") == self.policy
-            and (not attached or record.get("attached"))
+        if state is not Control.ANSWERED:
+            return Boundary.UNREACHABLE
+        enforcing = (
+            record.get("policy") == self.policy and (not attached or bool(record.get("attached")))
         )
         return Boundary.ENFORCED if enforcing else Boundary.UNENFORCED
 
@@ -311,7 +370,7 @@ class HostNetwork:
         if (not status or status.get("policy") != self.policy
                 or status.get("failed") or type(pid) is not int or pid <= 1
                 or pid == os.getpid()):
-            raise RuntimeError("Cannot identify the live host network process for Lima")
+            raise SandboxUnavailable("Cannot identify the live host network process for Lima")
         target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         atomic_write_text(target, str(pid) + "\n")
         return pid
@@ -322,7 +381,7 @@ class HostNetwork:
             try:
                 result = json.loads(self.paths["traffic"].read_text())
             except (OSError, ValueError) as exc:
-                raise RuntimeError("Network observation is unavailable") from exc
+                raise SandboxUnavailable("Network observation is unavailable") from exc
             return {**result, "live": False}
         return {**result, "live": True}
 
@@ -334,7 +393,7 @@ class HostNetwork:
             try:
                 summary = json.loads(self.paths["summary"].read_text())
             except (OSError, ValueError) as exc:
-                raise RuntimeError("Egress summary is unavailable") from exc
+                raise SandboxUnavailable("Egress summary is unavailable") from exc
             return {**summary, "live": False}
         return {**summary, "live": True}
 
@@ -344,13 +403,12 @@ class HostNetwork:
         ``None`` when no filter runs: its proxy reads the file when it starts. A filter
         that does not confirm within ``timeout`` seconds raises, like one that refuses.
         """
-        self._verify()
-        if not self.paths["control"].exists():
-            return None
         expected = list(read_hosts(self.paths["hosts"]))
-        result = query(self.paths["control"], b"hosts", timeout)
-        if result is None or result.get("granted_hosts") != expected:
-            raise RuntimeError("Allowed hosts change was not confirmed")
+        state, result = self._control(b"hosts", timeout)
+        if state is Control.ABSENT:
+            return None
+        if state is Control.SILENT or result.get("granted_hosts") != expected:
+            raise SandboxUnavailable("Allowed hosts change was not confirmed")
         return result
 
     def set_egress(self, enabled: bool) -> dict:
@@ -358,7 +416,13 @@ class HostNetwork:
             raise ValueError("Egress control requires a boolean")
         result = self._query(b"egress-on" if enabled else b"egress-off")
         if result is None or result.get("egress") is not enabled:
-            raise RuntimeError("Network egress change was not confirmed")
+            raise SandboxUnavailable("Network egress change was not confirmed")
+        if result.get("saved") is not True:
+            # Only a cutoff takes effect unsaved: it holds now, the next boot has egress.
+            raise SandboxUnavailable(
+                "Egress is off in the running filter but could not be saved for the next "
+                "boot; see the VM's network.log"
+            )
         return result
 
     def saved_egress(self) -> bool:
@@ -374,20 +438,13 @@ class HostNetwork:
         return {"egress": enabled, "live": False}
 
     def start(self) -> None:
-        if self.ready(attached=False):
+        state, status = self._control(b"status")
+        if state is Control.ANSWERED and status.get("policy") == self.policy:
             return
-        # Only a missing socket, something other than a socket in its place, or a refused
-        # connection means no filter runs. A filter that answers, or that is too busy to,
-        # holds the port and the sockets a new one needs.
-        try:
-            self._ask(b"status")
-        except (FileNotFoundError, ConnectionRefusedError):
-            pass
-        except (OSError, ValueError) as exc:
-            if not _not_a_socket(self.paths["control"]):
-                raise RuntimeError("Stop the VM before changing its host network policy") from exc
-        else:
-            raise RuntimeError("Stop the VM before changing its host network policy")
+        if state is not Control.ABSENT:
+            # A filter that answers, or that is too busy to, holds the port and the
+            # sockets a new one needs.
+            raise RequestRefused("Stop the VM before changing its host network policy")
         self.create_key()
         self.paths["pid"].parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         with self.paths["log"].open("wb") as log:
@@ -420,28 +477,22 @@ class HostNetwork:
         reason = ""
         if _port_taken(self.proxy_port):
             reason = f": another process holds its proxy port 127.0.0.1:{self.proxy_port}"
-        raise RuntimeError(
+        raise SandboxUnavailable(
             f"Host network boundary did not start{reason}; inspect {self.paths['log']}"
         )
 
     def stop(self) -> None:
-        try:
-            self._ask(b"stop")
-        except (FileNotFoundError, ConnectionRefusedError):
-            self._reap()  # No socket, or nothing listening on it: no filter runs.
-            return
-        except (OSError, ValueError):
-            if _not_a_socket(self.paths["control"]):
-                self._reap()  # A file or directory where the socket belongs: no filter.
-                return
-            # Silence is not absence: a busy filter may have the stop queued, and one that
-            # still runs must not be taken for gone. The wait below decides.
-        for _ in range(100):
-            if not self.paths["control"].exists():
-                self._reap()
-                return
+        # Silence is not absence: a busy filter may have the stop queued, and one that
+        # still runs must not be taken for gone. Only the control path going absent
+        # says it has stopped; the filter keeps its socket until it has let go of the rest.
+        state, _ = self._control(b"stop")
+        deadline = time.monotonic() + 5
+        while state is not Control.ABSENT:
+            if time.monotonic() >= deadline:
+                raise SandboxUnavailable("Host network boundary did not stop")
             time.sleep(0.05)
-        raise RuntimeError("Host network boundary did not stop")
+            state, _ = self._control(b"status", max(0.05, deadline - time.monotonic()))
+        self._reap()
 
     def _reap(self) -> None:
         """Collect the exit of a filter this object started, so it leaves no zombie."""
@@ -452,6 +503,11 @@ class HostNetwork:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self._filter = process
+
+
+class HandshakeRefused(Exception):
+    """A VM NIC handshake the filter does not take: not exactly one Unix datagram
+    socket, or a NIC while it already forwards one."""
 
 
 def receive_fd(connection: socket.socket) -> socket.socket:
@@ -466,15 +522,15 @@ def receive_fd(connection: socket.socket) -> socket.socket:
     if len(descriptors) != 1 or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
         for descriptor in descriptors:
             os.close(descriptor)
-        raise ValueError("Invalid BESS descriptor handshake")
+        raise HandshakeRefused("Invalid BESS descriptor handshake")
     try:
         result = socket.socket(fileno=descriptors[0])
     except OSError:
         os.close(descriptors[0])  # Not a socket at all: nothing owns it but this call.
-        raise ValueError("BESS endpoint must be a Unix datagram socket") from None
+        raise HandshakeRefused("BESS endpoint must be a Unix datagram socket") from None
     if result.family != socket.AF_UNIX or result.type != socket.SOCK_DGRAM:
         result.close()
-        raise ValueError("BESS endpoint must be a Unix datagram socket")
+        raise HandshakeRefused("BESS endpoint must be a Unix datagram socket")
     result.setblocking(False)
     return result
 
@@ -525,21 +581,26 @@ def forward(
                                 traffic.drop(direction, "enobufs")
                             continue
                         destination = "upstream" if source is guest else "guest"
-                        raise RuntimeError(
-                            f"Network send to {destination} failed ({len(frame)} bytes)"
+                        raise SandboxUnavailable(
+                            f"Network send to {destination} failed ({len(frame)} bytes): {exc}"
                         ) from exc
 
 
-def _not_a_socket(path: Path) -> bool:
-    """Whether something other than a socket sits at ``path``, so no filter listens there."""
-    try:
-        return not stat.S_ISSOCK(path.lstat().st_mode)
-    except OSError:
-        return False
-
-
 def listener(path: Path) -> socket.socket:
-    path.unlink(missing_ok=True)
+    """A listening socket at ``path``, in place of whatever ``control`` finds no filter in.
+
+    Anything else there, answering or silent, is refused: it may be a live filter.
+    """
+    if control(path, b"status")[0] is not Control.ABSENT:
+        raise RequestRefused(f"Another process may be listening at {path}")
+    try:
+        directory = stat.S_ISDIR(path.lstat().st_mode)
+    except FileNotFoundError:
+        directory = False
+    if directory:
+        path.rmdir()  # Only an empty one: anything inside is not the filter's to remove.
+    else:
+        path.unlink(missing_ok=True)
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.bind(str(path))
     path.chmod(0o600)
@@ -598,14 +659,16 @@ def _handle_control(connection, *, link, proxy, traffic, paths, status, persist,
             enabled = command == b"egress-on"
             try:
                 write_egress(paths["egress"], enabled)
-            except OSError as exc:
+            except (OSError, UnsafeDirectory) as exc:
                 # Unsaved, turning egress on would not survive a restart, so it does not
                 # happen and the reply's ``egress`` says so. Turning it off always takes
-                # effect now: cutting the guest off never waits on a disk write.
+                # effect now: cutting the guest off never waits on a disk write. Either
+                # way the reply's ``saved`` says the next boot does not have it.
                 _log(f"Cannot save the egress setting: {exc}")
                 saved = False
             else:
                 saved = True
+            observation["saved"] = saved
             if saved or not enabled:
                 link.egress = enabled
                 if link.policy is not None:
@@ -642,11 +705,12 @@ def _handle_control(connection, *, link, proxy, traffic, paths, status, persist,
 def _attach_nic(connection, *, link, upstream: Path, port, subnet, stop, traffic) -> None:
     """Take the guest's one NIC from Lima and start forwarding it through the policy.
 
-    Raises ``OSError`` or ``ValueError`` with every descriptor it received or made already
-    closed: the filter goes on serving the NIC it has, or waits for a good handshake.
+    Raises ``OSError`` or ``HandshakeRefused`` with every descriptor it received or made
+    already closed: the filter goes on serving the NIC it has, or waits for a good
+    handshake.
     """
     if link.worker is not None:
-        raise ValueError("Refusing a second VM NIC")
+        raise HandshakeRefused("Refusing a second VM NIC")
     guest = receive_fd(connection)
     client = server = None
     try:
@@ -677,40 +741,68 @@ def _attach_nic(connection, *, link, upstream: Path, port, subnet, stop, traffic
     link.policy, link.worker = policy, worker
 
 
-def serve(configuration: Path) -> None:
-    # The limit is inherited (launchd's default is 256), and each of the proxy's
-    # MAX_CONNECTIONS may hold up to five descriptors while it dials. Out of descriptors,
-    # the control socket's accept fails and every command, egress off included, is lost.
+def read_configuration(path: Path) -> dict:
+    """``network.json`` as ``HostNetwork.write_configuration`` writes it, for ``serve``.
+
+    The host's own record. One that is not the owner's is refused as it is
+    (``UnsafePrivateFile``, a ``RequestRefused``); one that is not a filter's record (not
+    JSON, a member missing, or one the host would not have written) is
+    ``SandboxUnavailable``, as ``guest_control.read_record`` names a record that is not
+    one. Its paths come back as paths and its allowlist as ``host_entries`` makes it.
+    """
+
+    def unreadable(why):
+        return SandboxUnavailable(f"Unreadable network record {path}: {why}")
+
     try:
-        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        wanted = max(soft, min(hard, 4096))
-        if wanted != soft:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
-    except (OSError, ValueError):
-        pass  # Best effort: the filter still runs at the limit it was given.
-    if os.getuid() == 0:
-        raise ValueError("Run the sandbox as an ordinary host user")
-    settings = json.loads(configuration.read_text())
-    subnet = settings["subnet"]
-    network_range = ipaddress.ip_network(subnet, strict=True)
-    if network_range.version != 4 or network_range.prefixlen != 24 or not network_range.is_private:
-        raise ValueError("Invalid host usernet subnet")
-    gateway = str(network_range.network_address + 2)
-    port, mode, proxy_role = settings["proxy_port"], settings["mode"], settings["proxy_role"]
-    tooling = settings["tooling_hosts"]
+        settings = read_private_json(path)
+        usernet_subnet(settings["subnet"])
+        if settings["proxy_role"] is not None:
+            identifier(settings["proxy_role"])
+        read = {
+            "allow_hosts": host_entries(settings["allow_hosts"]),
+            "scratch": Path(settings["scratch"]),
+            "socket_root": Path(settings["socket_root"]),
+        }
+        port, mode, tooling = settings["proxy_port"], settings["mode"], settings["tooling_hosts"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise unreadable(exc) from exc
     if (type(port) is not int or not 1 <= port <= 65535 or mode not in EGRESS_MODES
             or type(tooling) is not bool):
-        raise ValueError("Invalid egress proxy settings")
-    if proxy_role is not None:
-        identifier(proxy_role)
+        raise unreadable("invalid egress proxy settings")
+    return {**settings, **read}
+
+
+def serve(configuration: Path) -> None:
+    # The proxy takes its connection cap from the soft descriptor limit, leaving
+    # FILTER_DESCRIPTORS for this loop, so a control command, egress off included, always
+    # has a descriptor to arrive on. An inherited limit is no budget: launchd's default is
+    # 256, and a shell's can be more than the kernel lets one process open, so a cap taken
+    # from it would never bind. The filter sets its own, raising or lowering it.
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    limit = min(hard, DESCRIPTOR_LIMIT)
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+    except (OSError, ValueError) as exc:
+        raise SandboxUnavailable(
+            f"Cannot set the filter's descriptor limit to {limit}: {exc}"
+        ) from exc
+    if os.getuid() == 0:
+        raise ValueError("Run the sandbox as an ordinary host user")
+    settings = read_configuration(configuration)
+    subnet = settings["subnet"]
+    gateway = str(ipaddress.ip_network(subnet).network_address + 2)
+    port, mode, proxy_role = settings["proxy_port"], settings["mode"], settings["proxy_role"]
+    tooling = settings["tooling_hosts"]
     policy_name = policy_id(gateway, port, mode, tooling_hosts=tooling)
-    paths = locations(Path(settings["scratch"]).parent, Path(settings["socket_root"]))
+    paths = locations(settings["scratch"].parent, settings["socket_root"])
     proxy = EgressProxy(
         port=port, mode=mode, log=RequestLog(paths["requests"]),
-        allow_hosts=host_entries(settings["allow_hosts"]), role=proxy_role,
+        allow_hosts=settings["allow_hosts"], role=proxy_role,
         key=None if proxy_role is not None else read_proxy_key(paths["key"]),
         hosts_path=paths["hosts"],
         baseline=BASELINE_HOSTS if tooling else PROVIDER_BASELINE_HOSTS,
+        reserve=FILTER_DESCRIPTORS,
     )
     proxy.refresh()
     stop = threading.Event()
@@ -734,7 +826,7 @@ def serve(configuration: Path) -> None:
         ],
         stdin=subprocess.PIPE,
     )
-    network = control = None
+    network = commands = None
     traffic = Traffic(gateway=gateway)
     status = {"policy": policy_name, "pid": os.getpid(), "mode": mode}
     next_snapshot = time.monotonic() + 5
@@ -747,25 +839,37 @@ def serve(configuration: Path) -> None:
         deadline = time.monotonic() + 8
         while not paths["upstream"].exists():
             if backend.poll() is not None or time.monotonic() > deadline or stop.is_set():
-                raise RuntimeError("Upstream usernet failed to start")
+                raise SandboxUnavailable("Upstream usernet failed to start")
             time.sleep(0.05)
         # Bound before the guest can attach: a filter that reports ready has its proxy.
         proxy.start()
-        network, control = listener(paths["fd"]), listener(paths["control"])
+        # The control path first: it is where another filter would answer.
+        commands = listener(paths["control"])
+        network = listener(paths["fd"])
         while not stop.is_set() and backend.poll() is None:
             if not proxy.alive:
-                raise RuntimeError("Egress proxy stopped")
+                # What ended the proxy's loop: a host failure named, a bug as itself.
+                with failing_as_unavailable("Egress proxy stopped"):
+                    if proxy.error is not None:
+                        raise proxy.error
+                raise SandboxUnavailable("Egress proxy stopped")
             if time.monotonic() >= next_snapshot:
                 persist_observations()
                 next_snapshot = time.monotonic() + 5
-            readable, _, _ = select.select([network, control], [], [], 0.25)
+            readable, _, _ = select.select([network, commands], [], [], TURN)
             for ready in readable:
                 try:
                     connection = ready.accept()[0]
-                except OSError:
-                    continue  # The caller went away before its turn came.
+                except OSError as exc:
+                    if exc.errno in (errno.EMFILE, errno.ENFILE):
+                        # The proxy's cap leaves this loop its descriptors, so only the
+                        # system's table, or a limit lowered under the filter, can be out
+                        # of them, and nothing here frees one. The caller stays queued:
+                        # take it next turn rather than spin on it.
+                        time.sleep(TURN)
+                    continue  # Otherwise the caller went away before its turn came.
                 with connection:
-                    if ready is control:
+                    if ready is commands:
                         _handle_control(
                             connection, link=link, proxy=proxy, traffic=traffic, paths=paths,
                             status=status, persist=persist_observations, stop=stop,
@@ -776,13 +880,12 @@ def serve(configuration: Path) -> None:
                             connection, link=link, upstream=paths["upstream"], port=port,
                             subnet=subnet, stop=stop, traffic=traffic,
                         )
-                    except (OSError, ValueError) as exc:
+                    except (OSError, HandshakeRefused) as exc:
                         _log(f"Refused a VM NIC handshake: {exc}")
     finally:
         stop.set()
-        for sock in (network, control):
-            if sock:
-                sock.close()
+        if network:
+            network.close()
         if link.worker:
             link.worker.join(timeout=1)
         proxy.stop()
@@ -796,5 +899,10 @@ def serve(configuration: Path) -> None:
         except subprocess.TimeoutExpired:
             backend.kill()
             backend.wait()
-        for key in ("fd", "ep", "upstream", "control"):
+        for key in ("fd", "ep", "upstream"):
             paths[key].unlink(missing_ok=True)
+        # Last, and only if this filter bound it: callers wait on the control socket
+        # until everything else is let go, so its going is what a stop waits for.
+        if commands:
+            paths["control"].unlink(missing_ok=True)
+            commands.close()

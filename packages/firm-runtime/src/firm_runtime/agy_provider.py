@@ -10,11 +10,13 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from firm_sandbox import Layout, RunSpec
+from firm_sandbox.strict_json import integer, json_object, json_objects, mapping, text
 
 from .credential_store import CredentialStore
-from .guest import agy_launch, credential_mirror, guest_support
+from .guest import agy_launch, credential_mirror, guest_support, support_files
 from .prompt_assembly import render_invocation, standing, summary_instructions
 from .provider_contract import (
+    MAX_TOKEN_COUNT,
     ProviderError,
     ProviderResult,
     ProviderSetupError,
@@ -22,8 +24,6 @@ from .provider_contract import (
     RoleLaunchRequest,
     SubscriptionObservation,
     category_for_code,
-    json_line,
-    log_text,
     retry_after_seconds,
     safe_code,
     summary_error,
@@ -41,6 +41,8 @@ from .provider_support import (
 from .summaries import SummaryOutput, summary_role_id
 
 NATIVE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+# A native step index is bounded like any other native counter.
+MAX_STEP_INDEX = MAX_TOKEN_COUNT
 # The CLI's own refusal when a model's allowance is spent, as observed in the terminal
 # result's error field (never the model's response). Anything else stays unclassified.
 MODEL_QUOTA_REFUSAL = re.compile(
@@ -51,8 +53,8 @@ MODEL_QUOTA_REFUSAL = re.compile(
 
 def _model_quota_reset(terminal):
     """Seconds until the reset the CLI stated, None for an unusable time, False otherwise."""
-    error = terminal.get("error")
-    match = MODEL_QUOTA_REFUSAL.fullmatch(error) if isinstance(error, str) else None
+    error = text(terminal, "error")
+    match = MODEL_QUOTA_REFUSAL.fullmatch(error) if error is not None else None
     if match is None:
         return False
     hours, minutes, seconds = (int(part or 0) for part in match.groups())
@@ -81,65 +83,59 @@ def native_model_id(model, effort):
     return "gemini-4-carbon-high" if effort == "xhigh" else f"{resolved}-{effort}"
 
 
-def _events(logs):
-    raw = log_text(logs)
-    lines = raw.split("\n")
-    events = []
-    for index, line in enumerate(lines):
-        if not line.strip():
-            continue
-        try:
-            event = json_line(line)
-        except (ValueError, RecursionError):
-            # Polling may end halfway through a line. It cannot complete a turn.
-            if index == len(lines) - 1 and not raw.endswith("\n"):
-                return events, not any(item.get("event") == "result" for item in events)
-            continue
-        if not isinstance(event, dict):
-            continue
-        events.append(event)
-    return events, True
+def _unfinished(logs) -> bool:
+    """Whether the stream ends inside a line: polling can read one before it is written."""
+    tail = logs.rpartition(b"\n" if isinstance(logs, bytes) else "\n")[2]
+    return bool(tail.strip()) and json_object(tail) is None
 
 
 def _stream(logs):
-    events, valid = _events(logs)
+    """The native events, session, terminal payload, launch failure and validity of a stream.
+
+    Each native event is returned as ``(kind, payload)``. Only lines checked here as
+    native events reach the readers below; the role can print a Firm or error line
+    that also carries an "event" key.
+    """
+    events = [event for _, event in json_objects(logs)]
+    valid = True
     session = terminal = launch = expected = None
+    native = []
     for event in events:
-        if event.get("type") == "firm.agy_expected_session":
-            candidate = event.get("conversation_id")
-            if not isinstance(candidate, str) or not NATIVE_ID.fullmatch(candidate):
+        event_type = text(event, "type")
+        if event_type == "firm.agy_expected_session":
+            candidate = text(event, "conversation_id")
+            if candidate is None or not NATIVE_ID.fullmatch(candidate):
                 valid = False
             elif expected is not None and expected != candidate:
                 valid = False
             expected = candidate
             continue
-        if event.get("type") == "firm.launch_failed":
-            if event.get("kind") in ("activation_gate", "launcher_setup"):
+        if event_type == "firm.launch_failed":
+            if text(event, "kind") in ("activation_gate", "launcher_setup"):
                 launch = event
             continue
-        if event.get("type") == "error":
+        if event_type == "error":
             launch = event
             continue
-        kind = event.get("event")
-        payload = event.get(kind) if isinstance(kind, str) else None
+        kind = text(event, "event")
         if kind not in ("init", "step_update", "result"):
             continue
-        if not isinstance(payload, dict):
+        payload = mapping(event, kind)
+        if payload is None:
             valid = False
             continue
+        native.append((kind, payload))
         if terminal is not None:
             valid = False
-        identifier = (
-            event.get("conversation_id") if kind == "init" else payload.get("conversation_id")
-        )
+        identifier = text(event if kind == "init" else payload, "conversation_id")
         startup_error = (
             kind == "result"
             and session is None
             and identifier == ""
-            and payload.get("status") == "ERROR"
+            and text(payload, "status") == "ERROR"
         )
         if not startup_error:
-            if not isinstance(identifier, str) or not NATIVE_ID.fullmatch(identifier):
+            if identifier is None or not NATIVE_ID.fullmatch(identifier):
                 valid = False
             elif kind == "init":
                 if session is not None:
@@ -150,10 +146,13 @@ def _stream(logs):
                 valid = False
         if kind == "result":
             terminal = payload
+    # A line still being written cannot complete a turn.
+    if terminal is not None and _unfinished(logs):
+        valid = False
     if expected is not None and session is not None and expected != session:
         launch = {"kind": "launcher_setup", "code": "resume_id_mismatch"}
         session = None
-    return events, session, terminal, launch, valid
+    return native, session, terminal, launch, valid
 
 
 def _error(kind, exit_code, code=None, *, retry_after=None):
@@ -179,34 +178,36 @@ def parse_result(logs, exit_code, *, tool_free=False):
         raise TypeError("exit_code must be an integer")
     events, session, terminal, launch, valid = _stream(logs)
     if launch:
-        if launch.get("type") == "error":
-            detail = launch.get("error")
-            code = safe_code(detail.get("code")) if isinstance(detail, dict) else None
+        if text(launch, "type") == "error":
+            code = safe_code(text(mapping(launch, "error"), "code"))
             return ProviderResult(session, False, None, _error("turn_failed", exit_code, code))
         return ProviderResult(
-            session, False, None, _error(launch["kind"], exit_code, safe_code(launch.get("code")))
+            session,
+            False,
+            None,
+            _error(text(launch, "kind"), exit_code, safe_code(text(launch, "code"))),
         )
     if not valid:
         return ProviderResult(session, False, None, _error("invalid_output", exit_code))
     # Positive execution evidence invalidates a tool-free contract. Absence of
     # reported steps is not proof of isolation or complete native reporting.
     if tool_free and any(
-        event.get("event") == "step_update"
-        and event["step_update"].get("step_type") == "tool"
-        for event in events
+        kind == "step_update" and text(payload, "step_type") == "tool"
+        for kind, payload in events
     ):
         return ProviderResult(
             session, False, None, _error("invalid_output", exit_code, "tool_free_violation")
         )
     # Native MCP ERROR cannot distinguish ordinary isError from transport failure.
     # Like Codex/Claude, individual tool failures do not fail a successful turn.
-    if terminal is not None and terminal.get("finished_reason") == "print_timeout":
+    if text(terminal, "finished_reason") == "print_timeout":
         return ProviderResult(
             session, False, None, _error("turn_failed", exit_code, "print_timeout"),
             interrupted=True
         )
-    if terminal is not None and terminal.get("status") != "SUCCESS":
-        reset = _model_quota_reset(terminal) if terminal.get("status") == "ERROR" else False
+    status = text(terminal, "status")
+    if terminal is not None and status != "SUCCESS":
+        reset = _model_quota_reset(terminal) if status == "ERROR" else False
         if reset is not False:
             # Without a usable reset time the pause waits for the owner.
             return ProviderResult(
@@ -218,21 +219,20 @@ def parse_result(logs, exit_code, *, tool_free=False):
         return ProviderResult(session, False, None, _error("result_error", exit_code))
     if exit_code != 0:
         return ProviderResult(session, False, None, _error("process_exit", exit_code))
-    if session is None or terminal is None or not isinstance(terminal.get("response"), str):
+    response = text(terminal, "response")
+    if session is None or response is None:
         return ProviderResult(session, False, None, _error("invalid_output", exit_code))
-    return ProviderResult(session, True, terminal["response"], None, parse_usage(logs))
+    return ProviderResult(session, True, response, None, parse_usage(logs))
 
 
-def _agy_usage(mapping: object) -> tuple[int | None, int | None, int | None, int | None]:
-    if not isinstance(mapping, dict):
-        return None, None, None, None
-    uncached = token_count(mapping, "input_tokens")
-    cached = token_count(mapping, "cache_read_tokens")
+def _agy_usage(usage: dict | None) -> tuple[int | None, int | None, int | None, int | None]:
+    uncached = token_count(usage, "input_tokens")
+    cached = token_count(usage, "cache_read_tokens")
     return (
         token_sum(uncached, cached),
         cached,
-        token_count(mapping, "output_tokens"),
-        token_count(mapping, "thinking_tokens"),
+        token_count(usage, "output_tokens"),
+        token_count(usage, "thinking_tokens"),
     )
 
 
@@ -240,26 +240,22 @@ def parse_usage(logs):
     events, _, terminal, _, valid = _stream(logs)
     if not valid:
         return None
-    model = next(
-        (event["init"].get("model") for event in events if event.get("event") == "init"), None
-    )
-    if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", model):
+    model = next((text(payload, "model") for kind, payload in events if kind == "init"), None)
+    if model is None or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", model):
         model = None
     steps: dict[int, tuple[int | None, int | None, int | None, int | None]] = {}
-    for event in events:
-        if event.get("event") != "step_update":
-            continue
-        payload = event["step_update"]
-        index = payload.get("step_index")
+    for kind, payload in events:
+        index = integer(payload, "step_index", MAX_STEP_INDEX)
+        usage = mapping(payload, "usage")
         if (
-            payload.get("step_type") == "agent_response"
-            and type(index) is int
-            and index >= 0
-            and isinstance(payload.get("usage"), dict)
+            kind == "step_update"
+            and text(payload, "step_type") == "agent_response"
+            and index is not None
+            and usage is not None
         ):
-            steps[index] = _agy_usage(payload["usage"])
-    usage = terminal.get("usage") if terminal else None
-    if not isinstance(usage, dict) and not steps and model is None:
+            steps[index] = _agy_usage(usage)
+    usage = mapping(terminal, "usage")
+    if usage is None and not steps and model is None:
         return None
     current = high_water = None
     ordered = [steps[index] for index in sorted(steps)]
@@ -292,14 +288,11 @@ def parse_tool_calls(logs):
     if not valid:
         return {}
     steps = {}
-    for event in events:
-        if event.get("event") != "step_update":
+    for kind, payload in events:
+        index = integer(payload, "step_index", MAX_STEP_INDEX)
+        if kind != "step_update" or text(payload, "step_type") != "tool" or index is None:
             continue
-        payload = event["step_update"]
-        index = payload.get("step_index")
-        if payload.get("step_type") != "tool" or type(index) is not int or index < 0:
-            continue
-        name = tool_name(payload.get("tool_name"))
+        name = tool_name(text(payload, "tool_name"))
         if name.startswith("mcp_firm_"):
             name = "mcp__firm__" + tool_name(name.removeprefix("mcp_firm_"))
         elif name == "call_mcp_tool":
@@ -435,7 +428,7 @@ class AgyProvider:
                 "agy-auth": self._access_snapshot(),
                 "agy-launcher": Path(agy_launch.__file__).read_bytes(),
                 "credential-mirror": Path(credential_mirror.__file__).read_bytes(),
-                "guest-support": Path(guest_support.__file__).read_bytes(),
+                **support_files(),
                 "role-instructions" if role else "summary-instructions": instructions.encode(),
             },
             secret_env={"FIRM_ACTIVATION_TOKEN" if role else "FIRM_SUMMARY_TOKEN": token_name},

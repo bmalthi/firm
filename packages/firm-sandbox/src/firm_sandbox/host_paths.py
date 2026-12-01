@@ -9,10 +9,13 @@ import fcntl
 import json
 import os
 import secrets
+import shlex
 import shutil
 import stat
 import tempfile
 from pathlib import Path
+
+from .errors import RequestRefused
 
 # Everything Firm keeps in /private/tmp sits under this one directory: the short Lima
 # runtimes and the Mac image build workspaces, both there only because Darwin's socket
@@ -30,9 +33,13 @@ COPYFILE_DATA = 1 << 3
 COPYFILE_DATA_SPARSE = 1 << 27
 
 
-class UnsafePrivateFile(ValueError):
+class UnsafePrivateFile(RequestRefused):
     """A private record that is a link, not a regular file, not this user's, writable by
-    others, or over its size limit."""
+    others, or over its size limit.
+
+    A refusal like ``UnsafeDirectory``: nothing was read from it. Callers let it pass
+    as it is; a record that is safe but malformed is a ``ValueError`` instead.
+    """
 
 
 def _read_bounded(descriptor: int, limit: int | None) -> bytes:
@@ -77,14 +84,20 @@ def read_text_file(path: Path, *, limit: int = TEXT_FILE_LIMIT) -> str:
 def read_private_text(path: Path, *, limit: int | None = TEXT_FILE_LIMIT) -> str:
     """Read one of Firm's private UTF-8 records: an owner-controlled regular file, not a link.
 
-    Raises ``UnsafePrivateFile`` for anything else, ``FileNotFoundError`` when it is
-    absent, and ``ValueError`` when it is not UTF-8. ``limit=None`` reads it whole.
+    Raises ``UnsafePrivateFile`` (a ``RequestRefused``) for anything else,
+    ``FileNotFoundError`` when it is absent, and ``ValueError`` when it is not UTF-8.
+    ``limit=None`` reads it whole.
     """
+    return _decode(read_private_bytes(path, limit=limit), path)
+
+
+def read_private_bytes(path: Path, *, limit: int | None = TEXT_FILE_LIMIT) -> bytes:
+    """``read_private_text``'s checks and refusals, returning the record's bytes as kept."""
     try:
         descriptor = os.open(path, PRIVATE_READ)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            raise UnsafePrivateFile(f"{path} must not be a link") from None
+            raise UnsafePrivateFile(f"Unsafe host record: {path} must not be a link") from None
         raise
     try:
         info = os.fstat(descriptor)
@@ -93,15 +106,17 @@ def read_private_text(path: Path, *, limit: int | None = TEXT_FILE_LIMIT) -> str
             or info.st_uid != os.getuid()
             or info.st_mode & 0o022
         ):
-            raise UnsafePrivateFile(f"{path} must be an owner-controlled regular file")
+            raise UnsafePrivateFile(
+                f"Unsafe host record: {path} must be an owner-controlled regular file"
+            )
         if limit is not None and info.st_size > limit:
-            raise UnsafePrivateFile(f"{path} exceeds {limit} bytes")
+            raise UnsafePrivateFile(f"Unsafe host record: {path} exceeds {limit} bytes")
         data = _read_bounded(descriptor, limit)
     finally:
         os.close(descriptor)
     if limit is not None and len(data) > limit:
-        raise UnsafePrivateFile(f"{path} exceeds {limit} bytes")
-    return _decode(data, path)
+        raise UnsafePrivateFile(f"Unsafe host record: {path} exceeds {limit} bytes")
+    return data
 
 
 def read_private_json(path: Path, *, limit: int = TEXT_FILE_LIMIT):
@@ -166,16 +181,65 @@ def atomic_write_json(path: Path, value, *, indent: int | None = None) -> None:
     atomic_write_text(path, json.dumps(value, indent=indent))
 
 
-def private_directory(path: Path) -> None:
-    """Make ``path`` if missing, then require a real owner-only directory there.
+class UnsafeDirectory(RequestRefused):
+    """A private directory that is a link, not a directory, not this user's, or open to
+    other users.
 
-    Only the leaf is checked, and it is checked unfollowed: a link at ``path`` is refused
-    rather than followed. Raises ``RuntimeError`` for anything else.
+    A refusal like a busy lock: the request does not apply to the host's state as it
+    is, and nothing was read or written through the directory.
     """
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise RuntimeError(f"Unsafe host state directory: {path}")
+
+
+def private_directory(path: Path, *, create: bool = True, others_may_read: bool = False) -> bool:
+    """Firm's one policy for its host directories: tighten only what it creates.
+
+    Every host directory Firm keeps is made or checked here. With ``create``, a missing
+    ``path`` and any missing parents are made owner-only (``0700``). Whatever already
+    exists is checked and never changed: ``path`` itself, unfollowed, must be a real
+    directory of this user with no group or other permission, so a link at ``path`` is
+    refused rather than followed. Only the leaf is checked; an existing parent is left
+    as it is. ``others_may_read`` is for a directory that only holds private ones, such
+    as the owner's folder of firms: there others may read and search, never write.
+    Returns whether ``path`` exists (always true with ``create``); raises
+    ``UnsafeDirectory`` for anything else. A non-directory in the way of ``create``
+    raises ``FileExistsError`` from the attempt to make it.
+    """
+    path = Path(path)
+    if create:
+        _make_owner_only(path)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if create:
+            raise
+        return False
+    shared = 0o022 if others_may_read else 0o077
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & shared:
+        others, fix = ("write", "go-w") if others_may_read else ("read or write", "700")
+        raise UnsafeDirectory(
+            f"Unsafe host state directory: {path} must be a real directory of the current "
+            f"user that no one else can {others}; fix it with "
+            f"`chmod {fix} {shlex.quote(str(path))}`, then retry"
+        )
+    return True
+
+
+def _make_owner_only(path: Path) -> None:
+    """``mkdir -p`` in which each directory made is ``0700``; what exists is left as it is.
+
+    ``Path.mkdir(parents=True)`` would make the parents at the default mode instead.
+    """
+    try:
+        os.mkdir(path, 0o700)
+    except FileNotFoundError:
+        if path.parent == path:
+            raise
+        _make_owner_only(path.parent)
+        _make_owner_only(path)
+    except FileExistsError:
+        # A directory, or a link to one, is the caller's to check unfollowed.
+        if not path.is_dir():
+            raise
 
 
 def _fcopyfile(source_fd: int, destination_fd: int) -> None:
@@ -189,12 +253,14 @@ def _fcopyfile(source_fd: int, destination_fd: int) -> None:
 def copy_file(source, destination):
     """Copy one regular file to the new path ``destination``, holes, mode and times kept.
 
-    The copy is synced before it returns, so the caller may then remove the source.
+    The copy is synced before it returns, so the caller may then remove the source. A
+    source that is not a regular file is refused (``RequestRefused``) before anything is
+    created.
     """
     source_fd = os.open(source, PRIVATE_READ)
     try:
         if not stat.S_ISREG(os.fstat(source_fd).st_mode):
-            raise RuntimeError(f"Cannot move a special file: {source}")
+            raise RequestRefused(f"Cannot copy a special file: {source}")
         destination_fd = os.open(
             destination,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -216,7 +282,8 @@ def move_durably(source: Path, destination: Path) -> None:
 
     Across volumes (``EXDEV``) a regular file replaces a missing or existing regular
     file, and a directory replaces a missing or empty owner-controlled directory;
-    anything else is refused before the source is touched. The copy keeps a sparse
+    anything else is refused (``RequestRefused``) before the source is touched, as is a
+    special file anywhere in a directory being copied. The copy keeps a sparse
     disk sparse, is synced, and is published by one rename beside the destination,
     so a failure leaves the source whole and the destination as it was.
     """
@@ -233,7 +300,7 @@ def move_durably(source: Path, destination: Path) -> None:
         existing = None
     if stat.S_ISREG(source_info.st_mode):
         if existing is not None and not stat.S_ISREG(existing.st_mode):
-            raise RuntimeError("Destination already exists")
+            raise RequestRefused(f"Destination already exists: {destination}")
     elif stat.S_ISDIR(source_info.st_mode):
         if existing is not None and (
             not stat.S_ISDIR(existing.st_mode)
@@ -241,9 +308,9 @@ def move_durably(source: Path, destination: Path) -> None:
             or existing.st_mode & 0o022
             or any(destination.iterdir())
         ):
-            raise RuntimeError("Destination already exists")
+            raise RequestRefused(f"Destination already exists: {destination}")
     else:
-        raise RuntimeError(f"Cannot move a special file: {source}")
+        raise RequestRefused(f"Cannot move a special file: {source}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     if stat.S_ISREG(source_info.st_mode):
         staging = destination.parent / f".{destination.name}.{secrets.token_hex(8)}.new"
@@ -287,6 +354,8 @@ def _sync_directory(path: Path) -> None:
 
 def remove_directory(parent: Path, name: str) -> None:
     if not shutil.rmtree.avoids_symlink_attacks:
+        # Never true on Darwin or Linux: a platform the sandbox does not run on, not a
+        # failure of any operation.
         raise RuntimeError("This platform lacks symlink-safe directory deletion")
     fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:

@@ -25,7 +25,8 @@ filterwarnings = [
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-src = ["packages/firm-runtime/src", "packages/firm-sandbox/src"]
+# The repository root holds `tools`, whose acceptance checks run as `python -m tools...`.
+src = [".", "packages/firm-runtime/src", "packages/firm-sandbox/src"]
 
 [tool.ruff.lint]
 # PLC0415: a function-level import in package source needs a reason beside it.

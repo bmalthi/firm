@@ -11,20 +11,20 @@ import json
 import time
 from pathlib import Path
 
-from acceptance_common import (
+from firm_sandbox import Config, Organization, RunSpec, Sandbox
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance.mac.acceptance_common import (
     AWAIT_LEASE,
+    Verdict,
     acceptance_parser,
     await_output,
     close_out,
     helper_rpc,
     publish_lease,
-    raise_failures,
     select_station,
     station_status,
     station_uid,
 )
-
-from firm_sandbox import Config, Organization, RunSpec, Sandbox
 
 ROLE = "browser-probe"
 READY = "BROWSER_ROLE_READY"
@@ -70,15 +70,16 @@ def main():
     parser.add_argument("--page", help="Guest URL; default is the fixture staged in lease scratch")
     parser.add_argument("--apple-app", default="/System/Applications/TextEdit.app")
     args = parser.parse_args()
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-
-    firm = Sandbox(Config.load(args.root / "sandbox.toml"))
+    firm = Sandbox(Config.load(FirmDirectory(args.root)))
     args.station = select_station(firm, args.station)
-    role = f"{ROLE}-{args.station}"
-    report = {"passed": False, "role": role, "station": args.station,
-              "browser": args.browser, "external_page": args.page is not None,
-              "stage": "start"}
     station_status(firm, args.station)
+    role = f"{ROLE}-{args.station}"
+    with Verdict(args.evidence, role=role, station=args.station, browser=args.browser,
+                 external_page=args.page is not None, stage="start") as report:
+        run_check(args, firm, role, report)
+
+
+def run_check(args, firm, role, report):
     organization = Organization("founder/" + role)
     firm.file_server.provision(role, organization)
     layout = firm.layout(role)
@@ -91,7 +92,6 @@ def main():
     ))
     lease = client = None
     acquire_started = False
-    failure = None
     try:
         report["stage"] = "role ready"
         await_output(firm, run, READY, args.evidence, timeout=120)
@@ -218,15 +218,9 @@ def main():
         report["release"] = released
         lease = None
         report["stage"] = "complete"
-        report["passed"] = True
-    except BaseException as exc:
-        failure = exc
-        report["error"] = {"type": type(exc).__name__, "message": str(exc)}
     finally:
         close_out(firm, args.evidence, report, station=args.station, role=role, run=run,
                   lease=lease, acquire_started=acquire_started, client=client)
-    raise_failures(failure, report, args.evidence)
-    print(json.dumps({**report, "evidence": str(args.evidence)}))
 
 
 if __name__ == "__main__":

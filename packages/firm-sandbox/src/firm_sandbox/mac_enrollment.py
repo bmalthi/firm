@@ -4,11 +4,14 @@ Preparation creates the accounts and installs the signed helper once. Repeated
 ``mac-prepare`` calls then advance the console through each station and finally back
 to ``firmvm``. The owner completes first login and Network Volumes consent during each
 station's turn; no consent database or setup state is synthesized.
+
+What the guest prints is a guest's reply like any other: its root scripts run through
+``mac_vm.root_script``, and every reply is checked where it enters against its shape in
+``guest_results.MAC_COMMANDS``, as the controller's are.
 """
 
 from __future__ import annotations
 
-import json
 import os
 import plistlib
 import subprocess
@@ -16,12 +19,16 @@ import tempfile
 import time
 from pathlib import Path
 from uuid import uuid4
+from xml.parsers.expat import ExpatError
 
 from .commands import mac_sudo_command
+from .errors import NEEDS_RECOVERY, SESSION_NOT_READY, RequestRefused, SandboxUnavailable
 from .guest_control import lifecycle, save
+from .guest_results import MAC_COMMANDS, checked, decoded
 from .host_paths import atomic_write_text
 from .mac_station import ASSETS, DIRTY_MARKER, awake_settled, station_locks
-from .mac_vm import CONTROL_USER, ENROLLMENT_CREDENTIALS, PYTHON
+from .mac_vm import CONTROL_USER, ENROLLMENT_CREDENTIALS, root_script
+from .strict_json import flag, text
 
 PREPARE_TIMEOUT = 1860
 INSTALL_TIMEOUT = 660
@@ -119,13 +126,7 @@ with open(path) as source:
 
 
 def _close_su(vm):
-    result = vm._shell(
-        "/bin/zsh", "-c", mac_sudo_command(PYTHON, "-I", "-c", CLOSE_SU_SCRIPT), timeout=60
-    )
-    reply = json.loads(result.stdout)
-    if type(reply.get("su_closed")) is not bool:
-        raise RuntimeError("Guest did not report the su policy")
-    return reply
+    return decoded(MAC_COMMANDS, "close-su", root_script(vm, "-c", CLOSE_SU_SCRIPT, timeout=60))
 
 
 @lifecycle(exclusive=True)
@@ -147,16 +148,17 @@ def install_helper(vm, app: Path, *, mode="update", stations=None):
     if app.name != "Firm Station Helper.app" or not app.is_dir():
         raise ValueError("Expected the built Firm Station Helper.app")
     if not vm.network.ready() or not vm._running():
-        raise RuntimeError("Start the isolated Mac VM before installing its station helper")
+        raise RequestRefused("Start the isolated Mac VM before installing its station helper")
     locked_stations = range(1, stations + 1) if mode == "prepare" else vm.stations
     with station_locks(vm.firm_locks, locked_stations):
         if any(
             os.path.lexists(vm.root / "stations" / str(number) / DIRTY_MARKER)
             for number in vm.stations
         ):
-            raise RuntimeError(
+            raise RequestRefused(
                 "Mac cleanup is unverified; run mac-recover --station N --confirm-cleanup "
-                "after inspecting station activity, or replace the firm"
+                "after inspecting station activity, or replace the firm",
+                code=NEEDS_RECOVERY,
             )
         remote = f"/Users/firmvm/firm-mac-install-helper-{uuid4().hex}"
         prepared = None
@@ -184,16 +186,14 @@ def install_helper(vm, app: Path, *, mode="update", stations=None):
                     vm._lima("copy", str(source), f"mac:{remote}/{source.name}")
             vm._shell("/usr/bin/ditto", "-x", "-k", f"{remote}/helper.zip", remote)
             if mode == "prepare":
-                command = mac_sudo_command(
-                    PYTHON, "-I", f"{remote}/mac-station-prepare.py", str(stations)
+                output = root_script(
+                    vm, f"{remote}/mac-station-prepare.py", str(stations),
+                    timeout=PREPARE_TIMEOUT,
                 )
-                result = vm._shell("/bin/zsh", "-c", command, timeout=PREPARE_TIMEOUT)
-                prepared = json.loads(result.stdout)
-                if prepared.get("stations") != [
-                    {"station": number, "user": f"firmstation{number}", "uid": 501 + number}
-                    for number in range(1, stations + 1)
-                ]:
-                    raise RuntimeError("Guest preparation returned an unexpected station inventory")
+                # Exactly the accounts asked for, or the guest did not prepare them.
+                prepared = decoded(
+                    MAC_COMMANDS, "station-prepare", output, {"stations": stations}
+                )
                 state = vm._state()
                 save(vm.record, {**state, "stations": stations, "enrolled": False})
             command = mac_sudo_command(
@@ -213,7 +213,7 @@ def _automatic_login(vm):
         "/usr/bin/defaults", "read", "/Library/Preferences/com.apple.loginwindow",
         "autoLoginUser", timeout=30,
     )
-    return result.stdout.decode().strip()
+    return result.stdout.decode(errors="replace").strip()
 
 
 def console_user(vm):
@@ -223,20 +223,23 @@ def console_user(vm):
     logged in off console took it from the station whose console turn it was.
     """
     result = vm._shell("/usr/sbin/ioreg", "-a", "-n", "Root", "-d", "1", timeout=30)
-    for session in plistlib.loads(result.stdout).get("IOConsoleUsers", []):
-        if session.get("kCGSSessionOnConsoleKey"):
-            return session.get("kCGSSessionUserNameKey", "")
+    try:
+        listing = plistlib.loads(result.stdout)
+    except (ValueError, AttributeError, ExpatError):
+        # How plistlib answers a document that is not a plist (AttributeError: a
+        # malformed <date>); then it is no listing, which the shape check says.
+        listing = None
+    listing = checked(MAC_COMMANDS, "console-users", listing, {})
+    for session in listing.get("IOConsoleUsers") or []:
+        if flag(session, "kCGSSessionOnConsoleKey"):
+            return text(session, "kCGSSessionUserNameKey") or ""
     return ""
 
 
 def _select_automatic_login(vm, user):
-    result = vm._shell(
-        "/bin/zsh", "-c", mac_sudo_command(PYTHON, "-I", "-c", AUTO_LOGIN_SCRIPT, user),
-        timeout=60,
-    )
-    reply = json.loads(result.stdout)
-    if reply != {"automatic_login": user}:
-        raise RuntimeError("Guest did not select the requested automatic-login account")
+    """Make ``user`` the account the Mac logs in at boot; the guest answers with it."""
+    output = root_script(vm, "-c", AUTO_LOGIN_SCRIPT, user, timeout=60)
+    decoded(MAC_COMMANDS, "automatic-login", output, {"user": user})
 
 
 def _control_credentials(vm, station=None):
@@ -262,17 +265,15 @@ if len(sys.argv)>1:
 print(json.dumps(reply))
 """
     arguments = [] if station is None else [str(station)]
-    result = vm._shell(
-        "/bin/zsh", "-c", mac_sudo_command(PYTHON, "-I", "-c", script, *arguments), timeout=30
-    )
-    reply = json.loads(result.stdout)
+    output = root_script(vm, "-c", script, *arguments, timeout=30)
+    reply = decoded(MAC_COMMANDS, "console-credentials", output, {"station": station})
     destination = vm.root / ENROLLMENT_CREDENTIALS
-    text = (f"Administrator username: {CONTROL_USER}\n"
-            f"Administrator password: {reply['administrator']}\n")
+    written = (f"Administrator username: {CONTROL_USER}\n"
+               f"Administrator password: {reply['administrator']}\n")
     if station is not None:
-        text += (f"\nStation username: firmstation{station}\n"
-                 f"Station password: {reply['station']}\n")
-    atomic_write_text(destination, text)
+        written += (f"\nStation username: firmstation{station}\n"
+                    f"Station password: {reply['station']}\n")
+    atomic_write_text(destination, written)
     return {"credentials_file": str(destination), "administrator": CONTROL_USER}
 
 
@@ -285,8 +286,9 @@ def _forget_credentials(vm):
 def _awake(vm, station):
     state = vm._rpc("station-awake-status", station=station)
     if not awake_settled(state):
-        raise RuntimeError(
-            f"Station {station} is not ready to leave the console: its screen lock is not off"
+        raise RequestRefused(
+            f"Station {station} is not ready to leave the console: its screen lock is not off",
+            code=SESSION_NOT_READY,
         )
     return state
 
@@ -300,7 +302,9 @@ def _session_ready(vm, station):
         or not isinstance(state.get("helper"), dict)
         or state["helper"].get("ready") is not True
     ):
-        raise RuntimeError(f"Station {station}'s helper session is not ready")
+        raise RequestRefused(
+            f"Station {station}'s helper session is not ready", code=SESSION_NOT_READY
+        )
     return state
 
 
@@ -329,7 +333,7 @@ def _reboot(vm, progress, user):
     while console_user(vm) != user and time.monotonic() < deadline:
         time.sleep(0.5)
     if _automatic_login(vm) != user or console_user(vm) != user:
-        raise RuntimeError(f"The Mac did not return with {user} on the console")
+        raise SandboxUnavailable(f"The Mac did not return with {user} on the console")
     selected = {**selecting, "phase": "console"}
     save(vm.record, {**vm._state(), "enrollment_progress": selected})
     return selected
@@ -384,9 +388,9 @@ def prepare(vm, app: Path, recipe):
     after advancing, when that station is off console.
     """
     if not vm.network.ready() or not vm._running():
-        raise RuntimeError("Start the isolated enrollment VM before preparing it")
+        raise RequestRefused("Start the isolated enrollment VM before preparing it")
     if vm.stations and len(vm.stations) != recipe.stations:
-        raise ValueError(
+        raise RequestRefused(
             f"The Mac has {len(vm.stations)} stations and the recipe names {recipe.stations}"
         )
     with station_locks(vm.firm_locks, range(1, recipe.stations + 1)):
@@ -414,7 +418,7 @@ def prepare(vm, app: Path, recipe):
             # its first record. A sealed image's clone arrives the same way and is not
             # that: enrolling it again would walk console turns the image has been through.
             if vm.enrolled():
-                raise RuntimeError(
+                raise RequestRefused(
                     "This Mac was cloned from an enrolled image; its accounts are already "
                     "enrolled. Prepare a firm cloned from the base image instead."
                 )
@@ -436,7 +440,7 @@ def prepare(vm, app: Path, recipe):
             or progress.get("recipe_sha256") != recipe.sha256
             or not isinstance(progress.get("completed"), list)
         ):
-            raise ValueError("Continue enrollment with the same image recipe")
+            raise RequestRefused("Continue enrollment with the same image recipe")
         if progress.get("phase") == "selecting":
             # Repeat an interrupted account selection and reboot; both are idempotent.
             progress = _reboot(vm, progress, progress["target"])
@@ -458,7 +462,7 @@ def prepare(vm, app: Path, recipe):
         if progress.get("phase") == "console":
             target = progress.get("target")
             if _automatic_login(vm) != target or console_user(vm) != target:
-                raise RuntimeError(f"Finish the console turn for {target} before continuing")
+                raise RequestRefused(f"Finish the console turn for {target} before continuing")
             if target == CONTROL_USER:
                 for station in vm.stations:
                     _session_ready(vm, station)
@@ -499,7 +503,8 @@ def prepare(vm, app: Path, recipe):
         elif progress.get("phase") == "new":
             current = 0
         else:
-            raise RuntimeError("The Mac has invalid enrollment progress")
+            # The host's own record, as read_record reports one that is not a record.
+            raise SandboxUnavailable("The Mac has invalid enrollment progress")
 
         next_station = len(progress["completed"]) + 1
         user = f"firmstation{next_station}" if next_station <= recipe.stations else CONTROL_USER

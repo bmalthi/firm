@@ -324,7 +324,7 @@ def test_setup_and_host_start_refuse_invalid_catalog(system, tmp_path, monkeypat
     )
     # Validation precedes even the host-open and provider preflight checks.
     with pytest.raises(FirmError, match="guidance legal"):
-        sandbox_dispatcher.SandboxDispatcher.start(None)
+        sandbox_dispatcher.SandboxDispatcher._start(None)
 
 
 def test_guidance_resource_directory_contains_only_catalog_bodies():

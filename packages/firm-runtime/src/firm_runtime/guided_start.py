@@ -1,16 +1,16 @@
 """Guided `firm start`: choose or create a firm, check it, and repair its accounts."""
 
-import os
 import shlex
 import sys
 import tomllib
 from importlib import resources
 from pathlib import Path
 
-from firm_sandbox.firm_paths import require_owner_directory, validate_firm_directories
-from firm_sandbox.host_paths import read_text_file
+from firm_sandbox.firm_paths import FirmDirectory, config_file
+from firm_sandbox.host_paths import UnsafeDirectory, private_directory, read_text_file
 
 from .errors import FirmError
+from .fleet import NEEDS_ATTENTION, list_firms
 from .levels import founder_execution
 from .lifecycle import validate_config
 from .onboarding import (
@@ -18,7 +18,6 @@ from .onboarding import (
     create_firm_files,
     create_missing_files,
     default_data_directory,
-    list_firms,
     login_provider,
 )
 from .provider_contract import ProviderSetupError
@@ -105,9 +104,9 @@ def _show_check(report: dict) -> bool:
 def _announce_first_run(provider: str, *, directory: Path | None = None) -> None:
     model = PROVIDER_DEFINITIONS[provider].onboarding.model
     allocation = "8 GiB of RAM and a 60 GiB maximum virtual disk"
-    if directory is not None and (directory / "sandbox.toml").is_file():
+    if directory is not None and config_file(directory).is_file():
         try:
-            firm = tomllib.loads(read_text_file(directory / "sandbox.toml"))["firm"]
+            firm = tomllib.loads(read_text_file(config_file(directory)))["firm"]
             memory, disk = firm["memory_gib"], firm["disk_gib"]
             if type(memory) is int and type(disk) is int and memory > 0 and disk > 0:
                 allocation = f"{memory} GiB of RAM and a {disk} GiB maximum virtual disk"
@@ -249,23 +248,29 @@ def guided_setup(args) -> tuple[Path, bool, str]:
             "guided start needs an interactive terminal; use `firm start DIRECTORY` otherwise"
         )
     data_root = Path(args.data_dir or default_data_directory()).expanduser().absolute()
-    data_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    require_owner_directory(data_root, "Owner data directory")
-    os.chmod(data_root, 0o700)
+    # Each firm in it is private; the folder itself need only be the owner's to change.
+    try:
+        private_directory(data_root, others_may_read=True)
+    except (UnsafeDirectory, FileExistsError):
+        raise FirmError(
+            f"The firm data directory {data_root} must be a real directory owned by the "
+            "current user that no one else can write to; fix it with "
+            f"`chmod go-w {shlex.quote(str(data_root))}`."
+        ) from None
 
     firms = list_firms(data_root)
     if firms:
         print(f"Firm data directory: {data_root}", file=sys.stderr)
         print("  1) Create a new firm", file=sys.stderr)
         for index, firm in enumerate(firms, start=2):
-            print(f"  {index}) Resume {firm['name']} ({firm['state']})", file=sys.stderr)
+            print(f"  {index}) Resume {firm['directory']} ({firm['state']})", file=sys.stderr)
         while True:
             choice = _ask("Choose [1]: ") or "1"
             if choice == "1":
                 selected = None
                 break
             if choice.isdigit() and 2 <= int(choice) <= len(firms) + 1:
-                selected = firms[int(choice) - 2]["path"]
+                selected = data_root / firms[int(choice) - 2]["directory"]
                 break
             print("Choose one of the listed numbers.", file=sys.stderr)
     else:
@@ -282,9 +287,9 @@ def guided_setup(args) -> tuple[Path, bool, str]:
         task_label = "weekly planner" if task_kind == "starter" else mandate.strip().splitlines()[0]
         print(f"Prepared {selected.name} in {selected}.", file=sys.stderr)
     else:
-        selected_info = next(firm for firm in firms if firm["path"] == selected)
-        if selected_info["state"] == "needs attention":
-            reason = selected_info["reason"] or "This Firm cannot be resumed automatically."
+        selected_info = next(firm for firm in firms if firm["directory"] == selected.name)
+        if selected_info["state"] == NEEDS_ATTENTION:
+            reason = selected_info["needs_attention"]
             raise FirmError(
                 f"{reason} No data was changed; inspect {selected} with `firm check` or "
                 "export it with its original runtime."
@@ -292,8 +297,7 @@ def guided_setup(args) -> tuple[Path, bool, str]:
         initialized = selected_info["state"] == "initialized"
         if initialized:
             _provider_for_directory(selected)
-            validate_firm_directories(selected)
-            runtime = Runtime(Store(selected / "durable" / "firm.sqlite3"))
+            runtime = Runtime(Store(FirmDirectory(selected)))
             print(
                 f"Resuming {selected.name}; Firm will check its provider accounts and local VM, "
                 "then reconnect to its console.",

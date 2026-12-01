@@ -431,6 +431,7 @@ def smoke_install(wheels: list[Path], versions: dict[str, str], temporary: Path)
         [
             "from importlib import resources",
             "from pathlib import Path",
+            "from firm_sandbox.firm_paths import config_file",
             f"directory = Path({str(firm_directory)!r})",
             "directory.mkdir(mode=0o700)",
             "mandate = resources.files('firm_runtime').joinpath("
@@ -439,7 +440,7 @@ def smoke_install(wheels: list[Path], versions: dict[str, str], temporary: Path)
             "(directory / 'firm.toml').write_text("
             "'max_active = 1\\nstaffing = false\\nfounder_profile = \\\"controlled\\\"\\n'"
             "'[profiles.controlled]\\n', encoding='utf-8')",
-            "(directory / 'sandbox.toml').write_text("
+            "config_file(directory).write_text("
             "f'[firm]\\nid = \\\"{directory.name}\\\"\\ncpus = 2\\n'"
             "'memory_gib = 4\\ndisk_gib = 20\\n', encoding='utf-8')",
         ]

@@ -16,7 +16,8 @@ from firm_runtime.sandbox_dispatcher import SandboxDispatcher, _MappingProviderP
 from firm_runtime.store import Store
 from firm_runtime.summaries import SummaryLaunch, SummaryOutput
 from firm_runtime.summary_runner import SandboxSummaryRunner
-from firm_sandbox import Config, Run, RunSpec, Sandbox
+from firm_sandbox import Config, Run, RunSpec, RunUnsettled, Sandbox
+from firm_sandbox.sandbox import STOP_TIMEOUT
 
 
 class SummarySandbox(FakeSandbox):
@@ -50,9 +51,9 @@ class SummarySandbox(FakeSandbox):
             self.invocations[run.run_id][1] = False
             self.invocations[run.run_id][3] = 0
 
-    def stop(self, run, timeout=0):
+    def stop(self, run, timeout=STOP_TIMEOUT):
         if run.run_id not in self.invocations:
-            raise RuntimeError("invocation was already removed")
+            raise RunUnsettled("The guest did not settle the run: invocation was removed")
         result = super().stop(run, timeout)
         self.release_output.set()
         return result

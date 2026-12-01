@@ -28,18 +28,6 @@ from firm_runtime.tool_catalog import TOOL_DESCRIPTIONS
 from firm_sandbox import Layout
 
 
-@pytest.fixture(autouse=True)
-def restore_launcher_umask():
-    # The guest launcher intentionally changes its process-wide mask. Calls
-    # made in this test process must not change later fixtures in other modules.
-    previous = os.umask(0o077)
-    os.umask(previous)
-    try:
-        yield
-    finally:
-        os.umask(previous)
-
-
 def provider(tmp_path, *, auth=b'{"tokens":{"access_token":"host-secret"}}'):
     auth_file = tmp_path / "codex-auth.json"
     auth_file.write_bytes(auth)
@@ -520,6 +508,7 @@ def test_parse_result_requires_canonical_thread_and_terminal_event():
     assert incomplete.error.kind == "invalid_output"
 
 
+@pytest.mark.usefixtures("umask")  # Preparation sets the launcher's own umask.
 def test_launcher_keeps_only_session_tree_in_persistent_home(tmp_path, monkeypatch):
     runtime_session_id = str(uuid4())
     run_root = tmp_path / "run" / "firm"
@@ -564,14 +553,20 @@ def test_launcher_posts_empty_authenticated_gate_request(monkeypatch):
         def __exit__(self, *_):
             return None
 
-    def open_request(request, timeout):
-        seen["url"] = request.full_url
-        seen["data"] = request.data
-        seen["authorization"] = request.get_header("Authorization")
-        seen["timeout"] = timeout
-        return Response()
+        def read(self, _limit):
+            return b"{}"
 
-    monkeypatch.setattr(codex_launch.guest_support, "open_without_redirects", open_request)
+    class Opener:
+        def open(self, request, timeout):
+            seen["url"] = request.full_url
+            seen["data"] = request.data
+            seen["authorization"] = request.get_header("Authorization")
+            seen["timeout"] = timeout
+            return Response()
+
+    monkeypatch.setattr(
+        codex_launch.guest_support.urllib.request, "build_opener", lambda *_: Opener()
+    )
     assert codex_launch._begin_activation(
         "http://firm.local/activation/start", "activation-secret"
     )
@@ -1111,6 +1106,16 @@ def test_launcher_setup_failure_is_local_and_opens_no_shared_hold():
     )
     assert result.error.kind == "launcher_setup"
     assert result.error.category == "unknown"
+
+
+def test_launch_failure_after_a_changed_session_names_no_session():
+    result = parse_result("\n".join(json.dumps(event) for event in [
+        {"type": "thread.started", "thread_id": "11111111-1111-4111-8111-111111111111"},
+        {"type": "thread.started", "thread_id": "22222222-2222-4222-8222-222222222222"},
+        {"type": "firm.launch_failed", "kind": "launcher_setup"},
+    ]), 71)
+    assert result.error.kind == "launcher_setup"
+    assert result.provider_session_id is None
 
 
 def test_role_and_summary_specs_stage_the_guest_helper(tmp_path):

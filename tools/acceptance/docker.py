@@ -23,12 +23,13 @@ without touching its target.
 """
 
 import argparse
-import json
 import threading
 import time
 from pathlib import Path
 
 from firm_sandbox import Config, Organization, RunSpec, Sandbox
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance.verdict import Verdict, shut_down
 
 MIB = 1024 * 1024
 
@@ -278,9 +279,12 @@ def main():
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--role", default="docker-probe")
     args = parser.parse_args()
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
-    record = {"role": args.role, "passed": False}
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
+    with Verdict(args.evidence, role=args.role) as record:
+        run_check(args, box, record)
+
+
+def run_check(args, box, record):
     sampler = None
     try:
         box.up()
@@ -398,15 +402,8 @@ def main():
         assert record["daemon_killed"]["settled_clean"], settled
     finally:
         if sampler is not None:
-            record["sampling"] = sampler.stop()
-        (args.evidence / "result.json").write_text(json.dumps(record, indent=2))
-        box.down()
-    if box.state() != "stopped":
-        raise RuntimeError("Docker acceptance cleanup left a VM running")
-    record["vms_stopped"] = True
-    record["passed"] = True
-    (args.evidence / "result.json").write_text(json.dumps(record, indent=2))
-    print(json.dumps(record, indent=2), flush=True)
+            record["sampling"] = record.cleanup("sampler", sampler.stop)
+        shut_down(record, box)
 
 
 if __name__ == "__main__":

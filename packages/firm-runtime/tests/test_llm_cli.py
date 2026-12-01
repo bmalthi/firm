@@ -620,3 +620,78 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
         result = run_shim(bin_dir, "claude", ["-p", "hi"], env)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "still here"
+
+
+def test_a_number_that_overflows_to_infinity_never_reaches_the_telemetry(tmp_path, monkeypatch):
+    # 1e999 is valid JSON that Python decodes to inf; relayed, it would print Infinity
+    # and the host would refuse the whole telemetry line.
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(
+        fake_bin,
+        "claude",
+        """
+import json
+sess = "11111111-1111-4111-8111-111111111111"
+print('{"type": "rate_limit_event", "uuid": "u1", "rate_limit_info": {"resetsAt": 1e999}}')
+print('{"type": "system", "subtype": "init", "session_id": "' + sess + '", "n": -1e999}')
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                  "session_id": sess, "result": "finite"}))
+""",
+    )
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    finished = []
+    finish = runtime.llm_service.finish
+
+    def record(*args, **kwargs):
+        finished.append(kwargs["logs"])
+        return finish(*args, **kwargs)
+
+    monkeypatch.setattr(runtime.llm_service, "finish", record)
+    with LoopbackBroker(runtime) as broker:
+        _state_dir, _creds, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        result = run_shim(bin_dir, "claude", ["-p", "hi"], env)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "finite"
+    (logs,) = finished
+    assert "Infinity" not in logs
+    assert [json.loads(line)["type"] for line in logs.splitlines()] == ["result"]
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex", "agy"])
+def test_unhashable_and_non_finite_child_lines_never_reach_the_telemetry(
+    tmp_path, monkeypatch, provider
+):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(
+        fake_bin,
+        provider,
+        """
+import json
+print(json.dumps({"type": []}))
+print('{"type": "error", "n": NaN}')
+print('{"type": "firm.launch_failed", "n": -Infinity}')
+""",
+    )
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    finished = []
+    finish = runtime.llm_service.finish
+
+    def record(*args, **kwargs):
+        finished.append(kwargs["logs"])
+        return finish(*args, **kwargs)
+
+    monkeypatch.setattr(runtime.llm_service, "finish", record)
+    with LoopbackBroker(runtime) as broker:
+        _state_dir, _creds, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        args = ["exec", "hi"] if provider == "codex" else ["-p", "hi"]
+        result = run_shim(bin_dir, provider, args, env)
+    assert "Traceback" not in result.stderr, result.stderr
+    (logs,) = finished
+    for line in logs.splitlines():
+        json.loads(line, parse_constant=lambda name: pytest.fail(f"{name} in the telemetry"))

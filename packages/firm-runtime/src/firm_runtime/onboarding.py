@@ -13,17 +13,16 @@ import tempfile
 from datetime import date
 from pathlib import Path
 
-from firm_sandbox.firm_paths import require_owner_directory
-from firm_sandbox.host_paths import create_if_absent
+from firm_sandbox import RequestRefused
+from firm_sandbox.firm_paths import FirmDirectory, config_file, default_firm_id
+from firm_sandbox.host_paths import UnsafeDirectory, create_if_absent, private_directory
 
 from .accounts import credentials_path
 from .credential_files import read_private_credential
 from .credential_store import CredentialStore
 from .errors import FirmError
-from .lifecycle import FIRM_ID
 from .provider_contract import ProviderSetupError
 from .provider_definitions import PROVIDER_DEFINITIONS
-from .setup_check import database_initialization_state
 
 
 def default_data_directory() -> Path:
@@ -49,40 +48,9 @@ def choose_directory(root: Path, task: str, *, today: date | None = None) -> Pat
     return candidate
 
 
-def list_firms(root: Path) -> list[dict]:
-    """List direct child firms without constructing a Store or opening their DBs."""
-    root = Path(root).expanduser()
-    if not root.is_dir():
-        return []
-    firms = []
-    for child in sorted(root.iterdir()):
-        try:
-            info = child.lstat()
-        except OSError:
-            continue
-        if not child.is_dir() or child.is_symlink() or info.st_uid != os.getuid():
-            continue
-        database = child / "durable" / "firm.sqlite3"
-        database_state = database_initialization_state(database)
-        if database_state == "initialized":
-            state, reason = "initialized", None
-        elif database_state in {"missing", "partial"}:
-            has_setup_files = any(
-                (child / name).is_file() for name in ("mandate.md", "firm.toml", "sandbox.toml")
-            )
-            if has_setup_files or not any(child.iterdir()) or database_state == "partial":
-                state, reason = "incomplete", None
-            else:
-                continue
-        else:
-            state, reason = "needs attention", "The database is not a safe, resumable Firm state."
-        firms.append({"name": child.name, "path": child, "state": state, "reason": reason})
-    return firms
-
-
 def _write_new_file(path: Path, content: str) -> None:
-    """Create one owner-only UTF-8 file atomically; never replace user data."""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    """Create one owner-only UTF-8 file atomically in the firm directory the caller
+    holds; never replace user data."""
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
     try:
         os.fchmod(descriptor, 0o600)
@@ -108,15 +76,12 @@ def generated_files(directory: Path, provider: str, mandate: str) -> dict[Path, 
         raise FirmError("choose Codex, Claude or experimental AGY")
     if not isinstance(mandate, str) or not mandate.strip():
         raise FirmError("the first task must not be empty")
-    # The directory names the firm. Firm IDs are lowercase, so case is folded, but any
-    # other character the ID cannot hold is refused here rather than at `firm init`.
-    name = Path(directory).name
-    firm_id = name.lower()
-    if len(firm_id) > 64 or FIRM_ID.fullmatch(firm_id) is None:
-        raise FirmError(
-            f"the firm directory name {name!r} cannot be used as a firm ID: use at most 64 "
-            "letters and digits, separated by single hyphens or underscores"
-        )
+    # The directory names the firm, as `firm init` will; a name that cannot be an ID is
+    # refused here rather than at `firm init`.
+    try:
+        firm_id = default_firm_id(directory)
+    except ValueError as exc:
+        raise FirmError(str(exc)) from None
     account = f"{provider}-personal"
     settings = PROVIDER_DEFINITIONS[provider].onboarding
     firm_toml = (
@@ -140,37 +105,39 @@ def generated_files(directory: Path, provider: str, mandate: str) -> dict[Path, 
     return {
         Path(directory) / "mandate.md": mandate.rstrip() + "\n",
         Path(directory) / "firm.toml": firm_toml,
-        Path(directory) / "sandbox.toml": sandbox_toml,
+        config_file(directory): sandbox_toml,
     }
 
 
 def create_firm_files(directory: Path, provider: str, mandate: str) -> None:
     """Create the three source files atomically and never overwrite any of them."""
-    directory = Path(directory).expanduser().absolute()
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _require_directory(directory, "Firm directory")
-    os.chmod(directory, 0o700)
-    for path, content in generated_files(directory, provider, mandate).items():
-        _write_new_file(path, content)
+    _write_firm_files(directory, provider, mandate, keep_existing=False)
 
 
 def create_missing_files(directory: Path, provider: str, mandate: str) -> None:
     """Complete only absent setup files; preserve every file already present."""
-    directory = Path(directory).expanduser().absolute()
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _require_directory(directory, "Firm directory")
-    os.chmod(directory, 0o700)
-    for path, content in generated_files(directory, provider, mandate).items():
-        if not path.exists():
+    _write_firm_files(directory, provider, mandate, keep_existing=True)
+
+
+def _write_firm_files(directory: Path, provider: str, mandate: str, *, keep_existing: bool):
+    files = generated_files(Path(directory).expanduser().absolute(), provider, mandate)
+    try:
+        FirmDirectory(directory, create=True)
+    except RequestRefused as exc:
+        raise FirmError(str(exc)) from None
+    for path, content in files.items():
+        if not (keep_existing and path.exists()):
             _write_new_file(path, content)
 
 
-def _require_directory(path: Path, label: str, *, private: bool = False) -> None:
-    """firm_paths.require_owner_directory, reporting a refusal as a FirmError."""
+def _private_directory(path: Path, label: str) -> None:
+    """``host_paths.private_directory``, reporting a refusal as a FirmError."""
     try:
-        require_owner_directory(path, label, private=private)
-    except ValueError as exc:
-        raise FirmError(str(exc)) from None
+        private_directory(path)
+    except (UnsafeDirectory, FileExistsError):
+        raise FirmError(
+            f"{label} must be a real, private, owner-only directory: {path}"
+        ) from None
 
 
 def _private_credential_exists(path: Path) -> bool:
@@ -294,10 +261,8 @@ def login_provider(
         temp_root = Path(tempfile.mkdtemp(prefix=f"firm-{provider}-login-"))
     else:
         temp_root = Path(state_directory).expanduser().absolute()
-        temp_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        _require_directory(temp_root, f"Setup state directory {temp_root}", private=True)
-        os.chmod(temp_root, 0o700)
+        _private_directory(temp_root, "Setup state directory")
         home = temp_root / "provider-home"
 
         def failed(cause: str, kept: str) -> FirmError:
@@ -305,8 +270,7 @@ def login_provider(
                 return FirmError(f"{cause}; run `firm login` again.")
             return FirmError(f"{cause}; {kept}")
 
-        home.mkdir(mode=0o700, exist_ok=True)
-        _require_directory(home, f"Setup state directory {home}", private=True)
+        _private_directory(home, "Setup state directory")
         if provider == "codex":
             environment, credential = _codex_environment(home)
         else:

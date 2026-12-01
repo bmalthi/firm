@@ -12,7 +12,7 @@ from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher, _MappingProviderPool
 from firm_runtime.store import OWNER, Store
 from firm_runtime.workspaces import sandbox_role_id
-from firm_sandbox import Organization
+from firm_sandbox import Organization, SandboxUnavailable
 
 # The shared fixture, bound here so pytest collects it for this module.
 system = dispatcher_test_support.system
@@ -235,7 +235,7 @@ def test_startup_workspace_failure_closes_admission(system, monkeypatch, already
         runtime.start()
 
     def fail(*args, **kwargs):
-        raise OSError("workspace guest is unreachable")
+        raise SandboxUnavailable("workspace guest is unreachable")
 
     monkeypatch.setattr(box.file_server, "provision", fail)
     with host(system) as dispatcher:
@@ -246,6 +246,70 @@ def test_startup_workspace_failure_closes_admission(system, monkeypatch, already
         assert not box.invocations
         assert dispatcher.tick() == []
         assert runtime.status()["state"] == "stopped"
+
+
+def test_a_start_that_fails_after_the_vms_booted_is_one_failed_step_of_the_host(
+    system, monkeypatch, capsys
+):
+    """A locked database in start is the start's one named failure, never the host's: the
+    host stays up with the booted VMs, shows the failure and forces a stop."""
+    import sqlite3
+
+    from firm_runtime.foreground import HostControl, _HostLoop
+    from firm_runtime.sandbox_dispatcher import StartFailed
+
+    runtime, box, _ = system
+    with host(system) as dispatcher:
+        def locked():
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(dispatcher, "reconcile", locked)
+        started = dispatcher.start
+        failures = []
+
+        def start():
+            try:
+                return started()
+            except StartFailed as exc:
+                failures.append(exc)
+                raise
+
+        monkeypatch.setattr(dispatcher, "start", start)
+        control = HostControl(dispatcher.stop)
+        loop = _HostLoop(runtime, box, dispatcher, SimpleNamespace(sample=lambda: None),
+                         control, wait_for_resume=True)
+        loop.start_pending = True
+        loop._step()
+        assert [str(failure) for failure in failures] == ["OperationalError: database is locked"]
+        assert box.live, "the VMs booted before the start failed"
+        assert loop.startup_failure == "Firm startup failed: OperationalError: database is locked"
+        assert "VM shutdown before allowing retry" in control.startup_error()
+        assert "Firm startup failed: OperationalError" in capsys.readouterr().out
+        assert runtime.status()["state"] == "stopping"
+        monkeypatch.undo()
+        dispatcher.tick()
+        assert runtime.status()["state"] == "stopped" and not box.live
+
+
+def test_a_stop_that_cannot_be_recorded_is_the_stops_one_named_failure(system, monkeypatch):
+    import sqlite3
+
+    from firm_runtime.sandbox_dispatcher import StopFailed
+
+    runtime, _, _ = system
+    with host(system) as dispatcher:
+        dispatcher.start()
+
+        def locked(force=False):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(runtime, "stop", locked)
+        with pytest.raises(StopFailed, match="OperationalError: database is locked"):
+            dispatcher.stop(force=True)
+        monkeypatch.undo()
+        assert runtime.status()["state"] == "running"
+        dispatcher.stop(force=True)
+        dispatcher.tick()
 
 
 @pytest.mark.parametrize("settle_stop", [False, True])
@@ -436,7 +500,7 @@ def test_a_failed_open_restores_hooks_and_releases_pool_and_locks(system, monkey
     with pytest.raises(RuntimeError, match="catalog unavailable"):
         failing.__enter__()
     assert _hooks(runtime) == before
-    assert failing._pool is None and failing._locks == [] and failing._hooks == []
+    assert failing._pool is None and failing._host_lock is None and failing._hooks == []
     monkeypatch.undo()
     with host(system) as dispatcher:
         dispatcher.start()

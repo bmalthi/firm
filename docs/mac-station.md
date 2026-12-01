@@ -117,6 +117,12 @@ drive rather than in a station's home. What a lease leaves where:
   the Linux VM's file server, at `org/<address>/work/captures/<UTC time>-<app>.png` on
   the drive; it outlives the lease like any other work there. The helper writes no file.
 
+The lease holds its station's lock from the start of acquire until its release has run.
+Each of these is made under that lock, and so is the runtime's own record of the grant,
+the last step. A step that fails is undone before the lock is let go: once the record
+and marker exist, by the same verified release described below, which keeps them if it
+does not come out clean. The role's call then fails with the step's own error.
+
 The image's sshd block for the `firmstations` group allows public-key authentication
 only, no forwarding of any kind, a TTY, `AuthorizedKeysFile /etc/ssh/firm-lease-keys/%u`
 and `ForceCommand /usr/local/libexec/firm-lease-shell`. The wrapper sets `PATH` to
@@ -150,6 +156,9 @@ When a role calls `mac_release` (or its activation ends), the sandbox runs a str
 2. **Stop apps, simulators, and background work:** Run helper `release`, shut down and delete the station's Simulator device sets (`simctl`), boot out non-baseline `launchd` services/LaunchAgents/crontabs, and kill any remaining station processes not in the pre-lease baseline.
 3. **Unmount & reclaim:** Unmount `~/drive` and run `station-reclaim` (which refuses to run if `~/drive` is still mounted) to wipe `~/scratch`, `$TMPDIR`, and Xcode/Library caches.
 4. **Verify all 4 checks (`access_revoked`, `work_stopped`, `drive_detached`, `desktop_usable`):** Run a fresh helper preflight and final assessment, copy the command log to `durable/mac/stations/<n>/leases/<lease_id>.log`, and clear `mac-station-dirty` only if every check is verified clean.
+
+An SSH session that will not end fails both `access_revoked` and `work_stopped`: it is
+a way into the station and a station process outside the baseline.
 
 For `work_stopped`, the cleanup
 report records every tolerated process with its service and definition path (an
@@ -307,10 +316,15 @@ against the last lease's baseline, closing a leftover lease tunnel as part of
 marker and the record only when all four hold and the reclaim itself was confirmed. A
 failed check, or an unconfirmed reclaim, leaves everything in place. A failed read
 appears in the structured checks with its error, including a lost verification RPC;
-it does not hide the checks that could be read. A lease that was
+it does not hide the checks that could be read. Recovery's reclaim comes after its
+verification, so a reclaim that finds the drive mounted again fails `drive_detached`:
+it is the newest reading of the drive. (A release reads the drive after its reclaim,
+so there such a refusal is only evidence in `reclaim`.) A lease that was
 never released — a host process killed mid-lease — still holds its key and its mount,
-so recovery refuses it; release the lease by its ID first (the acceptance tools do this
-through `Sandbox.mac_release`), then recover if the station is still dirty. Replace the
+and recovery removes neither, so it is never clean and its result says so. The runtime
+releases such a lease on its next tick; without the runtime, run
+`mac-session-reset --station N`, which gives a retained lease the release's cleanup,
+then recover if the station is still dirty. Replace the
 firm when cleanup cannot be verified. The runtime records the station recovered on its
 next tick and answers every role whose `mac_acquire` was waiting on recovery, so a
 `firm requests grant` is not needed for those; it is still enough on its own.

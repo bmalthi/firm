@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from firm_sandbox.firm_paths import validate_firm_directories
+from firm_sandbox.firm_paths import FirmDirectory
 
 from .errors import AuthError, FirmError
 from .schema import SCHEMAS
@@ -121,20 +121,19 @@ class Store:
 
     def __init__(
         self,
-        path: str | Path,
+        firm: FirmDirectory,
         *,
         clock: Callable[[], float] = time.time,
     ):
-        absolute = Path(path).expanduser().absolute()
-        # Firm databases live in durable/. Standalone runtime stores use their
-        # containing directory as the firm root. Ownership checks run
-        # before mkdir, SQLite, WAL, schema, or secret writes below.
-        firm_directory = (
-            absolute.parent.parent if absolute.parent.name == "durable" else absolute.parent
-        )
-        validate_firm_directories(firm_directory)
-        self._require_regular_database_path(absolute)
-        self._initialize(absolute, clock)
+        """The database of the firm in ``firm``.
+
+        Whatever of the firm directory is missing is made owner-only first, before
+        SQLite, WAL, schema or secret writes below. It is kept as ``directory``: the
+        firm the database belongs to is the one its execution host serves.
+        """
+        self.directory = FirmDirectory(firm.root, create=True)
+        self._require_regular_database_path(self.directory.database)
+        self._initialize(self.directory.database, clock)
 
     @staticmethod
     def _require_regular_database_path(path: Path) -> None:
@@ -149,7 +148,6 @@ class Store:
 
     def _initialize(self, absolute: Path, clock: Callable[[], float]) -> None:
         self.path = absolute.resolve()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.clock = clock
         self._connection: ContextVar[_TxState | None] = ContextVar(
             f"firm_connection_{id(self)}", default=None
@@ -168,10 +166,16 @@ class Store:
     def scratch(
         cls, path: str | Path, *, clock: Callable[[], float] = time.time
     ) -> "Store":
-        """Open disposable standalone state for tests and developer examples."""
+        """Open disposable standalone state for tests and developer examples.
+
+        Its directory is made if missing and never checked: scratch state is no firm's,
+        so it has no ``directory`` and no execution host serves it.
+        """
         absolute = Path(path).expanduser().absolute()
+        absolute.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         cls._require_regular_database_path(absolute)
         store = cls.__new__(cls)
+        store.directory = None
         store._initialize(absolute, clock)
         return store
 

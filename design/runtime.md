@@ -69,12 +69,21 @@ these layers, lowest first; a module imports only from its own layer or the ones
 1. **Foundations:** `errors`, `schema` (the database DDL), `store`, `prompt_resources`,
    `addresses`, `tool_catalog`, `role_output`, `provider_contract`, `provider_definitions`,
    `response_limits`, `disk_policy`, `execution_activity`, `scheduling`, `analysis_history`
-   (the event log), `notify`, `hosting`.
+   (the event log), `notify`, `hosting`, `loopback` (the host's HTTP to its own servers:
+   no proxy, no redirect).
 2. **Guest payload:** `guest/` (`guest_support`, `credential_mirror`, `github_credential`,
    `llm_cli`, `agy_launch`, `claude_launch`, `codex_launch`). The host copies these files
-   into the VM; they import only the standard library and `guest_support`.
-3. **Credentials:** `credential_files`, then `claude_auth`, `codex_auth`, `agy_auth`, then
-   `oauth_auth`, then `credential_store`.
+   into the VM; they import only the standard library and `guest_support`, which holds
+   `call_host`, the guest's one client for calls to the host's gateway (no proxy, no
+   redirect). `guest_support` in turn reads JSON only through the sandbox package's
+   `strict_json`, the one decoder and emitter of untrusted JSON (`json_value`,
+   `json_prefix`, `json_objects`, `json_text` and the typed accessors) that both packages
+   and the guest share. `guest.support_files()` names the two helpers; every spec that
+   stages a guest script stages them beside it, and the guest loads each by path.
+3. **Credentials:** `remote_http` (the host's HTTP to other services, GitHub and OAuth
+   included: the owner's proxy settings, no redirect, two named errors), then
+   `credential_files`, then `claude_auth`, `codex_auth`, `agy_auth`, then `oauth_auth`,
+   then `credential_store`.
 4. **Domain services:** `workspaces`, `discovery`, `appointments`, `guidance`,
    `prompt_assembly`, `requests`, `telemetry`, `summary_context`, `summaries`,
    `summary_runner`, `inbox_context`, `accounts`, `github_app`, `hosts`, `reminders`,
@@ -97,8 +106,9 @@ these layers, lowest first; a module imports only from its own layer or the ones
 
 `packages/firm-runtime/tests/test_layering.py` guards the parts that can be checked from
 source: the import graph, function-level imports included, has no cycle; the `guest/`
-modules import only the standard library and `guest_support`; and the runtime imports
-only the sandbox package's declared surface. The layer order itself is a reading aid,
+modules import only the standard library and `guest_support`, which alone imports
+`strict_json`, itself standard library only; and the runtime imports only the sandbox
+package's declared surface. The layer order itself is a reading aid,
 not a test.
 
 ---

@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from firm_runtime import accounts
 from firm_runtime.cli import main
 from firm_runtime.onboarding import generated_files
 
@@ -29,9 +28,8 @@ def test_examples_have_mandates():
 def test_example_mandate_initializes_with_starter_configuration(
     tmp_path, monkeypatch, capsys, provider, mandate
 ):
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "credentials")
     directory = tmp_path / f"2026-09-22_{mandate.parent.name}"
-    directory.mkdir()
+    directory.mkdir(mode=0o700)  # Owner-only, as installation.md has the owner make it.
     files = generated_files(directory, provider, mandate.read_text())
     for name in ("firm.toml", "mandate.md"):
         path = directory / name

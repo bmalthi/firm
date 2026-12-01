@@ -2,7 +2,7 @@ import hashlib
 import json
 
 import pytest
-from runtime_test_support import local_runner, make_runtime
+from runtime_test_support import make_runtime
 
 from firm_runtime.discovery import (
     MAX_DISCOVERY_BYTES,
@@ -17,6 +17,7 @@ from firm_runtime.store import OWNER, Store, encoded
 from firm_runtime.workspaces import grants_for, provision_runtime_role
 from firm_sandbox import Config, Layout
 from firm_sandbox.file_server import FileServer
+from firm_sandbox.linux_stand_in import local_runner
 
 CONFIG = {
     "max_active": 4,
@@ -248,7 +249,13 @@ def test_unsigned_cursors_still_bind_the_view_actor_and_position(tmp_path):
             runtime.discovery.find_roles(FOUNDER_ID, "", limit=1, cursor=forged(offset=offset))
     with pytest.raises(FirmError, match="no longer matches"):
         runtime.discovery.find_roles(FOUNDER_ID, "", limit=1, cursor=forged(actor=OWNER))
-    for bad in (cursor + "=", cursor + ".sig", "not base64!"):
+    hostile = [
+        b"[" * 3000 + b"]" * 3000,  # Past the interpreter's depth: was RecursionError.
+        b'{"offset": 0, "offset": 1}',
+        b'{"offset": NaN}',
+    ]
+    for bad in (cursor + "=", cursor + ".sig", "not base64!",
+                *(base64.urlsafe_b64encode(raw).rstrip(b"=").decode() for raw in hostile)):
         with pytest.raises(FirmError, match="invalid discovery continuation"):
             runtime.discovery.find_roles(FOUNDER_ID, "", limit=1, cursor=bad)
 

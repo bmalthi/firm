@@ -399,7 +399,7 @@ GUEST_PROBE = '''import importlib.abc, json, runpy, sys
 from pathlib import Path
 class RefuseHost(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname == "firm_runtime" or fullname.startswith("firm_runtime."):
+        if fullname.partition(".")[0] in ("firm_runtime", "firm_sandbox"):
             raise AssertionError("guest imported host package")
 sys.meta_path.insert(0, RefuseHost())
 root = Path(sys.argv[1])
@@ -409,18 +409,17 @@ for name in sorted(path.name for path in root.iterdir()):
         module = runpy.run_path(str(root / name))
         helper = module["guest_support"]
         settings = helper.agy_settings("tool_free")
-        results[name] = [helper.safe_http_code(404), settings["toolPermission"]]
-assert not any(n == "firm_runtime" or n.startswith("firm_runtime.") for n in sys.modules)
+        decoded = helper.strict_json.json_object('{"a":1,"a":2}')
+        results[name] = [helper.safe_http_code(404), settings["toolPermission"], decoded]
+assert not any(n.partition(".")[0] in ("firm_runtime", "firm_sandbox") for n in sys.modules)
 print(json.dumps(results))
 '''
 
 
-def test_every_spec_stages_guest_support_and_launchers_load_it_without_the_host(
+def test_every_spec_stages_the_guest_helpers_and_launchers_load_them_without_the_host(
     real_provider, tmp_path
 ):
-    from pathlib import Path
-
-    from firm_runtime.guest import guest_support
+    from firm_runtime.guest import support_files
     from firm_runtime.llm_service import LlmService
 
     name, adapter, _, _ = real_provider
@@ -441,13 +440,14 @@ def test_every_spec_stages_guest_support_and_launchers_load_it_without_the_host(
         Layout(),
     )
     _env, llm_secrets, _ = LlmService.launch_settings("http://firm.local/llm")
-    helper = Path(guest_support.__file__).read_bytes()
-    for spec in (role, summary):
-        assert spec.secrets["guest-support"] == helper
+    helpers = support_files()
+    assert set(helpers) == {"guest-support", "strict-json"}
+    for secrets in (role.secrets, summary.secrets, llm_secrets):
+        assert {name: secrets[name] for name in helpers} == helpers
     guest = tmp_path / "guest"
     guest.mkdir()
     for staged, data in {**role.secrets, **llm_secrets}.items():
-        if staged.endswith("-launcher") or staged in {"llm-cli", "guest-support"}:
+        if staged.endswith("-launcher") or staged == "llm-cli" or staged in helpers:
             (guest / staged).write_bytes(data)
     result = subprocess.run(
         [sys.executable, "-I", "-S", "-c", GUEST_PROBE, str(guest)],
@@ -455,7 +455,8 @@ def test_every_spec_stages_guest_support_and_launchers_load_it_without_the_host(
     )
     loaded = json.loads(result.stdout)
     assert set(loaded) == {f"{name}-launcher", "llm-cli"}
-    assert all(value == ["http_404", "strict"] for value in loaded.values())
+    # The staged decoder is the strict one: a duplicate key is no object.
+    assert all(value == ["http_404", "strict", None] for value in loaded.values())
 
 
 def test_reset_timestamps_are_bounded_like_relative_delays(monkeypatch):
@@ -716,9 +717,10 @@ def test_an_overflowing_retry_wait_is_ignored_not_raised(name):
 
 
 def test_bounded_numbers_refuse_integers_too_large_for_a_float():
-    from firm_runtime.provider_contract import _bounded_number, reset_at, retry_after_seconds
+    from firm_runtime.provider_contract import reset_at, retry_after_seconds
+    from firm_sandbox.strict_json import number
 
-    assert _bounded_number(10**400) is None
+    assert number({"n": 10**400}, "n") is None
     assert retry_after_seconds({"retry_after": 10**400, "retry_after_ms": 10**400}) is None
     assert reset_at({"reset_at": 10**400}) is None
 

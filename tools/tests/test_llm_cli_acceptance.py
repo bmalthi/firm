@@ -3,16 +3,12 @@
 from __future__ import annotations
 
 import json
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from firm_sandbox import RunSpec
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "acceptance"))
-import llm_cli as llm_cli_acceptance  # noqa: E402
+from tools.acceptance import llm_cli as llm_cli_acceptance
 
 
 def _source(provider="claude", max_active=2):

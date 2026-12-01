@@ -1,20 +1,27 @@
 """Execution host for real sandbox invocations, with durable ownership and reconciliation."""
 
-import fcntl
 import json
 import logging
 import math
 import os
 import shlex
 import sqlite3
-import subprocess
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import Protocol
 
-from firm_sandbox import Run, Sandbox
+from firm_sandbox import (
+    RequestRefused,
+    Run,
+    RunUnsettled,
+    Sandbox,
+    SandboxError,
+    SandboxUnavailable,
+)
+from firm_sandbox.firm_paths import HOST_LOCK
+from firm_sandbox.locking import LockBusy, hold
 
 from .errors import FirmError
 from .execution_activity import DEFAULT_IDLE_TIMEOUT, record_activity
@@ -43,6 +50,52 @@ from .workspaces import (
 LOGGER = logging.getLogger(__name__)
 RUN_JOURNAL_RETENTION = 7 * 24 * 60 * 60  # A week for postmortems; host history is permanent.
 RUN_JOURNAL_SWEEP_INTERVAL = 60 * 60
+# What recording a run's telemetry raises when the store refuses the reading (out of
+# range, not encodable) or cannot write it.
+STORE_REFUSALS = (TypeError, ValueError, OverflowError, sqlite3.Error)
+
+
+class HostStepFailed(FirmError):
+    """One of the host loop's steps failed; the subclass says which.
+
+    Whatever a step meets (a sandbox that stops answering, a locked database, a run
+    whose settlement raised) is the step's failure, never the host's: the loop reports
+    it and goes on with the firm's VMs still under its control. The message is the
+    step's failure, which is also its cause.
+    """
+
+    @classmethod
+    def of(cls, failure: Exception):
+        text = str(failure) if isinstance(failure, FirmError) else (
+            f"{type(failure).__name__}: {failure}"
+        )
+        error = cls(text)
+        for note in getattr(failure, "__notes__", ()):
+            error.add_note(note)
+        return error
+
+
+class TickFailed(HostStepFailed):
+    """One pass of the execution host failed; the next pass retries what it could not do.
+
+    The only failure ``SandboxDispatcher.tick`` raises. The message is the pass's first
+    failure; the note says how many more there were.
+    """
+
+
+class StartFailed(HostStepFailed):
+    """The firm did not start; the only failure ``SandboxDispatcher.start`` raises.
+
+    The firm's VMs may have booted before it failed, so the host forces a stop and
+    waits for VM shutdown before it allows another start.
+    """
+
+
+class StopFailed(HostStepFailed):
+    """A stop could not be recorded; the only failure ``SandboxDispatcher.stop`` raises.
+
+    The firm's state is as it was, admission included, and the stop may be asked again.
+    """
 
 
 def _offered_catalog(catalog: list[dict], capabilities: dict) -> list[dict]:
@@ -129,7 +182,7 @@ class SandboxDispatcher:
         # Runtime collaborators pointed at this sandbox while the host is open, as
         # (owner, attribute, previous value, installed value), restored on release.
         self._hooks: list[tuple[object, str, object, object]] = []
-        self._locks = []
+        self._host_lock = None
         self._launches: dict[str, Future] = {}
         # Last streamed allowance event recorded per activation; a quiet run must
         # not re-record an older reading over a concurrent run's newer one.
@@ -147,23 +200,16 @@ class SandboxDispatcher:
         self._probe_failed = False
 
     def __enter__(self):
-        if self._locks:
+        if self._host_lock is not None:
             raise FirmError("dispatcher is already open")
+        # One host per firm: held in the firm's lock directory for the host's life. A
+        # dispatcher refused the lock acquired nothing, so it has nothing to release;
+        # the runtime's Mac calls and GitHub tokens belong to the host that holds it.
         try:
-            for path in (
-                self.runtime.store.path.with_suffix(".host.lock"),
-                self.sandbox.config.locks / "runtime-owner.lock",
-            ):
-                # The firm lock directory also holds the sandbox's lifecycle lock,
-                # which requires it to be owner-only.
-                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                handle = path.open("a")
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as exc:
-                    handle.close()
-                    raise FirmError("another execution host owns this firm or sandbox") from exc
-                self._locks.append(handle)
+            self._host_lock = hold(self.sandbox.config.locks, HOST_LOCK, timeout=0)
+        except LockBusy:
+            raise FirmError("another execution host owns this firm") from None
+        try:
             with self.runtime.store.transaction() as db:
                 config = self.runtime.store.config(db)
                 existing = db.execute("SELECT * FROM execution_host WHERE singleton=1").fetchone()
@@ -211,8 +257,8 @@ class SandboxDispatcher:
             )
             self._tool_catalog = role_tool_catalog(self.runtime)
             self.runtime.mac.open(
-                acquire=lambda employee_id, activation_id: self.sandbox.mac_acquire(
-                    sandbox_role_id(employee_id), activation_id
+                acquire=lambda employee_id, activation_id, *, commit: self.sandbox.mac_acquire(
+                    sandbox_role_id(employee_id), activation_id, commit=commit
                 ),
                 release=self.sandbox.mac_release,
                 status=self.sandbox.mac_status,
@@ -267,7 +313,7 @@ class SandboxDispatcher:
         db.execute("UPDATE execution_host SET infrastructure_state='stopped' WHERE singleton=1")
 
     def _require_open(self):
-        if not self._locks:
+        if self._host_lock is None:
             raise FirmError("execution host must own the firm and sandbox")
 
     def _infrastructure_state(self, value: str):
@@ -310,6 +356,17 @@ class SandboxDispatcher:
             )
 
     def start(self):
+        """Boot the firm's VMs and open admission; whatever fails is raised as ``StartFailed``.
+
+        A start that fails after the VMs booted leaves the infrastructure ``unknown``,
+        so the host forces a stop and confirms VM shutdown before another start.
+        """
+        try:
+            return self._start()
+        except Exception as exc:
+            raise StartFailed.of(exc) from exc
+
+    def _start(self):
         from .guidance import catalog  # noqa: PLC0415 - tests patch guidance.catalog
 
         catalog()
@@ -329,12 +386,14 @@ class SandboxDispatcher:
                 # The runtime is the record of the owner's grants; a restarted firm keeps
                 # them. Roles never run against a policy that differs from the record.
                 self.runtime.hosts.push()
-            except (OSError, RuntimeError, ValueError) as exc:
-                # Runs adopted from before a host restart are still executing under a
-                # policy that is not the record; nothing may keep running past this.
+            except (SandboxError, sqlite3.Error) as exc:
+                # The sandbox did not take the record, or the record could not be read
+                # under the write lock. Runs adopted from before a host restart are still
+                # executing under a policy that is not the record; nothing may keep
+                # running past this.
                 try:
                     self.sandbox.down(force=True)
-                except (OSError, RuntimeError, subprocess.SubprocessError):
+                except SandboxError:
                     LOGGER.exception("Could not power off the firm VMs after a failed start")
                 raise FirmError(
                     f"the owner's granted hosts could not be applied to the sandbox: {exc}; "
@@ -388,7 +447,7 @@ class SandboxDispatcher:
     def _preflight(self):
         """Report newly observed local setup failures without spamming every tick."""
         report = self.providers.preflight()
-        firm = shlex.quote(str(self.runtime.store.path.parent.parent))
+        firm = shlex.quote(str(self.sandbox.config.root))
         failures = frozenset(
             (failure["scope"], failure["dependency"], failure["code"])
             for failure in report.get("failures", [])
@@ -433,8 +492,57 @@ class SandboxDispatcher:
                 self.runtime.llm_service.sweep_expired(db, self.runtime.store.clock())
 
     def reconcile(self):
-        """Reattach matching runs. Missing runs count as exited only after a healthy inventory."""
+        """Observe the sandbox, settle each run, then do the firm-wide duties.
+
+        Missing runs count as exited only after a healthy inventory. Each run settles on
+        its own: one that cannot (an unconfirmed stop or cleanup, or anything else its
+        settlement raises) is held as stuck while the others are still polled, except
+        that a sandbox which stops answering ends the polling, since no further run can
+        be observed. Whatever happened, the firm-wide duties run, so ended activations
+        free their Mac lease and GitHub tokens; then the first failure is raised.
+        """
         self._require_open()
+        failures = []
+        inventory = None
+        try:
+            inventory = self._observe()
+            self._settle_runs(inventory, failures)
+        except Exception as exc:
+            failures.append(exc)
+        duties = [self._finish_orphans]
+        if inventory is not None:
+            duties.append(lambda: self._prune_run_journals(inventory))
+        duties += [self.runtime.mac.refresh, self.runtime.github.settle]
+        self._perform(duties, failures)
+        self._raise_first(failures)
+        return inventory
+
+    @staticmethod
+    def _perform(duties, failures):
+        """Run every duty in order; one that fails is recorded and never skips the next."""
+        for duty in duties:
+            try:
+                duty()
+            except Exception as exc:
+                failures.append(exc)
+
+    @staticmethod
+    def _raise_first(failures):
+        if failures:
+            first = failures[0]
+            if len(failures) > 1:
+                first.add_note(
+                    f"{len(failures) - 1} more failure(s) in this pass: "
+                    + "; ".join(f"{type(exc).__name__}: {exc}" for exc in failures[1:])
+                )
+            raise first
+
+    def _observe(self):
+        """The sandbox's inventory, with summary runs reconciled against it.
+
+        Raises before any run is settled when execution this firm did not register is
+        active, since no run in that inventory can then be trusted to be this firm's.
+        """
         self._sweep_expired_llm_runs()
         ingest_public_profiles(
             self.runtime.store,
@@ -466,38 +574,50 @@ class SandboxDispatcher:
                 active_summaries | summary_protected,
                 candidate_ids=summary_candidates,
             )
-        records = self._records()
-        hard_stopping = self.runtime.status()["state"] == "stopping"
-        registered = {r["run_id"] for r in records} | {r["run_id"] for r in summary_records}
+        registered = {r["run_id"] for r in self._records()}
+        registered |= {r["run_id"] for r in summary_records}
         for run_id, (_run, info) in inventory.items():
             if run_id not in registered and info["running"]:
                 raise FirmError("sandbox has active execution not registered to this firm")
-        # One run that cannot settle yet (an unconfirmed cleanup or stop) must not leave
-        # the runs after it unpolled; the tick still fails once all were tried.
-        stuck = None
-        for row in records:
-            entry = inventory.get(row["run_id"])
-            if row["state"] not in {"admitted", "running"}:
-                if entry is not None and entry[1]["running"]:
-                    raise FirmError("a completed activation still has active sandbox execution")
-                continue
-            # A hard stop may act on a deterministically identified run even
-            # while its sandbox call is unresolved. Keep the Future reservation
-            # until it resolves so the VM cannot shut down ahead of a late create.
-            if row["activation_id"] in self._launches and (
-                entry is None or not (hard_stopping or row["stop_cause"] == "owner_stop")
-            ):
-                continue
-            if entry is None:
-                self._missing(row)
-            else:
-                run, info = entry
-                try:
-                    self._save_run(row["activation_id"], run)
-                    self._poll_run(row, run, info)
-                except FirmError as exc:
-                    stuck = stuck or exc
-        # Crash between admission and creation of a launch record has no external process.
+        return inventory
+
+    def _settle_runs(self, inventory, failures):
+        """Settle each registered run against ``inventory``; record what could not settle."""
+        hard_stopping = self.runtime.status()["state"] == "stopping"
+        for row in self._records():
+            try:
+                self._settle_run(row, inventory.get(row["run_id"]), hard_stopping)
+            except SandboxUnavailable as exc:
+                failures.append(exc)
+                return  # Nothing more of any run can be observed in this pass.
+            except Exception as exc:
+                failures.append(exc)
+
+    def _settle_run(self, row, entry, hard_stopping):
+        if row["state"] not in {"admitted", "running"}:
+            if entry is not None and entry[1]["running"]:
+                raise FirmError("a completed activation still has active sandbox execution")
+            return
+        # A hard stop may act on a deterministically identified run even
+        # while its sandbox call is unresolved. Keep the Future reservation
+        # until it resolves so the VM cannot shut down ahead of a late create.
+        if row["activation_id"] in self._launches and (
+            entry is None or not (hard_stopping or row["stop_cause"] == "owner_stop")
+        ):
+            return
+        if entry is None:
+            self._missing(row)
+            return
+        run, info = entry
+        self._save_run(row["activation_id"], run)
+        self._poll_run(row, run, info)
+
+    def _finish_orphans(self):
+        """End activations admitted without a launch record: no process was ever started.
+
+        During a hard stop that is the owner's stop, as for a run gone with its VM;
+        otherwise a crash left them.
+        """
         with self.runtime.store.read() as db:
             orphans = [
                 r[0]
@@ -506,12 +626,11 @@ class SandboxDispatcher:
                     "AND activation_id NOT IN (SELECT activation_id FROM sandbox_runs)"
                 )
             ]
+        stopping = self.runtime.status()["state"] == "stopping"
         for aid in orphans:
-            self.runtime.finish(aid, "interrupted", category="host_restart")
-        self._prune_run_journals(inventory)
-        if stuck is not None:
-            raise stuck
-        return inventory
+            self.runtime.finish(
+                aid, "interrupted", category="owner_stop" if stopping else "host_restart"
+            )
 
     def _record_settlement(self, run, info):
         with self.runtime.store.transaction() as db:
@@ -570,8 +689,11 @@ class SandboxDispatcher:
                     self._record_usage(row["activation_id"], info.get("usage"))
                 self._record_settlement(run, info)
                 self.sandbox.remove(run)
-            except Exception as exc:
-                # Whatever an old journal's log or a failed write raises, the journal is
+            except SandboxUnavailable:
+                LOGGER.warning("Run journal sweep deferred: the sandbox stopped answering")
+                break
+            except (RequestRefused, *STORE_REFUSALS) as exc:
+                # A journal the guest will not remove, or a record the store refused, is
                 # kept for a later sweep; it never fails the tick that found it.
                 LOGGER.warning("Run journal %s retained (%s)", run_id, type(exc).__name__)
             finally:
@@ -600,6 +722,11 @@ class SandboxDispatcher:
         return self.providers.for_session(row["session_id"])
 
     def _remember_session(self, row, parsed):
+        """Record the run's native conversation; False when the session already holds another.
+
+        The role writes the log the ID comes from, so a mismatch is that run's own
+        failure, never an error of the tick collecting it.
+        """
         native = parsed.provider_session_id
         if native:
             with self.runtime.store.transaction() as db:
@@ -610,66 +737,41 @@ class SandboxDispatcher:
                     row["execution_profile"],
                     native,
                 ):
-                    raise FirmError("provider resumed a different conversation")
+                    return False
                 db.execute(
                     "INSERT OR IGNORE INTO provider_sessions VALUES(?,?,?)",
                     (row["session_id"], row["execution_profile"], native),
                 )
+        return True
 
     def _parse_result(self, row, logs, exit_code):
-        """The run's outcome as its provider reads it; an unreadable log fails only this run.
+        """The run's outcome as its provider reads it.
 
-        The role writes the log, so whatever a parser raises on it becomes an ordinary
-        ``invalid_output`` failure of that run, never an error of the tick collecting it.
+        The provider's parsers are total over any log a role can write: a log they cannot
+        read is an ordinary failed result of that run. A run whose provider binding is
+        gone (its profile removed from the configuration) cannot be read at all; that is
+        the firm's configuration, not the role's output, so it raises and the run is
+        held unsettled until the owner restores the profile, rather than failed and
+        charged to the role.
         """
-        try:
-            return self._provider(row).parse_result(logs, exit_code)
-        except Exception as exc:
-            LOGGER.warning(
-                "Result for %s unreadable (%s)", row["activation_id"], type(exc).__name__
-            )
-            return ProviderResult(
-                None,
-                False,
-                None,
-                ProviderError(
-                    kind="invalid_output",
-                    category="unknown",
-                    message="The provider log could not be read",
-                    exit_code=exit_code,
-                ),
-            )
+        return self._provider(row).parse_result(logs, exit_code)
 
     def _observe_usage(self, row, logs, *, historical=False, strict=False):
         provider = self._provider(row)
-        # Advisory telemetry must not fail otherwise valid role execution: a log the
-        # parser cannot read, or a reading the store refuses, leaves usage unrecorded.
+        # Advisory telemetry must not fail otherwise valid role execution: a reading the
+        # store refuses leaves usage unrecorded.
+        usage = provider.parse_usage(logs)
         try:
-            usage = provider.parse_usage(logs)
-        except Exception as exc:
-            if strict:
+            self.runtime.record_usage(row["activation_id"], usage, historical=historical)
+        except STORE_REFUSALS as exc:
+            if strict or isinstance(exc, FirmError):
                 raise
-            LOGGER.warning("Usage for %s unreadable (%s)", row["activation_id"], type(exc).__name__)
-        else:
-            try:
-                self.runtime.record_usage(row["activation_id"], usage, historical=historical)
-            except (TypeError, ValueError, OverflowError, sqlite3.Error) as exc:
-                if strict or isinstance(exc, FirmError):
-                    raise
-                LOGGER.warning(
-                    "Usage for %s not recorded (%s)", row["activation_id"], type(exc).__name__
-                )
+            LOGGER.warning(
+                "Usage for %s not recorded (%s)", row["activation_id"], type(exc).__name__
+            )
         if historical:
             return  # Old journal windows must never become fresh subscription readings.
-        try:
-            reading = provider.parse_subscription(logs)
-        except Exception as exc:
-            LOGGER.warning(
-                "Subscription reading for %s unreadable (%s)",
-                row["activation_id"],
-                type(exc).__name__,
-            )
-            return
+        reading = provider.parse_subscription(logs)
         aid = row["activation_id"]
         if reading is None or self._subscription_events.get(aid) == reading.event_id:
             return
@@ -683,7 +785,7 @@ class SandboxDispatcher:
                     status=reading.status,
                     warning=reading.warning,
                 )
-            except (TypeError, ValueError, OverflowError, sqlite3.Error) as exc:
+            except STORE_REFUSALS as exc:
                 if strict or isinstance(exc, FirmError):
                     raise
                 LOGGER.warning(
@@ -698,13 +800,17 @@ class SandboxDispatcher:
         same moment as ``info["running"]``, so a size equal to what is already
         buffered means nothing new was written and costs no call at all. A run's
         log only ever grows.
+
+        ``None`` when the guest refused this one run's log: the next pass reads it
+        again. A sandbox that does not answer is raised, which ends the pass, as for
+        any other call.
         """
         buffer = self._logs.setdefault(row["activation_id"], bytearray())
         size = info["log_bytes"]
         if size > len(buffer):
             try:
                 buffer.extend(self.sandbox.logs(run, offset=len(buffer), until=size))
-            except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            except RequestRefused as exc:
                 LOGGER.warning(
                     "Log snapshot unavailable for %s (%s)", run.run_id, type(exc).__name__
                 )
@@ -740,20 +846,12 @@ class SandboxDispatcher:
 
     def _record_tool_calls(self, row, logs, *, strict=False):
         """Tally what the period called, from the log this collection already holds."""
-        provider = self._provider(row)
-        # A changed provider log shape or a failed write leaves the period unmeasured,
-        # which coverage reports; it must not fail an otherwise valid role execution or
-        # the tick collecting it.
-        try:
-            tally = provider.parse_tool_calls(logs)
-        except Exception as exc:
-            if strict:
-                raise
-            LOGGER.warning("Tool calls for %s not recorded: %s", row["activation_id"], exc)
-            return
+        # A failed write leaves the period unmeasured, which coverage reports; it must not
+        # fail an otherwise valid role execution or the tick collecting it.
+        tally = self._provider(row).parse_tool_calls(logs)
         try:
             self.runtime.record_tool_calls(row["activation_id"], tally)
-        except (TypeError, ValueError, OverflowError, sqlite3.Error) as exc:
+        except STORE_REFUSALS as exc:
             if strict or isinstance(exc, FirmError):
                 raise
             LOGGER.warning("Tool calls for %s not recorded: %s", row["activation_id"], exc)
@@ -782,8 +880,22 @@ class SandboxDispatcher:
         if logs is not None:
             self._observe_usage(row, logs)
             self._record_tool_calls(row, logs)
-        if parsed is not None:
-            self._remember_session(row, parsed)
+        conflict = parsed is not None and not self._remember_session(row, parsed)
+        if conflict:
+            # A log naming a conversation other than the session's fails this run and
+            # discards the session, so the next period starts a fresh conversation.
+            parsed = ProviderResult(
+                None,
+                False,
+                None,
+                ProviderError(
+                    kind="invalid_output",
+                    category="unknown",
+                    message="The provider log names a different conversation",
+                    exit_code=info.get("exit_code"),
+                    code="resume_id_mismatch",
+                ),
+            )
         # A run can finish its work in the instant between the last refresh and the stop:
         # it then exited by itself, successfully, and the claim does not make that a timeout.
         completed = (
@@ -798,6 +910,7 @@ class SandboxDispatcher:
                 "interrupted",
                 category="owner_stop",
                 check_provider_session=True,
+                discard_session=conflict,
             )
         elif row["stop_cause"] == "timeout" and not completed:
             self.runtime.finish(
@@ -805,8 +918,9 @@ class SandboxDispatcher:
                 "failed",
                 failure="execution inactivity timeout expired",
                 check_provider_session=True,
+                discard_session=conflict,
             )
-        elif parsed is not None and getattr(parsed, "interrupted", False):
+        elif parsed is not None and parsed.interrupted:
             self.runtime.finish(
                 row["activation_id"],
                 "interrupted",
@@ -828,11 +942,12 @@ class SandboxDispatcher:
                 row["activation_id"],
                 "failed",
                 failure=failure,
-                failure_code=getattr(parsed.error, "code", None),
+                failure_code=parsed.error.code if parsed.error else None,
                 category=category,
                 retry_after=retry_at,
                 check_provider_session=True,
-                discard_session=(self._provider(row).name == "agy" and kind == "result_error"),
+                discard_session=conflict
+                or (self._provider(row).name == "agy" and kind == "result_error"),
             )
         self._forget_log(row["activation_id"])
 
@@ -854,37 +969,48 @@ class SandboxDispatcher:
 
     def _provider_failure(self, parsed):
         """A failed result's kind, category, retry time and bounded failure text."""
-        kind = parsed.error.kind if parsed.error else "invalid_output"
-        category = getattr(parsed.error, "category", "unknown") if parsed.error else "unknown"
-        retry_at = getattr(parsed.error, "reset_at", None)
-        retry_seconds = getattr(parsed.error, "retry_after_seconds", None)
-        if retry_seconds is not None:
-            retry_at = max(retry_at or 0, self.runtime.store.clock() + retry_seconds)
+        error = parsed.error
+        if error is None:
+            return "invalid_output", "unknown", None, "provider: invalid_output"
+        retry_at = error.reset_at
+        if error.retry_after_seconds is not None:
+            retry_at = max(retry_at or 0, self.runtime.store.clock() + error.retry_after_seconds)
         # Raw provider text can contain secrets. Persist only the bounded
         # classification, plus the bounded provider code and configured model
         # when the adapter supplied them - e.g. "provider: result_error
         # not_found_error model=claude-x" names exactly what was rejected.
-        failure = f"provider: {kind}"
-        if code := getattr(parsed.error, "code", None):
-            failure += f" {code}"
-        if model := getattr(parsed.error, "model", None):
-            failure += f" model={model}"
-        return kind, category, retry_at, failure
+        failure = f"provider: {error.kind}"
+        if error.code:
+            failure += f" {error.code}"
+        if error.model:
+            failure += f" model={error.model}"
+        return error.kind, error.category, retry_at, failure
+
+    def _stop(self, run, failure):
+        """Stop the run; a stop or cleanup the guest did not confirm leaves only it stuck.
+
+        ``RunUnsettled`` is this run's state, raised as ``failure`` for ``reconcile`` to
+        hold, with what the guest said. Any other sandbox error propagates as itself and
+        names its own cause: a VM, channel or controller that did not answer, or a
+        refusal the host met on the way (an unsafe runtime directory, say).
+        """
+        try:
+            return self.sandbox.stop(run)
+        except RunUnsettled as exc:
+            raise FirmError(f"{failure}: {exc}") from exc
 
     def _poll_run(self, row, run, info):
         if info.get("unresolved"):
             self._record_usage(row["activation_id"], info.get("usage"))
             self._record_settlement(run, info)
             if row["stop_cause"] != "host_restart":
-                info = self.sandbox.stop(run)
+                info = self._stop(run, "sandbox has not confirmed execution cleanup")
         if row["stop_cause"] == "host_restart":
             # An unsettled launch retains its reservation and ownership until
             # its sandbox call settles, even when a restart stop is pending.
             if row["activation_id"] in self._launches:
                 return
-            info = self.sandbox.stop(run)
-            if info.get("running") or info.get("unresolved"):
-                raise FirmError("interrupted execution has not confirmed cleanup")
+            info = self._stop(run, "interrupted execution has not confirmed cleanup")
             self._finish_run(row, run, info)
             return
         logs = self._read_activity(row, run, info)
@@ -941,9 +1067,7 @@ class SandboxDispatcher:
                         (cause, row["activation_id"]),
                     )
         if cause:
-            info = self.sandbox.stop(run)
-            if info["running"]:
-                raise FirmError("sandbox has not confirmed execution termination")
+            info = self._stop(run, "sandbox has not confirmed execution termination")
             self._finish_run({**row, "stop_cause": cause}, run, info)
 
     def _read_activity(self, row, run, info):
@@ -967,10 +1091,9 @@ class SandboxDispatcher:
             and row["state"] == "admitted"
             and state in {"draining", "stopping"}
         ):
-            error = getattr(parsed, "error", None)
             # Admission closure itself causes this specific prestart exit.
             # Other exits during drain remain genuine provider/host failures.
-            if error is not None and error.kind == "activation_gate":
+            if parsed.error is not None and parsed.error.kind == "activation_gate":
                 with self.runtime.store.transaction() as db:
                     # A cause claimed since this tick's snapshot (a timeout, a restart)
                     # stands; only an unclaimed run becomes an owner stop.
@@ -998,52 +1121,32 @@ class SandboxDispatcher:
         if self._summary_runner:
             self._summary_runner.cancel_all()
         summary_before = self._summary_runner.pending_launches() if self._summary_runner else set()
-        self.sandbox.down(force=True)
-        if self.sandbox.infrastructure_status()["running"] is not False:
-            raise FirmError("firm VM shutdown is not confirmed")
-        with self.runtime.store.transaction() as db:
-            self.runtime.llm_service.settle_all(db, reason="cancelled")
+        self._power_off("firm VM shutdown is not confirmed")
         summary_pending = self._summary_runner.pending_launches() if self._summary_runner else set()
         if summary_before - summary_pending:
             # A summary launch may have settled after the first power-off. No late
             # create can follow this second proof once all launches are settled.
-            self.sandbox.down(force=True)
-            if self.sandbox.infrastructure_status()["running"] is not False:
-                raise FirmError("firm VM shutdown is not confirmed after summary launch settled")
-        if self._summary_runner:
-            self._summary_runner.confirm_host_stop(exclude=summary_pending)
-        self.runtime.summary_service.reconcile(summary_pending, host_stopped=True)
+            self._power_off("firm VM shutdown is not confirmed after summary launch settled")
         for aid, future in list(self._launches.items()):
             if not future.done():
                 continue
-            try:
-                run = future.result()
-            except Exception:
-                run = None
             # A late sandbox result is not proof of termination. Reassert the
             # host boundary after it settles, before releasing its reservation.
-            self.sandbox.down(force=True)
-            if self.sandbox.infrastructure_status()["running"] is not False:
-                raise FirmError("firm VM shutdown is not confirmed after launch settled")
-            if run is not None:
-                self._save_run(aid, run)
+            self._power_off("firm VM shutdown is not confirmed after launch settled")
             del self._launches[aid]
-        for row in self._records(active_only=True):
-            if row["activation_id"] not in self._launches:
-                self._missing(row)
-        if not self._launches and not summary_pending:
-            with self.runtime.store.read() as db:
-                active = db.execute(
-                    "SELECT activation_id FROM activations WHERE state IN ('admitted','running')"
-                ).fetchall()
-            for row in active:
-                self.runtime.finish(row[0], "interrupted", category="owner_stop")
-            self._infrastructure_state("stopped")
-            self.runtime.levels.close(wait=True)
-            with self.runtime.store.transaction() as db:
-                self.runtime.settle_stop(db)
-            self.runtime.github.settle()
+            try:
+                run = future.result()
+            except SandboxError:
+                continue  # Whatever it started is gone with the VM and settles as missing.
+            self._save_run(aid, run)
+        self._settle_powered_off(pending_summaries=summary_pending)
         return []
+
+    def _power_off(self, unconfirmed):
+        """Force the firm's VMs off and prove it; ``FirmError(unconfirmed)`` without proof."""
+        self.sandbox.down(force=True)
+        if self.sandbox.infrastructure_status()["running"] is not False:
+            raise FirmError(unconfirmed)
 
     def _cleanup_activation(self, db, employee_id):
         row = db.execute(
@@ -1141,14 +1244,26 @@ class SandboxDispatcher:
                             (self.runtime.store.clock(), cleanup),
                         )
                     LOGGER.info("Idle-role cleanup for %s (%s): %s", role_id, cleanup, receipt)
-            except Exception:
+            except (SandboxError, sqlite3.Error):
                 LOGGER.warning("Idle-role cleanup failed for %s; retrying in 15 minutes", role_id,
                                exc_info=True)
                 self._retire_not_before[role_id] = now + 15 * 60
             return
 
     def tick(self):
+        """One pass of the execution host; whatever fails in it is raised as ``TickFailed``.
+
+        A pass settles each run on its own and always does the firm-wide duties, so
+        what one run or one duty raised has not cost the others; the first failure
+        then ends the pass as its cause, and the next pass retries.
+        """
         self._require_open()
+        try:
+            return self._tick()
+        except Exception as exc:
+            raise TickFailed.of(exc) from exc
+
+    def _tick(self):
         if self.runtime.status()["state"] == "stopping":
             return self._hard_stop()
         summary_before = self._summary_runner.pending_launches() if self._summary_runner else set()
@@ -1169,19 +1284,7 @@ class SandboxDispatcher:
                 raise FirmError(
                     "firm VMs stopped while a launch was in flight; ownership is unresolved"
                 )
-            with self.runtime.store.transaction() as db:
-                self.runtime.llm_service.settle_all(db, reason="cancelled")
-            for row in self._records(active_only=True):
-                self._missing(row)
-            self.runtime.levels.close()
-            self.runtime.summary_service.close()
-            if self._summary_runner:
-                self._summary_runner.confirm_host_stop()
-            self.runtime.summary_service.reconcile(set(), host_stopped=True)
-            self._infrastructure_state("stopped")
-            self.runtime.levels.close(wait=True)
-            with self.runtime.store.transaction() as db:
-                self.runtime.settle_stop(db)
+            self._settle_powered_off()
             if state == "running":
                 raise FirmError("firm VMs stopped unexpectedly; restart the execution host")
             return []
@@ -1189,12 +1292,10 @@ class SandboxDispatcher:
             self._infrastructure_state("running")
             self._probe_failed = False
         self._harvest_launches()
-        # Reconciliation also sweeps expired guest LLM runs before anything else.
+        # Reconciliation also sweeps expired guest LLM runs before anything else, and
+        # frees the Mac lease of each activation it ended before a graceful drain or
+        # the next admission.
         inventory = self.reconcile()
-        # After reconciliation has ended this tick's exited activations: free their
-        # Mac lease before a graceful drain or the next admission.
-        self.runtime.mac.refresh()
-        self.runtime.github.settle()
         state = self.runtime.status()
         if state["state"] in {"draining", "stopping"}:
             self.runtime.levels.close()
@@ -1237,6 +1338,60 @@ class SandboxDispatcher:
             launched.append(invocation)
         return launched
 
+    def _settle_powered_off(self, *, pending_summaries=frozenset()):
+        """End every active run of VMs confirmed off, then close the firm's execution.
+
+        The one way a set of runs is settled once power-off is proved, by a hard stop
+        or by finding the VMs stopped. Power-off proves each run is gone, so each
+        settles as missing on its own, except one whose launch call has not returned:
+        it keeps its reservation. While such a launch or a summary launch is pending
+        the firm's execution stays open; once none is, activations that never got a
+        run are ended and the firm is closed. The closing duties run whatever any run
+        raised, GitHub tokens of ended activations are always revoked, and the first
+        failure is raised last. Mac leases wait for the next start: releasing one needs
+        the Mac.
+        """
+        failures = []
+        settled = not self._launches and not pending_summaries
+
+        def settle_llm_runs():
+            with self.runtime.store.transaction() as db:
+                self.runtime.llm_service.settle_all(db, reason="cancelled")
+
+        def settle_stop():
+            with self.runtime.store.transaction() as db:
+                self.runtime.settle_stop(db)
+
+        duties = [
+            settle_llm_runs,
+            *(
+                lambda row=row: self._missing(row)
+                for row in self._records(active_only=True)
+                if row["activation_id"] not in self._launches
+            ),
+            self.runtime.levels.close,
+            self.runtime.summary_service.close,
+        ]
+        if self._summary_runner:
+            duties.append(
+                lambda: self._summary_runner.confirm_host_stop(exclude=pending_summaries)
+            )
+        duties.append(
+            lambda: self.runtime.summary_service.reconcile(
+                set(pending_summaries), host_stopped=True
+            )
+        )
+        if settled:
+            duties += [
+                self._finish_orphans,
+                lambda: self._infrastructure_state("stopped"),
+                lambda: self.runtime.levels.close(wait=True),
+                settle_stop,
+            ]
+        duties.append(self.runtime.github.settle)
+        self._perform(duties, failures)
+        self._raise_first(failures)
+
     def _harvest_launches(self):
         """Take finished launch calls: save each run, or log the failure for reconciliation."""
         for aid, future in list(self._launches.items()):
@@ -1245,7 +1400,7 @@ class SandboxDispatcher:
             del self._launches[aid]
             try:
                 run = future.result()
-            except Exception as exc:
+            except SandboxError as exc:
                 # A failed sandbox call does not establish that creation/launch failed.
                 # The reconciliation below settles the deterministic run ID against a
                 # healthy engine. Only the kind is logged: the message may carry secrets.
@@ -1355,6 +1510,16 @@ class SandboxDispatcher:
         """
         with self.runtime.store.read() as db:
             managed = self.runtime.accounts.binding(db, invocation.session_id) is not None
+            released = (
+                self.runtime.store.firm(db)["state"] != "running"
+                or self.runtime.store.role(db, invocation.employee_id)["employment"] != "active"
+            )
+        if released:
+            # A stop or firing that arrived while the launch was assembled fails the
+            # workspace checks, which refuse an inactive employee. It is released as
+            # _reserve_launch releases one, never counted as a setup failure.
+            self.runtime.finish(invocation.activation_id, "interrupted", category="owner_stop")
+            return
         if managed:
             if isinstance(exc, ProviderSetupError):
                 # A setup error's code is Firm's own bounded token, never provider
@@ -1430,8 +1595,12 @@ class SandboxDispatcher:
         return True
 
     def stop(self, force=False):
-        self._require_open()
-        return self.runtime.stop(force)
+        """Close admission to drain the firm, or with ``force`` to stop it; ``StopFailed``."""
+        try:
+            self._require_open()
+            return self.runtime.stop(force)
+        except Exception as exc:
+            raise StopFailed.of(exc) from exc
 
     def _release(self):
         # Pending launch calls settle before anything they were issued is revoked.
@@ -1444,10 +1613,9 @@ class SandboxDispatcher:
         # Offline hiring and messaging return to what they used before this host.
         self._restore_hooks()
         self._summary_runner = None
-        for handle in reversed(self._locks):
-            fcntl.flock(handle, fcntl.LOCK_UN)
-            handle.close()
-        self._locks.clear()
+        if self._host_lock is not None:
+            self._host_lock.release()
+            self._host_lock = None
         # A reopened dispatcher must not retain another activation's buffered output.
         self._logs.clear()
         self._subscription_events.clear()

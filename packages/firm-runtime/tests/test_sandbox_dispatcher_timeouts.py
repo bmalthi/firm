@@ -1,13 +1,14 @@
 """Run deadlines and the role activity that refreshes them."""
 
 import json
-from types import SimpleNamespace
 
 import dispatcher_test_support
 import pytest
 from dispatcher_test_support import host, launch
+from runtime_test_support import provider_error
 
 from firm_runtime.errors import FirmError
+from firm_runtime.provider_contract import ProviderResult
 from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import OWNER, Store
@@ -167,8 +168,8 @@ def test_role_activity_allows_work_beyond_total_timeout(system, monkeypatch, act
         # A run's log only ever grows, so each step below appends rather than
         # replaces it; by the last step that is no longer one valid JSON
         # document, and only its size matters here, not its content.
-        provider.parse_result = lambda logs, exit_code: SimpleNamespace(
-            provider_session_id=None, success=False, error=SimpleNamespace(kind="process_exit")
+        provider.parse_result = lambda logs, exit_code: ProviderResult(
+            None, False, None, provider_error("process_exit", exit_code)
         )
     now = [runtime.store.clock()]
     runtime.store.clock = lambda: now[0]

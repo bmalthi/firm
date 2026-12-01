@@ -1,6 +1,5 @@
 """Foreground owner host: local console, role MCP, and the sandbox dispatcher."""
 
-import fcntl
 import json
 import os
 import signal
@@ -10,13 +9,14 @@ import sys
 import threading
 import time
 import urllib.error
-import urllib.request
 import webbrowser
 from pathlib import Path
 
-from firm_sandbox import Config, Sandbox
-from firm_sandbox.firm_paths import validate_firm_directories
+from firm_sandbox import Config, Sandbox, SandboxError
+from firm_sandbox.firm_paths import HOST_LOCK, LAUNCH_LOCK, FirmDirectory
 from firm_sandbox.host_paths import atomic_write_json
+from firm_sandbox.locking import locked, locked_if_free
+from firm_sandbox.strict_json import json_value
 
 from .analysis_observer import AnalysisObserver
 from .console import build_console_app
@@ -28,12 +28,12 @@ from .console_context import (
 )
 from .errors import FirmError
 from .execution_activity import DEFAULT_IDLE_TIMEOUT
-from .guest.guest_support import open_without_redirects
 from .hosting import LocalServer
+from .loopback import open_loopback
 from .mcp_http import build_http_app
 from .notify import OwnerNotifier
 from .providers import Providers
-from .sandbox_dispatcher import SandboxDispatcher
+from .sandbox_dispatcher import SandboxDispatcher, StartFailed, StopFailed, TickFailed
 
 HOST_RECORD = "owner-host.json"
 HOST_LOG = "owner-host.log"
@@ -176,28 +176,25 @@ def _read_host_record(path: Path) -> dict | None:
     return value
 
 
-def _console_read(record: dict, durable: Path, endpoint: str) -> dict | None:
+def _console_read(record: dict, firm: FirmDirectory, endpoint: str) -> dict | None:
     try:
         os.kill(record["pid"], 0)
     except (OSError, TypeError):
         return None
-    key = read_console_key(durable)
+    key = read_console_key(firm.durable)
     if key is None:
         return None
-    expected_scope = console_scope(durable / "firm.sqlite3", record["firm_id"])
+    expected_scope = console_scope(firm.database, record["firm_id"])
     if record.get("console_scope") != expected_scope:
         return None
     port = record["console_port"]
     cookie = f"{console_cookie_name(f'127.0.0.1:{port}')}={key}"
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{port}{endpoint}",
-        headers={"Host": f"127.0.0.1:{port}", "Cookie": cookie},
-    )
     try:
-        # Refusing redirects keeps the console cookie on the probed port.
-        with open_without_redirects(request, timeout=0.5) as response:
+        # No proxy and no redirect: the console cookie stays on the probed port.
+        with open_loopback(port, endpoint, headers={"Cookie": cookie}, timeout=0.5) as response:
             # A startup error carries its cause's text, such as a command's stderr.
-            value = json.loads(response.read(256 * 1024))
+            # Whatever process now holds the recorded port answers, so the reply is untrusted.
+            value = json_value(response.read(256 * 1024))
             return value if response.status == 200 and isinstance(value, dict) else None
     except urllib.error.HTTPError:
         return None
@@ -205,8 +202,8 @@ def _console_read(record: dict, durable: Path, endpoint: str) -> dict | None:
         return None
 
 
-def _console_alive(record: dict, durable: Path) -> bool:
-    value = _console_read(record, durable, "/api/session")
+def _console_alive(record: dict, firm: FirmDirectory) -> bool:
+    value = _console_read(record, firm, "/api/session")
     return bool(
         value
         and value.get("principal") == "owner"
@@ -217,33 +214,19 @@ def _console_alive(record: dict, durable: Path) -> bool:
 
 def startup_error(directory: Path) -> str | None:
     """Read the live host's startup failure from its authenticated console."""
-    durable = directory / "durable"
-    record = _read_host_record(durable / HOST_RECORD)
-    if record is None or not _console_alive(record, durable):
+    firm = FirmDirectory(directory)
+    record = _read_host_record(firm.durable / HOST_RECORD)
+    if record is None or not _console_alive(record, firm):
         return None
-    value = _console_read(record, durable, "/api/control/status")
+    value = _console_read(record, firm, "/api/control/status")
     error = value.get("startup_error") if value else None
     return error if isinstance(error, str) else None
 
 
-def _host_lock_active(directory: Path) -> bool:
-    path = directory / "durable" / "firm.host.lock"
-    if not path.exists() and not path.is_symlink():
-        return False
-    try:
-        descriptor = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError as exc:
-        raise FirmError("Cannot safely inspect the existing Firm host lock") from exc
-    with os.fdopen(descriptor, "r+") as lock:
-        info = os.fstat(lock.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-            raise FirmError("Existing Firm host lock is not an owner file")
-        try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-        return False
+def _host_lock_active(firm: FirmDirectory) -> bool:
+    """Whether an execution host holds the firm's host lock now; never waits."""
+    with locked_if_free(firm.locks, HOST_LOCK) as free:
+        return not free
 
 
 def configured_providers(runtime):
@@ -321,7 +304,7 @@ class _HostLoop:
             return
         try:
             access = self.sandbox.data_status()
-        except RuntimeError:
+        except SandboxError:
             return
         self.drive_announced = True
         print(drive_announcement(access), flush=True)
@@ -404,12 +387,7 @@ class _HostLoop:
         ):
             try:
                 self.dispatcher.stop(force=True)
-            except (
-                FirmError,
-                OSError,
-                RuntimeError,
-                subprocess.SubprocessError,
-            ) as stop_error:
+            except StopFailed as stop_error:
                 self.host_control.set_startup_error(
                     f"{self.startup_failure}. The host could not close admission: "
                     f"{stop_error}. VM shutdown is not confirmed, so retry "
@@ -417,7 +395,13 @@ class _HostLoop:
                 )
 
     def _step(self):
-        """Apply a signal, start if asked, then tick the dispatcher and sample once."""
+        """Apply a signal, start if asked, then tick the dispatcher and sample once.
+
+        Each step fails with its one named failure whatever went wrong in it: a start
+        is ``StartFailed``, a signal's drain ``StopFailed`` and a tick ``TickFailed``.
+        Each is reported and retried, so no failure of one pass ends the host while
+        the firm's VMs run.
+        """
         starting = self.start_pending
         try:
             self.apply_signal_request()
@@ -429,22 +413,21 @@ class _HostLoop:
                 starting = False
                 self.announce_drive()
             self.apply_signal_request()
-            self.dispatcher.tick()
-            self.observer.sample()
-            self.last_error = None
-        except (
-            FirmError,
-            OSError,
-            RuntimeError,
-            subprocess.SubprocessError,
-        ) as exc:
+        except (StartFailed, StopFailed) as exc:
             if starting and not self.shutdown:
                 if not self.wait_for_resume:
                     raise  # Non-persistent serve reports to its caller.
                 self._record_startup_failure(exc)
-                starting = False
             else:
                 self._report_tick_error(exc)
+            return
+        try:
+            self.dispatcher.tick()
+        except TickFailed as exc:
+            self._report_tick_error(exc)
+            return
+        self.observer.sample()
+        self.last_error = None
 
     def _record_startup_failure(self, exc):
         """Show the failed start and force a stop, so retry waits for VM shutdown."""
@@ -457,12 +440,7 @@ class _HostLoop:
         print(status_message, flush=True)
         try:
             self.dispatcher.stop(force=True)
-        except (
-            FirmError,
-            OSError,
-            RuntimeError,
-            subprocess.SubprocessError,
-        ) as stop_error:
+        except StopFailed as stop_error:
             self.host_control.set_startup_error(
                 f"{self.startup_failure}. The shutdown request failed: "
                 f"{stop_error}. Resume remains disabled until VM "
@@ -491,16 +469,17 @@ def serve(
     timeout=DEFAULT_IDLE_TIMEOUT,
     wait_for_resume=False,
 ):
+    # The firm the database belongs to is the one this host serves: its sandbox, its
+    # host record and its log are that firm's.
+    firm = runtime.store.directory
     host_log = os.environ.get(HOST_LOG_ENV)
     if host_log:
         requested_log = Path(host_log).resolve()
-        if requested_log.parent != runtime.store.path.parent.resolve():
+        if requested_log.parent != firm.durable:
             raise FirmError("Detached host log must be inside this firm's durable directory")
         bounded_log = BoundedHostLog(requested_log)
         sys.stdout = sys.stderr = bounded_log
-    config = Config.load(sandbox_config)
-    if config.root.resolve() != runtime.store.path.resolve().parent.parent:
-        raise FirmError("sandbox configuration belongs to a different firm directory")
+    config = Config.load(firm, sandbox_config)
     if config.firm_id != runtime.status()["firm_id"]:
         raise FirmError("sandbox firm.id must match the initialized firm's id")
     providers = configured_providers(runtime)
@@ -510,7 +489,7 @@ def serve(
     endpoint = f"{host_address}:{mcp_port}"
     sandbox.configure_runtime(mcp_port)
     host_control = None
-    host_record = runtime.store.path.parent / HOST_RECORD
+    host_record = firm.durable / HOST_RECORD
 
     def console_app(port):
         app = build_console_app(
@@ -572,7 +551,7 @@ def serve(
             host_record.unlink(missing_ok=True)
 
 
-def _wait_for_foreign_host(directory: Path, record: Path, durable: Path) -> dict | None:
+def _wait_for_foreign_host(firm: FirmDirectory, record: Path) -> dict | None:
     """Wait up to 20 s for the host holding this firm's lock to bring its console up.
 
     Returns its live record, or None if it released the lock first.
@@ -580,9 +559,9 @@ def _wait_for_foreign_host(directory: Path, record: Path, durable: Path) -> dict
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         existing = _read_host_record(record)
-        if existing and _console_alive(existing, durable):
+        if existing and _console_alive(existing, firm):
             return existing
-        if not _host_lock_active(directory):
+        if not _host_lock_active(firm):
             return None
         time.sleep(0.05)
     raise FirmError(
@@ -592,8 +571,7 @@ def _wait_for_foreign_host(directory: Path, record: Path, durable: Path) -> dict
 
 
 def _spawn_host(
-    directory: Path,
-    durable: Path,
+    firm: FirmDirectory,
     record: Path,
     *,
     sandbox_config: Path,
@@ -603,13 +581,13 @@ def _spawn_host(
 ) -> dict:
     """Start a detached foreground host and wait up to 20 s for its console; return its record."""
     record.unlink(missing_ok=True)
-    log_path = durable / HOST_LOG
+    log_path = firm.durable / HOST_LOG
     command = [
         sys.executable,
         "-m",
         "firm_runtime.cli",
         "start",
-        str(directory),
+        str(firm.root),
         "--foreground",
         "--no-browser",
         "--mcp-port",
@@ -635,7 +613,7 @@ def _spawn_host(
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         existing = _read_host_record(record)
-        if existing and _console_alive(existing, durable):
+        if existing and _console_alive(existing, firm):
             break
         if process.poll() is not None:
             raise FirmError(
@@ -658,32 +636,21 @@ def launch_local_host(
     open_browser=True,
 ) -> dict:
     """Start one detached host or reconnect to its still-live local console."""
-    directory = Path(directory).resolve()
-    validate_firm_directories(directory)
-    durable = directory / "durable"
-    durable.mkdir(mode=0o700, parents=True, exist_ok=True)
+    firm = FirmDirectory(directory, create=True)
+    durable = firm.durable
     record = durable / HOST_RECORD
-    lock_path = durable / "owner-host-launch.lock"
-    try:
-        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    except OSError as exc:
-        raise FirmError(f"Cannot safely open local host lock: {lock_path}") from exc
-    with os.fdopen(lock_fd, "r+") as lock:
-        info = os.fstat(lock.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise FirmError("Local host launch lock is not a private owner file")
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    # One launcher at a time finds the live host or starts the one host.
+    with locked(firm.locks, LAUNCH_LOCK):
         existing = _read_host_record(record)
-        reused = bool(existing and _console_alive(existing, durable))
+        reused = bool(existing and _console_alive(existing, firm))
         if not reused:
-            if _host_lock_active(directory):
-                foreign = _wait_for_foreign_host(directory, record, durable)
+            if _host_lock_active(firm):
+                foreign = _wait_for_foreign_host(firm, record)
                 if foreign is not None:
                     existing, reused = foreign, True
             if not reused:
                 existing = _spawn_host(
-                    directory,
-                    durable,
+                    firm,
                     record,
                     sandbox_config=sandbox_config,
                     mcp_port=mcp_port,

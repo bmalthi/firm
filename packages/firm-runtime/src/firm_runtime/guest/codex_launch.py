@@ -14,9 +14,9 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-try:  # The host imports this module; the sandbox runs it beside its staged helper.
+if __package__:  # The host imports this module; the sandbox runs it beside its staged helper.
     from . import guest_support
-except ImportError:
+else:
     guest_support = SimpleNamespace(
         **runpy.run_path(str(Path(__file__).with_name("guest-support")))
     )

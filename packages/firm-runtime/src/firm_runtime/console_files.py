@@ -13,6 +13,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from firm_sandbox import RequestRefused, SandboxError
+from firm_sandbox.errors import INVALID_PATH
+
 from .console_context import ConsoleContext, error_response
 
 PREVIEW_LIMIT = 2 * 1024 * 1024
@@ -32,6 +35,13 @@ def _preview_status(sandbox, path: str, name: str) -> str:
         return "unsupported"
     size = entry.get("size")
     return "too_large" if type(size) is int and size > PREVIEW_LIMIT else "available"
+
+
+def _failed(exc: SandboxError) -> Response:
+    """A path the file server refused is the request's fault; anything else is the files'."""
+    if isinstance(exc, RequestRefused) and exc.code == INVALID_PATH:
+        return error_response(400, "invalid_path", str(exc))
+    return error_response(503, "files_unavailable", str(exc))
 
 
 def _render_preview(name: str, extension: str, data: bytes) -> bytes:
@@ -71,7 +81,7 @@ def routes(ctx: ConsoleContext) -> list[Route]:
                 return {"available": True, "roots": sandbox.file_server.browse_roots()}
 
             result = await ctx.run_files(read_roots)
-        except (OSError, RuntimeError, ValueError) as exc:
+        except SandboxError as exc:
             return JSONResponse({"available": False, "roots": [], "reason": str(exc)})
         return JSONResponse(result)
 
@@ -81,10 +91,8 @@ def routes(ctx: ConsoleContext) -> list[Route]:
         path = request.query_params.get("path", "")
         try:
             result = await ctx.run_files(sandbox.file_server.browse_list, path)
-        except ValueError as exc:
-            return error_response(400, "invalid_path", str(exc))
-        except (OSError, RuntimeError) as exc:
-            return error_response(503, "files_unavailable", str(exc))
+        except SandboxError as exc:
+            return _failed(exc)
         return JSONResponse(result)
 
     async def file_read(request: Request) -> Response:
@@ -93,10 +101,8 @@ def routes(ctx: ConsoleContext) -> list[Route]:
         path, name = request.query_params.get("path", ""), request.query_params.get("name", "")
         try:
             result = await ctx.run_files(sandbox.file_server.browse_read, path, name)
-        except ValueError as exc:
-            return error_response(400, "invalid_path", str(exc))
-        except (OSError, RuntimeError) as exc:
-            return error_response(503, "files_unavailable", str(exc))
+        except SandboxError as exc:
+            return _failed(exc)
         if result["status"] != "available":
             return error_response(
                 404 if result["status"] == "missing" else 413,
@@ -133,10 +139,8 @@ def routes(ctx: ConsoleContext) -> list[Route]:
                     limit=PREVIEW_LIMIT,
                 )
                 status = result["status"]
-        except ValueError as exc:
-            return error_response(400, "invalid_path", str(exc))
-        except (OSError, RuntimeError) as exc:
-            return error_response(503, "files_unavailable", str(exc))
+        except SandboxError as exc:
+            return _failed(exc)
         if status != "available":
             # A directory or other non-regular entry is not previewable, whatever its size.
             return error_response(

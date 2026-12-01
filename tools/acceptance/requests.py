@@ -11,17 +11,14 @@ and never credentials.
 
 import argparse
 import json
-import sys
 import time
 from http.client import HTTPConnection
 from pathlib import Path
 from types import SimpleNamespace
 
-# `python -I` leaves this directory off sys.path; the shared helpers live beside this file.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import probe  # noqa: E402
-from egress.acceptance_common import Report, code, fields, firm, proxy_records  # noqa: E402
+from tools.acceptance import probe
+from tools.acceptance.egress.acceptance_common import code, fields, firm, proxy_records
+from tools.acceptance.verdict import Verdict, shut_down
 
 HOST = "example.com"
 WILDCARD = "*.example.org"
@@ -414,52 +411,36 @@ class RequestsCheck:
         probe.drain(self.runtime, self.dispatcher)
         return True, {"state": "stopped"}
 
-    def cleanup(self):
-        try:
-            self.box.down(force=True)
-        except Exception as error:
-            return [f"stop: {error}"]
-        return []
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True, help="Firm containing sandbox.toml")
     parser.add_argument("--evidence", type=Path, required=True)
     args = parser.parse_args()
-    database = args.root / "durable" / "firm.sqlite3"
-    if database.exists():
-        parser.error(f"{database} exists; this check creates the runtime database itself and "
-                     "needs a fresh disposable firm")
     from firm_runtime.runtime import Runtime
     from firm_runtime.store import Store
     from firm_sandbox import Config, Sandbox
-    from firm_sandbox.firm_paths import validate_firm_directories
+    from firm_sandbox.firm_paths import FirmDirectory
 
-    validate_firm_directories(args.root)
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
+    firm = FirmDirectory(args.root)
+    if firm.database.exists():
+        parser.error(f"{firm.database} exists; this check creates the runtime database itself "
+                     "and needs a fresh disposable firm")
+    box = Sandbox(Config.load(firm))
     if box.file_server.database_identity() is not None:
         parser.error(f"{args.root} has already served a runtime database; use a fresh firm")
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    report = Report(args.evidence, CHECKS, root=str(args.root))
-    runtime = Runtime(Store(database))
-    founder = runtime.lifecycle.initialize(
-        "vm-requests",
-        "Validate owner requests through the dispatcher.",
-        {"max_active": 1, "staffing": False, "founder_profile": "probe",
-         "profiles": {"probe": {}}},
-    )["founder"]["employee_id"]
-    check = RequestsCheck(args, box, runtime, founder, report)
-    failure = None
-    try:
-        check.run()
-    except Exception as error:
-        failure = error
-    finally:
-        errors = check.cleanup()
-    passed = report.finish(failure, errors)
-    print(f"{'PASS' if passed else 'FAIL'} requests acceptance; see {report.path}", flush=True)
-    raise SystemExit(0 if passed else 1)
+    with Verdict(args.evidence, CHECKS, root=str(args.root)) as report:
+        try:
+            runtime = Runtime(Store(firm))
+            founder = runtime.lifecycle.initialize(
+                "vm-requests",
+                "Validate owner requests through the dispatcher.",
+                {"max_active": 1, "staffing": False, "founder_profile": "probe",
+                 "profiles": {"probe": {}}},
+            )["founder"]["employee_id"]
+            RequestsCheck(args, box, runtime, founder, report).run()
+        finally:
+            shut_down(report, box, force=True)
 
 
 if __name__ == "__main__":

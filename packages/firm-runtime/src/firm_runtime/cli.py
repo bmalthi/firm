@@ -12,7 +12,7 @@ import tomllib
 from datetime import datetime
 from pathlib import Path
 
-from firm_sandbox.firm_paths import require_owner_directory, validate_firm_directories
+from firm_sandbox.firm_paths import FirmDirectory, default_firm_id
 from firm_sandbox.host_paths import read_text_file
 
 from . import export as exports
@@ -22,7 +22,7 @@ from .analysis import SECTIONS, AnalysisReader
 from .credential_store import CredentialStore
 from .errors import FirmError
 from .execution_activity import DEFAULT_IDLE_TIMEOUT
-from .lifecycle import FIRM_ID, validate_config
+from .lifecycle import require_firm_id, validate_config
 from .onboarding import login_provider
 from .provider_contract import ProviderSetupError
 from .provider_definitions import PROVIDER_NAMES
@@ -40,14 +40,11 @@ def _owner_config(path, runtime=None):
     return config
 
 
-def _sandbox(directory, path):
+def _sandbox(firm, path):
     """The firm's sandbox, for owner commands that read or change its network."""
     from firm_sandbox import Config, Sandbox  # noqa: PLC0415 - tests patch firm_sandbox.Sandbox
 
-    config = Config.load(path or directory / "sandbox.toml")
-    if config.root.resolve() != directory.resolve():
-        raise FirmError("sandbox configuration belongs to a different firm directory")
-    return Sandbox(config)
+    return Sandbox(Config.load(firm, path))
 
 
 def _run_guided_start(args) -> None:
@@ -58,7 +55,7 @@ def _run_guided_start(args) -> None:
         return
 
     print(f"Starting the first task: {task_label}", file=sys.stderr)
-    _initialize_firm(selected, firm_id=selected.name.lower(), terminal=True)
+    _initialize_firm(selected, terminal=True)
     _start_selected(args, selected, guided=True)
 
 
@@ -72,17 +69,17 @@ def _initialize_firm(
 ) -> dict:
     """Create the founder account and initial firm state without choosing output format."""
     directory = Path(directory)
-    firm_id = firm_id or directory.resolve().name
     # Reject a bad id before creating the database or running GitHub App setup.
-    if len(firm_id) > 64 or FIRM_ID.fullmatch(firm_id) is None:
-        raise FirmError(f"invalid firm_id: {firm_id!r}")
+    if firm_id is None:
+        try:
+            firm_id = default_firm_id(directory)
+        except ValueError as exc:
+            raise FirmError(f"{exc}; rename the directory or pass --firm-id") from None
+    require_firm_id(firm_id)
     mandate = read_text_file(mandate_path or directory / "mandate.md")
     config = _owner_config(config_path or directory / "firm.toml")
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    require_owner_directory(directory, "Firm directory")
-    os.chmod(directory, 0o700)
-    database = directory / "durable" / "firm.sqlite3"
-    database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    firm = FirmDirectory(directory, create=True)
+    database = firm.database
     try:
         database_info = database.lstat()
     except FileNotFoundError:
@@ -90,22 +87,20 @@ def _initialize_firm(
     if database_info is not None:
         if not stat.S_ISREG(database_info.st_mode):
             raise FirmError("a non-regular firm database path already exists")
-        validate_firm_directories(directory)
-        if database_initialization_state(database) == "invalid":
+        if database_initialization_state(firm) == "invalid":
             raise FirmError(
                 "the database is neither a safely resumable first initialization "
                 "nor a valid initialized firm; no database changes were made"
             )
-    runtime = Runtime(Store(database))
+    runtime = Runtime(Store(firm))
     github_app.ensure_app(config, terminal)
     return runtime.lifecycle.initialize(firm_id, mandate, config)
 
 
 def _start_selected(args, directory: Path, *, guided: bool = False) -> None:
-    validate_firm_directories(directory)
-    database = directory / "durable" / "firm.sqlite3"
-    runtime = Runtime(Store(database))
-    sandbox_config = args.sandbox_config or directory / "sandbox.toml"
+    firm = FirmDirectory(directory)
+    runtime = Runtime(Store(firm))
+    sandbox_config = args.sandbox_config or firm.config
     if args.foreground:
         from .foreground import serve  # noqa: PLC0415 - keeps `firm` start-up fast; tests patch it
 
@@ -144,7 +139,8 @@ def _build_parser() -> argparse.ArgumentParser:
     init = commands.add_parser("init", help="Create a stopped firm containing only its founder")
     init.add_argument("directory", type=Path)
     init.add_argument(
-        "--firm-id", help="Defaults to the directory name; use YYYY-MM-DD_useful-slug"
+        "--firm-id",
+        help="Defaults to the lower-cased directory name; use YYYY-MM-DD_useful-slug",
     )
     init.add_argument("--mandate", type=Path, help="Defaults to DIRECTORY/mandate.md")
     init.add_argument("--config", type=Path, help="Defaults to DIRECTORY/firm.toml")
@@ -202,7 +198,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "directory", type=Path, nargs="?", help="Existing firm directory; omit for guided setup"
     )
     start.add_argument("--data-dir", type=Path, help="Owner data directory used by guided setup")
-    start.add_argument("--sandbox-config", type=Path, help="Defaults to DIRECTORY/sandbox.toml")
+    start.add_argument(
+        "--sandbox-config", type=Path, help="Defaults to the sandbox.toml in DIRECTORY"
+    )
     start.add_argument("--mcp-port", type=int, default=8765)
     start.add_argument("--console-port", type=int, default=8766)
     start.add_argument(
@@ -357,21 +355,22 @@ def _build_parser() -> argparse.ArgumentParser:
 _PRINTED = object()
 
 
-def _firm_database(args) -> Path:
-    """The existing firm database a command reads, after its directories are checked.
+def _existing_firm(args) -> tuple[FirmDirectory, Path]:
+    """The firm a command acts on and the database it reads, its directories checked
+    before anything in them is looked at.
 
     `analyze` also reads a firm export, which carries its own copy of the database.
     """
-    database = args.directory / "durable" / "firm.sqlite3"
-    if args.command == "analyze" and (args.directory / exports.MANIFEST).is_file():
-        database = args.directory / exports.DATABASE
+    initialize = f"initialize the firm with `firm init {shlex.quote(str(args.directory))}`"
+    if not os.path.lexists(args.directory):
+        raise FirmError(f"firm directory {args.directory} does not exist; {initialize}")
+    firm = FirmDirectory(args.directory)
+    database = firm.database
+    if args.command == "analyze" and (firm.root / exports.MANIFEST).is_file():
+        database = firm.root / exports.DATABASE
     if not database.is_file():
-        raise FirmError(
-            f"firm database {database} does not exist; initialize the firm with "
-            f"`firm init {shlex.quote(str(args.directory))}`"
-        )
-    validate_firm_directories(args.directory)
-    return database
+        raise FirmError(f"firm database {database} does not exist; {initialize}")
+    return firm, database
 
 
 def _analysis_timestamp(value):
@@ -384,7 +383,7 @@ def _analysis_timestamp(value):
 
 
 def _cmd_list(args):
-    return fleet.list_firms(args.firms_directory)
+    return fleet.inventory(args.firms_directory)
 
 
 def _cmd_start(args):
@@ -395,7 +394,7 @@ def _cmd_start(args):
         return _PRINTED
     if args.data_dir is not None:
         raise FirmError("--data-dir is only used by guided `firm start` without a directory")
-    _firm_database(args)
+    _existing_firm(args)
     _start_selected(args, args.directory)
     return _PRINTED
 
@@ -451,13 +450,18 @@ def _cmd_init(args):
 
 
 def _cmd_analyze(args):
-    database = _firm_database(args)
+    firm, database = _existing_firm(args)
 
     def network_status():
         # An export has no sandbox; the network section then says so.
-        if database != args.directory / "durable" / "firm.sqlite3":
+        if database != firm.database:
             raise FirmError("an export carries no live sandbox")
-        return _sandbox(args.directory, None).network_status()
+        try:
+            sandbox = _sandbox(firm, None)
+        except (OSError, ValueError) as exc:
+            # sandbox.toml is missing or unreadable: the firm has no sandbox to ask.
+            raise FirmError(f"no readable sandbox configuration: {exc}") from exc
+        return sandbox.network_status()
 
     result = AnalysisReader(database, network_status=network_status).read(
         args.section,
@@ -476,7 +480,7 @@ def _cmd_analyze(args):
 def _cmd_network(args, runtime):
     if (args.host is None) != (args.mode in {"status", "on", "off"}):
         raise FirmError("allow and revoke take one host; status, on and off take none")
-    sandbox = _sandbox(args.directory, args.sandbox_config)
+    sandbox = _sandbox(runtime.store.directory, args.sandbox_config)
     runtime.hosts.sandbox = sandbox
     if args.mode == "status":
         return sandbox.network_status()
@@ -493,7 +497,7 @@ def _cmd_requests(args, runtime):
     if args.action == "list":
         return runtime.requests.listing(OWNER)
     # A host decision rewrites the recorded grants to the sandbox.
-    runtime.hosts.sandbox = _sandbox(args.directory, args.sandbox_config)
+    runtime.hosts.sandbox = _sandbox(runtime.store.directory, args.sandbox_config)
     if args.action == "deny":
         return runtime.requests.deny(OWNER, args.request_id, args.reason)
     return runtime.requests.grant(OWNER, args.request_id)
@@ -582,15 +586,17 @@ def _cmd_retry(args, runtime):
 
 
 def _cmd_export(args, runtime):
-    return fleet.export(args.directory, runtime, destination=args.destination, homes=args.homes)
+    return fleet.export(
+        runtime.store.directory, runtime, destination=args.destination, homes=args.homes
+    )
 
 
 def _cmd_discard_vms(args, runtime):
-    return fleet.discard_vms(args.directory, args.confirm, runtime, homes=args.homes)
+    return fleet.discard_vms(runtime.store.directory, args.confirm, runtime, homes=args.homes)
 
 
 def _cmd_delete(args, runtime):
-    return fleet.delete(args.directory, args.confirm, runtime)
+    return fleet.delete(runtime.store.directory, args.confirm, runtime)
 
 
 def _cmd_status(args, runtime):
@@ -600,9 +606,8 @@ def _cmd_status(args, runtime):
     error = startup_error(args.directory)
     if error is not None:
         result["startup_error"] = error
-    sandbox_config = args.directory / "sandbox.toml"
-    if sandbox_config.is_file():
-        state, error = fleet.sandbox_status(sandbox_config)
+    if runtime.store.directory.config.is_file():
+        state, error = fleet.sandbox_status(runtime.store.directory)
         result["sandbox_state"] = state
         if error is not None:
             result["sandbox_error"] = error
@@ -648,7 +653,8 @@ def _run_command(args):
     command = _COMMANDS.get(args.command)
     if command is not None:
         return command(args)
-    runtime = Runtime(Store(_firm_database(args)))
+    firm, _database = _existing_firm(args)
+    runtime = Runtime(Store(firm))
     return _RUNTIME_COMMANDS[args.command](args, runtime)
 
 

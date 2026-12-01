@@ -9,6 +9,7 @@ from dispatcher_test_support import host, launch
 
 from firm_runtime.store import OWNER
 from firm_runtime.workspaces import sandbox_role_id, sandbox_run_id
+from firm_sandbox import SandboxUnavailable
 
 # The shared fixture, bound here so pytest collects it for this module.
 system = dispatcher_test_support.system
@@ -58,7 +59,9 @@ def test_prestart_failure_keeps_handoff_cleanup_obligation(system, monkeypatch):
     runtime, box, _ = system
     now = [runtime.store.clock()]
     monkeypatch.setattr(runtime.store, "clock", lambda: now[0])
-    monkeypatch.setattr(box, "dispose", lambda _: (_ for _ in ()).throw(RuntimeError("busy")))
+    monkeypatch.setattr(
+        box, "dispose", lambda _: (_ for _ in ()).throw(SandboxUnavailable("busy"))
+    )
     with host(system) as dispatcher:
         dispatcher.start()
         actor = launch(dispatcher, runtime)
@@ -137,7 +140,7 @@ def test_retirement_failure_waits_fifteen_minutes_and_does_not_escape_tick(
 
     def fail(role):
         attempts.append(role)
-        raise RuntimeError("cleanup unavailable")
+        raise SandboxUnavailable("cleanup unavailable")
 
     monkeypatch.setattr(box, failure, fail)
     with host(system) as dispatcher:
@@ -221,7 +224,7 @@ def test_handoff_disposal_exception_backs_off_but_next_start_still_cleans(system
 
     def fail(role):
         attempts.append(role)
-        raise RuntimeError("unavailable")
+        raise SandboxUnavailable("unavailable")
 
     monkeypatch.setattr(box, "dispose", fail)
     with host(system) as dispatcher:
@@ -413,7 +416,7 @@ def test_expiry_exception_backs_off_and_does_not_add_next_launch_fallback(system
 
     def fail(role):
         attempts.append(role)
-        raise RuntimeError("unavailable")
+        raise SandboxUnavailable("unavailable")
 
     monkeypatch.setattr(box, "dispose", fail)
     with host(system) as dispatcher:

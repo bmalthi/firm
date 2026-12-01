@@ -1,4 +1,5 @@
 import json
+import urllib.request
 from uuid import uuid4
 
 import pytest
@@ -372,6 +373,7 @@ def test_exported_credentials_json_is_copied_to_tmpfs_not_put_in_environment(tmp
     assert token_spec.secret_env["CLAUDE_CODE_OAUTH_TOKEN"] == "claude-auth"
 
 
+@pytest.mark.usefixtures("umask")  # Preparation sets the launcher's own umask.
 def test_launcher_keeps_only_projects_tree_in_persistent_home(tmp_path, monkeypatch):
     runtime_session_id = str(uuid4())
     claude_home = tmp_path / "run" / "firm" / "claude"
@@ -421,20 +423,32 @@ def test_launcher_posts_empty_authenticated_gate_request(monkeypatch):
         def __exit__(self, *_):
             return None
 
-    def open_request(request, timeout):
-        seen.update(
-            url=request.full_url,
-            data=request.data,
-            authorization=request.get_header("Authorization"),
-            timeout=timeout,
-        )
-        return Response()
+        def read(self, _limit):
+            return b"{}"
 
-    monkeypatch.setattr(claude_launch.guest_support, "open_without_redirects", open_request)
+    class Opener:
+        def open(self, request, timeout):
+            seen.update(
+                url=request.full_url,
+                data=request.data,
+                authorization=request.get_header("Authorization"),
+                timeout=timeout,
+            )
+            return Response()
+
+    def build_opener(*handlers):
+        seen["proxies"] = [
+            handler.proxies for handler in handlers
+            if isinstance(handler, urllib.request.ProxyHandler)
+        ]
+        return Opener()
+
+    monkeypatch.setattr(urllib.request, "build_opener", build_opener)
     assert claude_launch._begin_activation(
         "http://firm.local/activation/start", "activation-secret"
     )
     assert seen == {
+        "proxies": [{}],  # The host is reached directly, never through a proxy.
         "url": "http://firm.local/activation/start",
         "data": b"",
         "authorization": "Bearer activation-secret",
@@ -1379,6 +1393,16 @@ def test_launcher_setup_failure_is_local_and_opens_no_shared_hold():
     assert result.error.category == "unknown"
 
 
+def test_launch_failure_after_a_changed_session_names_no_session():
+    result = parse_result("\n".join(json.dumps(event) for event in [
+        {"type": "system", "session_id": "11111111-1111-4111-8111-111111111111"},
+        {"type": "system", "session_id": "22222222-2222-4222-8222-222222222222"},
+        {"type": "firm.launch_failed", "kind": "launcher_setup"},
+    ]), 71)
+    assert result.error.kind == "launcher_setup"
+    assert result.provider_session_id is None
+
+
 def test_role_and_summary_specs_stage_the_guest_helper(tmp_path):
     from pathlib import Path
 
@@ -1407,16 +1431,18 @@ def test_gate_refuses_redirects_so_the_bearer_token_never_moves(monkeypatch, cap
     from firm_runtime.guest import guest_support
 
     class Redirecting:
+        def __init__(self, handlers):
+            self.handlers = handlers
+
         def open(self, request, timeout):
             # The opener asked our handler first: it must refuse to follow.
-            handler = guest_support.NoRedirect()
+            (handler,) = [h for h in self.handlers
+                          if isinstance(h, urllib.request.HTTPRedirectHandler)]
             assert handler.redirect_request(request, None, 302, "Found", {}, "http://x") is None
             raise urllib.error.HTTPError(request.full_url, 302, "Found", {}, None)
 
-    monkeypatch.setattr(
-        guest_support.urllib.request, "build_opener",
-        lambda *handlers: Redirecting() if guest_support.NoRedirect in handlers else None,
-    )
+    monkeypatch.setattr(guest_support.urllib.request, "build_opener",
+                        lambda *handlers: Redirecting(handlers))
     assert claude_launch._begin_activation("http://firm/start", "secret") is False
     out = capsys.readouterr().out
     assert json.loads(out) == {

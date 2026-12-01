@@ -6,8 +6,6 @@ an LLM capability test. Run only against a fresh disposable firm.
 """
 
 import argparse
-import json
-import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,9 +17,9 @@ from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import Store
 from firm_runtime.workspaces import sandbox_role_id
 from firm_sandbox import Config, RunSpec, Sandbox
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import probe  # noqa: E402
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance import probe
+from tools.acceptance.verdict import Verdict, shut_down
 
 PROGRAM = r"""
 import json, os, time, urllib.request, urllib.error
@@ -109,7 +107,7 @@ def main():
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--keep-running", action="store_true")
     args = parser.parse_args()
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
     # This check builds its own runtime database under --evidence, and a file
     # server may only ever serve one. A firm that has already run rejects it.
     if box.file_server.database_identity() is not None:
@@ -118,7 +116,12 @@ def main():
             "directory whose file server is unbound (a fresh disposable firm, or a new "
             "--evidence run against a firm created for it)"
         )
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
+    scope = "deterministic programs through real dispatcher and authenticated MCP"
+    with Verdict(args.evidence, scope=scope) as record:
+        run_check(args, box, record)
+
+
+def run_check(args, box, record):
     runtime = Runtime(Store.scratch(args.evidence / "firm.sqlite3"))
     founder = runtime.lifecycle.initialize(
         "vm-dispatcher",
@@ -138,10 +141,6 @@ def main():
             allowed_origins=[f"http://127.0.0.1:{port}"],
         )
     )
-    record = {
-        "passed": False,
-        "scope": "deterministic programs through real dispatcher and authenticated MCP",
-    }
     try:
         with server:
             box.configure_runtime(server.port)
@@ -189,18 +188,9 @@ def main():
                 assert len(results) == 2 and all(row["exit_code"] == 0 for row in results), results
                 assert len(roles) == 2, roles
                 probe.drain(runtime, dispatcher)
-                record["passed"] = True
-    except BaseException as error:
-        record["passed"] = False
-        record["error"] = f"{type(error).__name__}: {error}"
-        raise
     finally:
-        try:
-            (args.evidence / "result.json").write_text(json.dumps(record, indent=2))
-        finally:
-            if not args.keep_running:
-                box.down(force=True)
-    print(json.dumps({"passed": True, "evidence": str(args.evidence)}))
+        if not args.keep_running:
+            shut_down(record, box, force=True)
 
 
 if __name__ == "__main__":

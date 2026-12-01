@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import os
 import re
@@ -22,6 +21,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from firm_sandbox.host_paths import create_if_absent
+from firm_sandbox.strict_json import json_value
 
 from .errors import FirmError
 from .levels import level_of
@@ -186,8 +186,10 @@ class ConsoleContext:
             body = await request.body()
             if len(body) > MAX_MUTATION_BYTES:
                 return error_response(413, "request_too_large", "Request body is too large.")
-            value = json.loads(body)
-        except (ValueError, json.JSONDecodeError):
+            # Only the owner's keyed page posts here, but whatever it sends is refused
+            # as invalid JSON, never raised: deep nesting included.
+            value = json_value(body)
+        except ValueError:
             return error_response(400, "invalid_json", "Request body must be valid JSON.")
         if not isinstance(value, dict):
             return error_response(400, "invalid_json", "Request body must be a JSON object.")

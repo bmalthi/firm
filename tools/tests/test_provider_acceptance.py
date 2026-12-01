@@ -1,7 +1,6 @@
 """Offline integrated AGY acceptance routing, projection, and resume evidence."""
 
 import asyncio
-import importlib.util
 import json
 import re
 import sys
@@ -14,28 +13,13 @@ import pytest
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import Store
 from firm_sandbox import Config, RunSpec
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance import llm_cli, provider, summary
+from tools.acceptance.provider_checks import acceptance_common as common
 
 AUTH_PATH = "/PRIVATE/AGY-PROFILE/home/.gemini/antigravity-cli/antigravity-oauth-token"
 
 ACCEPTANCE = Path(__file__).resolve().parents[1] / "acceptance"
-
-
-def load(name):
-    path = list(sys.path)
-    try:
-        spec = importlib.util.spec_from_file_location(
-            f"acceptance_{name}", ACCEPTANCE / f"{name}.py")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
-    finally:
-        sys.path[:] = path
-
-
-provider = load("provider")
-summary = load("summary")
-llm_cli = load("llm_cli")
-common = sys.modules["provider_checks.acceptance_common"]
 
 
 def access_document():
@@ -322,9 +306,9 @@ def test_readme_configuration_recipe_matches_runtime_schema(tmp_path, monkeypatc
     assert accounts["agy-dedicated"]["max_active"] == 2
     assert configured["summary"]["agy"]["effort"] == "medium"
     assert configured["llm"]["agy"]["effort"] == "high"
-    path = tmp_path / "sandbox.toml"
-    path.write_text(sandbox)
-    assert Config.load(path).mac_image is None
+    directory = FirmDirectory(tmp_path)
+    directory.config.write_text(sandbox)
+    assert Config.load(directory).mac_image is None
 
 
 def test_provider_capture_preserves_incremental_log_api(tmp_path):
@@ -347,6 +331,165 @@ def test_provider_capture_preserves_incremental_log_api(tmp_path):
     assert calls == [(0, midpoint), (midpoint, len(logs))]
     saved = (tmp_path / "run-one.output.json").read_text()
     assert "synthetic-" not in saved and not list(tmp_path.glob("*.log"))
+
+
+@pytest.fixture
+def entry_point(tmp_path, monkeypatch, umask):
+    """Run a check's main offline: no sandbox, and its umask restored afterwards."""
+    stops = []
+
+    def down(force=False):
+        stops.append(force)
+
+    box = SimpleNamespace(
+        file_server=SimpleNamespace(database_identity=lambda: None),
+        start=lambda spec: pytest.fail("a run was started"),
+        follow=lambda run: iter(()), configure_runtime=lambda port: None,
+        down=down, state=lambda: "stopped",
+    )
+
+    def run(module, profile, source):
+        (tmp_path / "providers.toml").write_text(source)
+        monkeypatch.setattr(module, "Sandbox", lambda config: box)
+        monkeypatch.setattr(Config, "load", lambda path: None)
+        (tmp_path / "firm").mkdir(mode=0o700, exist_ok=True)
+        monkeypatch.setattr(sys, "argv", [
+            "check", "--root", str(tmp_path / "firm"), "--evidence", str(tmp_path / "evidence"),
+            "--provider-config", str(tmp_path / "providers.toml"), "--profile", profile,
+        ])
+        module.main()
+
+    run.box, run.stops = box, stops
+    return run
+
+
+CODEX_SOURCE = (
+    '[profiles.codex]\nprovider = "codex"\nmodel = "gpt-6.1-terra"\neffort = "medium"\n'
+    'accounts = ["personal"]\n'
+    '[accounts.personal]\nprovider = "codex"\nmax_active = 2\nauth_file = "{auth}"\n'
+)
+LLM_SOURCE = '[llm.codex]\nmodel = "gpt-6.1-terra"\neffort = "high"\n'
+
+
+def codex_login(tmp_path):
+    """A synthetic Codex login the runtime's own credential check accepts."""
+    auth = tmp_path / "auth.json"
+    auth.write_text(json.dumps({"OPENAI_API_KEY": "synthetic-key"}))
+    auth.chmod(0o600)
+    return auth
+
+
+CHECKS = [provider, summary, llm_cli]
+IDS = ["provider", "summary", "llm_cli"]
+
+
+@pytest.mark.parametrize("module", CHECKS, ids=IDS)
+def test_an_unusable_login_is_refused_before_any_evidence_exists(tmp_path, entry_point, module):
+    source = CODEX_SOURCE.format(auth=tmp_path / "missing.json") + LLM_SOURCE
+    with pytest.raises(SystemExit, match="Provider preflight failed"):
+        entry_point(module, "codex", source)
+    assert not (tmp_path / "evidence").exists()  # The same command can be retried.
+
+
+@pytest.mark.parametrize("module", CHECKS, ids=IDS)
+def test_any_provider_preflight_failure_is_refused_before_any_evidence_exists(
+        tmp_path, entry_point, monkeypatch, module):
+    """The runtime's own preflight decides, not a copy of part of it."""
+    from firm_runtime.providers import Providers
+
+    failure = {"scope": "profile", "dependency": "codex", "code": "synthetic_refusal"}
+    monkeypatch.setattr(Providers, "preflight",
+                        lambda self: {"checked_accounts": [], "failures": [failure]})
+    source = CODEX_SOURCE.format(auth=codex_login(tmp_path)) + LLM_SOURCE
+    with pytest.raises(SystemExit, match="synthetic_refusal"):
+        entry_point(module, "codex", source)
+    assert not (tmp_path / "evidence").exists()
+
+
+class Dispatcher:
+    """The dispatcher at the check's boundary: each tick completes the founder's period."""
+
+    interrupt_on_exit = False
+
+    def __init__(self, runtime, *args, **kwargs):
+        self.runtime = runtime
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.interrupt_on_exit:
+            raise KeyboardInterrupt  # Ctrl-C while the dispatcher stops
+        return False
+
+    def start(self):
+        pass
+
+    def tick(self):
+        with self.runtime.store.transaction() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO activations(activation_id,employee_id,session_id,"
+                "state,wake_snapshot,context_json,created_at) "
+                "SELECT 'a1',employee_id,'s1','completed','[]','{}',0 FROM roles "
+                "WHERE employee_id!='owner'"
+            )
+
+
+class Server:
+    port = 1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def interrupted_shutdown(entry_point):
+    def down(force=False):
+        entry_point.stops.append(force)
+        raise KeyboardInterrupt  # Ctrl-C while the VMs stop
+
+    entry_point.box.down = down
+
+
+@pytest.mark.parametrize("phase", ["dispatcher stop", "VM shutdown"])
+def test_llm_cli_verdict_fails_when_shutdown_is_interrupted(
+        tmp_path, entry_point, monkeypatch, phase):
+    monkeypatch.setattr(Dispatcher, "interrupt_on_exit", phase == "dispatcher stop")
+    if phase == "VM shutdown":
+        interrupted_shutdown(entry_point)
+    monkeypatch.setattr(llm_cli, "SandboxDispatcher", Dispatcher)
+    monkeypatch.setattr(llm_cli, "LocalServer", lambda app: Server())
+    monkeypatch.setattr(llm_cli, "sanitize_evidence", lambda *args: {"passed": True})
+    monkeypatch.setattr(llm_cli.probe, "drain", lambda runtime, dispatcher: None)
+    source = CODEX_SOURCE.format(auth=codex_login(tmp_path)) + LLM_SOURCE
+    with pytest.raises(KeyboardInterrupt):
+        entry_point(llm_cli, "codex", source)
+    assert json.loads((tmp_path / "evidence" / "result.json").read_text())["passed"] is False
+    assert entry_point.stops == [True]  # The VMs are stopped whatever came before.
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_provider_verdict_passes_only_after_the_vms_stopped(
+        tmp_path, entry_point, monkeypatch, interrupted):
+    logs = {"check": b"VM_PROVIDER_OK\n"}
+    entry_point.box.start = lambda spec: SimpleNamespace(run_id="check")
+    entry_point.box.wait = lambda run, timeout: {"exit_code": 0}
+    entry_point.box.logs = lambda run, *, offset=0, until=None: logs[run.run_id][offset:until]
+    if interrupted:
+        interrupted_shutdown(entry_point)
+    monkeypatch.setattr(provider, "SandboxDispatcher", Dispatcher)
+    monkeypatch.setattr(provider, "LocalServer", lambda app: Server())
+    monkeypatch.setattr(provider.probe, "drain", lambda runtime, dispatcher: None)
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt):
+            entry_point(provider, "codex", CODEX_SOURCE.format(auth=codex_login(tmp_path)))
+    else:
+        entry_point(provider, "codex", CODEX_SOURCE.format(auth=codex_login(tmp_path)))
+    result = json.loads((tmp_path / "evidence" / "result.json").read_text())
+    assert result["artifact"] == "VM_PROVIDER_OK" and entry_point.stops == [True]
+    assert result["passed"] is not interrupted
 
 
 def test_recall_nonce_is_only_seeded_in_fresh_role_input():

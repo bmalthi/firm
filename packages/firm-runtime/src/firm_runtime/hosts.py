@@ -12,6 +12,8 @@ import json
 import logging
 import re
 
+from firm_sandbox import SandboxError
+
 from .errors import FirmError
 from .requests import AskOwner, require_owner
 
@@ -57,7 +59,7 @@ class NetworkHosts:
     def network_status(self):
         """The sandbox's live network view; raises when no sandbox is attached."""
         if self.sandbox is None:
-            raise RuntimeError("no sandbox is attached to this runtime")
+            raise FirmError("no sandbox is attached to this runtime")
         return self.sandbox.network_status()
 
     def configured_policy(self):
@@ -76,7 +78,7 @@ class NetworkHosts:
                 if entry["source"] != "granted"
             }
             return status.get("mode"), allowed
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        except SandboxError:
             LOGGER.warning("The sandbox's allowed hosts are unavailable; using grants only")
             return None, set()
 

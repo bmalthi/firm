@@ -12,7 +12,6 @@ import argparse
 import base64
 import json
 import shlex
-import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -21,14 +20,9 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-# `python -I` leaves this directory off sys.path; the shared helpers live beside this file.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from egress.acceptance_common import (  # noqa: E402
-    Report,
+from tools.acceptance.egress.acceptance_common import (
     clock_drift,
     code,
-    describe,
     destination_bytes,
     fields,
     firm,
@@ -36,6 +30,7 @@ from egress.acceptance_common import (  # noqa: E402
     proxy_records,
     scutil_proxy,
 )
+from tools.acceptance.verdict import Verdict, describe, shut_down
 
 ROLE = "network-acceptance"
 MAC_ROLE = "network-acceptance-mac"
@@ -290,10 +285,10 @@ def synthetic_host_listener():
 
 
 class NetworkCheck:
-    def __init__(self, args, config, report):
+    def __init__(self, args, config):
         from firm_sandbox import Organization, Sandbox
 
-        self.args, self.config, self.report = args, config, report
+        self.args, self.config = args, config
         self.box = Sandbox(config)
         self.organization = Organization(ROLE)
         self.runs = 0
@@ -369,14 +364,14 @@ class NetworkCheck:
 
     # ---- checks ----------------------------------------------------------------------
 
-    def run(self):
-        box, report, linux = self.box, self.report, self.box.linux
+    def run(self, report):
+        box, linux = self.box, self.box.linux
         box.up()
         self.network("on")
         allowed = [row["host"] for row in box.network_status()["allowed_hosts"]]
         if covered(UNLISTED, allowed):
             raise RuntimeError(f"{UNLISTED} is already allowed here; use a disposable firm")
-        report.observe("clock_drift_start", self.drift())
+        report["clock_drift_start"] = self.drift()
         box.file_server.provision(ROLE, self.organization)
 
         def pull():
@@ -475,8 +470,8 @@ class NetworkCheck:
         report.attempt("cutoff_retained_after_restart", self.restart)
         report.attempt("named_volume_retained", self.volume)
         report.attempt("on_restores_proxy", self.restore)
-        report.observe("clock_drift_end", self.drift())
-        report.observe("live_observation", self.box.network_status())
+        report["clock_drift_end"] = self.drift()
+        report["live_observation"] = self.box.network_status()
 
         def stop():
             self.box.down(force=True)
@@ -484,7 +479,7 @@ class NetworkCheck:
             return state == "stopped", {"state": state}
 
         report.attempt("vms_stopped", stop)
-        report.observe("historical_observation", self.box.network_status())
+        report["historical_observation"] = self.box.network_status()
 
     def host_listener(self):
         """Nothing on the host but the proxy port is reachable at the gateway."""
@@ -723,23 +718,16 @@ class NetworkCheck:
         return passed and enabled is True, {"command": command["command"], "probes": results,
                                             "enabled": enabled}
 
-    def cleanup(self):
+    def cleanup(self, report):
         """Leave the firm as found: the host revoked, egress on, both VMs stopped."""
-        errors = []
-        try:
+
+        def revoke():
             if UNLISTED in self.box.granted_hosts():
                 self.network("revoke", UNLISTED)
-        except Exception as error:
-            errors.append(f"revoke: {error}")
-        for name, step in (
-            ("egress on", lambda: self.box.set_network_enabled(True)),
-            ("stop", lambda: self.box.down(force=True)),
-        ):
-            try:
-                step()
-            except Exception as error:
-                errors.append(f"{name}: {error}")
-        return errors
+
+        report.cleanup("revoke", revoke)
+        report.cleanup("egress on", self.box.set_network_enabled, True)
+        shut_down(report, self.box, force=True)
 
 
 def main():
@@ -748,32 +736,23 @@ def main():
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--station", type=int, help="Mac station to probe")
     args = parser.parse_args()
-    if not (args.root / "durable" / "firm.sqlite3").is_file():
+    from firm_sandbox import Config
+    from firm_sandbox.firm_paths import FirmDirectory
+
+    firm = FirmDirectory(args.root)
+    if not firm.database.is_file():
         parser.error(f"{args.root} has no runtime database; run `firm init` on it first, "
                      "because the check changes the network with `firm network`")
-    from firm_sandbox.firm_paths import validate_firm_directories
-
-    validate_firm_directories(args.root)
-    from firm_sandbox import Config
-
-    config = Config.load(args.root / "sandbox.toml")
-    report = Report(args.evidence, CHECKS, root=str(args.root))
-    check = NetworkCheck(args, config, report)
+    check = NetworkCheck(args, Config.load(firm))
     if check.box.mac is not None:
         from mac.acceptance_common import select_station
 
         args.station = select_station(check.box, args.station)
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    failure = None
-    try:
-        check.run()
-    except Exception as error:
-        failure = error
-    finally:
-        errors = check.cleanup()
-    passed = report.finish(failure, errors)
-    print(f"{'PASS' if passed else 'FAIL'} network acceptance; see {report.path}", flush=True)
-    raise SystemExit(0 if passed else 1)
+    with Verdict(args.evidence, CHECKS, root=str(args.root)) as report:
+        try:
+            check.run(report)
+        finally:
+            check.cleanup(report)
 
 
 if __name__ == "__main__":

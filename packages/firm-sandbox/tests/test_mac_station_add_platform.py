@@ -525,7 +525,7 @@ def test_seal_refuses_an_xcode_with_a_group_or_world_writable_entry(
         if fault in (None, "none", "symlink", "symlinked-app", "other-app", "deny-acl"):
             seal.verify_xcode_permissions()
         else:
-            with pytest.raises(SystemExit, match="group- or world-writable entry"):
+            with pytest.raises(seal.Refused, match="group- or world-writable entry"):
                 seal.verify_xcode_permissions()
     finally:
         if fault in ("acl", "deny-acl"):
@@ -553,7 +553,7 @@ def test_helper_installation_copies_the_platform_installer(tmp_path, monkeypatch
     enrollment.install_helper(vm, app)
     names = [Path(args[1]).name for args in copies if args[0] == "copy"]
     assert "mac-station-add-platform.py" in names and "mac-station-install.sh" in names
-    os.close(station_lock(vm.firm_locks, 1))
+    station_lock(vm.firm_locks, 1).release()
 
 
 SUDO_DEFAULTS = f"""Matching Defaults entries for firmstation1 on station:
@@ -684,7 +684,7 @@ def test_seal_verifies_the_installer_and_that_it_is_the_only_sudo(
         seal.verify_platform_installer(STATIONS)
         assert listed == ["firmstation1", "firmstation2"]
     else:
-        with pytest.raises(SystemExit):
+        with pytest.raises(seal.Refused):
             seal.verify_platform_installer(STATIONS)
         if fault == "second-account":
             assert listed == ["firmstation1", "firmstation2"]

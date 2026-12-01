@@ -224,6 +224,62 @@ def test_bad_profile_paths_raise_safe_setup_errors(path):
         CredentialStore("agy", path).snapshot()
 
 
+def _home_spelling(home, spelling):
+    """``home`` named another way that reaches the same directory, or None on this host."""
+    if spelling == "same":
+        return home
+    if spelling == "case":
+        other = home.parent / home.name.swapcase()
+    else:  # The macOS data volume, where the firmlinked system paths really live.
+        other = Path("/System/Volumes/Data") / home.relative_to("/")
+    return other if other.exists() and os.path.samefile(other, home) else None
+
+
+@pytest.mark.parametrize("home_mode", [0o755, 0o700])
+@pytest.mark.parametrize("spelling", ["same", "case", "data-volume"])
+@pytest.mark.parametrize("operation", ["validate", "save"])
+def test_a_profile_whose_directory_is_the_owners_home_is_refused_untouched(
+    temporary_home, operation, spelling, home_mode
+):
+    profile = _home_spelling(temporary_home, spelling)
+    if profile is None:
+        pytest.skip(f"this volume has no {spelling} spelling of a home directory")
+    path = profile / "home" / agy_auth.TOKEN_PATH
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(bundle()))
+    path.chmod(0o600)
+    temporary_home.chmod(home_mode)
+    with pytest.raises(ProviderSetupError) as error:
+        if operation == "validate":
+            CredentialStore("agy", path).snapshot(margin=None)
+        else:
+            CredentialStore("agy", path).save(json.dumps(bundle()).encode())
+    assert error.value.code == "credential_profile_invalid"
+    assert temporary_home.stat().st_mode & 0o777 == home_mode
+
+
+@pytest.mark.parametrize("operation", ["validate", "save"])
+def test_profile_directory_errors_are_provider_setup_errors(tmp_path, monkeypatch, operation):
+    if operation == "validate":
+        path = account(tmp_path)
+
+        def refuse(self):  # as on a directory this user cannot search
+            raise PermissionError(13, "Permission denied", str(self))
+
+        monkeypatch.setattr(Path, "lstat", refuse)
+    else:
+        path = tmp_path / "profile/home" / agy_auth.TOKEN_PATH
+        path.parents[3].mkdir(mode=0o700)
+        path.parents[2].mkdir(mode=0o700)
+        (path.parents[2] / ".gemini").write_text("")  # where the profile needs a directory
+    with pytest.raises(ProviderSetupError) as error:
+        if operation == "validate":
+            CredentialStore("agy", path).snapshot(margin=None)
+        else:
+            CredentialStore("agy", path).save(json.dumps(bundle()).encode())
+    assert error.value.code == "credential_profile_unreadable"
+
+
 def test_guest_mirror_delivers_only_native_access_file(tmp_path, monkeypatch):
     import io
 
@@ -231,12 +287,17 @@ def test_guest_mirror_delivers_only_native_access_file(tmp_path, monkeypatch):
 
     snapshot = guest_credentials("agy", json.dumps(bundle()))
 
+    class Reply(io.BytesIO):
+        status = 200
+
     class Opener:
         def open(self, request, timeout):
             assert request.get_header("Authorization") == "Bearer synthetic-admission"
-            return io.BytesIO(json.dumps(snapshot).encode())
+            return Reply(json.dumps(snapshot).encode())
 
-    monkeypatch.setattr(credential_mirror.urllib.request, "build_opener", lambda *_: Opener())
+    monkeypatch.setattr(
+        credential_mirror.guest_support.urllib.request, "build_opener", lambda *_: Opener()
+    )
     path = tmp_path / "native-token"
     mirror = credential_mirror.CredentialMirror(
         path,
@@ -249,7 +310,7 @@ def test_guest_mirror_delivers_only_native_access_file(tmp_path, monkeypatch):
     assert mirror.thread is None
     assert "synthetic-host-refresh" not in path.read_text()
     snapshot["data"]["token"]["refresh_token"] = "must-reject"
-    with pytest.raises(ValueError, match="AGY access projection"):
+    with pytest.raises(credential_mirror.MirrorUnavailable):
         mirror.refresh()
 
 
@@ -273,10 +334,26 @@ def test_fresh_snapshot_and_build_do_not_take_renewal_lock(tmp_path, monkeypatch
     assert json.loads(adapter._access_snapshot())["token"]["refresh_token"] == ""
 
 
-def test_native_directories_are_tightened_and_billing_restored(tmp_path, monkeypatch):
+@pytest.mark.parametrize("operation", ["validate", "save"])
+@pytest.mark.parametrize("level", [3, 2, 1, 0])  # the profile, home, .gemini, antigravity-cli
+def test_a_profile_directory_opened_to_others_is_refused_never_tightened(
+    tmp_path, operation, level
+):
+    path = account(tmp_path, 4102444800)
+    target = path.parents[level]
+    target.chmod(0o755)
+    with pytest.raises(ProviderSetupError) as error:
+        if operation == "validate":
+            CredentialStore("agy", path).snapshot(margin=None)
+        else:
+            CredentialStore("agy", path).save(json.dumps(bundle()).encode())
+    assert error.value.code == "credential_profile_invalid"
+    assert target.stat().st_mode & 0o777 == 0o755
+
+
+def test_native_renewal_restores_billing_settings(tmp_path, monkeypatch):
     path = account(tmp_path, 1100)
     home = path.parents[2]
-    (home / ".gemini").chmod(0o755)
     settings = home / ".gemini/antigravity-cli/settings.json"
     settings.write_text('{"useG1Credits":false,"nativeSetting":"preserve"}')
     executable = fake_agy(tmp_path, """import json, os
@@ -293,7 +370,6 @@ path.write_text(json.dumps(data))
 """)
     monkeypatch.setattr(agy_auth, "native_command", lambda: str(executable))
     CredentialStore("agy", path, clock=lambda: 1000).snapshot()
-    assert (home / ".gemini").stat().st_mode & 0o777 == 0o700
     assert json.loads(settings.read_text()) == {"useG1Credits": False, "nativeSetting": "preserve"}
 
 

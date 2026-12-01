@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from types import SimpleNamespace
 
 import dispatcher_test_support
 import pytest
@@ -10,9 +11,10 @@ from dispatcher_test_support import host, launch, usage_row
 from firm_runtime.errors import FirmError
 from firm_runtime.provider_contract import ProviderUsage
 from firm_runtime.runtime import Runtime
+from firm_runtime.sandbox_dispatcher import TickFailed
 from firm_runtime.store import Store
 from firm_runtime.workspaces import sandbox_run_id
-from firm_sandbox import Run
+from firm_sandbox import RequestRefused, Run, SandboxUnavailable
 
 # The shared fixture, bound here so pytest collects it for this module.
 system = dispatcher_test_support.system
@@ -45,7 +47,6 @@ def test_unresolved_slice_keeps_admission_until_cleanup_retries_successfully(sys
         monkeypatch.setattr(
             box, "_status", lambda state: {**original_status(state), "unresolved": True}
         )
-        monkeypatch.setattr(box, "stop", lambda run: box.status(run))
         with pytest.raises(FirmError, match="cleanup"):
             dispatcher.reconcile()
         assert runtime.status()["active"][0]["activation_id"] == invocation.activation_id
@@ -77,7 +78,6 @@ def test_a_run_whose_cleanup_is_unresolved_does_not_starve_the_runs_after_it(
         monkeypatch.setattr(box, "_status", lambda state: {
             **original_status(state), "unresolved": state[0].run_id == stuck_run,
         })
-        monkeypatch.setattr(box, "stop", lambda run: box.status(run))
         with pytest.raises(FirmError, match="cleanup"):
             dispatcher.reconcile()
         with runtime.store.read() as db:
@@ -88,11 +88,280 @@ def test_a_run_whose_cleanup_is_unresolved_does_not_starve_the_runs_after_it(
         assert runtime.status()["active"] == []
 
 
+def test_a_stuck_run_still_releases_what_the_runs_that_ended_held(system, monkeypatch):
+    runtime, box, _ = system
+    with host(system) as dispatcher:
+        dispatcher.start()
+        stuck = launch(dispatcher, runtime)
+        runtime.lifecycle.hire("founder", "engineering", "Build", "codex", request_id="eng")
+        healthy = launch(dispatcher, runtime)
+        stuck_run = sandbox_run_id(stuck.activation_id)
+        box.complete(stuck_run)
+        box.complete(sandbox_run_id(healthy.activation_id))
+        original_status = box._status
+        monkeypatch.setattr(box, "_status", lambda state: {
+            **original_status(state), "unresolved": state[0].run_id == stuck_run,
+        })
+        released = []
+
+        def release(kind):
+            with runtime.store.read() as db:
+                released.append((kind, runtime.activation(db, healthy.activation_id)["state"]))
+
+        monkeypatch.setattr(runtime.mac, "refresh", lambda: release("mac"))
+        monkeypatch.setattr(runtime.github, "settle", lambda: release("github"))
+        with pytest.raises(FirmError, match="cleanup"):
+            dispatcher.tick()
+        assert released == [("mac", "completed"), ("github", "completed")]
+        monkeypatch.undo()
+        dispatcher.stop(force=True)
+        dispatcher.tick()
+
+
+def two_runs(dispatcher, runtime):
+    """The founder's run and then an engineer's, polled in that order."""
+    first = launch(dispatcher, runtime)
+    runtime.lifecycle.hire("founder", "engineering", "Build", "codex", request_id="eng")
+    second = launch(dispatcher, runtime)
+    assert [row["activation_id"] for row in dispatcher._records()] == [
+        first.activation_id, second.activation_id,
+    ]
+    return first, second
+
+
+def released_after(runtime, monkeypatch, activation_id):
+    """Record each firm-wide release with the state ``activation_id`` had by then."""
+    released = []
+
+    def release(kind):
+        with runtime.store.read() as db:
+            released.append((kind, runtime.activation(db, activation_id)["state"]))
+
+    monkeypatch.setattr(runtime.mac, "refresh", lambda: release("mac"))
+    monkeypatch.setattr(runtime.github, "settle", lambda: release("github"))
+    return released
+
+
+@pytest.mark.parametrize("failure", ["completed_but_running", "refused"])
+def test_a_run_that_cannot_settle_for_any_reason_does_not_starve_the_runs_after_it(
+    system, monkeypatch, failure
+):
+    runtime, box, _ = system
+    with host(system) as dispatcher:
+        dispatcher.start()
+        stuck, healthy = two_runs(dispatcher, runtime)
+        box.complete(sandbox_run_id(healthy.activation_id))
+        if failure == "completed_but_running":
+            with runtime.store.transaction() as db:
+                db.execute("UPDATE activations SET state='completed' WHERE activation_id=?",
+                           (stuck.activation_id,))
+            expected = FirmError
+        else:
+            # A stop is due, and the guest refuses the status refresh that precedes it.
+            with runtime.store.transaction() as db:
+                db.execute("UPDATE sandbox_runs SET stop_cause='owner_stop' "
+                           "WHERE activation_id=?", (stuck.activation_id,))
+            original = box.status
+
+            def status(run):
+                if run.run_id == sandbox_run_id(stuck.activation_id):
+                    raise RequestRefused("Existing run journal is incomplete")
+                return original(run)
+
+            monkeypatch.setattr(box, "status", status)
+            expected = RequestRefused
+        released = released_after(runtime, monkeypatch, healthy.activation_id)
+        with pytest.raises(TickFailed) as raised:
+            dispatcher.tick()
+        assert type(raised.value.__cause__) is expected
+        with runtime.store.read() as db:
+            assert runtime.activation(db, healthy.activation_id)["state"] == "completed"
+        assert released == [("mac", "completed"), ("github", "completed")]
+        monkeypatch.undo()
+        dispatcher.stop(force=True)
+        dispatcher.tick()
+
+
+def test_a_sandbox_that_stops_answering_ends_the_polling_but_never_the_releases(
+    system, monkeypatch
+):
+    runtime, box, _ = system
+    with host(system) as dispatcher:
+        dispatcher.start()
+        first, second = two_runs(dispatcher, runtime)
+        with runtime.store.transaction() as db:
+            db.execute("UPDATE sandbox_runs SET stop_cause='owner_stop'")
+        asked = []
+
+        def status(run):
+            asked.append(run.run_id)
+            raise SandboxUnavailable("Guest controller reply deadline exceeded")
+
+        monkeypatch.setattr(box, "status", status)
+        released = released_after(runtime, monkeypatch, second.activation_id)
+        with pytest.raises(SandboxUnavailable, match="deadline"):
+            dispatcher.reconcile()
+        # Nothing more of any run could be learned, so the second was not asked.
+        assert asked == [sandbox_run_id(first.activation_id)]
+        assert released == [("mac", "running"), ("github", "running")]
+        monkeypatch.undo()
+        dispatcher.stop(force=True)
+        dispatcher.tick()
+
+
+def test_vms_that_stopped_settle_every_run_even_when_one_settlement_fails(
+    system, monkeypatch, capsys
+):
+    """The host loop's own pass: a locked database in one run's settlement fails that
+    pass, never the host, and the next pass settles what this one could not."""
+    from firm_runtime.foreground import _HostLoop
+
+    runtime, box, _ = system
+    with host(system) as dispatcher:
+        dispatcher.start()
+        first, second = two_runs(dispatcher, runtime)
+        finish = runtime.finish
+        failed = []
+
+        def flaky(activation_id, *args, **kwargs):
+            if activation_id == first.activation_id and not failed:
+                failed.append(activation_id)
+                raise sqlite3.OperationalError("database is locked")
+            return finish(activation_id, *args, **kwargs)
+
+        monkeypatch.setattr(runtime, "finish", flaky)
+        released = released_after(runtime, monkeypatch, second.activation_id)
+        box.live = False
+        loop = _HostLoop(runtime, box, dispatcher, SimpleNamespace(sample=lambda: None),
+                         host_control=None, wait_for_resume=True)
+        loop._step()
+        assert "Execution host: OperationalError: database is locked" in capsys.readouterr().out
+        with runtime.store.read() as db:
+            assert runtime.activation(db, second.activation_id)["state"] == "interrupted"
+            assert runtime.activation(db, first.activation_id)["state"] == "running"
+        assert released == [("github", "interrupted")]
+        loop._step()
+        assert "stopped unexpectedly" in capsys.readouterr().out
+        with runtime.store.read() as db:
+            assert runtime.activation(db, first.activation_id)["state"] == "interrupted"
+
+
+def test_a_mac_release_that_fails_is_one_failed_pass_of_the_host(system, monkeypatch, capsys):
+    from firm_runtime.foreground import _HostLoop
+
+    runtime, box, _ = system
+    with host(system) as dispatcher:
+        dispatcher.start()
+        launch(dispatcher, runtime)
+
+        def release():
+            raise OSError("relay socket closed")
+
+        monkeypatch.setattr(runtime.mac, "refresh", release)
+        loop = _HostLoop(runtime, box, dispatcher, SimpleNamespace(sample=lambda: None),
+                         host_control=None, wait_for_resume=True)
+        loop._step()
+        assert "Execution host: OSError: relay socket closed" in capsys.readouterr().out
+        monkeypatch.undo()
+        loop._step()
+        assert loop.last_error is None
+        dispatcher.stop(force=True)
+        dispatcher.tick()
+
+
+def test_a_hard_stop_settles_every_run_even_when_one_settlement_fails(system, monkeypatch):
+    """A hard stop settles its runs the way stopped VMs do: one that raises holds back
+    neither the others nor the closing duties, and the next pass finishes the stop."""
+    runtime, box, _ = system
+    with host(system) as dispatcher:
+        dispatcher.start()
+        first, second = two_runs(dispatcher, runtime)
+        missing = dispatcher._missing
+        failed = []
+
+        def flaky(row):
+            if row["activation_id"] == first.activation_id and not failed:
+                failed.append(row["activation_id"])
+                raise sqlite3.OperationalError("database is locked")
+            return missing(row)
+
+        monkeypatch.setattr(dispatcher, "_missing", flaky)
+        released = released_after(runtime, monkeypatch, second.activation_id)
+        dispatcher.stop(force=True)
+        with pytest.raises(TickFailed, match="database is locked"):
+            dispatcher.tick()
+        with runtime.store.read() as db:
+            assert runtime.activation(db, second.activation_id)["state"] == "interrupted"
+            assert runtime.activation(db, first.activation_id)["state"] == "running"
+        # The GitHub tokens of what did end are revoked in the failed pass too.
+        assert released == [("github", "interrupted")]
+        assert runtime.status()["state"] == "stopping"
+        dispatcher.tick()
+        assert runtime.status()["state"] == "stopped"
+        with runtime.store.read() as db:
+            assert runtime.activation(db, first.activation_id)["state"] == "interrupted"
+
+
+def test_vms_that_stopped_under_running_roles_still_revoke_their_github_tokens(
+    system, monkeypatch
+):
+    runtime, box, _ = system
+    with host(system) as dispatcher:
+        dispatcher.start()
+        invocation = launch(dispatcher, runtime)
+        settled = []
+
+        def settle():
+            with runtime.store.read() as db:
+                settled.append(runtime.activation(db, invocation.activation_id)["state"])
+
+        monkeypatch.setattr(runtime.github, "settle", settle)
+        box.live = False
+        with pytest.raises(FirmError, match="stopped unexpectedly"):
+            dispatcher.tick()
+        assert settled == ["interrupted"]
+
+
+@pytest.mark.parametrize("loss", [
+    "The VM runtime cannot be vouched for: Linux VM record exists but its VM is missing",
+    "Guest control connection failed",
+    "Guest controller reply deadline exceeded",
+    "VM network boundary is unavailable; stop the VM",
+])
+def test_a_stop_that_loses_the_vm_or_its_connection_is_not_a_stuck_run(
+    system, monkeypatch, loss
+):
+    runtime, box, _ = system
+    with host(system) as dispatcher:
+        dispatcher.start()
+        launch(dispatcher, runtime)
+        run_id = next(iter(box.invocations))
+        box.complete(run_id)
+        original_status = box._status
+        monkeypatch.setattr(
+            box, "_status", lambda state: {**original_status(state), "unresolved": True}
+        )
+
+        def stop(run, timeout=0):
+            raise SandboxUnavailable(loss)
+
+        monkeypatch.setattr(box, "stop", stop)
+        with pytest.raises(SandboxUnavailable) as raised:
+            dispatcher.reconcile()
+        # The owner reads what failed, never that this one run's cleanup is unconfirmed.
+        assert str(raised.value) == loss
+        assert runtime.status()["active"]
+        box.live = True
+        monkeypatch.undo()
+        dispatcher.stop(force=True)
+        dispatcher.tick()
+
+
 @pytest.mark.parametrize("condition", [
     "eligible", "recent_host", "recent_guest", "active_host", "active_guest",
     "unresolved", "wrong_generation", "wrong_role", "unknown", "lost_log", "short_log",
-    "remove_failed", "boot_interrupted", "record_failed",
-    "tool_parse_failed", "tool_write_failed", "usage_parse_failed", "usage_write_failed",
+    "remove_failed", "boot_interrupted", "record_failed", "tool_write_failed",
+    "usage_write_failed",
 ])
 def test_journal_pruning_requires_recorded_finished_execution(system, monkeypatch, condition):
     from firm_runtime.sandbox_dispatcher import RUN_JOURNAL_RETENTION
@@ -134,18 +403,15 @@ def test_journal_pruning_requires_recorded_finished_execution(system, monkeypatc
         if condition == "unknown":
             inventory = {"unknown": (Run(run.role_id, "unknown", run.vm_generation), info)}
         if condition == "lost_log":
-            monkeypatch.setattr(box, "logs", lambda *a, **kw: (_ for _ in ()).throw(OSError()))
+            monkeypatch.setattr(
+                box, "logs", lambda *a, **kw: (_ for _ in ()).throw(SandboxUnavailable("lost"))
+            )
         if condition == "short_log":
             monkeypatch.setattr(box, "logs", lambda *a, **kw: b"short")
         if condition == "record_failed":
             def fail_record(*args):
                 raise sqlite3.OperationalError("host database unavailable")
             monkeypatch.setattr(dispatcher, "_record_settlement", fail_record)
-        if condition in {"tool_parse_failed", "usage_parse_failed"}:
-            def fail_parse(logs):
-                raise ValueError("unexpected provider event")
-            attribute = "parse_tool_calls" if condition == "tool_parse_failed" else "parse_usage"
-            monkeypatch.setattr(provider, attribute, fail_parse)
         if condition in {"tool_write_failed", "usage_write_failed"}:
             def fail_write(*args, **kwargs):
                 raise sqlite3.OperationalError("host database unavailable")
@@ -164,7 +430,7 @@ def test_journal_pruning_requires_recorded_finished_execution(system, monkeypatc
                 assert db.execute("SELECT input_tokens FROM activation_usage").fetchone()[0] == 120
             removed.append(run.run_id)
             if condition == "remove_failed":
-                raise OSError("disconnected")
+                raise SandboxUnavailable("disconnected")
             del box.invocations[run.run_id]
 
         monkeypatch.setattr(box, "remove", remove, raising=False)
@@ -193,9 +459,9 @@ def test_journal_backfills_logless_completion_without_changing_live_state(
         row = {**dispatcher._records(active_only=True)[0], "stop_cause": cause}
         run, info = box.inventory()[run_id]
         with monkeypatch.context() as patch:
-            def unavailable(*args, **kwargs):
-                raise OSError("log unavailable at completion")
-            patch.setattr(box, "logs", unavailable)
+            def refused(*args, **kwargs):
+                raise RequestRefused("log unavailable at completion")
+            patch.setattr(box, "logs", refused)
             dispatcher._finish_run(row, run, info)
         with runtime.store.read() as db:
             assert runtime.activation(db, invocation.activation_id)["finished_at"] is not None

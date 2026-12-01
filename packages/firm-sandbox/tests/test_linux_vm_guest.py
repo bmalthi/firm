@@ -15,10 +15,10 @@ from types import SimpleNamespace
 from urllib.parse import unquote
 
 import pytest
-from linux_guest_sim import simulation
 
 from firm_sandbox import Layout
 from firm_sandbox import linux_vm_guest as guest
+from firm_sandbox.linux_stand_in import SimulatedGuest, guest_tree
 
 ROLE = "r-e1"
 ACCOUNT = guest.role_account(ROLE)
@@ -30,33 +30,24 @@ DRIVE = {"user": "firmfile-abc", "password": "pw-secret", "port": 445, "share": 
 
 @pytest.fixture
 def sim(tmp_path, monkeypatch):
-    for name, attribute in (
-        ("state", "STATE"), ("run", "RUN_ROOT"), ("home", "HOMES"), ("etc", "SUBID"),
-        ("units", "UNITS"), ("cgroup", "CGROUP"), ("proc", "PROC"),
-    ):
-        (tmp_path / name).mkdir()
-        monkeypatch.setattr(guest, attribute, tmp_path / name)
-    monkeypatch.setattr(guest, "LOGIND_CONF", tmp_path / "etc" / "logind.conf.d" / "firm.conf")
-    monkeypatch.setattr(guest, "SMB_CONF", tmp_path / "etc" / "samba" / "smb.conf")
-    (tmp_path / "proc/self").mkdir()
-    (tmp_path / "proc/self/mountinfo").write_text("")
+    guest_tree(tmp_path, monkeypatch)
     monkeypatch.setattr(guest, "boot", lambda: "boot-1")
     monkeypatch.setattr(guest.time, "sleep", lambda _seconds: None)
-    with simulation() as privileged:
-        privileged.replies[("/usr/bin/setpriv",)] = (0, json.dumps({
-            "ContainersDeleted": [], "ImagesDeleted": [], "CachesDeleted": [], "SpaceReclaimed": 0,
-        }))
-        original = privileged.run
+    privileged = SimulatedGuest(tmp_path)
+    monkeypatch.setattr(guest, "privileged", privileged)
+    privileged.replies[("/usr/bin/setpriv",)] = (0, json.dumps({
+        "ContainersDeleted": [], "ImagesDeleted": [], "CachesDeleted": [], "SpaceReclaimed": 0,
+    }))
+    original = privileged.run
 
-        def run(argv, **options):
-            result = original(argv, **options)
-            if argv[-1] == "http://localhost/containers/json" and result.returncode == 0:
-                return subprocess.CompletedProcess(argv, 0, "[]", "")
-            return result
+    def run(argv, **options):
+        result = original(argv, **options)
+        if argv[-1] == "http://localhost/containers/json" and result.returncode == 0:
+            return subprocess.CompletedProcess(argv, 0, "[]", "")
+        return result
 
-        monkeypatch.setattr(privileged, "run", run)
-        privileged.tree = tmp_path
-        yield privileged
+    monkeypatch.setattr(privileged, "run", run)
+    return privileged
 
 
 def user_systemctl(*args):
@@ -145,9 +136,9 @@ def test_stateless_cleanup_failure_quarantines_until_retry_confirms_clean(sim, m
                         {"completed": False, "skipped": {"deadline": 1}})
     guest.supervise("first")
     assert guest.status("first")["unresolved"]
-    with pytest.raises(ValueError, match="active or unresolved"):
+    with pytest.raises(guest.Refused, match="active or unresolved"):
         guest.start({**request, "run_id": "second"})
-    with pytest.raises(RuntimeError, match="cleanup could not be confirmed"):
+    with pytest.raises(guest.Unsettled, match="cleanup could not be confirmed"):
         guest.stop_run("first")
     monkeypatch.setattr(guest, "scratch_worker", worker)
     assert not guest.stop_run("first")["unresolved"]
@@ -157,7 +148,7 @@ def test_stateless_cleanup_failure_quarantines_until_retry_confirms_clean(sim, m
 def test_stateless_wipe_does_not_claim_an_empty_home_with_live_processes(sim, monkeypatch):
     info = guest.provision("s-slot-0", stateless=True)
     monkeypatch.setattr(guest, "slice_empty", lambda uid: False)
-    with pytest.raises(RuntimeError, match="still has processes"):
+    with pytest.raises(guest.Unsettled, match="still has processes"):
         guest.clean_stateless_home(info)
 
 
@@ -174,9 +165,9 @@ def test_stateless_reboot_keeps_home_quarantined_until_cleanup(sim, monkeypatch,
         guest.supervise("first")
     monkeypatch.setattr(guest, "boot", lambda: "boot-2")
     assert guest.status("first")["unresolved"]
-    with pytest.raises(ValueError, match="active or unresolved"):
+    with pytest.raises(guest.Refused, match="active or unresolved"):
         guest.start({**request, "run_id": "second"})
-    with pytest.raises(RuntimeError, match="cleanup could not be confirmed"):
+    with pytest.raises(guest.Unsettled, match="cleanup could not be confirmed"):
         guest.stop_run("first")
     assert guest.status("first")["unresolved"]
     monkeypatch.setattr(guest, "scratch_worker", worker)
@@ -191,18 +182,18 @@ def test_stateless_before_launch_cleanup_failure_is_durably_quarantined(sim, mon
     worker = guest.scratch_worker
     monkeypatch.setattr(guest, "scratch_worker", lambda *args, **kwargs:
                         {"completed": False, "skipped": {"deadline": 1}})
-    with pytest.raises(RuntimeError, match="cleanup could not be confirmed"):
+    with pytest.raises(guest.Unsettled, match="cleanup could not be confirmed"):
         guest.start(request)
     assert not sim.spawned
     assert guest.status("first")["unresolved"]
     assert not (guest.run_path("first") / "request.json").exists()
     assert guest.start(request)["unresolved"]  # Identical replay never launches a second attempt.
-    with pytest.raises(ValueError, match="active or unresolved"):
+    with pytest.raises(guest.Refused, match="active or unresolved"):
         guest.start({**request, "run_id": "second"})
     # Simulate a controller death after publication, before its exception handler.
     guest.save(guest.run_path("first") / "request.json", request)
     (guest.run_path("first") / "stdin").write_bytes(b"private-test-input")
-    with pytest.raises(RuntimeError, match="cleanup could not be confirmed"):
+    with pytest.raises(guest.Unsettled, match="cleanup could not be confirmed"):
         guest.stop_run("first")
     assert not (guest.run_path("first") / "request.json").exists()
     assert not (guest.run_path("first") / "stdin").exists()
@@ -231,7 +222,7 @@ def test_stateless_service_hides_shared_runtime_and_does_not_put_secrets_in_argv
     assert "--property=PrivateIPC=yes" in command
     assert "--setenv=SECRET" in command
     assert "private-value" not in " ".join(command)
-    with pytest.raises(ValueError, match="profile cannot change"):
+    with pytest.raises(guest.Refused, match="profile cannot change"):
         guest.provision("s-slot-0")
 
 
@@ -254,7 +245,7 @@ def test_file_server_identities_keep_their_names_and_ranges():
 
 
 def test_identity_exhaustion_fails_and_keeps_reserved_uids():
-    with pytest.raises(RuntimeError, match="UID range is exhausted"):
+    with pytest.raises(guest.Refused, match="UID range is exhausted"):
         guest.allocate_identity(
             "summary", account_prefix="firmrole-", uid_start=2000, uid_count=3,
             used_uids={None, 1999, 2000, 2001, 2002, 2003},
@@ -442,7 +433,7 @@ def test_second_role_gets_the_next_range_and_retired_slots_stay_reserved(sim):
     assert guest.database()["roles"][ROLE]["uid"] == UID
     third = guest.provision("r-e3")
     assert third["index"] == 2 and third["uid"] not in (first["uid"], second["uid"])
-    with pytest.raises(ValueError, match="Retired"):
+    with pytest.raises(guest.Refused, match="Retired"):
         guest.provision(ROLE)
 
 
@@ -458,7 +449,7 @@ def test_provision_is_two_phase_and_resumes_the_pending_role(sim, monkeypatch):
     data = guest.database()
     assert data["pending"] == {"role_id": ROLE, "account": ACCOUNT, "uid": UID, "index": 0}
     assert ROLE not in data["roles"]
-    with pytest.raises(RuntimeError, match="pending role first"):
+    with pytest.raises(guest.Refused, match="pending role first"):
         guest.provision("r-e2")
     monkeypatch.setattr(guest, "subordinate_range", original)
     sim.commands.clear()
@@ -473,14 +464,14 @@ def test_provision_rejects_foreign_reserved_uid_before_creating_account(sim):
     sim.accounts["unrelated"] = SimpleNamespace(
         pw_name="unrelated", pw_uid=UID, pw_gid=UID, pw_dir="/home/unrelated"
     )
-    with pytest.raises(ValueError, match="unrelated account"):
+    with pytest.raises(guest.Refused, match="unrelated account"):
         guest.provision(ROLE)
     assert sim.commands == []
     sim.accounts.clear()
     sim.accounts[ACCOUNT] = SimpleNamespace(
         pw_name=ACCOUNT, pw_uid=UID + 1, pw_gid=UID, pw_dir="/elsewhere"
     )
-    with pytest.raises(ValueError, match="name is occupied"):
+    with pytest.raises(guest.Refused, match="name is occupied"):
         guest.provision(ROLE)
     assert sim.commands == []
 
@@ -526,7 +517,7 @@ def test_initialize_binds_one_firm(sim):
     assert sim.commands == [["systemctl", "reload", "systemd-logind"]]
     guest.initialize({"firm_id": "demo"})
     assert sim.commands == [["systemctl", "reload", "systemd-logind"]] * 2
-    with pytest.raises(ValueError, match="another firm"):
+    with pytest.raises(guest.Refused, match="another firm"):
         guest.initialize({"firm_id": "other"})
     with pytest.raises(ValueError):
         guest.initialize({"firm_id": "Bad Firm"})
@@ -556,7 +547,7 @@ def test_start_reconciles_only_the_same_journaled_request(sim, monkeypatch):
     monkeypatch.setattr(guest, "status", lambda _run_id: {"run_id": "run-1", "running": False})
     assert guest.start(request)["run_id"] == "run-1"
     request["argv"] = ["/bin/echo", "changed"]
-    with pytest.raises(ValueError, match="run-1"):
+    with pytest.raises(guest.Refused, match="run-1"):
         guest.start(request)
     assert sim.commands == []
 
@@ -620,7 +611,7 @@ def test_start_refuses_a_second_run_while_one_is_active(sim, monkeypatch):
     guest.start({"role_id": ROLE, "run_id": "run-1", "argv": ["/bin/true"]})
     monkeypatch.setattr(guest, "status", lambda run_id: {"role_id": ROLE, "run_id": run_id,
                                                           "running": True})
-    with pytest.raises(ValueError, match="active or unresolved run: run-1"):
+    with pytest.raises(guest.Refused, match="active or unresolved run: run-1"):
         guest.start({"role_id": ROLE, "run_id": "run-2", "argv": ["/bin/true"]})
 
 
@@ -1047,8 +1038,9 @@ def test_failed_slice_stop_never_authorizes_scratch(sim, provisioned, monkeypatc
     monkeypatch.setattr(guest.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(guest, "scratch_worker", lambda *a: pytest.fail("unsafe scratch cleanup"))
     assert guest.slice_empty(UID)  # Absence alone cannot make a failed stop safe.
-    with pytest.raises(RuntimeError, match="Role slice"):
+    with pytest.raises(guest.Unsettled, match="Role slice") as raised:
         guest.settle(provisioned, reclaim={})
+    assert raised.value.code == guest.UNSETTLED
 
 
 def test_unreadable_events_leave_run_unresolved_until_retry(sim, provisioned, monkeypatch):
@@ -1432,7 +1424,7 @@ def test_stop_before_launch_and_stop_of_a_running_or_unresolved_run(sim, provisi
 def test_remove_rejects_unresolved_runs(sim, monkeypatch):
     journal("run-1", {"role_id": ROLE})
     monkeypatch.setattr(guest, "status", lambda _run: {"unresolved": True})
-    with pytest.raises(ValueError, match="resolve"):
+    with pytest.raises(guest.Refused, match="resolve"):
         guest.remove_run("run-1")
     monkeypatch.setattr(guest, "status", lambda _run: {"running": False})
     assert guest.remove_run("run-1") == {"removed": "run-1"}
@@ -1454,7 +1446,7 @@ def test_retire_settles_only_that_role_and_tombstones_it(sim, monkeypatch):
     assert guest.database()["roles"][ROLE]["retired"] is True
     assert guest.retire_role(ROLE) == {"retired": ROLE, "private_retained": True}
     monkeypatch.setattr(guest, "runs", lambda: [{"role_id": "r-e2", "running": True}])
-    with pytest.raises(ValueError, match="Stop and resolve"):
+    with pytest.raises(guest.Refused, match="Stop and resolve"):
         guest.retire_role("r-e2")
 
 
@@ -1463,7 +1455,7 @@ def test_retire_before_first_run_reserves_role_without_creating_account(sim):
     assert guest.retire_role("unstarted") == expected
     assert guest.retire_role("unstarted") == expected
     assert sim.commands == []
-    with pytest.raises(ValueError, match="Retired"):
+    with pytest.raises(guest.Refused, match="Retired"):
         guest.provision("unstarted")
 
 
@@ -1511,7 +1503,7 @@ def test_write_credential_creates_one_private_file_under_the_active_run(sim, pro
     with pytest.raises(ValueError, match="encoding"):
         guest.write_credential(provisioned, {"name": "mac-x", "data": "***"})
     guest.clean_run_state(provisioned)
-    with pytest.raises(RuntimeError, match="no active run"):
+    with pytest.raises(guest.Refused, match="no active run"):
         guest.write_credential(provisioned, {"name": "mac-y", "data": payload})
 
 
@@ -1544,7 +1536,7 @@ def test_file_steps_create_service_accounts_with_passwords_on_stdin_only(sim, mo
          "password": "only-on-stdin", "group": "firmfiles"},
     ]})
     assert again["commands"] == [["smbpasswd", "-s", "-a", "firmfile-example"]]
-    with pytest.raises(RuntimeError, match="another UID"):
+    with pytest.raises(guest.Refused, match="another UID"):
         guest.ensure_account("firmfile-example", 51235)
 
 
@@ -1607,10 +1599,10 @@ def test_browse_nested_directories_keep_file_protections(tmp_path, path):
     for name in ("symlink", "hardlink", "fifo", "folder"):
         assert read(name) == {"status": "unsupported"}
     for name in ("", ".", "..", "../secret", "folder/report.md", "a\\b", "a\x00b"):
-        with pytest.raises(ValueError, match="Invalid browse file"):
+        with pytest.raises(guest.Refused, match="Invalid browse file"):
             read(name)
     for limit in (0, True, 6 * 1024 * 1024 + 1):
-        with pytest.raises(ValueError, match="Invalid browse file"):
+        with pytest.raises(guest.Refused, match="Invalid browse file"):
             read("report.md", limit)
     for limit in (0, True, 201):
         with pytest.raises(ValueError, match="listing limit"):
@@ -1624,7 +1616,7 @@ def test_browse_nested_directories_keep_file_protections(tmp_path, path):
     "org", "org/work", "org/founder", "org/founder/private/reports", "private/work/reports",
 ])
 def test_browse_rejects_invalid_paths_before_opening(tmp_path, action, path):
-    with pytest.raises(ValueError, match="browse path|outside workspaces"):
+    with pytest.raises(guest.Refused, match="browse path|outside workspaces"):
         guest.file_step(str(tmp_path), {
             "action": action, "path": path, "name": "secret", "limit": 100,
         })
@@ -1929,6 +1921,45 @@ def test_export_leaves_out_an_entry_it_cannot_open(sim, monkeypatch, code):
     assert f"homes/{ROLE}/work/a/zz-temporary" not in members
     assert contents[f"homes/{ROLE}/work/a/0-first"] == b"x" * 20000
 
+
+@pytest.mark.parametrize("code", [errno.EMFILE, errno.ENFILE], ids=errno.errorcode.get)
+def test_export_fails_when_it_runs_out_of_descriptors(sim, monkeypatch, code):
+    real_open = guest.os.open
+
+    def exhausted(name, *args, **kwargs):
+        if name == "run" and kwargs.get("dir_fd") is not None:
+            raise OSError(code, os.strerror(code))
+        return real_open(name, *args, **kwargs)
+
+    monkeypatch.setattr(guest.os, "open", exhausted)
+    with pytest.raises(OSError) as raised:
+        live_export(sim, monkeypatch, {})
+    assert raised.value.errno == code
+
+
+def test_export_stops_walking_a_tree_nested_too_deep(sim):
+    import tarfile
+
+    root = sim.tree / "srv"
+    root.mkdir()
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for _ in range(600):  # deeper than the stack's recursion limit
+            os.mkdir("d", dir_fd=fd)
+            child = os.open("d", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    finally:
+        os.close(fd)
+    (root / "top.md").write_text("kept")
+    stream = io.BytesIO()
+    guest.export({"operation": "export", "root": str(root), "homes": False}, stream)
+    stream.seek(0)
+    with tarfile.open(fileobj=stream, mode="r|") as archive:
+        names = [member.name for member in archive]
+    assert "drive/top.md" in names
+    assert max(name.count("/") + 1 for name in names) == guest.EXPORT_MAX_DEPTH + 1
+
 @pytest.mark.parametrize("operation", ["sample", "storage", "stop"])
 def test_controller_readonly_calls_skip_global_lock(
     sim, provisioned, monkeypatch, capsys, operation
@@ -1951,12 +1982,14 @@ def test_controller_readonly_calls_skip_global_lock(
         yield
 
     monkeypatch.setattr(guest, "lock", occupied)
-    guest.main()
-    reply = json.loads(capsys.readouterr().out)
     if operation == "stop":
-        assert reply == {"ok": False, "error": "global lock occupied"}
+        # It took the lock, so the lock's failure ends the controller, with no reply.
+        with pytest.raises(RuntimeError, match="global lock occupied"):
+            guest.main()
+        assert capsys.readouterr().out == ""
     else:
-        assert reply["ok"]
+        guest.main()
+        assert json.loads(capsys.readouterr().out)["ok"]
 
 
 @pytest.mark.parametrize("completion", ["supervisor", "stop"])
@@ -1996,7 +2029,7 @@ def test_simulated_pause_resume_never_prunes_or_clears_and_preserves_files(
 def test_dispose_refuses_active_or_unresolved(sim, provisioned, monkeypatch, state):
     monkeypatch.setattr(guest, "runs", lambda: [{"role_id": ROLE, state: True}])
     sim.commands.clear()
-    with pytest.raises(ValueError, match="Stop and resolve.*disposal"):
+    with pytest.raises(guest.Refused, match="Stop and resolve.*disposal"):
         guest.dispose_role(ROLE)
     assert sim.commands == []
 
@@ -2260,7 +2293,7 @@ def test_next_launch_cleanup_is_best_effort_and_published_retry_does_not_repeat(
     guest.start(request)
     assert (scratch / "new").read_text() == "keep"
     assert not any("/prune" in arg for cmd in sim.commands for arg in cmd)
-    with pytest.raises(ValueError, match="different request"):
+    with pytest.raises(guest.Refused, match="different request"):
         guest.start({**request, "clean_up": False})
 
 
@@ -2400,7 +2433,7 @@ def test_mounts_are_read_from_the_kernels_list_not_from_the_path(sim, provisione
     sim.mounts.add(drive)
     Path(drive).rmdir()
     Path(drive).symlink_to(sim.tree / "etc")
-    with pytest.raises(RuntimeError, match="not a directory"):
+    with pytest.raises(guest.Unsettled, match="not a directory"):
         guest.unmount_drive(provisioned)
     assert not any(argv[0] == "umount" for argv in sim.commands)
 
@@ -2536,7 +2569,7 @@ def test_retirement_ends_the_accounts_smb_sessions_and_proves_it(sim, monkeypatc
     monkeypatch.setattr(sim, "run", run)
     step = {"action": "retire", "account": "firmfile-gone", "group": "firmfiles"}
     if survives == "KILL":
-        with pytest.raises(RuntimeError, match="survived retirement"):
+        with pytest.raises(guest.Refused, match="survived retirement"):
             guest.files({"root": root, "steps": [step]})
     else:
         guest.files({"root": root, "steps": [step]})

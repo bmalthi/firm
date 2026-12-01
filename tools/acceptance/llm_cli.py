@@ -8,10 +8,8 @@ Evidence holds booleans, states, and token/timing totals, never credentials or n
 
 import argparse
 import hashlib
-import json
 import os
 import secrets
-import sys
 import time
 import tomllib
 from pathlib import Path
@@ -25,10 +23,14 @@ from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import Store
 from firm_sandbox import Config, RunSpec, Sandbox
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import probe  # noqa: E402
-from provider_checks.acceptance_common import PROVIDERS, selected_profile  # noqa: E402
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance import probe
+from tools.acceptance.provider_checks.acceptance_common import (
+    PROVIDERS,
+    preflight,
+    selected_profile,
+)
+from tools.acceptance.verdict import Verdict, shut_down
 
 PROGRAM = r"""
 import os, re, runpy, subprocess, urllib.request, json
@@ -209,7 +211,7 @@ def sanitize_evidence(provider, runs, probe):
         for r in runs
         if r.get("kind") == "llm"
     ]
-    checks = {
+    probe_checks = {
         "fresh_ok": bool(probe and probe.get("fresh_ok")),
         "recalled": bool(probe and probe.get("recalled")),
         "session_present": bool(probe and probe.get("session_present")),
@@ -220,7 +222,7 @@ def sanitize_evidence(provider, runs, probe):
         "completed_runs": sum(1 for r in llm_runs if r["state"] == "summarized"),
     }
     passed = all(
-        checks[k]
+        probe_checks[k]
         for k in (
             "fresh_ok",
             "recalled",
@@ -230,11 +232,11 @@ def sanitize_evidence(provider, runs, probe):
             "cleanup_clean",
             "session_persisted",
         )
-    ) and checks["completed_runs"] >= 2
+    ) and probe_checks["completed_runs"] >= 2
     return {
         "passed": passed,
         "provider": provider,
-        "checks": checks,
+        "probe_checks": probe_checks,
         "llm_runs": llm_runs,
     }
 
@@ -289,14 +291,18 @@ def main():
 
     cli_provider = source["profiles"][args.profile]["provider"]
     os.umask(0o077)
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
     if box.file_server.database_identity() is not None:
         raise SystemExit(
             f"{args.root} has already served a runtime database; this check needs a firm "
             "directory whose file server is unbound (a fresh disposable firm)"
         )
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
+    preflight(config)
+    with Verdict(args.evidence, provider=cli_provider) as result:
+        run_check(args, config, cli_provider, box, result)
 
+
+def run_check(args, config, cli_provider, box, result):
     runtime = Runtime(Store.scratch(args.evidence / "firm.sqlite3"))
     runtime.lifecycle.initialize(
         "vm-llm-cli-live",
@@ -321,7 +327,6 @@ def main():
         )
     )
     nonce = secrets.token_hex(16)
-    result = {"passed": False, "provider": cli_provider}
     try:
         with server:
             box.configure_runtime(server.port)
@@ -361,22 +366,12 @@ def main():
                     time.sleep(0.25)
                 else:
                     raise TimeoutError("The probe's work periods did not settle")
-                # The verdict counts only once the runtime has stopped its work.
-                result = {**checked, "passed": False}
+                passed = checked.pop("passed")
+                result.update(checked)
                 probe.drain(runtime, dispatcher)
-                result["passed"] = checked["passed"]
-    except Exception as error:
-        result["passed"] = False
-        result["error"] = f"{type(error).__name__}: {error}"
-        raise
+                assert passed, "The LLM CLI probe evidence did not pass; inspect result.json"
     finally:
-        try:
-            (args.evidence / "result.json").write_text(json.dumps(result, indent=2) + "\n")
-        finally:
-            box.down(force=True)
-    print(json.dumps(result, indent=2))
-    if not result["passed"]:
-        raise SystemExit(1)
+        shut_down(result, box, force=True)
 
 
 if __name__ == "__main__":

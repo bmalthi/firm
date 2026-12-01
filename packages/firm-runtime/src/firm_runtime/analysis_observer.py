@@ -99,7 +99,10 @@ class AnalysisObserver:
         """A machine-wide sample a minute while a VM runs; counters are cumulative.
 
         Nothing is recorded while both VMs are stopped: the host's own counters say
-        nothing about a firm that is not running.
+        nothing about a firm that is not running. Like every observation here, a read
+        that fails, whatever raised it, is logged with its traceback and the host goes
+        on: the loop calls this outside its step guards, and a missing sample must
+        never end the host while the firm's VMs run.
         """
         now = self.store.clock()
         if (
@@ -110,8 +113,13 @@ class AnalysisObserver:
         self.sampled_resources_at = now
         try:
             samples = self.sandbox.resources()
-            if not any(sample for machine, sample in samples.items() if machine != "host"):
-                return
+            running = any(sample for machine, sample in samples.items() if machine != "host")
+        except Exception:
+            LOGGER.exception("Resource sample failed; observation coverage is incomplete")
+            return
+        if not running:
+            return
+        try:
             with self.store.transaction() as db:
                 for machine, sample in samples.items():
                     if sample is not None:

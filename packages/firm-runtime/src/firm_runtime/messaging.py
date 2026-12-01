@@ -6,7 +6,7 @@ import json
 import sqlite3
 from typing import Any
 
-from firm_sandbox import Layout
+from firm_sandbox import Layout, RequestRefused
 
 from .errors import FirmError
 from .inbox_context import overview as context_overview
@@ -961,7 +961,8 @@ class Messaging:
                     path, name = self.files.validate_role_file(
                         sandbox_role_id(actor_id), path, name
                     )
-            except ValueError as exc:
+            except RequestRefused as exc:
+                # The sender's own reference, refused by the file server.
                 raise FirmError(str(exc)) from exc
             mapped.append({"path": path, "name": name})
         return mapped

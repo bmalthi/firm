@@ -19,16 +19,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
 
-try:  # The host imports this module; the sandbox runs it beside its staged helper.
+if __package__:  # The host imports this module; the sandbox runs it beside its staged helper.
     from . import guest_support
-except ImportError:
+else:
     guest_support = SimpleNamespace(
         **runpy.run_path(str(Path(__file__).with_name("guest-support")))
     )
+strict_json = guest_support.strict_json
 
 NATIVE_TOOLS = guest_support.AGY_NATIVE_TOOLS
 MODE_TOOLS = {"role": NATIVE_TOOLS, "tool_free": []}
-MAX_EVENT_BYTES = 1024 * 1024
 NATIVE_ID = guest_support.AGY_NATIVE_ID
 
 
@@ -181,20 +181,16 @@ def _environment(home, mode="role"):
 def _relay(stream, expected, failed):
     """Forward bounded native lines, terminating a silently fresh resume immediately."""
     try:
-        while line := stream.readline(MAX_EVENT_BYTES + 1):
-            if len(line) > MAX_EVENT_BYTES:
+        while line := stream.readline(strict_json.MAX_JSON_LINE_BYTES + 1):
+            if len(line) > strict_json.MAX_JSON_LINE_BYTES:
                 _event("launcher_setup", "event_too_large")
                 failed.set()
                 return
             if expected:
-                try:
-                    event = json.loads(line)
-                except (ValueError, UnicodeError):
-                    event = None
+                event = strict_json.json_object(line)
                 if (
-                    isinstance(event, dict)
-                    and event.get("event") == "init"
-                    and event.get("conversation_id") != expected
+                    strict_json.text(event, "event") == "init"
+                    and strict_json.text(event, "conversation_id") != expected
                 ):
                     _event("launcher_setup", "resume_id_mismatch")
                     failed.set()
@@ -210,7 +206,9 @@ def _run(command, home, mode="role"):
     expected = os.environ.get("FIRM_AGY_NATIVE_ID", "")
     if expected:
         print(
-            json.dumps({"type": "firm.agy_expected_session", "conversation_id": expected}),
+            strict_json.json_text(
+                {"type": "firm.agy_expected_session", "conversation_id": expected}
+            ),
             flush=True,
         )
     process = subprocess.Popen(

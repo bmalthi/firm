@@ -1,19 +1,14 @@
 """Offline acceptance protocol regressions; no host provider processes."""
-import importlib.util
 import json
-import sys
 from pathlib import Path
 
 import pytest
 
+from tools.acceptance import agy_protocol as protocol
+
 ROOT = Path(__file__).resolve().parents[2]
 # The runtime package owns the fixtures; its provider tests read the same streams.
 FIXTURES = ROOT / "packages/firm-runtime/tests/fixtures/agy"
-path = ROOT / "tools/acceptance/agy_protocol.py"
-spec = importlib.util.spec_from_file_location("agy_protocol", path)
-protocol = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = protocol
-spec.loader.exec_module(protocol)
 
 @pytest.fixture
 def events():

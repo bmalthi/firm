@@ -1,4 +1,6 @@
+import io
 import json
+import threading
 from pathlib import Path
 from uuid import uuid4
 
@@ -201,6 +203,34 @@ def test_tool_catalog_and_response_prose_are_not_execution_evidence():
     assert parse_summary(encode(events), 0).error is None
 
 
+@pytest.mark.parametrize("marker", [
+    {"type": "firm.launch_failed"},
+    {"type": "error"},
+    {"type": "firm.agy_expected_session", "conversation_id": "synthetic-id"},
+])
+@pytest.mark.parametrize("kind,payload", [
+    ("init", None), ("init", 123), ("step_update", None), ("step_update", 123),
+])
+def test_firm_and_error_lines_never_reach_the_native_event_readers(marker, kind, payload):
+    # The role can print any line; one shaped like a native event must not be read as one.
+    line = {**marker, "event": kind, **({kind: payload} if payload is not None else {})}
+    logs = encode([line, *stream(usage={"output_tokens": 8})])
+    result = parse_result(logs, 0, tool_free=True)
+    assert result.success is (marker["type"] != "error")
+    assert parse_usage(logs).session_output_tokens == 8
+    assert parse_tool_calls(logs) == {}
+    assert parse_summary(logs, 0).text == ("FIRM_OK" if result.success else None)
+
+
+def test_resume_relay_forwards_a_deeply_nested_line_and_keeps_reading(capsys):
+    nested = b"[" * 20000 + b"]" * 20000 + b"\n"
+    init = json.dumps({"event": "init", "conversation_id": "native-id", "init": {}}).encode()
+    failed = threading.Event()
+    agy_launch._relay(io.BytesIO(nested + init + b"\n"), "native-id", failed)
+    assert not failed.is_set()
+    assert capsys.readouterr().out.encode() == nested + init + b"\n"
+
+
 @pytest.mark.parametrize("mode", ["role", "tool_free"])
 def test_fake_launch_spec_has_one_native_turn_and_mode_authority(tmp_path, mode):
     path = account(tmp_path, expiry=4102444800)
@@ -370,10 +400,9 @@ def test_guest_environment_keeps_the_roles_playwright_cache(monkeypatch, tmp_pat
     assert env["PLAYWRIGHT_SKIP_BROWSER_GC"] == "1"
 
 
+@pytest.mark.usefixtures("umask")  # Preparation sets the launcher's own umask.
 @pytest.mark.parametrize("mode", ["role", "tool_free"])
 def test_preparation_writes_private_native_home_and_named_agent(tmp_path, monkeypatch, mode):
-    import os
-
     state, credentials = tmp_path / "state", tmp_path / "credentials"
     state.mkdir()
     credentials.mkdir()
@@ -391,11 +420,7 @@ def test_preparation_writes_private_native_home_and_named_agent(tmp_path, monkey
         monkeypatch.setenv("FIRM_AGY_MCP_TIMEOUT", "600")
         monkeypatch.setenv("FIRM_AGY_MCP_URL", "http://firm.local:8421/mcp")
         monkeypatch.setenv("FIRM_ACTIVATION_TOKEN", "synthetic-activation")
-    previous = os.umask(0o077)
-    try:
-        home, auth = agy_launch._prepare_home(mode)
-    finally:
-        os.umask(previous)
+    home, auth = agy_launch._prepare_home(mode)
     assert auth == home / ".gemini/antigravity-cli/antigravity-oauth-token"
     assert auth.stat().st_mode & 0o777 == 0o600
     assert home.stat().st_mode & 0o777 == 0o700
@@ -408,11 +433,7 @@ def test_preparation_writes_private_native_home_and_named_agent(tmp_path, monkey
     settings = json.loads((home / ".gemini/antigravity-cli/settings.json").read_text())
     assert settings["useG1Credits"] is False
     assert ("manage_task(*)" in settings["permissions"]["deny"]) is (mode == "tool_free")
-    previous = os.umask(0o077)
-    try:
-        assert agy_launch._prepare_home(mode)[0] == home
-    finally:
-        os.umask(previous)
+    assert agy_launch._prepare_home(mode)[0] == home
 
 
 def test_supervision_forwards_signal_kills_stubborn_child_and_reaps(monkeypatch, tmp_path):
@@ -838,6 +859,7 @@ def test_launcher_keeps_shared_mirror_error_without_setup_override(
     assert parse_result(logs, 72).error.code == code
 
 
+@pytest.mark.usefixtures("umask")  # Preparation sets the launcher's own umask.
 def test_stale_auth_link_is_removed_before_settings_preparation(tmp_path, monkeypatch):
     home = tmp_path / "home"
     (home / ".gemini/antigravity-cli").mkdir(parents=True)
@@ -1012,5 +1034,20 @@ def test_print_timeout_reports_unreadable_expiry_as_value_error(tmp_path):
     path = tmp_path / "auth"
     for document in ({"token": {"expiry": 7}}, {"token": []}, [], {"other": 1}):
         path.write_text(json.dumps(document))
+        with pytest.raises(ValueError):
+            agy_launch._print_timeout(path)
+
+
+def test_print_timeout_reads_the_role_shaped_auth_file_as_untrusted_json(tmp_path):
+    """The AGY auth file is the role's: a document the standard decoder would read one
+    way, and a role another, is refused, as is an expiry outside the datetime range."""
+    path = tmp_path / "auth"
+    far = '{"expiry": "2999-01-01T00:00:00Z"}'
+    for text in (
+        '{"token": {"expiry": "2000-01-01T00:00:00Z"}, "token": ' + far + "}",
+        '{"token": {"expiry": "2999-01-01T00:00:00Z", "expiry": NaN}}',
+        '{"token": {"expiry": "0001-01-01T00:00:00+14:00"}}',
+    ):
+        path.write_text(text)
         with pytest.raises(ValueError):
             agy_launch._print_timeout(path)

@@ -8,9 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from firm_runtime import credential_files, oauth_auth
+from firm_runtime import credential_files, oauth_auth, remote_http
 from firm_runtime.credential_store import CredentialStore, guest_credentials
-from firm_runtime.guest import guest_support
 from firm_runtime.oauth_auth import refresh_credentials
 from firm_runtime.provider_contract import ProviderSetupError
 
@@ -149,7 +148,7 @@ def test_refresh_failure_preserves_original_and_hides_secrets(tmp_path, provider
         def open(self, *_args, **_kwargs):
             raise urllib.error.HTTPError("private-token", 401, "refresh-secret", {}, None)
 
-    monkeypatch.setattr(oauth_auth.urllib.request, "build_opener", lambda *_: Opener())
+    monkeypatch.setattr(remote_http.urllib.request, "build_opener", lambda *_: Opener())
     with pytest.raises(ProviderSetupError) as error:
         CredentialStore(provider, path, clock=lambda: 1000).snapshot()
     assert error.value.category == "auth"
@@ -168,6 +167,28 @@ def test_claude_token_save_refuses_what_a_later_read_would_reject(tmp_path):
     assert store.snapshot(force=True)["data"] == "plain-token"
 
 
+def test_a_save_makes_its_directory_owner_only_and_refuses_one_others_may_write(tmp_path):
+    made = tmp_path / "new" / "credentials" / "token"
+    CredentialStore("claude", made).save(b"plain-token\n")
+    for directory in (made.parent, made.parent.parent):
+        assert directory.stat().st_mode & 0o777 == 0o700
+    # The owner's own login directory beside the file may be readable by others.
+    readable = tmp_path / "cli-login"
+    readable.mkdir(mode=0o755)
+    CredentialStore("claude", readable / "token").save(b"plain-token\n")
+    writable = tmp_path / "shared"
+    writable.mkdir(mode=0o777)
+    writable.chmod(0o777)
+    linked = tmp_path / "linked"
+    linked.symlink_to(readable, target_is_directory=True)
+    for directory in (writable, linked):
+        with pytest.raises(ProviderSetupError) as error:
+            CredentialStore("claude", directory / "other-token").save(b"plain-token\n")
+        assert error.value.code == "credential_directory_invalid"
+        assert not (directory / "other-token").exists()
+    assert writable.stat().st_mode & 0o777 == 0o777
+
+
 def test_claude_save_keeps_the_precise_setup_code(tmp_path):
     store = CredentialStore("claude", tmp_path / "token")
     with pytest.raises(ProviderSetupError) as error:
@@ -175,18 +196,18 @@ def test_claude_save_keeps_the_precise_setup_code(tmp_path):
     assert (error.value.category, error.value.code) == ("auth", "credential_too_large")
 
 
+def _replying(monkeypatch, reply):
+    """Every remote request is answered by ``reply()``, with no socket opened."""
+
+    class Opener:
+        def open(self, *_args, **_kwargs):
+            return reply()
+
+    monkeypatch.setattr(remote_http.urllib.request, "build_opener", lambda *_: Opener())
+
+
 def test_refresh_keeps_setup_errors_raised_while_applying_the_response(monkeypatch):
-    class Response(io.BytesIO):
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_):
-            return None
-
-    monkeypatch.setattr(
-        oauth_auth, "open_without_redirects",
-        lambda *_a, **_k: Response(json.dumps({"access_token": "a"}).encode()),
-    )
+    _replying(monkeypatch, lambda: io.BytesIO(json.dumps({"access_token": "a"}).encode()))
 
     def precise(*_args):
         raise credential_files.failure("credential_refresh_missing")
@@ -311,7 +332,7 @@ def test_refresh_endpoint_contract_and_preserved_identity(provider, monkeypatch)
                 ).encode()
             )
 
-    monkeypatch.setattr(oauth_auth.urllib.request, "build_opener", lambda *_: Opener())
+    monkeypatch.setattr(remote_http.urllib.request, "build_opener", lambda *_: Opener())
     result = refresh_credentials(provider, bundle(provider), 1000)
     assert captured[0]["grant_type"] == "refresh_token"
     assert captured[0]["refresh_token"] == "refresh-secret"
@@ -332,7 +353,7 @@ def test_refresh_errors_are_typed_and_sanitized(status, category, monkeypatch):
         def open(self, *_args, **_kwargs):
             raise urllib.error.HTTPError("secret-url", status, "secret-message", {}, None)
 
-    monkeypatch.setattr(oauth_auth.urllib.request, "build_opener", lambda *_: Opener())
+    monkeypatch.setattr(remote_http.urllib.request, "build_opener", lambda *_: Opener())
     with pytest.raises(ProviderSetupError) as error:
         refresh_credentials("codex", bundle("codex"), 1000)
     assert error.value.category == category
@@ -343,15 +364,54 @@ def test_refresh_errors_are_typed_and_sanitized(status, category, monkeypatch):
     "failure", [http.client.IncompleteRead(b"secret"), http.client.BadStatusLine("secret")]
 )
 def test_broken_refresh_http_response_is_a_sanitized_transient_failure(monkeypatch, failure):
-    def broken(*args, **kwargs):
+    def broken():
         raise failure
 
-    monkeypatch.setattr(oauth_auth, "open_without_redirects", broken)
+    _replying(monkeypatch, broken)
     with pytest.raises(ProviderSetupError) as error:
         refresh_credentials("codex", bundle("codex"), 1000)
     assert error.value.category == "transient"
     assert error.value.code == "credential_refresh_unavailable"
     assert "secret" not in str(error.value)
+
+
+def test_deeply_nested_refresh_response_is_a_transient_failure(monkeypatch):
+    depth = oauth_auth.MAX_RESPONSE_BYTES // 2
+    _replying(monkeypatch, lambda: io.BytesIO(b"[" * depth + b"]" * depth))
+    with pytest.raises(ProviderSetupError) as error:
+        refresh_credentials("codex", bundle("codex"), 1000)
+    assert error.value.category == "transient"
+    assert error.value.code == "credential_refresh_unavailable"
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+@pytest.mark.parametrize("reply", [
+    b"", b"[]", b"null", b'{"access_token": ""}', b'{"access_token": ["a"]}',
+    b'{"access_token": "\\ud800", "expires_in": 60}',
+    b'{"access_token": "a", "expires_in": 60, "refresh_token": null}',
+    b'{"access_token": "a", "expires_in": 60, "refresh_token": 7}',
+    b'{"access_token": "a", "expires_in": NaN}', b'{"access_token": "a", "expires_in": 1e999}',
+    b'{"access_token": "a", "access_token": "b", "expires_in": 60}',
+    b'{"access_token": "a", "expires_in": 60, "n": ' + b"9" * 2000 + b"}",
+])
+def test_an_unusable_refresh_reply_is_a_transient_failure(monkeypatch, provider, reply):
+    _replying(monkeypatch, lambda: io.BytesIO(reply))
+    with pytest.raises(ProviderSetupError) as error:
+        refresh_credentials(provider, bundle(provider), 1000)
+    assert (error.value.category, error.value.code) == (
+        "transient", "credential_refresh_unavailable"
+    )
+
+
+@pytest.mark.parametrize("lifetime", [b"1e308", b"9" * 400])
+def test_a_lifetime_whose_expiry_overflows_is_not_saved(monkeypatch, lifetime):
+    # Its expiry would be written as Infinity, which no strict reader takes back.
+    _replying(monkeypatch, lambda: io.BytesIO(
+        b'{"access_token": "a", "expires_in": ' + lifetime + b"}"
+    ))
+    with pytest.raises(ProviderSetupError) as error:
+        refresh_credentials("claude", bundle("claude"), 1000)
+    assert error.value.code == "credential_refresh_unavailable"
 
 
 def test_lock_symlink_is_rejected(tmp_path):
@@ -367,7 +427,7 @@ def test_lock_symlink_is_rejected(tmp_path):
 
 def test_refresh_transport_refuses_redirects():
     assert (
-        guest_support.NoRedirect().redirect_request(
+        remote_http._NoRedirect().redirect_request(
             None, None, 302, "", {}, "https://other.test"
         )
         is None

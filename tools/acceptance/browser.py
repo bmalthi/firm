@@ -26,6 +26,8 @@ import time
 from pathlib import Path
 
 from firm_sandbox import Config, Organization, RunSpec, Sandbox
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance.verdict import Verdict, shut_down
 
 # Docker mode: an official Playwright Python image and its matching PyPI release
 # (mcr.microsoft.com/v2/playwright/python/tags/list, pypi.org/project/playwright).
@@ -344,19 +346,22 @@ def main():
         parser.error("--chromium-sandbox requires --mode native")
     if args.offline_reuse and args.mode != "native":
         parser.error("--offline-reuse requires --mode native")
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
-    record = {
-        "role": args.role,
-        "mode": args.mode,
-        "chromium_sandbox": args.chromium_sandbox,
-        "offline_reuse": args.offline_reuse,
-        "egress_mode": box.config.egress_mode,
-        "mac": "not used" if not box.mac else "configured but not used",
-        "images": {"browser": PLAYWRIGHT_IMAGE, "web": WEB_IMAGE} if args.mode == "docker" else {},
-        "playwright_package": PLAYWRIGHT_VERSION if args.mode == "docker" else None,
-        "passed": False,
-    }
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
+    with Verdict(
+        args.evidence,
+        role=args.role,
+        mode=args.mode,
+        chromium_sandbox=args.chromium_sandbox,
+        offline_reuse=args.offline_reuse,
+        egress_mode=box.config.egress_mode,
+        mac="not used" if not box.mac else "configured but not used",
+        images={"browser": PLAYWRIGHT_IMAGE, "web": WEB_IMAGE} if args.mode == "docker" else {},
+        playwright_package=PLAYWRIGHT_VERSION if args.mode == "docker" else None,
+    ) as record:
+        run_check(args, box, record)
+
+
+def run_check(args, box, record):
     restore_egress = None
     try:
         started = time.monotonic()
@@ -465,25 +470,14 @@ def main():
         else:
             checks.update(compose_exit_zero=record["compose_exit"] == 0,
                           compose_down_clean=record["compose_down_clean"])
-        record["checks"] = checks
+        record["workload_checks"] = checks
         failed = [name for name, ok in checks.items() if not ok]
         if failed:
             raise RuntimeError(f"Browser workload failed {failed}; inspect role.log")
     finally:
-        (args.evidence / "result.json").write_text(json.dumps(record, indent=2))
-        try:
-            if restore_egress is not None:
-                box.linux.network.set_egress(restore_egress)
-        finally:
-            box.down()
-    if box.state() != "stopped":
-        record["passed"] = False
-        (args.evidence / "result.json").write_text(json.dumps(record, indent=2))
-        raise RuntimeError("Browser acceptance cleanup left a VM running")
-    record["passed"] = True
-    record["vms_stopped"] = True
-    (args.evidence / "result.json").write_text(json.dumps(record, indent=2))
-    print(json.dumps(record, indent=2), flush=True)
+        if restore_egress is not None:
+            record.cleanup("restore egress", box.linux.network.set_egress, restore_egress)
+        shut_down(record, box)
 
 
 if __name__ == "__main__":

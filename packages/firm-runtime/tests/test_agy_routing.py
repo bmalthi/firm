@@ -12,6 +12,7 @@ from runtime_test_support import (
     console_login,
     encode,
     make_runtime,
+    use_chooser,
 )
 from runtime_test_support import agy_account as account
 from runtime_test_support import agy_stream as stream
@@ -117,13 +118,13 @@ def test_xhigh_chooser_pick_routes_to_owner_selected_native_variant(tmp_path):
     employee = runtime.lifecycle.hire("founder", "reviewer", "Synthetic review.", request_id="h")[
         "employee_id"
     ]
-    runtime.levels.chooser = lambda _: {
+    use_chooser(runtime, lambda _: {
         "model_class": "low",
         "effort": "xhigh",
         "reason": "Synthetic choice.",
         "scope_guidance": None,
         "functional_guidance": [],
-    }
+    })
     runtime.start()
     assert runtime.levels.tick(background=False) == [employee]
     with runtime.store.read() as db:

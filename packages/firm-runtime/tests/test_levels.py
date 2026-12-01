@@ -9,7 +9,7 @@ import threading
 import time
 
 import pytest
-from runtime_test_support import make_runtime
+from runtime_test_support import make_runtime, use_chooser
 from simulation_support import ControlledExecutor, SimulationDispatcher
 
 from firm_runtime import guidance, levels
@@ -17,6 +17,7 @@ from firm_runtime.errors import FirmError
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store
 from firm_runtime.summaries import MAX_SUMMARY_PROMPT_BYTES, SummaryOutput, SummaryService
+from firm_sandbox.firm_paths import FirmDirectory
 
 CONFIG = {
     "max_active": 4,
@@ -35,8 +36,10 @@ CONFIG = {
 
 @pytest.fixture
 def system(tmp_path):
+    """A firm in ``tmp_path`` on a settable clock: a firm's store, so a host can serve it."""
     now = [1000.0]
-    runtime = make_runtime(tmp_path, copy.deepcopy(CONFIG), clock=lambda: now[0])
+    store = Store(FirmDirectory(tmp_path), clock=lambda: now[0])
+    runtime = make_runtime(tmp_path, copy.deepcopy(CONFIG), store=store)
     return runtime, now
 
 
@@ -124,12 +127,12 @@ def test_omitted_staffing_enables_chooser_with_same_provider_and_accounts(tmp_pa
         "employee_id"
     ]
     assert record(runtime, analyst)["state"] == "pending"
-    runtime.levels.chooser = lambda _: {
+    use_chooser(runtime, lambda _: {
         "scope_guidance": None, "functional_guidance": [],
         "model_class": "low",
         "effort": "low",
         "reason": "Small review.",
-    }
+    })
     runtime.start()
     runtime.levels.tick(background=False)
     assert record(runtime, analyst)["state"] == "chosen"
@@ -222,10 +225,10 @@ def test_hire_waits_for_the_chooser_then_starts_at_the_chosen_level(system):
         assert record(runtime, analyst)["state"] == "pending"
         pending = role(runtime, analyst)
         assert (pending["execution_profile"], pending["effort"]) == ("opus", "high")
-        # Nothing may run the hire before a decision; the chooser is not configured yet.
+        # Nothing may run the hire before a decision; no isolated runner is installed yet.
         assert dispatcher.tick() == []
         assert record(runtime, analyst)["attempts"] == 1
-        runtime.levels.chooser = chooser
+        use_chooser(runtime, chooser)
         with runtime.store.transaction() as db:
             db.execute("UPDATE hire_levels SET retry_at=NULL")
         (started,) = dispatcher.tick()
@@ -264,12 +267,12 @@ def test_hire_waits_for_the_chooser_then_starts_at_the_chosen_level(system):
 
 def test_prompt_describes_peers_and_the_managers_manager(system):
     runtime, _ = system
-    runtime.levels.chooser = lambda prompt: {
+    use_chooser(runtime, lambda prompt: {
         "scope_guidance": None,
         "functional_guidance": [],
         "model_class": "medium",
         "effort": "low",
-    }
+    })
     runtime.start()
     with SimulationDispatcher(runtime, ControlledExecutor()) as dispatcher:
         lead = hire_through_founder(runtime, dispatcher, "lead", "Lead the studio.")
@@ -288,7 +291,7 @@ def test_prompt_describes_peers_and_the_managers_manager(system):
                 "effort": "low",
             }
 
-        runtime.levels.chooser = chooser
+        use_chooser(runtime, chooser)
         dispatcher.tick()
         # A sibling hired later sees the artist as an existing report with an excerpt.
         lead_tools.hire("coder", "Write the game loop.", "hire-coder")
@@ -407,7 +410,7 @@ def test_chooser_failures_retry_then_default_with_an_owner_notice(system):
     def broken(prompt):
         raise ValueError("chooser exploded")
 
-    runtime.levels.chooser = broken
+    use_chooser(runtime, broken)
     runtime.start()
     with SimulationDispatcher(runtime, ControlledExecutor()) as dispatcher:
         analyst = hire_through_founder(runtime, dispatcher)
@@ -416,7 +419,7 @@ def test_chooser_failures_retry_then_default_with_an_owner_notice(system):
             current = record(runtime, analyst)
             assert (current["state"], current["attempts"]) == ("pending", attempt)
             assert current["retry_at"] == now[0] + levels.RETRY_DELAY_SECONDS * attempt
-            assert current["reason"] == "chooser exploded"
+            assert current["reason"] == "provider_error"
             # Not due yet: the pending role stays out of admission and is not retried.
             assert dispatcher.tick() == []
             now[0] = current["retry_at"]
@@ -520,10 +523,9 @@ def test_large_hire_mandate_reaches_isolated_chooser_complete(system, mandate):
     assert runtime.summary_service.inflight() == set()
 
 
-@pytest.mark.parametrize("injected", [False, True], ids=["isolated", "injected"])
 @pytest.mark.parametrize("mode", ["ascii", "utf8"])
 def test_oversized_hire_defaults_once_without_reserving_or_rewriting_mandate(
-    system, monkeypatch, injected, mode
+    system, monkeypatch, mode
 ):
     runtime, now = system
     mandate = (
@@ -541,8 +543,6 @@ def test_oversized_hire_defaults_once_without_reserving_or_rewriting_mandate(
     runtime.owner.set_guidance(OWNER, "founder", "firm-leader", [], "founder-guidance")
     runtime.summary_service.provider = Runner()
     monkeypatch.setattr(runtime.accounts, "reserve_staffing", unexpected)
-    if injected:
-        runtime.levels.chooser = unexpected
     runtime.start()
     employee_id = runtime.lifecycle.hire("founder", "analyst", mandate, request_id="hire-analyst")[
         "employee_id"
@@ -587,12 +587,12 @@ def test_oversized_hire_defaults_once_without_reserving_or_rewriting_mandate(
 
 def test_invalid_chooser_replies_count_as_failed_attempts(system):
     runtime, _ = system
-    runtime.levels.chooser = lambda prompt: {
+    use_chooser(runtime, lambda prompt: {
         "scope_guidance": None,
         "functional_guidance": [],
         "model_class": "enormous",
         "effort": "low",
-    }
+    })
     runtime.start()
     with SimulationDispatcher(runtime, ControlledExecutor()) as dispatcher:
         analyst = hire_through_founder(runtime, dispatcher)
@@ -604,12 +604,12 @@ def test_invalid_chooser_replies_count_as_failed_attempts(system):
 
 def test_owner_routing_overrides_the_choice_and_clears_effort(system):
     runtime, _ = system
-    runtime.levels.chooser = lambda prompt: {
+    use_chooser(runtime, lambda prompt: {
         "scope_guidance": None,
         "functional_guidance": [],
         "model_class": "low",
         "effort": "xhigh",
-    }
+    })
     runtime.start()
     with SimulationDispatcher(runtime, ControlledExecutor()) as dispatcher:
         analyst = hire_through_founder(runtime, dispatcher)
@@ -783,7 +783,7 @@ def test_founder_and_explicit_temporary_hires_request_guidance_at_revision_zero(
     runtime, _ = system
     assert guide_record(runtime, "founder")["state"] == "pending"
     seen = []
-    runtime.levels.chooser = lambda p: seen.append(json.loads(p)) or guidance_reply()
+    use_chooser(runtime, lambda p: seen.append(json.loads(p)) or guidance_reply())
     employee = runtime.lifecycle.hire("founder", "worker", "Do the work.", "sonnet",
                                       request_id="h", temporary_periods=2)["employee_id"]
     assert guide_record(runtime, employee)["revision"] == 0
@@ -851,9 +851,9 @@ def test_guidance_dedup_catalog_order_and_bounded_choice_reasons(system):
     runtime, _ = system
     employee = guide_hire(runtime)
     reason = "界\n\"" * 2000
-    runtime.levels.chooser = lambda _: guidance_reply(
+    use_chooser(runtime, lambda _: guidance_reply(
         functional_guidance=["sales", "legal", "sales"], reason=reason
-    )
+    ))
     runtime.start()
     runtime.levels.tick(background=False)
     assert json.loads(role(runtime, employee)["functional_guidance"]) == ["legal", "sales"]
@@ -874,7 +874,7 @@ def test_decisions_validate_and_retry_independently_in_one_call(system, invalid)
     employee = guide_hire(runtime)
     seen = []
     change = {"model_class": "invalid"} if invalid == "level" else {"scope_guidance": "legal"}
-    runtime.levels.chooser = lambda p: seen.append(json.loads(p)) or guidance_reply(**change)
+    use_chooser(runtime, lambda p: seen.append(json.loads(p)) or guidance_reply(**change))
     runtime.start()
     runtime.levels.tick(background=False)
     assert len(seen) == 1
@@ -884,12 +884,12 @@ def test_decisions_validate_and_retry_independently_in_one_call(system, invalid)
         "chosen" if invalid == "level" else "pending"
     )
     now[0] += 60
-    runtime.levels.chooser = lambda p: (
+    use_chooser(runtime, lambda p: (
         seen.append(json.loads(p))
         or guidance_reply(
             **({"scope_guidance": "invalid"} if invalid == "level" else {"model_class": "invalid"})
         )
-    )
+    ))
     runtime.levels.tick(background=False)
     assert ("levels_available" in seen[1]) == (invalid == "level")
     assert ("guidance_catalog" in seen[1]) == (invalid == "guidance")
@@ -901,7 +901,7 @@ def test_separate_due_times_and_owner_guidance_make_level_only_calls(system):
     runtime, now = system
     employee = guide_hire(runtime)
     seen = []
-    runtime.levels.chooser = lambda p: seen.append(json.loads(p)) or guidance_reply()
+    use_chooser(runtime, lambda p: seen.append(json.loads(p)) or guidance_reply())
     runtime.start()
     with runtime.store.transaction() as db:
         db.execute(
@@ -932,7 +932,7 @@ def test_level_and_function_are_not_inferred_from_each_other(system, same):
             ),
         ]
     )
-    runtime.levels.chooser = lambda _: next(replies)
+    use_chooser(runtime, lambda _: next(replies))
     runtime.start()
     runtime.levels.tick(background=False)
     assert (record(runtime, first)["model_class"] == record(runtime, second)["model_class"]) == (
@@ -946,15 +946,15 @@ def test_level_and_function_are_not_inferred_from_each_other(system, same):
 def test_cheap_model_can_have_senior_scope_and_guidance_does_not_change_execution(system):
     runtime, _ = system
     employee = guide_hire(runtime)
-    runtime.levels.chooser = lambda _: guidance_reply(scope_guidance="specialist-adviser")
+    use_chooser(runtime, lambda _: guidance_reply(scope_guidance="specialist-adviser"))
     runtime.start()
     runtime.levels.tick(background=False)
     assert role(runtime, employee)["scope_guidance"] == "specialist-adviser"
     assert role(runtime, employee)["execution_profile"] == "sonnet"
     runtime.owner.automatic_guidance(OWNER, employee, "auto")
-    runtime.levels.chooser = lambda _: guidance_reply(
+    use_chooser(runtime, lambda _: guidance_reply(
         model_class="high", effort="xhigh", functional_guidance=["legal"]
-    )
+    ))
     runtime.levels.tick(background=False)
     assert (role(runtime, employee)["execution_profile"], role(runtime, employee)["effort"]) == (
         "sonnet",
@@ -965,7 +965,7 @@ def test_cheap_model_can_have_senior_scope_and_guidance_does_not_change_executio
 def test_prompt_construction_failure_uses_both_retry_paths(system, monkeypatch):
     runtime, _ = system
     employee = guide_hire(runtime)
-    runtime.levels.chooser = lambda _: pytest.fail("must not call chooser")
+    use_chooser(runtime, lambda _: pytest.fail("must not call chooser"))
     runtime.start()
 
     def broken(*args, **kwargs):
@@ -998,7 +998,7 @@ def test_inflight_guidance_success_and_failure_guards(system, action, failure):
             raise FirmError("late failure")
         return guidance_reply(scope_guidance="specialist-adviser", functional_guidance=["legal"])
 
-    runtime.levels.chooser = chooser
+    use_chooser(runtime, chooser)
     runtime.levels.tick(background=False)
     result = role(runtime, employee)
     guide = guide_record(runtime, employee)
@@ -1070,7 +1070,7 @@ def test_automatic_clears_owner_selection_and_uses_current_revision(system, scop
     def fail(_):
         raise FirmError("failure")
 
-    runtime.levels.chooser = fail
+    use_chooser(runtime, fail)
     for attempt in range(4):
         with runtime.store.read() as db:
             assert guidance.effective(
@@ -1105,7 +1105,7 @@ def test_guidance_fallback_keeps_ids_and_sends_one_notice_then_no_retries(system
         calls.append(1)
         raise FirmError("unavailable")
 
-    runtime.levels.chooser = fail
+    use_chooser(runtime, fail)
     runtime.start()
     for attempt in (1, 2, 3):
         runtime.levels.tick(background=False)
@@ -1133,7 +1133,7 @@ def test_pending_guidance_settles_without_notice_when_selection_is_unavailable(s
             config = runtime.store.config(db)
             config["staffing"] = False
             db.execute("UPDATE firm SET config_json=?", (levels.encoded(config),))
-        runtime.levels.chooser = lambda _: pytest.fail("staffing off must not call")
+        use_chooser(runtime, lambda _: pytest.fail("staffing off must not call"))
     runtime.start()
     assert runtime.levels.tick(background=False) == []
     assert guide_record(runtime, employee)["state"] == "defaulted"
@@ -1151,7 +1151,7 @@ def test_staffing_off_lifecycle_makes_no_guidance_requests_or_calls(tmp_path):
     employee = runtime.lifecycle.hire("founder", "worker", "Work", request_id="h")["employee_id"]
     runtime.lifecycle.revise_mandate("founder", employee, 0, "New work", request_id="r")
     runtime.lifecycle.revise_mandate(OWNER, "founder", 0, "New firm", request_id="rf")
-    runtime.levels.chooser = lambda _: pytest.fail("staffing off must not call")
+    use_chooser(runtime, lambda _: pytest.fail("staffing off must not call"))
     runtime.start()
     assert runtime.levels.tick(background=False) == []
     for eid in ("founder", employee):
@@ -1162,7 +1162,7 @@ def test_staffing_off_lifecycle_makes_no_guidance_requests_or_calls(tmp_path):
 def test_due_status_is_rechecked_before_assessment_and_no_empty_call_is_made(system):
     runtime, now = system
     employee = guide_hire(runtime)
-    runtime.levels.chooser = lambda _: pytest.fail("no due decision")
+    use_chooser(runtime, lambda _: pytest.fail("no due decision"))
     runtime.start()
     with runtime.store.transaction() as db:
         db.execute("UPDATE hire_levels SET retry_at=? WHERE employee_id=?", (now[0] + 60, employee))
@@ -1174,17 +1174,19 @@ def test_due_status_is_rechecked_before_assessment_and_no_empty_call_is_made(sys
     assert guide_record(runtime, employee)["attempts"] == 0
 
 
-def test_long_default_reason_is_whole_in_storage_notice_and_inspection(system):
+def test_long_default_reason_is_whole_in_storage_notice_and_inspection(system, monkeypatch):
     from firm_runtime import guidance
 
     runtime, now = system
     employee = guide_hire(runtime)
     reason = "A detailed failure. " * 300
-
-    def fail(_):
-        raise FirmError(reason)
-
-    runtime.levels.chooser = fail
+    # The isolated turn itself fails with the long reason.
+    use_chooser(runtime, lambda _: pytest.fail("the isolated turn is replaced"))
+    monkeypatch.setattr(
+        runtime.summary_service,
+        "run_isolated",
+        lambda *args, **kwargs: {"status": "unavailable", "reason": reason},
+    )
     runtime.start()
     for attempt in range(3):
         runtime.levels.tick(background=False)
@@ -1240,7 +1242,7 @@ def test_disabling_staffing_inflight_defaults_guidance_instead_of_choosing(syste
         _set_staffing(runtime, False)
         return guidance_reply(scope_guidance="specialist-adviser", functional_guidance=["legal"])
 
-    runtime.levels.chooser = chooser
+    use_chooser(runtime, chooser)
     runtime.start()
     runtime.levels.tick(background=False)
     guide = guide_record(runtime, employee)
@@ -1257,11 +1259,11 @@ def test_a_stale_stored_revision_still_charges_and_settles_one_call(tmp_path):
     runtime.lifecycle.revise_mandate(OWNER, "founder", 0, "New firm", request_id="revise")
     _set_staffing(runtime, staffing)
     calls = []
-    runtime.levels.chooser = lambda _: calls.append(1) or {
+    use_chooser(runtime, lambda _: calls.append(1) or {
         "scope_guidance": None,
         "functional_guidance": [],
         "reason": "Own results only.",
-    }
+    })
     runtime.start()
     for _ in range(5):
         runtime.levels.tick(background=False)
@@ -1283,7 +1285,7 @@ def test_background_chooser_drains_cleanly_on_stop_without_late_writes(system):
         assert release.wait(5)
         return guidance_reply()
 
-    runtime.levels.chooser = slow_chooser
+    use_chooser(runtime, slow_chooser)
     runtime.start()
     started = runtime.levels.tick(background=True)
     assert employee in started
@@ -1295,7 +1297,7 @@ def test_background_chooser_drains_cleanly_on_stop_without_late_writes(system):
     assert record(runtime, employee)["attempts"] == 0
     assert guide_record(runtime, employee)["state"] == "pending"
     assert guide_record(runtime, employee)["attempts"] == 0
-    runtime.levels.chooser = lambda _: guidance_reply(scope_guidance="specialist-adviser")
+    use_chooser(runtime, lambda _: guidance_reply(scope_guidance="specialist-adviser"))
     runtime.start()
     assert employee in runtime.levels.tick(background=False)
     assert record(runtime, employee)["state"] == "chosen"
@@ -1307,7 +1309,7 @@ def test_single_transaction_settlement_rolls_back_both_decisions_on_second_write
 ):
     runtime, _ = system
     employee = guide_hire(runtime)
-    runtime.levels.chooser = lambda _: guidance_reply(scope_guidance="specialist-adviser")
+    use_chooser(runtime, lambda _: guidance_reply(scope_guidance="specialist-adviser"))
     runtime.start()
 
     def broken_apply(*args, **kwargs):
@@ -1329,9 +1331,9 @@ def test_background_unexpected_failure_backs_off_instead_of_calling_each_tick(
     runtime, now = system
     employee = guide_hire(runtime)
     calls = []
-    runtime.levels.chooser = lambda _: calls.append(now[0]) or guidance_reply(
+    use_chooser(runtime, lambda _: calls.append(now[0]) or guidance_reply(
         scope_guidance="specialist-adviser"
-    )
+    ))
     runtime.start()
 
     def broken_apply(*args, **kwargs):
@@ -1366,26 +1368,36 @@ def test_background_unexpected_failure_backs_off_instead_of_calling_each_tick(
     runtime.levels.close(wait=True)
 
 
-class ChooserRunner:
-    """An isolated runner whose every staffing turn answers at once."""
+def test_a_background_failure_stays_in_flight_until_its_wait_is_set(system, monkeypatch):
+    runtime, now = system
+    employee = guide_hire(runtime)
+    use_chooser(runtime, lambda _: guidance_reply(scope_guidance="specialist-adviser"))
+    runtime.start()
 
-    def __init__(self):
-        self.requests = []
+    def broken_apply(*args, **kwargs):
+        raise RuntimeError("disk failure")
 
-    def start(self, request):
-        self.requests.append(request)
-        return request
+    monkeypatch.setattr(guidance, "apply", broken_apply)
+    observed = []
 
-    def wait(self, handle, timeout):
-        return SummaryOutput(json.dumps(guidance_reply()))
+    def logged(*args, **kwargs):
+        # While the failure is logged, a tick must not start the decision again and
+        # close(wait=True) must still wait for this thread.
+        with runtime.levels._lock:
+            observed.append((employee in runtime.levels._inflight,
+                             threading.current_thread() in runtime.levels._threads))
 
-    def stop(self, handle):
-        return True
+    monkeypatch.setattr(levels.LOGGER, "exception", logged)
+    assert employee in runtime.levels.tick(background=True)
+    runtime.levels.close(wait=True)
+    assert observed == [(True, True)]
+    assert runtime.levels._busy_until[employee] > now[0]
+    assert runtime.levels._inflight == set() and runtime.levels._threads == set()
 
 
 def isolated_hires(runtime, count):
     runtime.owner.set_guidance(OWNER, "founder", "firm-leader", [], "founder-guidance")
-    runtime.summary_service.provider = ChooserRunner()
+    use_chooser(runtime, lambda _: guidance_reply())
     runtime.start()
     return [
         runtime.lifecycle.hire("founder", f"w{i}", "Work.", request_id=f"h{i}")["employee_id"]

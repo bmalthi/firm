@@ -31,7 +31,8 @@ files there run under pytest.
 Live acceptance checks are excluded.
 
 `uv run --locked tools/check.py --browser` adds the console browser acceptance, the same as
-running `uv run --locked --offline --with playwright python tools/acceptance/console_browser.py`.
+running `uv run --locked --offline --with playwright python -m tools.acceptance.console_browser
+--evidence DIR` with a new temporary evidence directory.
 It is skipped (or fails with `--required`) when Playwright or its Chromium is not
 already cached, because the check runs offline.
 
@@ -105,6 +106,23 @@ Both environment paths are ignored by Git. The `.nosync` suffix is an
   keeping scenario-specific state visible in the test.
 - Use temporary directories and synthetic credentials. Tests must not inspect the
   operator's real firms or contact a live provider by default.
+- Every suite's `conftest.py` imports the process isolation in `firm_sandbox.testing`.
+  Each test starts from an allowlisted environment (`PATH`, `TMPDIR`, the locale and a
+  fresh `HOME`) at umask 022, so proxy, provider and Firm variables in the developer's
+  shell never reach it. A test that leaves the umask, working directory or environment
+  changed fails by name: change them through `monkeypatch` or the `umask` fixture.
+  Integration tests keep the developer's environment.
+- One stand-in per real component. Every suite reaches the Linux VM through
+  `firm_sandbox.linux_stand_in`: the real guest controller over a simulated guest, the
+  real `LinuxVM` driver with only Lima, the packet filter and the host's SSH forwards
+  simulated, and a real `Sandbox` over them, its file server included. Lima's power and
+  the filter are kept per firm outside any driver, so a sandbox a later command opens
+  finds the VM as the last one left it. The Mac VM's is `firm_sandbox.mac_stand_in`: the
+  real Mac guest controller over a simulated Mac (its station accounts, their processes
+  and desktops, each station's helper), the real `MacVM` and `MacStation` with only
+  Lima, the packet filter and the host's SSH forwards simulated, and `simulated_firm`, a
+  real `Sandbox` over both VMs. `test_sandbox_conformance.py` holds the runtime's `FakeSandbox` and
+  `FakeMacs` to the same contract as those real `Sandbox`es.
 
 ## Repository map
 

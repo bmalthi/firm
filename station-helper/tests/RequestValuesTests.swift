@@ -30,6 +30,18 @@ func expectThrows(_ work: () throws -> Void, _ message: String) {
     let parsedInteger = try integer(parsed, "a")
     precondition(parsedInteger == 7)
     expectThrows({ _ = try integer(parsed, "b") }, "7.0 is a fraction-typed number")
+    // A 64-bit JSON integer is read exactly or refused, never rounded through a Double.
+    let wideJSON =
+      #"{"above": 9007199254740993, "max": 9223372036854775807, "min": -9223372036854775808, "#
+      + #""over": 9223372036854775808, "huge": 100000000000000000000000}"#
+    let wide = try JSONSerialization.jsonObject(with: Data(wideJSON.utf8)) as! [String: Any]
+    let above = try integer(wide, "above")
+    let maximum = try integer(wide, "max")
+    let minimum = try integer(wide, "min")
+    precondition(above == 9_007_199_254_740_993, "2^53 + 1 is read exactly, not rounded")
+    precondition(maximum == Int.max && minimum == Int.min)
+    expectThrows({ _ = try integer(wide, "over") }, "2^63 does not fit")
+    expectThrows({ _ = try integer(wide, "huge") }, "10^23 does not fit")
 
     // Optional bounded integers default only when absent or null, and never clamp.
     let defaultedDepth = try optionalBoundedInteger([:], "depth", default: 3, 0...8)

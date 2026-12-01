@@ -17,6 +17,7 @@ import subprocess
 from pathlib import Path
 
 from .commands import VMStateError
+from .errors import HOST_FAILURES, SandboxError, SandboxUnavailable
 from .host_paths import (
     TEMP_PARENT,
     UnsafePrivateFile,
@@ -36,22 +37,21 @@ RUNTIME_PARENT = TEMP_PARENT / "lima"
 def _read_json(path: Path, *, limit: int = 4096) -> dict:
     try:
         value = read_private_json(path, limit=limit)
-    except UnsafePrivateFile:
-        raise RuntimeError(f"Unsafe host state record: {path}") from None
     except FileNotFoundError:
         raise
     except (OSError, ValueError):
         # An owner-owned record of mode 000 passes the checks and cannot be read.
-        raise RuntimeError(f"Invalid host state record: {path}") from None
+        raise SandboxUnavailable(f"Invalid host state record: {path}") from None
     if not isinstance(value, dict):
-        raise RuntimeError(f"Invalid host state record: {path}")
+        raise SandboxUnavailable(f"Invalid host state record: {path}")
     return value
 
 
 def _pid(path: Path) -> int | None:
     try:
         value = int(read_private_text(path, limit=32).strip())
-    except (FileNotFoundError, ValueError):
+    except (FileNotFoundError, ValueError, UnsafePrivateFile):
+        # A pid file that is not the owner's names no process Firm may signal.
         return None
     return value if value > 1 else None
 
@@ -64,7 +64,7 @@ def _link(link: Path, target: Path) -> None:
         return
     if stat.S_ISLNK(info.st_mode) and os.readlink(link) == str(target):
         return
-    raise RuntimeError(f"{link} must be an exact link to this firm's durable VM state")
+    raise SandboxUnavailable(f"{link} must be an exact link to this firm's durable VM state")
 
 
 def _transient_instance_entry(name: str) -> bool:
@@ -100,8 +100,12 @@ class LimaPaths:
             # so an untrustworthy record is kept here and refused by verify_runtime().
             try:
                 recorded = self._recorded_runtime(digest)
-            except (OSError, RuntimeError) as exc:
-                self._runtime_error = str(exc)
+            except SandboxError as exc:
+                self._runtime_error = exc
+            except HOST_FAILURES as exc:
+                self._runtime_error = SandboxUnavailable(
+                    f"Short VM runtime cannot be checked: {exc}"
+                )
             else:
                 if recorded is not None:
                     self.runtime = recorded
@@ -125,10 +129,10 @@ class LimaPaths:
             return None
         runtime = _read_json(self.running_record).get("runtime")
         if not isinstance(runtime, str):
-            raise RuntimeError("Invalid VM host process record")
+            raise SandboxUnavailable("Invalid VM host process record")
         path = Path(runtime)
         if path.name != digest or path.parent != RUNTIME_PARENT:
-            raise RuntimeError(f"VM host running record names an untrusted runtime: {path}")
+            raise SandboxUnavailable(f"VM host running record names an untrusted runtime: {path}")
         if not path.exists():
             return None
         self._verify_runtime_directory(path)
@@ -141,15 +145,15 @@ class LimaPaths:
         owner = path / "owner.json"
         if owner.exists() or owner.is_symlink():
             if _read_json(owner) != self.owner_binding:
-                raise RuntimeError(f"Short VM runtime is owned by another firm: {path}")
+                raise SandboxUnavailable(f"Short VM runtime is owned by another firm: {path}")
         elif any(path.iterdir()):
-            raise RuntimeError(f"Unowned files occupy the short VM runtime: {path}")
+            raise SandboxUnavailable(f"Unowned files occupy the short VM runtime: {path}")
 
     @staticmethod
     def _validate_runtime_directory(path, noun):
-        info = path.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise RuntimeError(f"Short VM {noun} is unsafe: {path}")
+        # One that is not the owner's alone is refused as it is (``UnsafeDirectory``).
+        if not private_directory(path, create=False):
+            raise SandboxUnavailable(f"Short VM {noun} is missing: {path}")
 
     def verify_runtime(self):
         """Refuse a runtime that may not be this VM's before a Lima command is sent into it.
@@ -162,13 +166,15 @@ class LimaPaths:
         if not self.projected:
             return
         if self._runtime_error is not None:
-            raise RuntimeError(self._runtime_error)
+            # Raised as what it was, an unsafe directory the owner's refusal; each time
+            # from here, never with the tracebacks of earlier raises.
+            raise self._runtime_error.with_traceback(None)
         try:
             if self.runtime.exists() or self.runtime.is_symlink():
                 self._verify_runtime_directory(self.runtime)
         except OSError as exc:
             # A directory that cannot be read cannot be vouched for either.
-            raise RuntimeError(f"Short VM runtime cannot be checked: {self.runtime}") from exc
+            raise SandboxUnavailable(f"Short VM runtime cannot be checked: {self.runtime}") from exc
 
     def ssh_port(self):
         """The host-side port of the instance's sshd, from Lima's generated ssh.config."""
@@ -177,7 +183,7 @@ class LimaPaths:
             fields = line.split()
             if len(fields) == 2 and fields[0] == "Port" and fields[1].isdigit():
                 return int(fields[1])
-        raise RuntimeError(f"No SSH port recorded in {self.ssh_config}")
+        raise SandboxUnavailable(f"No SSH port recorded in {self.ssh_config}")
 
     def _record(self, path, value):
         atomic_write_json(path, value)
@@ -193,7 +199,7 @@ class LimaPaths:
             or any(type(pid) is not int or pid <= 1 for pid in pids)
             or not isinstance(runtime, str)
         ):
-            raise RuntimeError("Invalid VM host process record")
+            raise SandboxUnavailable("Invalid VM host process record")
         for pid in pids:
             result = subprocess.run(
                 ["/bin/ps", "-p", str(pid), "-o", "command="],
@@ -204,20 +210,20 @@ class LimaPaths:
             if result.returncode == 0 and os.fsencode(runtime) in result.stdout:
                 return True
             if result.returncode not in (0, 1):
-                raise RuntimeError("Unable to verify VM host process identity")
+                raise SandboxUnavailable("Unable to verify VM host process identity")
         return False
 
     def verify_stopped(self, running):
         """Accept Broken metadata only with independent host shutdown evidence."""
         try:
             if running():
-                raise RuntimeError("VM shutdown was not confirmed")
+                raise SandboxUnavailable("VM shutdown was not confirmed")
             return
         except VMStateError as exc:
             if exc.status != "Broken":
                 raise
         if self.has_live_processes():
-            raise RuntimeError("VM host process is still running")
+            raise SandboxUnavailable("VM host process is still running")
         # A failed launch may never publish our running record. Check Lima's
         # PID files and the host process table as well, including short roots.
         result = subprocess.run(
@@ -225,7 +231,7 @@ class LimaPaths:
             capture_output=True, check=True, timeout=10,
         )
         if not result.stdout.strip():
-            raise RuntimeError("Unable to verify VM host process inventory")
+            raise SandboxUnavailable("Unable to verify VM host process inventory")
         pids = {
             pid for name in ("ha.pid", "vz.pid")
             if (pid := _pid(self.instance / name)) is not None
@@ -234,9 +240,9 @@ class LimaPaths:
         for line in result.stdout.splitlines():
             fields = line.strip().split(None, 1)
             if len(fields) != 2 or not fields[0].isdigit():
-                raise RuntimeError("Unable to verify VM host process inventory")
+                raise SandboxUnavailable("Unable to verify VM host process inventory")
             if int(fields[0]) in pids or any(path in fields[1] for path in paths):
-                raise RuntimeError("VM host process is still running")
+                raise SandboxUnavailable("VM host process is still running")
         # Accepted without a caller's mark_stopped(): a Broken VM is exactly the
         # failure whose logs matter most, so archive them here too.
         self.preserve_logs()
@@ -252,7 +258,7 @@ class LimaPaths:
         private_directory(RUNTIME_PARENT.parent)
         private_directory(RUNTIME_PARENT)
         if not self.runtime.exists() and self.has_live_processes():
-            raise RuntimeError(
+            raise SandboxUnavailable(
                 "Short VM runtime is missing while its host process is still running"
             )
         private_directory(self.runtime)
@@ -272,16 +278,16 @@ class LimaPaths:
         if not self.projected:
             return
         if self.durable_instance.exists() or self.durable_instance.is_symlink():
-            raise RuntimeError("Durable VM instance already exists")
+            raise SandboxUnavailable("Durable VM instance already exists")
         if self.has_live_processes():
-            raise RuntimeError("Cannot adopt a running VM instance")
+            raise SandboxUnavailable("Cannot adopt a running VM instance")
         if not self.instance.exists():
-            raise RuntimeError("New VM instance is missing")
+            raise SandboxUnavailable("New VM instance is missing")
         private_directory(self.instance)
         for entry in self.instance.iterdir():
             self._validate_persistent(entry)
             if entry.name.endswith((".pid", ".sock")):
-                raise RuntimeError("Cannot adopt VM instance with process or socket evidence")
+                raise SandboxUnavailable("Cannot adopt VM instance with process or socket evidence")
         move_durably(self.instance, self.durable_instance)
         self.synchronize()
 
@@ -294,7 +300,7 @@ class LimaPaths:
             target = self.durable_instance / entry.name
             if entry.is_symlink():
                 if os.readlink(entry) != str(target):
-                    raise RuntimeError("Unexpected link in the short VM runtime")
+                    raise SandboxUnavailable("Unexpected link in the short VM runtime")
                 continue
             if _transient_instance_entry(entry.name):
                 continue
@@ -318,7 +324,7 @@ class LimaPaths:
             or info.st_uid != os.getuid()
             or info.st_mode & 0o022
         ):
-            raise RuntimeError("Unsafe persistent VM state entry")
+            raise SandboxUnavailable("Unsafe persistent VM state entry")
 
     def mark_running(self):
         if not self.projected:
@@ -331,10 +337,10 @@ class LimaPaths:
             }
         )
         if not pids:
-            raise RuntimeError("VM started without host process evidence")
+            raise SandboxUnavailable("VM started without host process evidence")
         self._record(self.running_record, {"runtime": str(self.runtime), "pids": pids})
         if not self.has_live_processes():
-            raise RuntimeError("VM host process identity could not be verified")
+            raise SandboxUnavailable("VM host process identity could not be verified")
 
     def mark_stopped(self):
         if self.projected:
@@ -356,8 +362,8 @@ class LimaPaths:
         Idempotent: an unchanged copy is left in place, and only a genuinely new set of
         logs displaces the previous one. Copied into a staging directory first and
         published — the old copy rotated to ``logs.previous`` — only once every file
-        has copied, so a failed copy never costs the last successful archive. Never
-        raised: nothing here may block a stop or an emergency shutdown.
+        has copied, so a failed copy never costs the last successful archive. A failure
+        is logged, never raised: nothing here may block a stop or an emergency shutdown.
         """
         if not self.durable_instance.exists():
             return
@@ -385,7 +391,7 @@ class LimaPaths:
                     remove_directory(self.durable_instance, "logs.previous")
                 destination.rename(self.durable_instance / "logs.previous")
             staging.rename(destination)
-        except (OSError, RuntimeError) as exc:
+        except (SandboxError, *HOST_FAILURES) as exc:
             logger.warning("Could not preserve %s VM logs (%s)", self.name, type(exc).__name__)
 
     @staticmethod
@@ -401,9 +407,9 @@ class LimaPaths:
         if not self.projected:
             return
         if self.has_live_processes():
-            raise RuntimeError("Refusing to remove live durable VM state")
+            raise SandboxUnavailable("Refusing to remove live durable VM state")
         if self.instance.exists() or self.instance.is_symlink():
-            raise RuntimeError("Stop and remove the runtime VM instance first")
+            raise SandboxUnavailable("Stop and remove the runtime VM instance first")
         if self.durable_instance.exists():
             private_directory(self.durable_instance)
             remove_directory(self.durable_home, self.name)

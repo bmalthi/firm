@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import yaml
 
@@ -30,10 +30,23 @@ from .commands import (
     parse_lima_list,
     resize_instance,
 )
-from .guest_control import GuestControl, lifecycle, read_record, save
+from .errors import Attempts, RequestRefused, SandboxUnavailable
+from .guest_control import (
+    GuestControl,
+    GuestRefused,
+    controller_digest,
+    controller_files,
+    files_intact,
+    lifecycle,
+    read_record,
+    save,
+    staged_install,
+)
+from .guest_results import MAC as MAC_RESULTS
 from .host_network import HostNetwork
-from .host_paths import atomic_write_bytes, copy_file, private_directory
+from .host_paths import UnsafeDirectory, atomic_write_bytes, copy_file, private_directory
 from .lima_paths import lima_paths
+from .mac_vm_guest import BUSY
 from .models import VMSettings
 
 INSTANCE = "mac"
@@ -44,6 +57,12 @@ ENROLLMENT_CREDENTIALS = "enrollment-credentials.txt"
 CONTROLLER = "/usr/local/libexec/firm-controller.py"
 PYTHON = "/usr/local/firm/bin/python3"
 CONTROLLER_COMMAND = (PYTHON, "-I", CONTROLLER)
+# The exit status a root script the owner's Mac tools run (``root_script``) refuses with,
+# its reason the last line it writes to stderr: one no layer between gives. Python exits
+# 1 for an uncaught exception and 2 for a usage error, sudo and limactl exit 1, ssh 255,
+# a shell 126 or 127, and 128 and up after a signal. ``assets/mac-station-seal.py``
+# defines the same status.
+ROOT_SCRIPT_REFUSED = 3
 BOOT_SCRIPT = "/usr/local/sbin/lima-macos-init.sh"
 BOOT_AGENT = "/Volumes/cidata/lima-guestagent"
 BOOT_DONE = "/var/run/lima-boot-done"
@@ -59,7 +78,7 @@ def require_image_identity(record):
     """An image identifier protects clone identity, independently of code versions."""
     identity = record.get("image_id") if isinstance(record, dict) else None
     if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{32}", identity):
-        raise ValueError("Mac image record has no valid image identity")
+        raise RequestRefused("Mac image record has no valid image identity")
     return record
 
 
@@ -81,16 +100,42 @@ def copy_private_file(source: Path, destination: Path):
     atomic_write_bytes(destination, source.read_bytes())
 
 
+def root_script(vm, *argv, timeout):
+    """What ``PYTHON -I *argv``, run as root in ``vm``'s guest, wrote to stdout.
+
+    The one way the owner's Mac tools (``mac_enrollment``, ``mac_image``) run their own
+    Python as root outside the guest controller, for scripts whose exit status is wholly
+    theirs. A script that exits ``ROOT_SCRIPT_REFUSED`` refused: the Mac does not let the
+    request apply as it stands, and that is ``RequestRefused`` with the reason it gave.
+    Any other non-zero exit is the ``CommandError`` (``SandboxUnavailable``) of a guest
+    command that failed. Not for a script that passes on another program's exit status,
+    such as the platform installer's xcodebuild.
+    """
+    result = vm._shell(
+        "/bin/zsh", "-c", mac_sudo_command(PYTHON, "-I", *argv), timeout=timeout, check=False
+    )
+    if not result.returncode:
+        return result.stdout
+    said = (result.stderr or b"").decode(errors="replace").strip()
+    if result.returncode == ROOT_SCRIPT_REFUSED:
+        raise RequestRefused(said.splitlines()[-1] if said else "The Mac refused the request")
+    raise CommandError(f"A root script in the Mac failed ({result.returncode}): {said}")
+
+
 class MacVM(GuestControl):
     """One retained macOS VM holding the firm's station accounts.
 
     ``commands`` runs Lima, ``network`` is the VM's host filter and proxy, and
     ``rpc_factory(vm)`` returns the guest controller call (see ``GuestControl``); each
-    defaults to the real one. ``popen_factory`` starts the real call's process.
+    defaults to the real one. ``popen_factory`` starts each process that reaches into the
+    guest: the real call's, and each station's helper relay. ``limactl`` names Lima's
+    command instead of the one on the search path.
     """
 
     guest_instance = INSTANCE
     guest_controller_command = CONTROLLER_COMMAND
+    guest_codes = frozenset({BUSY})
+    guest_results = MAC_RESULTS
 
     def __init__(
         self,
@@ -102,9 +147,14 @@ class MacVM(GuestControl):
         network=None,
         rpc_factory=None,
         popen_factory=None,
+        limactl: str | None = None,
     ):
         if settings.root.is_symlink():
-            raise ValueError("VM root must not be a symlink")
+            # The firm's directory as the host finds it, not an argument built wrongly.
+            raise UnsafeDirectory(
+                f"Unsafe host state directory: {settings.root} must be a real directory, "
+                "not a link"
+            )
         self.settings = settings
         self.root = settings.root
         self.firm_locks = settings.firm_locks
@@ -115,9 +165,9 @@ class MacVM(GuestControl):
         self.socket_root = self.paths.runtime
         self.record = self.root / "vm.json"
         self.image = image.resolve() if image is not None else None
-        self.lima = shutil.which("limactl")
+        self.lima = limactl or shutil.which("limactl")
         if not self.lima:
-            raise RuntimeError("Lima is not installed")
+            raise SandboxUnavailable("Lima is not installed")
         if commands is None:
             env = {**os.environ, "LIMA_HOME": str(self.paths.home), "FIRM_REAL_LIMACTL": self.lima}
             for key in tuple(env):
@@ -157,12 +207,14 @@ class MacVM(GuestControl):
             return False
         if self.paths.projected and not self.paths.instance.exists():
             if self.paths.has_live_processes():
-                raise RuntimeError("VM runtime projection is missing while a host process is alive")
+                raise SandboxUnavailable(
+                    "VM runtime projection is missing while a host process is alive"
+                )
             return False
         result = self._lima("list", "--json", INSTANCE)
         rows = parse_lima_list(result.stdout)
         if len(rows) != 1 or rows[0].get("name") != INSTANCE:
-            raise RuntimeError("Could not determine VM state")
+            raise SandboxUnavailable("Could not determine VM state")
         status = lima_status(rows[0])
         if status not in ("running", "stopped"):
             raise VMStateError(status)
@@ -197,51 +249,72 @@ class MacVM(GuestControl):
             return 0
         count = enrollment.get("stations")
         if type(count) is not int or not 1 <= count <= 8:
-            raise ValueError("Image enrollment.stations must be between 1 and 8")
+            raise RequestRefused("Image enrollment.stations must be between 1 and 8")
         return count
 
     @property
     def stations(self):
         """Account numbers recorded at clone, or the image inventory before cloning."""
         count = (
-            self._state()["stations"]
+            self._recorded("stations", lambda count: type(count) is int and 0 <= count <= 8)
             if self.record.exists()
             else self._image_stations(self.image)
             if self.image is not None
             else 0
         )
-        if type(count) is not int or not 0 <= count <= 8:
-            raise ValueError("VM stations must be between 0 and 8")
         return tuple(range(1, count + 1))
 
     def enrolled(self):
         """Whether this VM was cloned from an image with sealed account enrollment."""
         if self.record.exists():
-            return self._state()["enrolled"]
+            return self._recorded("enrolled", lambda enrolled: type(enrolled) is bool)
         return self.image is not None and bool(self._image_stations(self.image))
 
+    def _recorded(self, name, valid):
+        """The record's ``name``, which every clone writes; a record without a ``valid``
+        one, a missing one included, was not written by this release and is refused."""
+        value = self._state().get(name)
+        if not valid(value):
+            raise RequestRefused(
+                f"The Mac VM record {self.record} has no valid {name!r}: it was not written "
+                "by this release of Firm"
+            )
+        return value
+
     def _rpc(self, operation, *, timeout=120, **payload):
-        """Retry guest lock contention within this call's original transport budget."""
+        """Retry the guest's busy refusal within this call's one reply deadline.
+
+        Only a refusal the guest coded ``BUSY`` is retried: its lock stayed held, so
+        the same request may go through later. A busy guest at the deadline is
+        ``SandboxUnavailable``, as any other reply that did not come in time.
+        """
         deadline = time.monotonic() + timeout
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("Mac guest operation deadline exceeded")
+                raise SandboxUnavailable("Mac guest operation deadline exceeded")
             try:
                 return super()._rpc(operation, timeout=remaining, **payload)
-            except RuntimeError as exc:
-                if str(exc) != "The Mac is busy with another operation; try again":
+            except GuestRefused as exc:
+                if exc.code != BUSY:
                     raise
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError("Mac guest operation deadline exceeded") from exc
+                    raise SandboxUnavailable(
+                        "Mac guest operation deadline exceeded while the Mac stayed busy"
+                    ) from exc
                 time.sleep(min(0.25, remaining))
 
     def _validate_config(self):
+        """Refuse to boot an instance whose definition breaks the VM's isolation contract."""
         content = (self.instance / "lima.yaml").read_bytes()
-        cfg = yaml.safe_load(content)
+        try:
+            cfg = yaml.safe_load(content)
+        except yaml.YAMLError as exc:
+            raise SandboxUnavailable(f"Unreadable Mac VM configuration: {exc}") from exc
         if (
-            cfg.get("os") != "Darwin"
+            not isinstance(cfg, dict)
+            or cfg.get("os") != "Darwin"
             or cfg.get("vmType") != "vz"
             or cfg.get("networks") != [{"lima": "user-v2"}]
             or cfg.get("mounts")
@@ -249,22 +322,22 @@ class MacVM(GuestControl):
             or cfg.get("plain") is not True
             or cfg.get("propagateProxyEnv") is not False
         ):
-            raise ValueError(
+            raise RequestRefused(
                 "VM configuration does not match its isolated network/storage contract"
             )
         ssh = cfg.get("ssh", {})
-        if any(
+        if not isinstance(ssh, dict) or any(
             ssh.get(k) is not False
             for k in ("loadDotSSHPubKeys", "forwardAgent", "forwardX11", "forwardX11Trusted")
         ):
-            raise ValueError("VM SSH forwarding or owner-key loading is not disabled")
+            raise RequestRefused("VM SSH forwarding or owner-key loading is not disabled")
 
     def _image_base(self, image):
         private_directory(image)
         metadata = require_image_identity(read_record(image / "image.json"))
         self._image_stations(image)
         if metadata.get("control_user") != CONTROL_USER:
-            raise ValueError("Unsupported macOS VM image")
+            raise RequestRefused("Unsupported macOS VM image")
         base = image / "lima" / "base"
         private_directory(image / "lima")
         private_directory(base)
@@ -273,7 +346,7 @@ class MacVM(GuestControl):
         )
         rows = parse_lima_list(listing.stdout)
         if len(rows) != 1 or lima_status(rows[0]) != "stopped":
-            raise ValueError("Base image must be stopped before cloning")
+            raise RequestRefused("Base image must be stopped before cloning")
         return base
 
     def _clone(self, image):
@@ -286,20 +359,16 @@ class MacVM(GuestControl):
             source = base / name
             info = source.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-                raise ValueError(f"Image asset is not a regular file: {name}")
+                raise RequestRefused(f"Image asset is not a regular file: {name}")
             copy_image_file(self.commands, source, self.instance / name)
         # Empty identity triggers Lima's supported fresh VZMacMachineIdentifier.
         (self.instance / "vz-identifier").touch()
         key_dir = self.home / "_config"
         private_directory(key_dir)
         source_key_dir = image / "lima" / "_config"
-        key_info = source_key_dir.lstat()
-        if (
-            not stat.S_ISDIR(key_info.st_mode)
-            or key_info.st_uid != os.getuid()
-            or key_info.st_mode & 0o022
-        ):
-            raise ValueError("Image control key directory is not owner-controlled")
+        # One the owner left open is refused as it is (``UnsafeDirectory``).
+        if not private_directory(source_key_dir, create=False, others_may_read=True):
+            raise RequestRefused(f"The Mac image has no control key directory: {source_key_dir}")
         for name in ("user", "user.pub"):
             source = image / "lima" / "_config" / name
             info = source.lstat()
@@ -309,9 +378,12 @@ class MacVM(GuestControl):
                 or info.st_mode & 0o022
                 or (key_dir / name).is_symlink()
             ):
-                raise ValueError("Image control keys must be owner-controlled regular files")
+                raise RequestRefused("Image control keys must be owner-controlled regular files")
             copy_private_file(source, key_dir / name)
-        cfg = yaml.safe_load((base / "lima.yaml").read_text())
+        try:
+            cfg = yaml.safe_load((base / "lima.yaml").read_text())
+        except yaml.YAMLError as exc:
+            raise RequestRefused(f"Unreadable Mac image configuration: {exc}") from exc
         # Construct the complete boot policy; do not inherit provisioning hooks,
         # exports, arbitrary sockets, or user-provided NICs from the template.
         cfg = {k: cfg[k] for k in ("os", "arch", "vmType", "images", "disk", "user")}
@@ -444,21 +516,22 @@ trap '/bin/rm -f "$temporary"' EXIT
             # The watcher must stop issuing calls before up's failure/shutdown path.
             watcher.join()
 
-    def _controller_intact(self, content: bytes) -> bool:
-        """Whether the guest still holds the controller the host recorded installing.
+    def _controller_intact(self, files: dict[str, bytes]) -> bool:
+        """Whether the guest still holds the controller files the host recorded installing.
 
-        A boot that fails after the install can power the VM off before the file reaches
+        A boot that fails after the install can power the VM off before the files reach
         its disk; the recorded digest must not keep a later boot from repairing that.
         """
-        result = self._shell("/usr/bin/shasum", "-a", "256", CONTROLLER, check=False, timeout=30)
-        installed = result.stdout.decode(errors="replace").split()
-        return result.returncode == 0 and installed[:1] == [hashlib.sha256(content).hexdigest()]
+        result = self._shell("/usr/bin/shasum", "-a", "256", *files, check=False, timeout=30)
+        return result.returncode == 0 and files_intact(result.stdout, files)
 
     def _controller_source(self):
-        """The controller to install, its bytes, and the digest an install records."""
-        source = Path(__file__).with_name("mac_vm_guest.py")
-        content = source.read_bytes()
-        return source, content, hashlib.sha256(content + Path(__file__).read_bytes()).hexdigest()
+        """The controller files to install, by guest path, and the digest an install records.
+
+        The controller, and beside it the decoder it loads by path, both root-owned.
+        """
+        files = controller_files(Path(__file__).with_name("mac_vm_guest.py"), CONTROLLER)
+        return files, controller_digest(files, Path(__file__))
 
     def controller_installed(self):
         """Whether the guest already holds this host's controller, so ``up`` installs nothing.
@@ -466,23 +539,35 @@ trap '/bin/rm -f "$temporary"' EXIT
         The install writes the whole machine, so a caller that may not meet a lease asks
         this before deciding how much of the Mac it has to lock.
         """
-        _, content, digest = self._controller_source()
-        return self._state().get("controller_digest") == digest and self._controller_intact(content)
+        files, digest = self._controller_source()
+        return self._state().get("controller_digest") == digest and self._controller_intact(files)
 
     def _install_controller(self):
-        source, _, digest = self._controller_source()
+        files, digest = self._controller_source()
         if self.controller_installed():
             return
-        self._lima("copy", str(source), f"{INSTANCE}:/Users/firmvm/firm-controller.py")
+        staged = {path: f"/Users/firmvm/{PurePosixPath(path).name}" for path in files}
+        for path, content in files.items():
+            with tempfile.NamedTemporaryFile(suffix=".py") as snapshot:
+                snapshot.write(content)
+                snapshot.flush()
+                self._lima("copy", snapshot.name, f"{INSTANCE}:{staged[path]}")
+        # Only the controller is run; station workers read the decoder as their account.
+        # The control account's home is its own (0700), so no station can swap a staged
+        # file between the check and the install.
+        installs = staged_install(
+            files, staged, checksum="/usr/bin/shasum -a 256", install="/usr/bin/install",
+            group="wheel",
+        )
         script = f"""set -eu
 trap '/bin/rm -f /Users/firmvm/install-controller.sh' EXIT
 /usr/bin/install -d -m 755 -o root -g wheel /usr/local/libexec /etc/sudoers.d
-/usr/bin/install -m 755 -o root -g wheel /Users/firmvm/firm-controller.py {CONTROLLER}
+{installs}
 /usr/bin/install -d -m 700 -o root -g wheel /var/db/firm
 printf '%s\\n' 'firmvm ALL=(root) NOPASSWD: {" ".join(CONTROLLER_COMMAND)}' > /etc/sudoers.d/firm
 /bin/chmod 440 /etc/sudoers.d/firm
 /usr/sbin/visudo -cf /etc/sudoers.d/firm
-/bin/rm /Users/firmvm/firm-controller.py
+/bin/rm {" ".join(staged.values())}
 /bin/sync
 """
         # The sync: the host records this install as done below, so it must be on the
@@ -519,16 +604,16 @@ printf '%s\\n' 'firmvm ALL=(root) NOPASSWD: {" ".join(CONTROLLER_COMMAND)}' > /e
             if self.image is not None:
                 metadata = require_image_identity(read_record(self.image / "image.json"))
                 if state.get("image_id") != metadata["image_id"]:
-                    raise ValueError("Retained VM image identity changed; use mac-replace")
+                    raise RequestRefused("Retained VM image identity changed; use mac-replace")
         private_directory(self.root)
         private_directory(self.network.paths["scratch"])
         self.paths.prepare()
         if self.record.exists():
             state = require_image_identity(self._state())
             if state.get("firm_id") != self.settings.firm_id:
-                raise ValueError("VM record belongs to another firm identity")
+                raise RequestRefused("VM record belongs to another firm identity")
             if self.image is not None and self.image != Path(state["image"]):
-                raise ValueError("Use mac-replace, or replace, to change the VM image")
+                raise RequestRefused("Use mac-replace, or replace, to change the VM image")
             if (state["cpus"], state["memory_gib"]) != (
                 self.settings.cpus,
                 self.settings.memory_gib,
@@ -536,7 +621,7 @@ printf '%s\\n' 'firmvm ALL=(root) NOPASSWD: {" ".join(CONTROLLER_COMMAND)}' > /e
                 state = self._apply_resources(state)
         else:
             if self.instance.exists():
-                raise RuntimeError("Incomplete VM clone exists; inspect it before recovery")
+                raise SandboxUnavailable("Incomplete VM clone exists; inspect it before recovery")
             try:
                 self._clone(self.image)
                 self.paths.synchronize()
@@ -548,7 +633,7 @@ printf '%s\\n' 'firmvm ALL=(root) NOPASSWD: {" ".join(CONTROLLER_COMMAND)}' > /e
         self._validate_config()
         if self._running():
             if not self.network.ready():
-                raise RuntimeError("VM network boundary is unavailable; stop the VM")
+                raise SandboxUnavailable("VM network boundary is unavailable; stop the VM")
         else:
             self.network.stop()
             self.network.write_configuration()
@@ -561,18 +646,28 @@ printf '%s\\n' 'firmvm ALL=(root) NOPASSWD: {" ".join(CONTROLLER_COMMAND)}' > /e
                 self._start()
                 checkpoint()
                 if not self.network.ready():
-                    raise RuntimeError("Filtered guest NIC did not become ready")
+                    raise SandboxUnavailable("Filtered guest NIC did not become ready")
                 self.paths.synchronize()
                 self.paths.mark_running()
-            except BaseException:
-                try:
+            except BaseException as exc:
+                # Every step of the power-off is attempted, whatever an earlier one raised,
+                # and the failed boot stays the failure reported.
+                cleanup = Attempts("The failed boot's power-off did not finish")
+                with cleanup.step():
                     self._lima("stop", "--force", "--tty=false", INSTANCE, check=False)
-                finally:
+                with cleanup.step():
                     self.paths.preserve_logs()
+                with cleanup.step():
                     self.network.stop()
+                cleanup.finish(after=exc)
                 raise
             finally:
                 self.network.paths["pid"].unlink(missing_ok=True)
+        return self._ready_guest()
+
+    def _ready_guest(self):
+        """The end of every boot, once the VM runs behind its filter: install what the
+        guest runs, then bring its controller to this firm's state."""
         self._install_controller()
         self._ensure_boot_script()
         # Restated on every boot: the machine's system proxy and the SSH sessions' proxy
@@ -608,24 +703,31 @@ printf '%s\\n' 'firmvm ALL=(root) NOPASSWD: {" ".join(CONTROLLER_COMMAND)}' > /e
         if self.network.ready():
             try:
                 self._lima("stop", "--tty=false", INSTANCE, timeout=30)
-            except (RuntimeError, subprocess.TimeoutExpired):
+            except (CommandError, subprocess.TimeoutExpired):
+                # Lima's graceful stop failed or did not finish: power it off.
                 self._lima("stop", "--force", "--tty=false", INSTANCE, timeout=30)
         else:
             self._lima("stop", "--force", "--tty=false", INSTANCE, timeout=30)
-        self._settle_stopped()
+        self._settle_stopped(Attempts("Mac VM did not stop"))
         return {"running": False}
 
     def force_down(self):
-        """Power off first, without waiting for the ordinary lifecycle lock."""
+        """Power off first, without waiting for the ordinary lifecycle lock.
+
+        Once nothing forbids sending the stop, every step is attempted whatever an
+        earlier one raised: the power-off, its confirmation and the filter's stop.
+        """
         # No stop is sent into a runtime that may hold another firm's VM.
         self.paths.verify_runtime()
         # A removal interrupted after the instance went leaves only the record; there is
         # no configuration left to check and nothing to stop, and remove() must repeat.
         if self.record.exists() and self.instance.exists():
             self._validate_config()
+        attempts = Attempts("Mac VM emergency shutdown requires attention")
         if self.instance.exists() or self.paths.has_live_processes():
-            self._lima("stop", "--force", "--tty=false", INSTANCE, timeout=30)
-        self._settle_stopped()
+            with attempts.step():
+                self._lima("stop", "--force", "--tty=false", INSTANCE, timeout=30)
+        self._settle_stopped(attempts)
         return {"running": False}
 
     def _close_relay_master(self):
@@ -651,15 +753,25 @@ printf '%s\\n' 'firmvm ALL=(root) NOPASSWD: {" ".join(CONTROLLER_COMMAND)}' > /e
         except OSError as exc:
             logger.warning("Mac relay master socket was not removed: %s", type(exc).__name__)
 
-    def _settle_stopped(self):
+    def _settle_stopped(self, attempts):
+        """Confirm the guest stopped and stop its filter, each a step of ``attempts``,
+        then finish it. The running record goes only once both did."""
         self._close_relay_master()
-        self.paths.verify_stopped(self._running)
-        # Before the filter is stopped: a filter that refuses to stop must not cost the
-        # logs of a VM that did. The running record goes only once the filter has.
-        self.paths.preserve_logs()
-        self.network.paths["pid"].unlink(missing_ok=True)
-        self.network.stop()
-        self.paths.mark_stopped()
+        confirmed = filtered = False
+        with attempts.step():
+            self.paths.verify_stopped(self._running)
+            # Before the filter is stopped: a filter that refuses to stop must not cost
+            # the logs of a VM that did.
+            self.paths.preserve_logs()
+            confirmed = True
+        with attempts.step():
+            self.network.paths["pid"].unlink(missing_ok=True)
+            self.network.stop()
+            filtered = True
+        if confirmed and filtered:
+            with attempts.step():
+                self.paths.mark_stopped()
+        attempts.finish()
 
     @lifecycle(exclusive=True)
     def remove(self):
@@ -670,7 +782,7 @@ printf '%s\\n' 'firmvm ALL=(root) NOPASSWD: {" ".join(CONTROLLER_COMMAND)}' > /e
         if self.instance.exists():
             self._lima("delete", "--force", "--tty=false", INSTANCE, timeout=120)
         if self.paths.instance.exists():
-            raise RuntimeError("Mac VM was not removed")
+            raise SandboxUnavailable("Mac VM was not removed")
         self.paths.remove_instance()
         self.record.unlink(missing_ok=True)
         return {"removed": True}

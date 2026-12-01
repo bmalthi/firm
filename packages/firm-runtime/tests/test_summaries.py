@@ -19,6 +19,7 @@ from firm_runtime.summaries import (
 )
 from firm_runtime.summary_context import MAX_CONTEXT_BYTES, select_context
 from firm_runtime.summary_runner import SandboxSummaryRunner
+from firm_sandbox.sandbox import STOP_TIMEOUT
 
 
 def row(message_id, sequence, participants, body="body"):
@@ -198,7 +199,7 @@ def test_stateless_slot_reservations_survive_restart_and_quarantine_unconfirmed_
 @pytest.mark.parametrize("start_fails", [False, True])
 def test_provider_output_or_failed_start_keeps_slot_until_guest_cleanup(tmp_path, start_fails):
     from firm_runtime.summaries import summary_role_id
-    from firm_sandbox import Run, RunSpec
+    from firm_sandbox import Run, RunSpec, RunUnsettled
 
     class Sandbox:
         def start(self, spec):
@@ -213,7 +214,8 @@ def test_provider_output_or_failed_start_keeps_slot_until_guest_cleanup(tmp_path
         def status(self, run):
             return {"running": False, "unresolved": True, "exit_code": 0}
 
-        stop = status
+        def stop(self, run):
+            raise RunUnsettled("Role cleanup remains unresolved; restart or replace the VM")
 
         def retire(self, role_id):
             pytest.fail("a stateless slot must never be retired")
@@ -617,7 +619,7 @@ def test_sandbox_summary_runner_enforces_input_boundary_and_no_authority_spec(ma
         def follow(self, handle):
             yield b"summary"
 
-        def stop(self, handle, timeout=0):
+        def stop(self, handle, timeout=STOP_TIMEOUT):  # Sandbox.stop's own bound
             self.running = False
             return {"running": False}
 
@@ -694,7 +696,7 @@ def test_reconcile_uses_the_dispatchers_own_inventory_status_without_asking_agai
 
 def test_completed_summary_backlog_retires_once_without_a_burst_or_delaying_stops():
     from firm_runtime.summaries import summary_role_id
-    from firm_sandbox import Run
+    from firm_sandbox import Run, RunUnsettled
 
     retiring, release, stopped = threading.Event(), threading.Event(), threading.Event()
     retired = []
@@ -707,7 +709,7 @@ def test_completed_summary_backlog_retires_once_without_a_burst_or_delaying_stop
 
         def stop(self, run):
             stopped.set()
-            return {"running": True}
+            raise RunUnsettled("Role is still running")
 
     runner = SandboxSummaryRunner(Sandbox(), lambda request: None, lambda *args: None)
     runs = [
@@ -744,7 +746,7 @@ def test_completed_summary_backlog_retires_once_without_a_burst_or_delaying_stop
 
 
 def test_failed_summary_retirement_retries_until_success():
-    from firm_sandbox import Run
+    from firm_sandbox import RequestRefused, Run
 
     run = Run("s-" + "a" * 32, "run-" + "a" * 32, "g" * 64)
     attempts = []
@@ -753,7 +755,7 @@ def test_failed_summary_retirement_retries_until_success():
         def retire(self, role_id):
             attempts.append(role_id)
             if len(attempts) == 1:
-                raise RuntimeError("file server retirement failed")
+                raise RequestRefused("file server retirement failed")
 
     runner = SandboxSummaryRunner(Sandbox(), lambda request: None, lambda *args: None)
     for now in range(3):
@@ -887,8 +889,8 @@ def test_a_stop_racing_the_sandbox_launch_still_stops_and_retires_the_run():
         def status(self, run):
             return {"running": True}
 
-        def stop(self, run, timeout=0):
-            self.stops.append(run.run_id)
+        def stop(self, run, timeout=STOP_TIMEOUT):  # Sandbox.stop's own bound
+            self.stops.append((run.run_id, timeout))
             stopped.set()
             return {"running": False}
 
@@ -914,5 +916,6 @@ def test_a_stop_racing_the_sandbox_launch_still_stops_and_retires_the_run():
             break
         threading.Event().wait(0.01)
     assert runner.stop(handle) is True
-    assert sandbox.stops == ["run-race"]
+    # Asked within the sandbox's own bound, which the guest's settlement budget fits in.
+    assert sandbox.stops == [("run-race", STOP_TIMEOUT)]
     assert sandbox.retired == ["summary"]

@@ -1,8 +1,9 @@
-#!/usr/bin/env -S uv run --with playwright
 """Real-browser acceptance for the synthetic owner console fixture.
 
-Run from the repository root with ``uv run --with playwright tools/acceptance/console_browser.py``.
+Run from the repository root with
+``uv run --with playwright python -m tools.acceptance.console_browser --evidence DIR``.
 The fixture uses a disposable SQLite firm, a local file tree, and no provider or VM.
+The verdict, each check and what the browser observed go to ``DIR/result.json``.
 """
 
 from __future__ import annotations
@@ -13,7 +14,6 @@ import json
 import os
 import re
 import socket
-import sys
 import tempfile
 import threading
 import time
@@ -28,10 +28,9 @@ from firm_runtime.store import OWNER, Store
 from firm_runtime.workspaces import sandbox_role_id
 from firm_sandbox import Config, Layout, Organization
 from firm_sandbox.file_server import FileServer
-
-# The guest's file steps run in the sandbox tests' simulation, which is not installed.
-sys.path.append(str(Path(__file__).resolve().parents[2] / "packages/firm-sandbox/tests"))
-from linux_guest_sim import local_runner  # noqa: E402
+from firm_sandbox.firm_paths import FirmDirectory
+from firm_sandbox.linux_stand_in import local_runner
+from tools.acceptance.verdict import Verdict
 
 
 class SyntheticControl:
@@ -138,9 +137,8 @@ def _start_trap(port: int):
 
 
 def _synthetic_firm(root: Path, allowed_host: str, exfil_url: str):
-    durable = root / "durable"
-    durable.mkdir(parents=True)
-    runtime = Runtime(Store(durable / "firm.sqlite3"))
+    # The firm directory is made owner-only, as the runtime's own store requires.
+    runtime = Runtime(Store(FirmDirectory(root, create=True)))
     founder = runtime.lifecycle.initialize(
         "browser-acceptance",
         "Synthetic browser acceptance fixture.",
@@ -277,7 +275,6 @@ Public evidence has not been checked against private data.
     }
     box = type("SyntheticSandbox", (), {})()
     file_root = root / "file-server"
-    (file_root / "locks").mkdir(parents=True)
     guest_root = file_root / "guest"
     box.file_server = FileServer(
         Config(file_root, firm_id="test"), local_runner(guest_root)
@@ -298,8 +295,77 @@ Public evidence has not been checked against private data.
     return runtime, analyst, app, control
 
 
+def _stop_console(server, thread):
+    server.should_exit = True
+    thread.join(timeout=5)
+    if thread.is_alive():
+        raise RuntimeError("console server did not stop")
+
+
+def _stop_trap(server, thread):
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+    if thread.is_alive():
+        raise RuntimeError("exfiltration trap did not stop")
+
+
+# Saved only with --screenshot-dir, and skipped otherwise.
+DESTINATIONS = ("overview", "inbox", "team", "system", "results-reader", "results")
+CHECKS = (
+    *(f"{destination}_desktop_and_narrow" for destination in DESTINATIONS),
+    "hash_routes_and_back_button",
+    "plain_copy_and_exception_only_freshness",
+    "narrow_bottom_scroll_clears_tabs",
+    "first_owner_mail_failure_is_unavailable",
+    "stalled_gets_timeout_without_freezing_polling_or_ages",
+    "lifecycle_cancel_restores_firm_menu_focus",
+    "disconnected_banner_and_disabled_actions",
+    "mail_disclosure_and_focus_survive_poll",
+    "overview_reply_keeps_composer_focus_after_navigation",
+    "owner_mail_dismiss_and_atomic_reply",
+    "incident_clear_and_recovery",
+    "inbox_incident_group_and_live_resolution_attribution",
+    "inbox_mark_done_inline_reply_and_views",
+    "include_mail_between_roles",
+    "inbox_reply_focus_survives_feed_refresh",
+    "send_reply_same_conversation",
+    "composer_retry_replays_recorded_send",
+    "denial_draft_and_focus_survive_poll",
+    "grant_and_deny_visible",
+    "decision_record_navigation_reveals_requested_id",
+    "inbox_decision_records",
+    "team_mandate_and_persistent_role_disclosure",
+    "stopped_resume_control",
+    "force_stop_dialog_confirmation",
+    "force_stop_while_draining",
+    "persistent_analysis_panel",
+    "system_history_sections_and_attribution",
+    "reader_single_disclosure_and_viewport_height",
+    "result_refresh_preserves_focus_and_preview",
+    "markdown_reader_and_attached_followup",
+    "result_delivery_link_and_reader_back_navigation",
+    "file_navigation_download",
+    "isolated_inline_preview",
+    "back_from_preview_closes_modal_and_clears_frame",
+    "adversarial_preview_boundaries",
+    "close_dialog_confirmation",
+    "request_notice_status_outside_recent_decisions",
+    "keyboard_overview_reply_long_feed_focus_and_viewport",
+    "reply_target_leaves_new_preserves_editor_and_viewport",
+    "retained_message_timestamp_refreshes_across_midnight",
+    "inbox_loaded_window_replaced_and_long_body_persists",
+    "mixed_source_paging_excludes_210_dismissed_owner_messages",
+    "configured_mac_diagnostics_empty_state",
+    "system_disclosures_preserve_open_and_focus_on_updates",
+)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--evidence", type=Path, required=True, help="New directory for result.json"
+    )
     parser.add_argument("--screenshot", type=Path, help="Save a synthetic console screenshot")
     parser.add_argument(
         "--screenshot-dir", type=Path, help="Save all five destinations at 1440 px and 390 px"
@@ -310,12 +376,15 @@ def main(argv: list[str] | None = None) -> None:
     except ImportError:
         parser.error(
             "Playwright is required for the browser acceptance; run "
-            "`uv run --with playwright tools/acceptance/console_browser.py`."
+            "`uv run --with playwright python -m tools.acceptance.console_browser "
+            "--evidence DIR`."
         )
 
-    with tempfile.TemporaryDirectory(prefix="firm-console-browser-") as temp:
+    with (
+        Verdict(args.evidence, CHECKS) as report,
+        tempfile.TemporaryDirectory(prefix="firm-console-browser-") as temp,
+    ):
         root = Path(temp) / "firm"
-        root.mkdir()
         port = _free_port()
         exfil_port = _free_port()
         base = f"http://127.0.0.1:{port}"
@@ -323,8 +392,8 @@ def main(argv: list[str] | None = None) -> None:
         runtime, analyst, app, control = _synthetic_firm(root, f"127.0.0.1:{port}", exfil_url)
         trap_server, trap_thread = _start_trap(exfil_port)
         server, thread = _start_server(app, port)
-        evidence: dict = {
-            "checks": {},
+        # What the browser saw, filled by its event handlers; saved with the verdict.
+        observed: dict = {
             "external_requests": [],
             "frame_navigations": [],
             "popups": [],
@@ -339,15 +408,15 @@ def main(argv: list[str] | None = None) -> None:
                 page = browser.new_page(
                     accept_downloads=True, viewport={"width": 1440, "height": 1000}
                 )
-                page.on("popup", lambda popup: evidence["popups"].append(popup.url))
+                page.on("popup", lambda popup: observed["popups"].append(popup.url))
                 page.on(
                     "console",
-                    lambda message: evidence["console"].append(f"{message.type}: {message.text}"),
+                    lambda message: observed["console"].append(f"{message.type}: {message.text}"),
                 )
                 page.on(
                     "request",
                     lambda request: (
-                        evidence["external_requests"].append(request.url)
+                        observed["external_requests"].append(request.url)
                         if not request.url.startswith(base)
                         else None
                     ),
@@ -355,7 +424,7 @@ def main(argv: list[str] | None = None) -> None:
                 page.on(
                     "framenavigated",
                     lambda frame: (
-                        evidence["frame_navigations"].append(frame.url)
+                        observed["frame_navigations"].append(frame.url)
                         if frame != page.main_frame
                         else None
                     ),
@@ -364,6 +433,7 @@ def main(argv: list[str] | None = None) -> None:
 
                 def screenshot_destination(destination):
                     if not args.screenshot_dir:
+                        report.skip(f"{destination}_desktop_and_narrow", "No --screenshot-dir")
                         return
                     args.screenshot_dir.mkdir(parents=True, exist_ok=True)
                     for width in (1440, 390):
@@ -377,7 +447,7 @@ def main(argv: list[str] | None = None) -> None:
                             full_page=True,
                         )
                     page.set_viewport_size({"width": 1440, "height": 1000})
-                    evidence["checks"][f"{destination}_desktop_and_narrow"] = {"passed": True}
+                    report.check(f"{destination}_desktop_and_narrow", True)
 
                 def navigate(destination):
                     page.locator(f'#destinations a[href="#{destination}"]').click()
@@ -427,7 +497,7 @@ def main(argv: list[str] | None = None) -> None:
                 expect(page.locator("#route-system")).to_be_visible()
                 page.go_forward()
                 expect(page.locator("#route-overview")).to_be_visible()
-                evidence["checks"]["hash_routes_and_back_button"] = {"passed": True}
+                report.check("hash_routes_and_back_button", True)
 
                 expect(page.locator("#freshness")).to_contain_text("Live · updated")
                 expect(page.locator("#status-age")).to_be_hidden()
@@ -452,7 +522,7 @@ def main(argv: list[str] | None = None) -> None:
                     details.locator("summary").click()
                     expect(details).to_contain_text(identifier)
                     details.locator("summary").click()
-                evidence["checks"]["plain_copy_and_exception_only_freshness"] = {"passed": True}
+                report.check("plain_copy_and_exception_only_freshness", True)
 
                 page.set_viewport_size({"width": 390, "height": 1000})
                 page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
@@ -465,7 +535,7 @@ def main(argv: list[str] | None = None) -> None:
                 }"""), "Footer is obscured by the bottom tabs at maximum scroll"
                 page.set_viewport_size({"width": 1440, "height": 1000})
                 page.evaluate("window.scrollTo(0, 0)")
-                evidence["checks"]["narrow_bottom_scroll_clears_tabs"] = {"passed": True}
+                report.check("narrow_bottom_scroll_clears_tabs", True)
 
                 screenshot_destination("overview")
 
@@ -482,7 +552,7 @@ def main(argv: list[str] | None = None) -> None:
                     "A question for the owner", timeout=10000
                 )
                 unavailable.close()
-                evidence["checks"]["first_owner_mail_failure_is_unavailable"] = {"passed": True}
+                report.check("first_owner_mail_failure_is_unavailable", True)
 
                 stalled = browser.new_page()
                 snapshots = []
@@ -517,9 +587,7 @@ def main(argv: list[str] | None = None) -> None:
                 expect(stalled.locator("#banner")).to_be_hidden(timeout=12000)
                 expect(stalled.locator("#network-age")).to_have_text("", timeout=12000)
                 stalled.close()
-                evidence["checks"]["stalled_gets_timeout_without_freezing_polling_or_ages"] = {
-                    "passed": True
-                }
+                report.check("stalled_gets_timeout_without_freezing_polling_or_ages", True)
 
                 page.locator("#firm-menu summary").click()
                 page.locator("#resume-firm").click()
@@ -529,7 +597,7 @@ def main(argv: list[str] | None = None) -> None:
                 page.locator("#resume-firm").click()
                 page.keyboard.press("Escape")
                 expect(page.locator("#firm-menu summary")).to_be_focused()
-                evidence["checks"]["lifecycle_cancel_restores_firm_menu_focus"] = {"passed": True}
+                report.check("lifecycle_cancel_restores_firm_menu_focus", True)
 
                 page.route("**/api/snapshot", lambda route: route.abort())
                 expect(page.locator("#banner")).to_contain_text(
@@ -555,7 +623,7 @@ def main(argv: list[str] | None = None) -> None:
                 page.unroute("**/api/snapshot")
                 expect(page.locator("#banner")).to_be_hidden(timeout=10000)
                 navigate("overview")
-                evidence["checks"]["disconnected_banner_and_disabled_actions"] = {"passed": True}
+                report.check("disconnected_banner_and_disabled_actions", True)
 
                 owner_update = page.locator(".mail-item").filter(has_text="An update for the owner")
                 with page.expect_response(
@@ -575,21 +643,19 @@ def main(argv: list[str] | None = None) -> None:
                 expect(disclosure).to_have_attribute("open", "")
                 expect(summary).to_be_focused()
                 expect(disclosure).to_contain_text("Read this synthetic owner mail.")
-                evidence["checks"]["mail_disclosure_and_focus_survive_poll"] = {"passed": True}
+                report.check("mail_disclosure_and_focus_survive_poll", True)
                 owner_question.get_by_role("button", name="Reply", exact=True).click()
                 expect(page).to_have_url(f"{base}/#inbox")
                 page.wait_for_load_state("networkidle")
                 expect(page.locator("#send-body")).to_be_focused()
                 assert_in_viewport(page.locator("#send-body"))
-                evidence["checks"]["overview_reply_keeps_composer_focus_after_navigation"] = {
-                    "passed": True
-                }
+                report.check("overview_reply_keeps_composer_focus_after_navigation", True)
                 page.locator("#send-body").fill("Owner response to the synthetic question")
                 page.locator("#send-form button[type=submit]").click()
                 expect(page.locator("#send-status")).to_contain_text("Sent")
                 navigate("overview")
                 expect(page.locator("#owner-mail")).not_to_contain_text("A question for the owner")
-                evidence["checks"]["owner_mail_dismiss_and_atomic_reply"] = {"passed": True}
+                report.check("owner_mail_dismiss_and_atomic_reply", True)
 
                 incident = page.locator("#decision-list .incident-card").filter(has_text="default")
                 expect(incident).to_contain_text("Fix the entry for profile default")
@@ -600,7 +666,7 @@ def main(argv: list[str] | None = None) -> None:
                 assert cleared.value.status == 200
                 expect(incident).to_have_count(0)
                 expect(page.locator("#decision-list")).to_contain_text("Hold cleared at")
-                evidence["checks"]["incident_clear_and_recovery"] = {"passed": True}
+                report.check("incident_clear_and_recovery", True)
 
                 navigate("inbox")
                 page.locator('#inbox-views button[data-view="all"]').click()
@@ -640,9 +706,7 @@ def main(argv: list[str] | None = None) -> None:
                     )
                 refresh_overview()
                 expect(incident_group.locator(".incident-status")).to_contain_text("cleared by you")
-                evidence["checks"]["inbox_incident_group_and_live_resolution_attribution"] = {
-                    "passed": True
-                }
+                report.check("inbox_incident_group_and_live_resolution_attribution", True)
 
                 runtime.messaging.send(
                     analyst,
@@ -690,7 +754,7 @@ def main(argv: list[str] | None = None) -> None:
                 expect(inbox_question).to_have_count(0)
                 page.locator('#inbox-views button[data-view="done"]').click()
                 expect(inbox_question).to_be_visible()
-                evidence["checks"]["inbox_mark_done_inline_reply_and_views"] = {"passed": True}
+                report.check("inbox_mark_done_inline_reply_and_views", True)
 
                 page.locator('#inbox-views button[data-view="all"]').click()
                 expect(page.locator("#messages")).not_to_contain_text(
@@ -701,7 +765,7 @@ def main(argv: list[str] | None = None) -> None:
                 expect(page.locator("#messages")).to_contain_text(
                     "This notice was delivered to a role, not to the owner."
                 )
-                evidence["checks"]["include_mail_between_roles"] = {"passed": True}
+                report.check("include_mail_between_roles", True)
                 page.locator("#send-recipients").select_option(analyst)
                 page.locator("#send-subject").fill("Browser acceptance conversation")
                 page.locator("#send-body").fill("Synthetic first message")
@@ -724,7 +788,7 @@ def main(argv: list[str] | None = None) -> None:
                     "A new message while Reply is focused"
                 )
                 expect(reply_button).to_be_focused()
-                evidence["checks"]["inbox_reply_focus_survives_feed_refresh"] = {"passed": True}
+                report.check("inbox_reply_focus_survives_feed_refresh", True)
                 conversation_id = page.evaluate(
                     "async () => (await (await fetch('/api/messages?limit=10')).json())"
                     ".messages.find(message => message.body === 'Synthetic first message')"
@@ -749,10 +813,9 @@ def main(argv: list[str] | None = None) -> None:
                 ]
                 assert len(conversation_messages) == 2, conversation_messages
                 assert all(m["conversation_id"] == conversation_id for m in conversation_messages)
-                evidence["checks"]["send_reply_same_conversation"] = {
-                    "passed": True,
+                report.check("send_reply_same_conversation", True, {
                     "conversation": conversation_id,
-                }
+                })
 
                 # The server records a send, but the browser loses its response. Submitting
                 # the unchanged draft again reuses its operation key, so the server replays
@@ -788,7 +851,7 @@ def main(argv: list[str] | None = None) -> None:
                     "async () => (await (await fetch('/api/messages?limit=100')).json()).messages"
                 )
                 assert sum(m["body"] == "Receipt recovery probe" for m in recovered) == 1
-                evidence["checks"]["composer_retry_replays_recorded_send"] = {"passed": True}
+                report.check("composer_retry_replays_recorded_send", True)
 
                 navigate("overview")
                 expect(page.locator("#decision-list")).to_contain_text("synthetic/resource-1")
@@ -810,11 +873,11 @@ def main(argv: list[str] | None = None) -> None:
                 expect(reason).to_be_visible()
                 expect(reason).to_have_value("Synthetic review declined")
                 expect(reason).to_be_focused()
-                evidence["checks"]["denial_draft_and_focus_survive_poll"] = {"passed": True}
+                report.check("denial_draft_and_focus_survive_poll", True)
                 request2.get_by_role("button", name="Decline request", exact=True).click()
                 expect(page.locator("#notice")).to_contain_text("Declined synthetic/resource-2.")
                 expect(page.locator("#decision-list")).not_to_contain_text("synthetic/resource-2")
-                evidence["checks"]["grant_and_deny_visible"] = {"passed": True}
+                report.check("grant_and_deny_visible", True)
 
                 navigate("inbox")
                 page.locator('#inbox-views button[data-view="all"]').click()
@@ -849,11 +912,11 @@ def main(argv: list[str] | None = None) -> None:
                     page.locator("#history > summary").click()
                     page.go_back()
                     expect(page.locator("#route-inbox")).to_be_visible()
-                evidence["checks"]["decision_record_navigation_reveals_requested_id"] = {
-                    "passed": True, "records": 2,
-                }
+                report.check("decision_record_navigation_reveals_requested_id", True, {
+                    "records": 2,
+                })
                 screenshot_destination("inbox")
-                evidence["checks"]["inbox_decision_records"] = {"passed": True}
+                report.check("inbox_decision_records", True)
 
                 navigate("team")
                 role = page.locator(".role-card").filter(has_text="founder/analyst")
@@ -877,9 +940,7 @@ def main(argv: list[str] | None = None) -> None:
                 expect(disclosure).to_have_attribute("open", "")
                 expect(disclosure.locator("summary")).to_be_focused()
                 screenshot_destination("team")
-                evidence["checks"]["team_mandate_and_persistent_role_disclosure"] = {
-                    "passed": True
-                }
+                report.check("team_mandate_and_persistent_role_disclosure", True)
 
                 with page.expect_response(
                     lambda response: response.url.endswith("/api/control/resume")
@@ -895,11 +956,10 @@ def main(argv: list[str] | None = None) -> None:
                 assert stop_response.value.status == 200, stop_response.value.status
                 expect(page.locator("#resume-firm")).to_be_enabled()
                 assert control.calls == ["resume", "stop"], control.calls
-                evidence["checks"]["stopped_resume_control"] = {
-                    "passed": True,
+                report.check("stopped_resume_control", True, {
                     "resume_and_stop_buttons_exercised": True,
                     "control_calls": control.calls.copy(),
-                }
+                })
                 with page.expect_response(lambda r: r.url.endswith("/api/control/resume")):
                     control_action("resume")
                 activation = runtime.admit()
@@ -924,8 +984,8 @@ def main(argv: list[str] | None = None) -> None:
                 page.locator("#refresh").evaluate("node => node.click()")
                 expect(page.locator("#resume-firm")).to_be_enabled()
                 assert control.calls == ["resume", "stop", "resume", "stop", "force-stop"]
-                evidence["checks"]["force_stop_dialog_confirmation"] = {"passed": True}
-                evidence["checks"]["force_stop_while_draining"] = {"passed": True}
+                report.check("force_stop_dialog_confirmation", True)
+                report.check("force_stop_while_draining", True)
 
                 navigate("system")
                 if not page.locator("#analysis").evaluate("node => node.open"):
@@ -936,7 +996,7 @@ def main(argv: list[str] | None = None) -> None:
                 expect(
                     page.locator('#analysis-tabs button[data-section="readiness"]')
                 ).to_have_attribute("aria-pressed", "true")
-                evidence["checks"]["persistent_analysis_panel"] = {"passed": True}
+                report.check("persistent_analysis_panel", True)
                 expect(page.locator('#analysis-tabs button[data-section="mac"]')).to_be_hidden()
                 page.locator("#analysis > summary").click()
                 page.locator("#history > summary").click()
@@ -953,14 +1013,14 @@ def main(argv: list[str] | None = None) -> None:
                 expect(page.locator("#decision-history")).to_contain_text("by you")
                 expect(page.locator("#incident-history")).to_contain_text("cleared by you")
                 screenshot_destination("system")
-                evidence["checks"]["system_history_sections_and_attribution"] = {"passed": True}
+                report.check("system_history_sections_and_attribution", True)
 
                 navigate("inbox")
                 page.locator('#inbox-views button[data-view="all"]').click()
-                report = page.locator("#messages .message-card").filter(
+                delivery = page.locator("#messages .message-card").filter(
                     has_text="Opportunity shortlist report delivered"
                 )
-                chip = report.locator(".attachment-chip")
+                chip = delivery.locator(".attachment-chip")
                 expect(chip.get_by_role("link", name="Download")).to_be_visible()
                 chip.get_by_role("link", name="Read", exact=True).click()
                 expect(page.locator("#result-reader")).to_be_visible()
@@ -1011,12 +1071,8 @@ def main(argv: list[str] | None = None) -> None:
                         "frame => frame.getBoundingClientRect().height"
                     )
                     assert abs(frame_height - height * 0.8) <= 2
-                evidence["checks"]["reader_single_disclosure_and_viewport_height"] = {
-                    "passed": True,
-                }
-                evidence["checks"]["result_refresh_preserves_focus_and_preview"] = {
-                    "passed": True,
-                }
+                report.check("reader_single_disclosure_and_viewport_height", True)
+                report.check("result_refresh_preserves_focus_and_preview", True)
                 page.get_by_role("button", name="Write a follow-up").click()
                 expect(page.locator("#results-composer #send-body")).to_be_focused()
                 expect(page.locator("#send-attachment")).to_have_text(
@@ -1038,7 +1094,7 @@ def main(argv: list[str] | None = None) -> None:
                 source = runtime.messaging.read(analyst, sent["reply_to"])["messages"][0]
                 assert sent["conversation_id"] == source["conversation_id"]
                 assert source["subject"] == "Opportunity shortlist report delivered"
-                evidence["checks"]["markdown_reader_and_attached_followup"] = {"passed": True}
+                report.check("markdown_reader_and_attached_followup", True)
                 page.locator("#reader-about").get_by_role(
                     "link", name="Opportunity shortlist report delivered"
                 ).click()
@@ -1052,9 +1108,7 @@ def main(argv: list[str] | None = None) -> None:
                 expect(page.frame_locator("#reader-frame").get_by_role(
                     "heading", name="Opportunity shortlist report"
                 )).to_be_visible()
-                evidence["checks"]["result_delivery_link_and_reader_back_navigation"] = {
-                    "passed": True,
-                }
+                report.check("result_delivery_link_and_reader_back_navigation", True)
 
                 navigate("overview")
                 navigate("results")
@@ -1070,10 +1124,9 @@ def main(argv: list[str] | None = None) -> None:
                 downloaded_path = Path(temp) / "downloaded.txt"
                 download.save_as(downloaded_path)
                 assert downloaded_path.read_bytes() == b"synthetic attachment payload\n"
-                evidence["checks"]["file_navigation_download"] = {
-                    "passed": True,
+                report.check("file_navigation_download", True, {
                     "download_name": download.suggested_filename,
-                }
+                })
 
                 inline = page.locator(".file-entry").filter(has_text="inline.html")
                 inline.get_by_role("button", name="Preview").click()
@@ -1082,15 +1135,13 @@ def main(argv: list[str] | None = None) -> None:
                 expect(frame.locator("body")).to_have_attribute("data-parent-blocked", "true")
                 expect(frame.locator("body")).to_have_attribute("data-storage-blocked", "true")
                 expect(frame.locator("body")).to_have_attribute("data-cookie-blocked", "true")
-                evidence["checks"]["isolated_inline_preview"] = {"passed": True}
+                report.check("isolated_inline_preview", True)
                 page.go_back()
                 expect(page.locator("#route-overview")).to_be_visible()
                 expect(page.locator("dialog:modal")).to_have_count(0)
                 expect(page.locator("#artifact-frame")).to_have_attribute("src", "about:blank")
                 navigate("results")
-                evidence["checks"]["back_from_preview_closes_modal_and_clears_frame"] = {
-                    "passed": True
-                }
+                report.check("back_from_preview_closes_modal_and_clears_frame", True)
 
                 hostile = page.locator(".file-entry").filter(has_text="adversarial.html")
                 hostile.get_by_role("button", name="Preview").click()
@@ -1098,38 +1149,38 @@ def main(argv: list[str] | None = None) -> None:
                 expect(frame.locator("#attack")).to_have_text("adversarial preview")
                 page.wait_for_timeout(300)
                 assert page.url == base + "/#results", page.url
-                assert not evidence["popups"], evidence["popups"]
+                assert not observed["popups"], observed["popups"]
                 expect(frame.locator("body")).not_to_have_attribute("data-external-script-ran")
                 assert not _TrapHandler.hits, _TrapHandler.hits
-                assert evidence["external_requests"] == [f"{exfil_url}/external-script"], evidence[
+                assert observed["external_requests"] == [f"{exfil_url}/external-script"], observed[
                     "external_requests"
                 ]
-                assert any("script-src 'unsafe-inline'" in line for line in evidence["console"]), (
-                    evidence["console"]
+                assert any("script-src 'unsafe-inline'" in line for line in observed["console"]), (
+                    observed["console"]
                 )
-                assert any("connect-src 'none'" in line for line in evidence["console"]), evidence[
+                assert any("connect-src 'none'" in line for line in observed["console"]), observed[
                     "console"
                 ]
-                assert any("allow-forms" in line for line in evidence["console"]), evidence[
+                assert any("allow-forms" in line for line in observed["console"]), observed[
                     "console"
                 ]
-                assert any("allow-popups" in line for line in evidence["console"]), evidence[
+                assert any("allow-popups" in line for line in observed["console"]), observed[
                     "console"
                 ]
                 frame.locator("#external-anchor").click()
                 page.wait_for_timeout(300)
                 assert page.url == base + "/#results", page.url
-                assert not evidence["popups"], evidence["popups"]
+                assert not observed["popups"], observed["popups"]
                 assert not _TrapHandler.hits, _TrapHandler.hits
                 frame.locator("#self-anchor").click()
                 page.wait_for_timeout(300)
                 assert page.url == base + "/#results", page.url
-                assert not evidence["popups"], evidence["popups"]
+                assert not observed["popups"], observed["popups"]
                 assert not _TrapHandler.hits, _TrapHandler.hits
-                assert evidence["frame_navigations"][-1] == "chrome-error://chromewebdata/", (
-                    evidence["frame_navigations"]
+                assert observed["frame_navigations"][-1] == "chrome-error://chromewebdata/", (
+                    observed["frame_navigations"]
                 )
-                assert any("frame-src" in line for line in evidence["console"]), evidence["console"]
+                assert any("frame-src" in line for line in observed["console"]), observed["console"]
 
                 page.locator("#artifact-close").click()
                 meta = page.locator(".file-entry").filter(has_text="meta-refresh.html")
@@ -1138,15 +1189,14 @@ def main(argv: list[str] | None = None) -> None:
                 expect(frame.locator("#meta")).to_have_text("meta refresh test")
                 page.wait_for_timeout(1300)
                 assert page.url == base + "/#results", page.url
-                assert evidence["frame_navigations"][-1] == "chrome-error://chromewebdata/", (
-                    evidence["frame_navigations"]
+                assert observed["frame_navigations"][-1] == "chrome-error://chromewebdata/", (
+                    observed["frame_navigations"]
                 )
                 assert any(
                     "meta-refresh-target" in line and "frame-src" in line
-                    for line in evidence["console"]
-                ), evidence["console"]
-                evidence["checks"]["adversarial_preview_boundaries"] = {
-                    "passed": True,
+                    for line in observed["console"]
+                ), observed["console"]
+                report.check("adversarial_preview_boundaries", True, {
                     "attempts": [
                         "parent DOM",
                         "cookie",
@@ -1160,21 +1210,21 @@ def main(argv: list[str] | None = None) -> None:
                         "iframe self-navigation",
                         "external anchor",
                     ],
-                    "browser_external_request_events": evidence["external_requests"],
+                    "browser_external_request_events": observed["external_requests"],
                     "external_http_trap_hits": _TrapHandler.hits.copy(),
-                    "popups": evidence["popups"],
-                    "preview_frame_navigations": evidence["frame_navigations"],
+                    "popups": observed["popups"],
+                    "preview_frame_navigations": observed["frame_navigations"],
                     "navigation_guard": "parent frame-src allowlist and opaque iframe sandbox",
                     "csp_diagnostics": sorted(
                         {
                             line
-                            for line in evidence["console"]
+                            for line in observed["console"]
                             if "Content-Security-Policy" in line
                             or "Content Security Policy" in line
                             or "navigate-to" in line
                         }
                     ),
-                }
+                })
                 if args.screenshot:
                     if page.locator("#artifact-dialog").is_visible():
                         page.locator("#artifact-close").click()
@@ -1188,7 +1238,7 @@ def main(argv: list[str] | None = None) -> None:
                     control_action("close")
                 assert closed.value.status == 202
                 assert control.calls[-1] == "close"
-                evidence["checks"]["close_dialog_confirmation"] = {"passed": True}
+                report.check("close_dialog_confirmation", True)
 
                 # A notice's current status must survive falling out of recent decisions.
                 with runtime.store.transaction() as db:
@@ -1233,10 +1283,10 @@ def main(argv: list[str] | None = None) -> None:
                 recent = page.request.get(base + "/api/requests").json()["recent"]
                 assert len(recent) == 50
                 assert request["request_id"] not in {item["request_id"] for item in recent}
-                evidence["checks"]["request_notice_status_outside_recent_decisions"] = {
-                    "passed": True, "newer_decisions": 50,
+                report.check("request_notice_status_outside_recent_decisions", True, {
+                    "newer_decisions": 50,
                     "statuses": ["pending", "granted", "denied", "withdrawn"],
-                }
+                })
 
                 # A separate page supplies a bounded mail fixture so paging probes do not
                 # bury the main fixture's history, conversations, or screenshots.
@@ -1301,9 +1351,7 @@ def main(argv: list[str] | None = None) -> None:
                 expect(editor).to_be_focused()
                 assert_in_viewport(editor)
                 assert window_page.evaluate("scrollY") > 1000
-                evidence["checks"]["keyboard_overview_reply_long_feed_focus_and_viewport"] = {
-                    "passed": True,
-                }
+                report.check("keyboard_overview_reply_long_feed_focus_and_viewport", True)
                 window_page.locator("#cancel-reply").click()
                 window_page.locator('#inbox-views button[data-view="new"]').click()
                 target = window_page.locator('#messages [data-message-id="window-020"]')
@@ -1328,9 +1376,7 @@ def main(argv: list[str] | None = None) -> None:
                 assert abs(editor.bounding_box()["y"] - editor_top) < 2 or window_page.evaluate(
                     "Math.abs(scrollY + innerHeight - document.documentElement.scrollHeight) < 2"
                 ), {"before": editor_top, "after": editor.bounding_box()["y"]}
-                evidence["checks"]["reply_target_leaves_new_preserves_editor_and_viewport"] = {
-                    "passed": True,
-                }
+                report.check("reply_target_leaves_new_preserves_editor_and_viewport", True)
                 window_page.locator("#cancel-reply").click()
                 window_page.locator('#inbox-views button[data-view="all"]').click()
                 window_cards = window_page.locator("#messages .message-card")
@@ -1377,14 +1423,12 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 expect(stamp).to_contain_text(expected_date)
                 assert stamp_handle.evaluate("node => node.isConnected")
-                evidence["checks"]["retained_message_timestamp_refreshes_across_midnight"] = {
-                    "passed": True,
-                }
+                report.check("retained_message_timestamp_refreshes_across_midnight", True)
                 window_page.close()
-                evidence["checks"]["inbox_loaded_window_replaced_and_long_body_persists"] = {
-                    "passed": True, "loaded_messages": 200,
+                report.check("inbox_loaded_window_replaced_and_long_body_persists", True, {
+                    "loaded_messages": 200,
                     "refreshed_pages": [[100, 0], [100, 100]],
-                }
+                })
 
                 # Exercise the real API with excluded messages ahead of eligible role mail.
                 founder = page.evaluate(
@@ -1441,9 +1485,9 @@ def main(argv: list[str] | None = None) -> None:
                 expect(mixed.locator("#messages")).to_contain_text("Mixed-source role mail 0")
                 expect(mixed.locator("#messages")).not_to_contain_text("Excluded owner mail")
                 mixed.close()
-                evidence["checks"]["mixed_source_paging_excludes_210_dismissed_owner_messages"] = {
-                    "passed": True, "eligible_role_messages": 60,
-                }
+                report.check("mixed_source_paging_excludes_210_dismissed_owner_messages", True, {
+                    "eligible_role_messages": 60,
+                })
 
                 configured_snapshot = page.evaluate(
                     "async () => (await fetch('/api/snapshot')).json()"
@@ -1493,7 +1537,7 @@ def main(argv: list[str] | None = None) -> None:
                 expect(configured_page.locator("#analysis-status")).not_to_contain_text(
                     "Analysis failed"
                 )
-                evidence["checks"]["configured_mac_diagnostics_empty_state"] = {"passed": True}
+                report.check("configured_mac_diagnostics_empty_state", True)
 
                 account = configured_page.locator("#accounts .account-card").filter(
                     has_text="synthetic-account"
@@ -1519,18 +1563,17 @@ def main(argv: list[str] | None = None) -> None:
                 expect(hosts).to_have_attribute("open", "")
                 expect(hosts.locator("summary")).to_be_focused()
                 configured_page.close()
-                evidence["checks"]["system_disclosures_preserve_open_and_focus_on_updates"] = {
-                    "passed": True
-                }
+                report.check("system_disclosures_preserve_open_and_focus_on_updates", True)
                 browser.close()
         finally:
-            server.should_exit = True
-            thread.join(timeout=5)
-            trap_server.shutdown()
-            trap_thread.join(timeout=5)
-        evidence["result"] = "passed"
-        evidence["console_diagnostics"] = sorted(set(evidence.pop("console")))
-        print(json.dumps(evidence, indent=2, sort_keys=True))
+            report.update(
+                external_requests=observed["external_requests"],
+                frame_navigations=observed["frame_navigations"],
+                popups=observed["popups"],
+                console_diagnostics=sorted(set(observed["console"])),
+            )
+            report.cleanup("stop console server", _stop_console, server, thread)
+            report.cleanup("stop exfiltration trap", _stop_trap, trap_server, trap_thread)
 
 
 if __name__ == "__main__":

@@ -1,16 +1,16 @@
 """Stopping, draining, host restart and reconciling runs the host did not see finish."""
 
-import subprocess
-from types import SimpleNamespace
-
 import dispatcher_test_support
 import pytest
 from dispatcher_test_support import host, launch
+from runtime_test_support import provider_error
 
 from firm_runtime.errors import FirmError
+from firm_runtime.provider_contract import ProviderResult
 from firm_runtime.runtime import Runtime
+from firm_runtime.sandbox_dispatcher import TickFailed
 from firm_runtime.store import OWNER, Store
-from firm_sandbox import RunSpec
+from firm_sandbox import RequestRefused, RunSpec, SandboxUnavailable
 
 # The shared fixture, bound here so pytest collects it for this module.
 system = dispatcher_test_support.system
@@ -126,8 +126,9 @@ def test_dead_network_during_drain_never_forces_vm_down(system):
         launch(dispatcher, runtime)
         box.unavailable = True
         dispatcher.stop()
-        with pytest.raises(OSError, match="engine unavailable"):
+        with pytest.raises(TickFailed, match="engine unavailable") as raised:
             dispatcher.tick()
+        assert type(raised.value.__cause__) is SandboxUnavailable
         assert runtime.status()["state"] == "draining"
         assert box.live
         assert box.force_downs == 0
@@ -193,7 +194,7 @@ def test_grants_that_cannot_be_applied_at_restart_power_off_surviving_runs(syste
     reopened = Runtime(Store.scratch(runtime.store.path))
 
     def refuse(hosts):
-        raise RuntimeError("Allowed hosts change incomplete: linux: not confirmed")
+        raise SandboxUnavailable("Allowed hosts change incomplete: linux: not confirmed")
 
     box.set_allowed_hosts = refuse
     assert any(state[1] for state in box.invocations.values())  # survived the old host
@@ -214,8 +215,9 @@ def test_unavailable_engine_does_not_release_slots_or_kill_other_execution(syste
         dispatcher.start()
         launch(dispatcher, runtime)
         box.unavailable = True
-        with pytest.raises(OSError, match="unavailable"):
+        with pytest.raises(TickFailed, match="unavailable") as raised:
             dispatcher.tick()
+        assert type(raised.value.__cause__) is SandboxUnavailable
         assert len(runtime.status()["active"]) == 1
         assert not box.stops
         box.unavailable = False
@@ -230,7 +232,7 @@ def test_lost_start_response_is_reconciled_by_immutable_run_id(system):
         dispatcher.start()
         (invocation,) = dispatcher.tick()
         for future in dispatcher._launches.values():
-            with pytest.raises(OSError):
+            with pytest.raises(SandboxUnavailable):
                 future.result(timeout=2)
         runtime.begin_execution(invocation.token)
         dispatcher.tick()
@@ -287,8 +289,59 @@ def test_stop_during_provider_setup_cancels_unlaunched_reservation(system):
             assert runtime.store.role(db, "founder")["attempt_count"] == 0
 
 
+def test_stop_role_before_the_workspace_grant_is_an_owner_stop_not_a_setup_failure(
+    system, monkeypatch
+):
+    runtime, box, _ = system
+    layout = box.layout
+
+    def stopped(role_id):
+        # Between provisioning and the grant, which refuses an employee no longer active.
+        runtime.owner.stop_role(OWNER, "founder", "stop-before-grant")
+        return layout(role_id)
+
+    monkeypatch.setattr(box, "layout", stopped)
+    with host(system) as dispatcher:
+        dispatcher.start()
+        assert dispatcher.tick() == []
+        assert box.invocations == {}
+        assert runtime.status()["state"] == "running"
+        assert runtime.status()["active"] == []
+        with runtime.store.read() as db:
+            assert runtime.store.role(db, "founder")["attempt_count"] == 0
+            (row,) = db.execute("SELECT state,failure_category FROM activations").fetchall()
+        assert tuple(row) == ("interrupted", "owner_stop")
+
+
+def test_a_log_read_that_gets_no_reply_ends_the_pass_without_asking_again(system, monkeypatch):
+    runtime, box, _ = system
+    with host(system) as dispatcher:
+        dispatcher.start()
+        founder = launch(dispatcher, runtime)
+        runtime.tools(founder.token).hire("analyst", "Work", "hire")
+        launch(dispatcher, runtime)
+        for state in box.invocations.values():
+            state[2] = b"new output\n"  # Both logs have something to fetch.
+        asked = []
+
+        def logs(run, *, offset=0, until=None):
+            asked.append(run.run_id)
+            raise SandboxUnavailable("Guest controller reply deadline exceeded")
+
+        monkeypatch.setattr(box, "logs", logs)
+        with pytest.raises(TickFailed, match="deadline exceeded") as raised:
+            dispatcher.tick()
+        assert type(raised.value.__cause__) is SandboxUnavailable
+        # One reply deadline is spent, not one per run: nothing more can be learned.
+        assert len(asked) == 1
+        assert len(runtime.status()["active"]) == 2
+        monkeypatch.undo()
+        dispatcher.stop(force=True)
+        dispatcher.tick()
+
+
 @pytest.mark.parametrize("terminal", [False, True])
-def test_log_timeout_keeps_reservation_and_allows_other_roles_to_reconcile(
+def test_a_refused_log_keeps_reservation_and_allows_other_roles_to_reconcile(
     system, monkeypatch, terminal
 ):
     runtime, box, _ = system
@@ -308,7 +361,7 @@ def test_log_timeout_keeps_reservation_and_allows_other_roles_to_reconcile(
 
         def logs(run, *, offset=0, until=None):
             if run.run_id == first_run:
-                raise subprocess.TimeoutExpired("guest logs", 10)
+                raise RequestRefused("Existing run journal is incomplete")
             return original(run, offset=offset, until=until)
 
         monkeypatch.setattr(box, "logs", logs)
@@ -350,7 +403,8 @@ def test_host_restart_stops_owned_execution_without_reading_tokens(system, monke
         invocation = launch(dispatcher, runtime)
     run = next(iter(box.invocations.values()))[0]
     monkeypatch.setattr(
-        box, "logs", lambda _run, offset=0: (_ for _ in ()).throw(OSError("unavailable"))
+        box, "logs",
+        lambda _run, offset=0, until=None: (_ for _ in ()).throw(SandboxUnavailable("lost")),
     )
     reopened = Runtime(Store.scratch(runtime.store.path))
     with host((reopened, box, provider)) as dispatcher:
@@ -471,10 +525,8 @@ def test_dispatcher_settles_llm_runs_when_vms_stopped(system, monkeypatch):
 
 def test_activation_gate_settlement_keeps_a_stop_cause_claimed_since_the_snapshot(system):
     runtime, box, provider = system
-    provider.parse_result = lambda *_: SimpleNamespace(
-        provider_session_id=None,
-        success=False,
-        error=SimpleNamespace(kind="activation_gate", category="unknown"),
+    provider.parse_result = lambda *_: ProviderResult(
+        None, False, None, provider_error("activation_gate", 70)
     )
     with host(system) as dispatcher:
         dispatcher.start()

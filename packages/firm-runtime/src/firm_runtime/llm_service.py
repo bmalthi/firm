@@ -12,9 +12,9 @@ from .accounts import llm_settings
 from .credential_store import DEFAULT_MARGIN, CredentialStore
 from .errors import FirmError, InvalidLlmTokenError
 from .execution_activity import record_activity
-from .guest import guest_support, llm_cli
+from .guest import guest_support, llm_cli, support_files
 from .prompt_resources import prompt
-from .provider_contract import ProviderError, ProviderResult, ProviderSetupError
+from .provider_contract import ProviderResult, ProviderSetupError
 from .provider_definitions import (
     PROVIDER_DEFINITIONS,
     PROVIDER_NAMES,
@@ -60,7 +60,7 @@ class LlmService:
             {"FIRM_LLM_URL": llm_url},
             {
                 "llm-cli": Path(llm_cli.__file__).read_bytes(),
-                "guest-support": Path(guest_support.__file__).read_bytes(),
+                **support_files(),
                 "llm-instructions": (prompt("runtime_llm.md") + "\n").encode("utf-8"),
             },
             {},
@@ -555,31 +555,9 @@ class LlmService:
     def _parse_logs(
         parser, logs: str | bytes, exit_code: int, resumed: bool
     ) -> tuple[ProviderResult, dict]:
-        """The call's result and usage from the guest's logs; unparseable logs are a failure."""
-        try:
-            parsed = parser.parse_result(logs, exit_code)
-        except FirmError:
-            raise
-        except Exception:
-            parsed = ProviderResult(
-                None,
-                False,
-                None,
-                ProviderError(
-                    kind="invalid_output",
-                    category="unknown",
-                    message="the LLM CLI logs could not be parsed",
-                    exit_code=exit_code,
-                    code="invalid_output",
-                ),
-            )
-        try:
-            observed = parser.parse_usage(logs)
-        except FirmError:
-            raise
-        except Exception:
-            observed = None
-
+        """The call's result and usage from the guest's logs; unreadable logs are a failure."""
+        parsed = parser.parse_result(logs, exit_code)
+        observed = parser.parse_usage(logs)
         counters = dict(observed.__dict__) if observed else {}
         if not resumed:
             for name in (

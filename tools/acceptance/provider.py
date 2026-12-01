@@ -7,7 +7,6 @@ Evidence contains outcome metadata and a public test artifact, never credentials
 import argparse
 import json
 import os
-import sys
 import time
 import tomllib
 import uuid
@@ -25,16 +24,17 @@ from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import Store
 from firm_runtime.workspaces import sandbox_role_id
 from firm_sandbox import Config, Organization, RunSpec, Sandbox
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import probe  # noqa: E402
-from provider_checks.acceptance_common import (  # noqa: E402
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance import probe
+from tools.acceptance.provider_checks.acceptance_common import (
     PROVIDERS,
     agy_output_evidence,
     capture_agy_launches,
     native_id_from_output,
+    preflight,
     selected_profile,
 )
+from tools.acceptance.verdict import Verdict, shut_down
 
 MANDATE = """Perform this bounded runtime validation and then wait. Call the peek role
 MCP tool. Use your shell to write provider-validation.txt in your workspace
@@ -240,13 +240,21 @@ def main():
     os.umask(0o077)
     if args.resume and not (args.evidence / "firm.sqlite3").is_file():
         parser.error("--resume requires the original evidence database")
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=args.resume)
+    nonce_path = args.evidence / "recall-nonce.txt"
+    if profile["provider"] == "agy" and args.resume and not nonce_path.is_file():
+        parser.error("--resume requires the original synthetic recall nonce")
+    preflight(config)
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
+    with Verdict(args.evidence, exist_ok=args.resume,
+                 provider=profile["provider"], model=profile["model"]) as result:
+        run_check(args, profile, config, box, result)
+
+
+def run_check(args, profile, config, box, result):
     nonce = None
     if profile["provider"] == "agy":
         nonce_path = args.evidence / "recall-nonce.txt"
         if args.resume:
-            if not nonce_path.is_file():
-                parser.error("--resume requires the original synthetic recall nonce")
             nonce = nonce_path.read_text().strip()
         else:
             nonce = uuid.uuid4().hex
@@ -272,10 +280,6 @@ def main():
             offset = max(0, (role["retry_at"] or 0) - time.time()) + 1
         runtime.store.clock = lambda: time.time() + offset
     providers = Providers(runtime)
-    preflight = providers.preflight()
-    if preflight["failures"]:
-        raise RuntimeError(f"Provider preflight failed: {preflight['failures']}")
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
     if nonce is not None and not args.resume:
         seed_recall_nonce(box, nonce)
     elif args.catalog_only and args.resume:
@@ -294,7 +298,6 @@ def main():
             allowed_origins=[f"http://127.0.0.1:{port}"],
         )
     )
-    result = {"passed": False, "provider": profile["provider"], "model": profile["model"]}
     try:
         with server:
             box.configure_runtime(server.port)
@@ -373,29 +376,14 @@ def main():
                         and bool(native) and outputs[key][1] == native["native_session_id"]
                         for key, launch in launches.items()
                     )
-                # The verdict counts only once the runtime has stopped its work.
-                result = {**checked, "passed": False}
+                passed = checked.pop("passed")
+                result.update(checked)
                 probe.drain(runtime, dispatcher)
-                result["passed"] = checked["passed"]
-    except BaseException as error:
-        result["passed"] = False
-        result["error"] = f"{type(error).__name__}: {error}"
-        raise
+                assert passed, "The provider evidence did not pass; inspect result.json"
     finally:
         mcp_http.FastMCP = original_server
-        try:
-            (args.evidence / "result.json").write_text(json.dumps(result, indent=2))
-        finally:
-            try:
-                # Request graceful shutdown if dispatcher drain has not already
-                # powered off the VM. Resume relies on durable guest state.
-                box.down(force=profile["provider"] != "agy")
-            except Exception:
-                box.down(force=True)
-                raise
-    print(json.dumps(result))
-    if not result["passed"]:
-        raise SystemExit(1)
+        # Graceful for AGY: resume relies on durable guest state.
+        shut_down(result, box, force=profile["provider"] != "agy")
 
 
 if __name__ == "__main__":

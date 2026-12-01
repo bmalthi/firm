@@ -227,7 +227,10 @@ At launch, a symlinked or file scratch is replaced without following it, and a
 foreign-owned scratch directory is re-owned to the role.
 
 `stop(run, timeout)` terminates the slice and bounds the guest acknowledgement and exit
-wait (default 30 seconds). `run` follows output live; `logs` pages through retained
+wait (default 30 seconds). It returns only a settled run: one still running at the
+deadline, or whose cleanup the guest could not finish, fails as unsettled and is held
+while other runs carry on; a VM or control channel that does not answer fails as
+unavailable, which says nothing about the run. `run` follows output live; `logs` pages through retained
 output (up to 64 MiB per run). Finished guest journals are retained for **7 days** and
 swept hourly once the host has committed tool-call tallies, provider usage, and slice
 usage to SQLite (after pruning, `firm analyze` keeps the recorded history while raw
@@ -266,9 +269,11 @@ A runtime restart interrupts its owned active runs: the new runtime process
 stops them before admitting fresh work. Existing owner-stop and timeout causes
 stay intact.
 
-The guest controller is installed root-owned at `/usr/local/libexec/firm-controller.py`
-and reached through `sudo -n` from the Lima user; a changed guest controller is
-reinstalled on the next `up`, which refuses while a role is running.
+The guest controller is installed root-owned at `/usr/local/libexec/firm-controller.py`,
+with the sandbox's strict JSON decoder beside it as `strict_json.py`, which the
+controller loads by path to read anything a role can shape. It is reached through
+`sudo -n` from the Lima user; a change to either file is reinstalled on the next `up`,
+which refuses while a role is running.
 
 Every host call is one such sudo, so the install also writes an rsyslog rule,
 `/etc/rsyslog.d/10-firm.conf`, that keeps two things out of `/var/log/auth.log`: the

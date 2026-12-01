@@ -1,6 +1,5 @@
 """Offline tests for the egress and owner-request acceptance helpers."""
 
-import importlib.util
 import json
 import shutil
 import subprocess
@@ -12,57 +11,10 @@ import pytest
 
 from firm_runtime.provider_contract import RoleLaunchRequest
 from firm_runtime.tool_catalog import TOOL_DESCRIPTIONS
+from tools.acceptance import network, requests
+from tools.acceptance.egress import acceptance_common as common
 
 ACCEPTANCE = Path(__file__).resolve().parents[1] / "acceptance"
-
-
-def load(name, filename):
-    # The checks put their own directory on sys.path; keep the test process's path as it was.
-    path = list(sys.path)
-    try:
-        spec = importlib.util.spec_from_file_location(name, ACCEPTANCE / filename)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-    finally:
-        sys.path[:] = path
-    return module
-
-
-common = load("egress_acceptance_common_under_test", "egress/acceptance_common.py")
-network = load("network_acceptance", "network.py")
-requests = load("requests_acceptance", "requests.py")
-
-
-def test_report_fails_unreached_checks_and_keeps_skips(tmp_path, capsys):
-    report = common.Report(tmp_path, ("one", "two", "three", "four"), root="firm")
-    assert report.check("one", True, {"value": 1})
-    report.skip("two", "No [mac] is configured")
-    assert not report.attempt("three", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
-    assert not report.finish()
-    saved = json.loads((tmp_path / "result.json").read_text())
-    assert saved["root"] == "firm"
-    assert saved["checks"]["one"] == {"status": "PASS", "value": 1}
-    assert saved["checks"]["two"] == {"status": "SKIPPED", "reason": "No [mac] is configured"}
-    assert saved["checks"]["three"] == {"status": "FAIL", "error": "RuntimeError: boom"}
-    assert saved["checks"]["four"] == {"status": "FAIL", "reason": "Not reached"}
-    assert saved["passed"] is False
-    assert "PASS one" in capsys.readouterr().out
-    with pytest.raises(KeyError):
-        report.check("undeclared", True)
-
-
-@pytest.mark.parametrize("error,cleanup,passed", [
-    (None, (), True), (RuntimeError("stopped"), (), False), (None, ["stop: refused"], False),
-])
-def test_report_passes_only_without_error_or_cleanup_failure(tmp_path, error, cleanup, passed):
-    report = common.Report(tmp_path, ("one", "two"))
-    report.check("one", True)
-    report.skip("two", "not configured")
-    assert report.finish(error, cleanup) is passed
-    saved = json.loads((tmp_path / "result.json").read_text())
-    assert saved["passed"] is passed
-    assert ("error" in saved) is (error is not None)
-    assert saved.get("cleanup_errors", []) == list(cleanup)
 
 
 def test_parse_probes_reads_exit_seconds_and_codes():
@@ -274,6 +226,54 @@ def test_request_report_helpers():
                                        "owner_note": requests.REASON})
     assert not requests.refused_with_note({"status": "pending", "request_id": "q3"})
     assert not requests.refused_with_note(None)
+
+
+@pytest.mark.parametrize("phase", ["check", "shutdown"])
+@pytest.mark.parametrize("module", [network, requests], ids=["network", "requests"])
+def test_an_interrupted_check_still_saves_a_failing_verdict(tmp_path, monkeypatch, module, phase):
+    """Ctrl-C in the check, or in its VM shutdown after every check passed, is never a pass."""
+    import firm_sandbox
+
+    root, evidence = tmp_path / "firm", tmp_path / "evidence"
+    root.mkdir(mode=0o700)
+    if module is network:
+        (root / "durable").mkdir(mode=0o700)
+        (root / "durable" / "firm.sqlite3").touch()
+    stops = []
+
+    def down(force=False):
+        stops.append(force)
+        if phase == "shutdown":
+            raise KeyboardInterrupt
+
+    box = SimpleNamespace(
+        mac=None, file_server=SimpleNamespace(database_identity=lambda: None),
+        granted_hosts=lambda: [], set_network_enabled=lambda enabled: None,
+        down=down, state=lambda: "stopped",
+    )
+    monkeypatch.setattr(firm_sandbox, "Sandbox", lambda config: box)
+    monkeypatch.setattr(firm_sandbox.Config, "load", lambda path: None)
+
+    def passes(report):
+        if phase == "check":
+            raise KeyboardInterrupt
+        for name in module.CHECKS:
+            report.check(name, True)
+
+    if module is network:
+        monkeypatch.setattr(network.NetworkCheck, "run", lambda self, report: passes(report))
+    else:
+        monkeypatch.setattr(requests.RequestsCheck, "run", lambda self: passes(self.report))
+    monkeypatch.setattr(sys, "argv", ["check", "--root", str(root), "--evidence", str(evidence)])
+    with pytest.raises(KeyboardInterrupt):
+        module.main()
+    saved = json.loads((evidence / "result.json").read_text())
+    assert saved["passed"] is False and stops == [True]
+    if phase == "check":
+        assert saved["error"] == "KeyboardInterrupt: "
+    else:
+        assert all(row["status"] == "PASS" for row in saved["checks"].values())
+        assert saved["cleanup_errors"] == ["stop VMs: KeyboardInterrupt: "]
 
 
 def test_probe_provider_runs_the_program_with_the_activation_token_as_a_secret():

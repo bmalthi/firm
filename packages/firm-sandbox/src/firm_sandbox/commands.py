@@ -8,6 +8,7 @@ from pathlib import Path
 
 import yaml
 
+from .errors import SandboxUnavailable
 from .host_paths import atomic_write_text, read_private_text
 
 
@@ -15,10 +16,17 @@ def resize_instance(instance: Path, cpus: int, memory_gib: int) -> None:
     """Write new CPU and memory settings into a stopped Lima instance's definition.
 
     Only these two keys change, so the guest keeps its disk, identity and boot
-    policy; the caller owns the record that says what the VM was created with.
+    policy; the caller owns the record that says what the VM was created with. A
+    definition that is not the owner's is refused as it is (``UnsafePrivateFile``, a
+    ``RequestRefused``); one Lima cannot have written is ``SandboxUnavailable``.
     """
     definition = instance / "lima.yaml"
-    config = yaml.safe_load(read_private_text(definition))
+    try:
+        config = yaml.safe_load(read_private_text(definition))
+    except yaml.YAMLError as exc:
+        raise SandboxUnavailable(f"Unreadable Lima instance definition: {exc}") from exc
+    if not isinstance(config, dict):
+        raise SandboxUnavailable("Lima instance definition is not a mapping")
     config.update(cpus=cpus, memory=f"{memory_gib}GiB")
     atomic_write_text(definition, yaml.safe_dump(config, sort_keys=False))
 
@@ -38,19 +46,29 @@ def mac_sudo_command(*argv: str) -> str:
 
 
 def parse_lima_list(raw: bytes | str) -> list[dict]:
-    """Decode Lima's object, array, or newline-delimited JSON list response."""
-    if isinstance(raw, bytes):
-        raw = raw.decode(errors="strict")
+    """Decode Lima's object, array, or newline-delimited JSON list response.
+
+    Lima describes instances from the owner's own files, never from a guest, so its
+    output is owner-trusted and needs no untrusted-JSON decoder. A listing that is not
+    one or more instance records is ``SandboxUnavailable``: the host's Lima did not
+    answer with one.
+    """
     try:
-        value = json.loads(raw)
-    except json.JSONDecodeError:
+        if isinstance(raw, bytes):
+            raw = raw.decode(errors="strict")
         try:
+            value = json.loads(raw)
+        except json.JSONDecodeError:
             value = [json.loads(line) for line in raw.splitlines() if line.strip()]
-        except json.JSONDecodeError as exc:
-            raise ValueError("Lima returned invalid JSON") from exc
+    except ValueError as exc:
+        raise SandboxUnavailable(
+            f"Lima's instance listing is not JSON ({exc}); check `limactl list --json`"
+        ) from exc
     rows = value if isinstance(value, list) else [value]
     if not rows or any(not isinstance(row, dict) for row in rows):
-        raise ValueError("Lima returned invalid VM records")
+        raise SandboxUnavailable(
+            "Lima's instance listing holds no instance records; check `limactl list --json`"
+        )
     return rows
 
 
@@ -68,11 +86,11 @@ def lima_status(row: dict) -> str:
     return status
 
 
-class CommandError(RuntimeError):
-    pass
+class CommandError(SandboxUnavailable):
+    """A host command the sandbox ran (Lima, ssh, a guest shell) exited with a failure."""
 
 
-class VMStateError(RuntimeError):
+class VMStateError(SandboxUnavailable):
     """Lima reports an instance that needs recovery before normal operation."""
 
     def __init__(self, status):

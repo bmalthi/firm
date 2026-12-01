@@ -6,8 +6,6 @@ retirement, then restarts the VM to inspect the retained state.
 """
 
 import argparse
-import json
-import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,9 +17,9 @@ from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import Store
 from firm_runtime.workspaces import sandbox_role_id
 from firm_sandbox import Config, Organization, RunSpec, Sandbox
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import probe  # noqa: E402
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance import probe
+from tools.acceptance.verdict import Verdict, shut_down
 
 PROGRAM = r"""
 import json, os, subprocess, urllib.request
@@ -91,13 +89,17 @@ def main():
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--keep-running", action="store_true")
     args = parser.parse_args()
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
     if box.file_server.database_identity() is not None:
         raise SystemExit(
             f"{args.root} has already served a runtime database; "
             "this check needs a fresh disposable firm with an unbound file server"
         )
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
+    with Verdict(args.evidence, scope="runtime handoff, expiry and fired-role cleanup") as record:
+        run_check(args, box, record)
+
+
+def run_check(args, box, record):
     runtime = Runtime(Store.scratch(args.evidence / "firm.sqlite3"))
     founder = runtime.lifecycle.initialize(
         "vm-cleanup", "Validate runtime-driven scratch and Docker cleanup.",
@@ -107,7 +109,6 @@ def main():
         runtime, allowed_hosts=[f"127.0.0.1:{port}"],
         allowed_origins=[f"http://127.0.0.1:{port}"],
     ))
-    record = {"passed": False, "scope": "runtime handoff, expiry and fired-role cleanup"}
     try:
         with server:
             box.configure_runtime(server.port)
@@ -199,26 +200,19 @@ def main():
                 record["appointment_before_renewal"] = terms
             record["renewal"] = runtime.appointments.renew(founder, temp, 1, "cleanup-renew")
             assert record["renewal"]["remaining_periods"] == 1, record["renewal"]
-            record["passed"] = True
-    except Exception as error:
-        record["error"] = str(error)
-        raise
     finally:
-        try:
-            record["runs"] = []
-            for run in box.runs():
-                (args.evidence / f"{run.run_id}.log").write_bytes(box.logs(run))
-                record["runs"].append({"role_id": run.role_id, "run_id": run.run_id,
-                                       "status": box.status(run)})
-        except Exception as error:
-            record.update(passed=False, log_error=str(error))
-        try:
-            (args.evidence / "result.json").write_text(json.dumps(record, indent=2))
-        finally:
-            if not args.keep_running:
-                box.down(force=True)
-    assert record["passed"], record
-    print(json.dumps({"passed": True, "evidence": str(args.evidence)}))
+        record.cleanup("run logs", keep_run_logs, box, args.evidence, record)
+        if not args.keep_running:
+            shut_down(record, box, force=True)
+
+
+def keep_run_logs(box, evidence, record):
+    """Each run's log beside the verdict, and its status in it."""
+    runs = []
+    for run in box.runs():
+        (evidence / f"{run.run_id}.log").write_bytes(box.logs(run))
+        runs.append({"role_id": run.role_id, "run_id": run.run_id, "status": box.status(run)})
+    record["runs"] = runs
 
 
 if __name__ == "__main__":

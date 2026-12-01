@@ -20,9 +20,11 @@ LSTART = "Mon Sep 15 10:00:00 2026"
 
 
 def inline_worker(info, name, timeout, **arguments):
-    """The named station worker run in this process, as the simulated station sees it."""
+    """The named station worker run in this process, as the simulated station sees it,
+    its result carried as JSON and checked as the real supervisor carries and checks it."""
     work = guest.STATION_WORKERS[name]
-    return work(info, guest.time.monotonic() + timeout, lambda value: None, **arguments), False
+    result = work(info, guest.time.monotonic() + timeout, lambda value: None, **arguments)
+    return guest.worker_result(name, json.loads(json.dumps(result)), partial=False), False
 
 
 def root_owned(fstat):
@@ -57,7 +59,7 @@ class StationGuest:
         self.cache = self.temp.with_name("C")
         self.temp.mkdir(parents=True)
         self.cache.mkdir()
-        monkeypatch.setattr(guest.os, "confstr", lambda name: {65537: str(self.temp)}[name])
+        monkeypatch.setattr(guest.privileged, "confstr", lambda name: {65537: str(self.temp)}[name])
         self.keys = tmp_path / "lease-keys"
         self.log = tmp_path / "lease" / "commands.log"
         self.log.parent.mkdir()
@@ -68,14 +70,14 @@ class StationGuest:
         monkeypatch.setattr(guest, "LEASE_KEYS", self.keys)
         self.info = local_station_info(self.home)
         self.info["command_log"] = self.log
-        monkeypatch.setattr(guest.subprocess, "run", self.run)
-        monkeypatch.setattr(guest.os, "kill", self.kill)
+        monkeypatch.setattr(guest.privileged, "run", self.run)
+        monkeypatch.setattr(guest.privileged, "signal", self.kill)
         self.now = 0.0
         monkeypatch.setattr(guest.time, "monotonic", lambda: self.now)
         monkeypatch.setattr(guest.time, "sleep", self.advance)
         monkeypatch.setattr(
-            guest.pwd,
-            "getpwnam",
+            guest.privileged,
+            "account",
             lambda name: SimpleNamespace(
                 pw_uid=os.getuid(), pw_gid=os.getgid(), pw_dir=str(self.home)
             ),
@@ -191,7 +193,7 @@ def test_initialize_binds_the_firm_and_creates_no_directories(station, monkeypat
     monkeypatch.setattr(
         guest, "managed_directory", lambda path, **options: created.append((str(path), options))
     )
-    monkeypatch.setattr(guest.pwd, "getpwnam", lambda name: SimpleNamespace(
+    monkeypatch.setattr(guest.privileged, "account", lambda name: SimpleNamespace(
         pw_uid=501 if name == "firmvm" else os.getuid(), pw_gid=os.getgid(), pw_dir="/x",
     ))
     monkeypatch.setattr(guest, "boot", lambda: "boot")
@@ -199,7 +201,7 @@ def test_initialize_binds_the_firm_and_creates_no_directories(station, monkeypat
     assert result == {"firm_id": "demo"}
     assert created == []
     assert guest.dispatch({"operation": "info"})["firm_id"] == "demo"
-    with pytest.raises(ValueError, match="another firm"):
+    with pytest.raises(guest.Refused, match="another firm"):
         guest.initialize({"firm_id": "other", "proxy": PROXY})
     with pytest.raises(ValueError, match="Unknown operation"):
         guest.dispatch({"operation": "provision", "role_id": "analyst"})
@@ -230,7 +232,7 @@ def test_every_service_proxies_the_web_resolves_nothing_and_ssh_sessions_carry_t
             ))
         return SimpleNamespace(returncode=0, stdout="")
 
-    monkeypatch.setattr(guest.subprocess, "run", run)
+    monkeypatch.setattr(guest.privileged, "run", run)
     guest.configure_proxy(PROXY)
     tool = guest.NETWORKSETUP
     for service in ("Ethernet", "Wi-Fi"):
@@ -255,7 +257,7 @@ def test_every_service_proxies_the_web_resolves_nothing_and_ssh_sessions_carry_t
 
 
 def test_a_proxy_setting_sshd_refuses_is_taken_back(monkeypatch, proxy_ssh_config):
-    monkeypatch.setattr(guest.subprocess, "run", lambda argv, **options: SimpleNamespace(
+    monkeypatch.setattr(guest.privileged, "run", lambda argv, **options: SimpleNamespace(
         returncode=1 if argv[0] == guest.SSHD else 0, stdout="",
     ))
     with pytest.raises(RuntimeError, match="sshd refused"):
@@ -272,7 +274,7 @@ def test_initialize_works_on_a_fresh_base_without_the_station_account(station, m
     def missing_station(n):
         raise KeyError(f"firmstation{n}")
 
-    monkeypatch.setattr(guest.pwd, "getpwnam", getpwnam)
+    monkeypatch.setattr(guest.privileged, "account", getpwnam)
     monkeypatch.setattr(guest, "station_info", missing_station)
     result = guest.dispatch({"operation": "initialize", "firm_id": "demo", "proxy": PROXY})
     assert result["firm_id"] == "demo"
@@ -307,7 +309,7 @@ def test_station_services_preserve_domains_from_real_macos_output(monkeypatch):
             returncode=0, stdout=(fixture / f"launchctl-{domain}-502.txt").read_text(),
         )
 
-    monkeypatch.setattr(guest.subprocess, "run", run)
+    monkeypatch.setattr(guest.privileged, "run", run)
     assert guest.station_services({"uid": 502}) == {"unparsed": [], "errors": [], "services": {
         "user/502/com.apple.trustd.agent": 408,
         "user/502/com.apple.CoreSimulator.CoreSimulatorService": None,
@@ -332,7 +334,7 @@ def test_station_services_preserve_domains_from_real_macos_output(monkeypatch):
     "user/502 = {\n\tservices = {\n\t\t0 - label\n\t\t1 - label\n\t}\n}",
 ])
 def test_domain_services_reject_unverified_or_malformed_snapshot(output):
-    with pytest.raises(RuntimeError, match="launchd"):
+    with pytest.raises(guest.Unreadable, match="launchd"):
         guest.domain_services("user/502", output)
 
 
@@ -361,7 +363,7 @@ def test_station_sweep_removes_user_service_without_touching_same_label_in_gui(s
 def test_service_details_reads_only_top_level_fields_from_real_spotlight_instance(monkeypatch):
     raw = (Path(__file__).parent / "fixtures/launchctl-spotlight-instance.txt").read_text()
     target = raw.split(" = {", 1)[0]
-    monkeypatch.setattr(guest.subprocess, "run", lambda *a, **k: SimpleNamespace(
+    monkeypatch.setattr(guest.privileged, "run", lambda *a, **k: SimpleNamespace(
         returncode=0, stdout=raw,
     ))
     detail = guest.service_details(target)
@@ -423,7 +425,7 @@ def test_trusted_service_registrations_explain_only_apple_definitions(monkeypatc
 def test_service_details_read_the_real_notes_datastore_registration(monkeypatch):
     # macOS 26.5.2 registers this service on demand, without a conventional plist path.
     raw = (Path(__file__).parent / "fixtures/launchctl-notes-datastore.txt").read_text()
-    monkeypatch.setattr(guest.subprocess, "run", lambda *a, **k: SimpleNamespace(
+    monkeypatch.setattr(guest.privileged, "run", lambda *a, **k: SimpleNamespace(
         returncode=0, stdout=raw,
     ))
     detail = guest.service_details("user/502/com.apple.Notes.datastore")
@@ -458,6 +460,37 @@ def test_station_report_tolerates_an_apple_registration_but_not_a_lease_agent(
         domain + "com.apple.Notes.datastore"
     ]
     assert report["ok"] is False
+
+
+def test_a_failed_read_is_evidence_but_a_defect_ends_the_check_as_itself(station, monkeypatch):
+    """The lease check records what the Mac did not give; it never records a bug in this
+    controller as a station that merely could not be read."""
+    baseline = guest.station_baseline(guest.station_info(1))
+    for failure in (TimeoutError("crontab timed out"),
+                    subprocess.CalledProcessError(1, ["/usr/bin/crontab"]),
+                    guest.Unreadable("Station crontab read failed: busy")):
+        def fail(info, deadline=None, failure=failure):
+            raise failure
+
+        monkeypatch.setattr(guest, "station_crontab", fail)
+        report = guest.station_report(baseline, guest.station_info(1))
+        assert report["crontab"] == {"ok": False, "verified": False, "error": str(failure)}
+        assert report["launch_agents"]["verified"] is True  # The other parts still ran.
+
+    # A plain RuntimeError is no answer the controller could not read, but a bug.
+    for defect in (KeyError("uid"), RuntimeError("uid")):
+        def defective(info, deadline=None, defect=defect):
+            raise defect
+
+        monkeypatch.setattr(guest, "station_crontab", defective)
+        with pytest.raises(type(defect), match="uid"):
+            guest.station_report(baseline, guest.station_info(1))
+        with pytest.raises(type(defect), match="uid"):
+            guest.station_sweep(baseline, guest.station_info(1), simulators=False)
+    monkeypatch.setattr(guest, "station_drive_mounted", lambda info: [][0])
+    monkeypatch.setattr(guest, "station_crontab", lambda info, deadline=None: "")
+    with pytest.raises(IndexError):
+        guest.station_verify(baseline, guest.station_info(1))
 
 
 @pytest.mark.parametrize("fault", [None, "file-owner", "directory-owner", "file-writable",
@@ -584,7 +617,7 @@ def test_process_provenance_reads_real_procinfo_output(monkeypatch, kind, expect
     raw = (Path(__file__).parent / f"fixtures/launchctl-procinfo-{kind}.txt").read_text()
     pid = {"xpc": 2635, "agent": 2908, "adhoc": 3409}[kind]
     calls = []
-    monkeypatch.setattr(guest.subprocess, "run", lambda argv, **kwargs: (
+    monkeypatch.setattr(guest.privileged, "run", lambda argv, **kwargs: (
         calls.append(argv), SimpleNamespace(returncode=0, stdout=raw))[1])
     detail = guest.process_provenance(pid)
     assert calls == [["/bin/launchctl", "procinfo", str(pid)]]
@@ -596,11 +629,11 @@ def test_process_provenance_reads_real_procinfo_output(monkeypatch, kind, expect
 
 
 def test_process_provenance_needs_launchd_to_answer(monkeypatch):
-    monkeypatch.setattr(guest.subprocess, "run", lambda *a, **k: SimpleNamespace(
+    monkeypatch.setattr(guest.privileged, "run", lambda *a, **k: SimpleNamespace(
         returncode=1, stdout="gui/502/com.apple.x = {\n\tpath = /System/x.plist\n}\n",
     ))
     assert guest.process_provenance(7) is None
-    monkeypatch.setattr(guest.subprocess, "run", lambda *a, **k: SimpleNamespace(
+    monkeypatch.setattr(guest.privileged, "run", lambda *a, **k: SimpleNamespace(
         returncode=0, stdout="program path = /bin/sleep\nentitlements = {\n}\n",
     ))
     assert guest.process_provenance(7) is None
@@ -767,6 +800,23 @@ def test_station_trust_rechecks_changed_files(tmp_path, monkeypatch, change):
                 and not path.stat().st_mode & 0o022
                 and not path.parent.stat().st_mode & 0o022)
 
+    # The fingerprint covers every directory up to /, so a decision is rechecked when any
+    # of them changes. The ones above this test's tree are shared with every other test
+    # writing to the same temporary root, so only the test's own tree is compared here.
+    fingerprint = guest.trust_fingerprint
+    resolved = program.resolve()
+    assert [entry[0] for entry in fingerprint(str(program), None)] == [
+        str(path) for path in (resolved, *resolved.parents)
+    ]
+    owned = tmp_path.resolve()
+
+    def own_tree(value, xcode):
+        entries = fingerprint(value, xcode)
+        if entries is None:
+            return None
+        return [entry for entry in entries if Path(entry[0]).is_relative_to(owned)]
+
+    monkeypatch.setattr(guest, "trust_fingerprint", own_tree)
     # A worker is told its check by name, so the check under test stands in for one.
     monkeypatch.setattr(guest, "trusted_program", check)
     monkeypatch.setattr(guest, "station_worker", worker)
@@ -865,7 +915,7 @@ def test_station_sweep_records_kill_failure_and_continues_with_other_processes(
             raise PermissionError(errno.EPERM, "Operation not permitted")
         station.kill(pid, signal)
 
-    monkeypatch.setattr(guest.os, "kill", kill)
+    monkeypatch.setattr(guest.privileged, "signal", kill)
     monkeypatch.setattr(guest, "SWEEP_SECONDS", 2)
     report = guest.station_sweep(baseline, guest.station_info(1))
     assert report["ok"] is False and report["processes"]["ok"] is False
@@ -975,7 +1025,7 @@ def test_an_unkillable_process_that_exits_on_its_own_leaves_the_release_clean(
             raise PermissionError(errno.EPERM, "Operation not permitted")
         station.kill(pid, signal)
 
-    monkeypatch.setattr(guest.os, "kill", kill)
+    monkeypatch.setattr(guest.privileged, "signal", kill)
     report = guest.station_sweep(baseline, station.info)
     assert report["ok"] is True and report["processes"]["extra"] == []
     assert [error["pid"] for error in report["processes"]["kill_errors"]] == [304]
@@ -991,7 +1041,7 @@ def test_transient_read_failure_is_history_after_a_complete_clean_read(station, 
         nonlocal failed
         if name == part and not failed:
             failed = True
-            raise RuntimeError("temporary read failure")
+            raise guest.Unreadable("temporary read failure")
         return work_part(name, *args)
 
     monkeypatch.setattr(guest, "work_part", failing_once)
@@ -1222,7 +1272,7 @@ def test_station_sweep_reports_what_survives_and_verify_terminates_nothing(stati
     real_kill = station.kill
     station.kill = lambda pid, signal: real_kill(pid, signal) if pid != 300 else None
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(guest.os, "kill", station.kill)
+    monkeypatch.setattr(guest.privileged, "signal", station.kill)
     monkeypatch.setattr(guest, "SWEEP_SECONDS", 2)
     try:
         report = guest.station_sweep(baseline, guest.station_info(1))
@@ -1811,7 +1861,7 @@ def test_reclaim_empties_only_own_darwin_temp_contents(station, monkeypatch):
 @pytest.mark.parametrize("value", [None, "", "relative/T"])
 def test_reclaim_reports_missing_darwin_directory_without_fallback(station, monkeypatch, value):
     (station.temp / "sentinel").write_text("kept")
-    monkeypatch.setattr(guest.os, "confstr", lambda name: value)
+    monkeypatch.setattr(guest.privileged, "confstr", lambda name: value)
     report = guest.station_reclaim(station.info)
     assert report["categories"]["temp"]["skipped"] == {
         f"errno:{errno.EINVAL}": {"count": 1, "bytes": 0},
@@ -1844,7 +1894,7 @@ def test_reclaim_resolves_darwin_paths_inside_the_station_worker(tmp_path, monke
         return str(directories[name])
 
     monkeypatch.setattr(guest, "station_worker", worker)
-    monkeypatch.setattr(guest.os, "confstr", confstr)
+    monkeypatch.setattr(guest.privileged, "confstr", confstr)
     report = guest.station_reclaim(info)
     assert report["categories"]["temp"]["bytes"] == 3
 
@@ -2300,7 +2350,7 @@ def test_reused_pid_is_signalled_only_under_station_credentials(station, monkeyp
         station.kill(pid, sig)
 
     monkeypatch.setattr(guest, "station_worker", worker)
-    monkeypatch.setattr(guest.os, "kill", kill)
+    monkeypatch.setattr(guest.privileged, "signal", kill)
     entries = [{"pid": pid, "started": LSTART, "command": "/bin/sleep"} for pid in (700, 701)]
     result, _ = guest.station_worker(guest.station_info(1), "kill", 5, entries=entries)
     assert 700 in station.processes and 701 not in station.processes
@@ -2319,7 +2369,7 @@ def test_sweep_bounds_report_commands_and_returns_unverified_on_timeout(station,
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
         return run(argv, **kwargs)
 
-    monkeypatch.setattr(guest.subprocess, "run", hung)
+    monkeypatch.setattr(guest.privileged, "run", hung)
     result = guest.station_sweep(baseline, guest.station_info(1))
     assert result["ok"] is False
     assert result["processes"]["verified"] is False
@@ -2352,7 +2402,7 @@ def worker_spawns(monkeypatch):
         spawns.processes.append(process)
         return process
 
-    monkeypatch.setattr(guest.subprocess, "Popen", start)
+    monkeypatch.setattr(guest.privileged, "start", start)
     monkeypatch.setattr(guest.os, "fork", lambda: pytest.fail("forked the controller"))
     return spawns
 
@@ -2374,7 +2424,7 @@ def test_worker_is_a_new_process_started_with_the_station_credentials(tmp_path, 
 
 def test_a_worker_refuses_to_run_as_another_account_than_its_stations(tmp_path, worker_spawns):
     info = {**local_station_info(tmp_path), "uid": os.getuid() + 1}
-    with pytest.raises(RuntimeError, match="Station worker failed: PermissionError"):
+    with pytest.raises(guest.Unreadable, match="Station worker failed: PermissionError"):
         guest.station_worker(info, "launch-agents", 10)
 
 
@@ -2382,13 +2432,15 @@ def test_worker_overrun_is_killed_and_reaped_with_partial_progress(tmp_path, wor
     worker_spawns.child = [sys.executable, "-c", (
         "import json, os, sys, time\n"
         "sys.stdin.read()\n"
-        "print(json.dumps({'result': {'pid': os.getpid(), 'count': 7}}), flush=True)\n"
+        "print(json.dumps({'result': {'pid': os.getpid(), 'refused': False, 'completed': False,"
+        " 'timed_out': False, 'categories': {'home': {'count': 7, 'bytes': 0, 'skipped': {}}}}}),"
+        " flush=True)\n"
         "time.sleep(30)\n"
     )]
     started = time.monotonic()
     report, timed_out = guest.station_worker(local_station_info(tmp_path), "reclaim", 0.5)
     assert time.monotonic() - started < 3
-    assert timed_out is True and report["count"] == 7
+    assert timed_out is True and report["categories"]["home"]["count"] == 7
     (process,) = worker_spawns.processes
     assert process.returncode == -9
     with pytest.raises(ChildProcessError):
@@ -2402,8 +2454,76 @@ def test_worker_crash_after_progress_is_not_success(tmp_path, worker_spawns):
         "print(json.dumps({'result': {'completed': False}}), flush=True)\n"
         "os._exit(1)\n"
     )]
-    with pytest.raises(RuntimeError, match="Station worker failed"):
+    with pytest.raises(guest.Unreadable, match="Station worker failed"):
         guest.station_worker(local_station_info(tmp_path), "reclaim", 5)
+
+
+def test_every_worker_has_the_one_result_shape_it_is_checked_against():
+    assert set(guest.WORKER_RESULTS) == set(guest.STATION_WORKERS)
+
+
+TALLY = {"count": 1, "bytes": 2, "skipped": {"mount": {"count": 1, "bytes": 0}}}
+RECLAIMED = {"refused": False, "completed": True, "timed_out": False,
+             "categories": {"home": TALLY}, "kept": {}, "scratch": "/Users/x/scratch"}
+
+
+@pytest.mark.parametrize(("name", "good", "bad"), [
+    ("drive-mounted", [True, False], [None, "false", 0, {}]),
+    ("directories", [True, False], [None, 1, []]),
+    ("launch-agents", [[], ["lease.plist"]], [None, "lease.plist", [1], {"a": 1}]),
+    ("trust", [[True, None], [False, [["/System", 1]]]],
+     [None, True, [True], ["yes", None], [True, "fingerprint"], [True, None, None]]),
+    ("reclaim", [RECLAIMED, {**RECLAIMED, "refused": True, "reason": "drive_mounted"}],
+     [None, [], {**RECLAIMED, "completed": "yes"}, {**RECLAIMED, "categories": []},
+      {**RECLAIMED, "categories": {"home": []}},
+      {**RECLAIMED, "categories": {"home": {**TALLY, "bytes": -1}}},
+      {**RECLAIMED, "categories": {"home": {**TALLY, "skipped": []}}},
+      {**RECLAIMED, "categories": {"home": {**TALLY, "skipped": {"x": {"count": True}}}}},
+      {**RECLAIMED, "reason": 7}]),
+    ("remove-agents", [{"completed": True, "errors": {}},
+                       {"completed": False, "errors": {"a.plist": {"errno": 1, "error": "x"}}}],
+     [None, {"completed": True}, {"completed": 1, "errors": {}},
+      {"completed": True, "errors": []}, {"completed": True, "errors": {"a": "x"}}]),
+    ("kill", [{"completed": True, "errors": []}, {"completed": True, "errors": [{"pid": 7}]}],
+     [None, {"errors": []}, {"completed": True, "errors": {}},
+      {"completed": True, "errors": [7]}]),
+])
+def test_a_workers_result_is_checked_where_it_enters_the_controller(name, good, bad):
+    """The worker runs as the station account: a result of another shape is its failure,
+    never a value its caller trips over (``report.update`` on a list, a string read as
+    true)."""
+    for result in good:
+        assert guest.worker_result(name, result, partial=False) is result
+        assert guest.worker_result(name, result, partial=True) is result
+    for result in bad:
+        if result is None:
+            # A worker killed before its first checkpoint left nothing; a finished one
+            # always reports.
+            assert guest.worker_result(name, None, partial=True) is None
+        with pytest.raises(guest.Unreadable, match=f"malformed {name} result"):
+            guest.worker_result(name, result, partial=False)
+        if result is not None:
+            with pytest.raises(guest.Unreadable, match=f"malformed {name} result"):
+                guest.worker_result(name, result, partial=True)
+
+
+@pytest.mark.parametrize(("finished", "timeout"), [
+    (True, 5),
+    # The last checkpoint of a worker killed at its deadline is checked the same way.
+    (False, 0.5),
+])
+def test_a_real_workers_malformed_reclaim_is_its_failure(
+    tmp_path, worker_spawns, finished, timeout
+):
+    worker_spawns.child = [sys.executable, "-c", (
+        "import json, sys, time\n"
+        "sys.stdin.read()\n"
+        f"print(json.dumps({{'result': ['not', 'a', 'report'], 'done': {finished}}}),"
+        " flush=True)\n"
+        f"time.sleep({0 if finished else 30})\n"
+    )]
+    with pytest.raises(guest.Unreadable, match="malformed reclaim result"):
+        guest.station_worker(local_station_info(tmp_path), "reclaim", timeout)
 
 
 def test_station_command_hung_process_is_reaped(tmp_path, monkeypatch):
@@ -2418,7 +2538,7 @@ def test_station_command_hung_process_is_reaped(tmp_path, monkeypatch):
         processes.append(process)
         return process
 
-    monkeypatch.setattr(guest.subprocess, "Popen", start)
+    monkeypatch.setattr(guest.privileged, "start", start)
     started = time.monotonic()
     result = guest.station_command(
         local_station_info(tmp_path), [sys.executable, "-c", "import time; time.sleep(30)"], 0.1,
@@ -2477,7 +2597,7 @@ def test_station_keep_awake_sets_the_stations_own_lock_and_screen_saver(station,
             ))
         return real_run(argv, **kwargs)
 
-    monkeypatch.setattr(guest.subprocess, "run", run)
+    monkeypatch.setattr(guest.privileged, "run", run)
     as_station = guest.account_command(os.getuid())
     result = guest.dispatch({"operation": "station-keep-awake", "station": 1})
     assert result == {"screen_lock": "screenLock is off",
@@ -2523,11 +2643,11 @@ def machine(monkeypatch, tmp_path):
             return SimpleNamespace(returncode=0, stdout=SYSCTL.get(argv[2], "") + "\n")
         raise AssertionError(f"unexpected command: {argv}")
 
-    monkeypatch.setattr(guest.subprocess, "run", run)
+    monkeypatch.setattr(guest.privileged, "run", run)
     monkeypatch.setattr(guest, "boot", lambda: "{ sec = 1758000000 }")
     monkeypatch.setattr(guest, "DATA_VOLUME", str(tmp_path))
     monkeypatch.setattr(
-        guest.os, "statvfs",
+        guest.privileged, "volume",
         lambda path: SimpleNamespace(f_blocks=1000, f_bfree=250, f_frsize=4096),
     )
 
@@ -2551,7 +2671,7 @@ def test_sample_reports_unavailable_counters_as_unknown(monkeypatch, tmp_path):
     monkeypatch.setattr(guest, "boot", lambda: "boot")
     monkeypatch.setattr(guest, "DATA_VOLUME", str(tmp_path / "gone"))
     monkeypatch.setattr(
-        guest.subprocess, "run",
+        guest.privileged, "run",
         lambda argv, **kwargs: SimpleNamespace(returncode=1, stdout=""),
     )
     assert guest.sample() == {
@@ -2605,7 +2725,7 @@ def test_station_keys_and_command_logs_belong_to_the_named_station(station, tmp_
     ("station_services", "services"), ("station_launch_agents", "launch_agents"),
     ("station_crontab", "crontab"), ("station_processes", "processes"),
 ])
-@pytest.mark.parametrize("error", [RuntimeError("read failed"), TimeoutError("deadline")])
+@pytest.mark.parametrize("error", [guest.Unreadable("read failed"), TimeoutError("deadline")])
 def test_sweep_isolates_failed_reads(station, monkeypatch, reader, part, error):
     baseline = guest.station_baseline(station.info)
     station.add(700, "/bin/sleep")
@@ -2642,14 +2762,14 @@ def test_unknown_launchd_row_is_evidence_and_does_not_stop_sweep(station, monkey
             result.stdout = result.stdout.replace("\tservices = {", "\tservices = {\n" + raw)
         return result
 
-    monkeypatch.setattr(guest.subprocess, "run", listing)
+    monkeypatch.setattr(guest.privileged, "run", listing)
     report = guest.station_sweep(baseline, station.info)
     assert report["ok"] is False
     assert report["services"]["unparsed"] == [{"domain": f"user/{os.getuid()}", "line": raw}]
     assert report["services"]["verified"] is False
     assert report["processes"]["ok"] is True
     assert 700 not in station.processes
-    with pytest.raises(RuntimeError, match="could not be verified"):
+    with pytest.raises(guest.Unreadable, match="could not be verified"):
         guest.station_baseline(station.info)
 
 
@@ -2666,7 +2786,7 @@ def test_process_fallback_preserves_baseline_and_never_targets_other_uids(statio
     for pid, uid in ((701, 0), (702, 501), (703, 503)):
         station.add(pid, "/bin/sleep", uid=uid)
     monkeypatch.setattr(guest, "station_services", lambda *args: (_ for _ in ()).throw(
-        RuntimeError("launchd failed before baseline comparison"),
+        guest.Unreadable("launchd failed before baseline comparison"),
     ))
     workers = []
     worker = guest.station_worker
@@ -2707,14 +2827,14 @@ def test_crontab_command_failure_is_not_an_empty_crontab(station, monkeypatch):
     monkeypatch.setattr(guest, "deadline_command", lambda *a, **k: SimpleNamespace(
         returncode=1, stdout="", stderr="crontab: permission denied",
     ))
-    with pytest.raises(RuntimeError, match="permission denied"):
+    with pytest.raises(guest.Unreadable, match="permission denied"):
         guest.station_crontab(station.info)
 
 
 def test_verify_preserves_other_checks_when_process_status_read_fails(station, monkeypatch):
     baseline = guest.station_baseline(station.info)
     monkeypatch.setattr(guest, "station_processes", lambda *a: (_ for _ in ()).throw(
-        RuntimeError("ps unavailable"),
+        guest.Unreadable("ps unavailable"),
     ))
     monkeypatch.setattr(guest, "station_drive_mounted", lambda info: False)
     report = guest.station_verify(baseline, station.info)
@@ -2757,7 +2877,7 @@ def test_final_read_catches_work_started_during_another_parts_cleanup(station, m
         kill(pid, sig)
         station.services[target] = None
 
-    monkeypatch.setattr(guest.os, "kill", respawn)
+    monkeypatch.setattr(guest.privileged, "signal", respawn)
     report = guest.station_sweep(baseline, station.info)
     assert ["/bin/launchctl", "bootout", target] in station.commands
     assert target not in station.services
@@ -2776,7 +2896,7 @@ def test_work_that_keeps_returning_stays_dirty_at_the_deadline(station, monkeypa
             station.services[target] = None
         return result
 
-    monkeypatch.setattr(guest.subprocess, "run", returning)
+    monkeypatch.setattr(guest.privileged, "run", returning)
     monkeypatch.setattr(guest, "SWEEP_SECONDS", 2)
     report = guest.station_sweep(baseline, station.info)
     assert report["ok"] is False and report["services"]["ok"] is False

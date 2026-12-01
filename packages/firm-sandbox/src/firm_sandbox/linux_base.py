@@ -6,12 +6,12 @@ import hashlib
 import logging
 import os
 import shutil
-import subprocess
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 from .commands import Commands, lima_status, parse_lima_list
+from .errors import HOST_FAILURES, Attempts, SandboxError, SandboxUnavailable
 from .host_paths import atomic_write_bytes, private_directory
 from .lima_paths import lima_paths
 from .locking import LockBusy, locked
@@ -74,13 +74,16 @@ def image_age_days() -> float | None:
 
 def base_image(limactl: str, checkpoint=lambda: None) -> Path:
     directory = cache_directory()
-    directory.parent.mkdir(parents=True, exist_ok=True)
-    # Keep the lock outside the directory operators delete to force a rebuild.
+    # Keep the lock outside the directory operators delete to force a rebuild. Its
+    # directory holds only that lock and the private image directory, so others may
+    # read it, never write it.
     with ExitStack() as stack:
         while True:
             checkpoint()
             try:
-                stack.enter_context(locked(directory.parent, "linux-base.lock", timeout=0.2))
+                stack.enter_context(
+                    locked(directory.parent, "linux-base.lock", timeout=0.2, others_may_read=True)
+                )
                 break
             except LockBusy:
                 continue
@@ -90,9 +93,9 @@ def base_image(limactl: str, checkpoint=lambda: None) -> Path:
         if not image.exists():
             try:
                 _build(limactl, directory, image, checkpoint)
-            except Exception as exc:
+            except (SandboxUnavailable, *HOST_FAILURES) as exc:
                 checkpoint()  # A force-stop propagates as itself, not as a build failure.
-                raise RuntimeError(
+                raise SandboxUnavailable(
                     f"Linux base image build failed: {exc}; logs in {directory / 'build-logs'}"
                 ) from exc
             # Images from earlier recipes are obsolete once this one exists.
@@ -150,7 +153,7 @@ class Builder:
         self.checkpoint()
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
-            raise RuntimeError("Linux base build exceeded twenty minutes")
+            raise SandboxUnavailable("Linux base build exceeded twenty minutes")
         self.paths.verify_runtime()
         return self.commands.run([self.lima, *args], timeout=min(timeout, remaining), **kwargs)
 
@@ -160,10 +163,10 @@ class Builder:
     def running(self):
         rows = parse_lima_list(self.run("list", "--json", INSTANCE).stdout)
         if len(rows) != 1 or rows[0].get("name") != INSTANCE:
-            raise RuntimeError("Could not determine Linux base builder state")
+            raise SandboxUnavailable("Could not determine Linux base builder state")
         status = lima_status(rows[0])
         if status not in ("running", "stopped"):
-            raise RuntimeError(f"Linux base builder state: {status}")
+            raise SandboxUnavailable(f"Linux base builder state: {status}")
         return status == "running"
 
     def prepare(self):
@@ -180,7 +183,7 @@ class Builder:
         self.run("start", "--tty=false", f"--timeout={remaining}s", INSTANCE,
                  timeout=remaining, check=False)
         if not self.running():
-            raise RuntimeError("Linux base builder startup was not confirmed")
+            raise SandboxUnavailable("Linux base builder startup was not confirmed")
         self.paths.mark_running()
         self.paths.synchronize()
 
@@ -190,7 +193,7 @@ class Builder:
             status = result.stdout.decode(errors="replace").lower()
             # Exit 2 means recoverable warnings (Lima's ssh-authorized-keys).
             if "status: error" in status or result.returncode not in (0, 2):
-                raise RuntimeError(f"Linux base cloud-init failed: {status.strip()}")
+                raise SandboxUnavailable(f"Linux base cloud-init failed: {status.strip()}")
             if "status: done" in status:
                 return
             self.checkpoint()
@@ -199,7 +202,7 @@ class Builder:
     def stop(self):
         self.run("stop", "--tty=false", INSTANCE)
         if self.running():
-            raise RuntimeError("Linux base builder shutdown was not confirmed")
+            raise SandboxUnavailable("Linux base builder shutdown was not confirmed")
         self.paths.mark_stopped()
 
     def keep_guest_logs(self, logs):
@@ -213,33 +216,33 @@ class Builder:
                 )
                 if result.stdout:
                     atomic_write_bytes(logs / name, result.stdout)
-            except (OSError, RuntimeError, subprocess.SubprocessError):
-                pass
+            except (SandboxError, *HOST_FAILURES):
+                pass  # Evidence only: a guest that cannot answer leaves Lima's own logs.
 
     def remove(self, *, logs=None):
-        errors = []
+        """Stop and delete the builder VM and remove its directories, every step attempted.
+
+        Without ``logs``, a step that failed is ``SandboxUnavailable``. With ``logs`` the
+        builder's own logs are kept there too, and a failure is logged: this is a build's
+        last step, and the build's outcome is what its caller is told.
+        """
+        attempts = Attempts("Could not remove leftover Linux base builder")
         commands = ("stop", "delete") if self.paths.instance.exists() else ()
         for command in commands:
-            try:
+            with attempts.step():
                 self.paths.verify_runtime()
                 self.commands.run([self.lima, command, "--force", "--tty=false", INSTANCE],
                                   timeout=30)
-            except BaseException as exc:
-                errors.append(exc)
             if command == "stop" and logs is not None:
-                try:
+                with attempts.step():
                     for path in self.paths.instance.glob("*.log"):
                         shutil.copy2(path, logs / path.name)
-                except OSError as exc:
-                    errors.append(exc)
         for path in dict.fromkeys((self.paths.runtime, self.root)):
-            try:
+            with attempts.step(), suppress(FileNotFoundError):  # already gone
                 shutil.rmtree(path)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                errors.append(exc)
-        if errors:
+        try:
+            attempts.finish()
+        except SandboxUnavailable as failed:
             if logs is None:
-                raise RuntimeError("Could not remove leftover Linux base builder") from errors[0]
-            LOGGER.warning("Linux base builder cleanup failed: %s", errors[0])
+                raise
+            LOGGER.warning("Linux base builder cleanup failed: %s", failed)

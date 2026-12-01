@@ -12,7 +12,8 @@ temporary directory (never the repository `dist/`), console JavaScript tests, an
 the Swift and Python tests it finds in `station-helper/tests/`. Missing Node/Swift
 tools are reported as skipped; use `--required` to require them. `--browser` adds
 the offline console browser acceptance
-(`uv run --locked --offline --with playwright python tools/acceptance/console_browser.py`).
+(`uv run --locked --offline --with playwright python -m tools.acceptance.console_browser
+--evidence DIR`, with a new temporary evidence directory).
 Other live acceptance is separate.
 
 | Task | Command or guide |

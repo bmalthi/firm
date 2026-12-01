@@ -1,7 +1,6 @@
 """The firm's GitHub App: its host-wide key, GitHub's API, and manifest registration."""
 
 import html
-import http.client
 import json
 import logging
 import os
@@ -11,8 +10,6 @@ import stat
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,10 +22,13 @@ from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from firm_sandbox.host_paths import atomic_write_bytes
+from firm_sandbox.strict_json import text
 
 from .accounts import CREDENTIALS_DIR
+from .credential_files import credential_directory
 from .errors import FirmError
-from .guest.guest_support import open_without_redirects
+from .provider_contract import ProviderSetupError
+from .remote_http import RemoteRefused, RemoteUnavailable, remote_json
 
 LOGGER = logging.getLogger(__name__)
 API = "https://api.github.com"
@@ -91,6 +91,18 @@ def read_key(path):
         os.close(descriptor)
 
 
+def _app_directory(organization):
+    """The App's credentials directory, held to the one credential-directory policy."""
+    key, _description = app_files(organization)
+    try:
+        credential_directory(key.parent)
+    except ProviderSetupError:
+        raise FirmError(
+            f"{key.parent} must be a real directory of yours that no one else can write to; "
+            "fix it before registering the GitHub App"
+        ) from None
+
+
 def save_app(organization, app_id, slug, pem):
     """Save a registered App; the key file is written first, so the description marks it saved."""
     raw = pem.encode() if isinstance(pem, str) else pem
@@ -101,8 +113,8 @@ def save_app(organization, app_id, slug, pem):
             raise ValueError
     except (ValueError, TypeError, UnsupportedAlgorithm):
         raise FirmError("GitHub returned an App key that is not an RSA key in PEM format") from None
+    _app_directory(organization)
     key, description = app_files(organization)
-    key.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     atomic_write_bytes(key, raw)
     atomic_write_bytes(description, json.dumps({"app_id": app_id, "slug": slug}).encode())
 
@@ -129,25 +141,22 @@ def _call(method, path, bearer=None, body=None):
     }
     if bearer is not None:
         headers["Authorization"] = f"Bearer {bearer}"
-    request = urllib.request.Request(
-        API + path,
-        data=None if body is None else json.dumps(body).encode(),
-        method=method,
-        headers=headers,
-    )
     # Paths name only public identifiers once a manifest code is redacted.
     shown = "/app-manifests/<code>/conversions" if path.startswith("/app-manifests/") else path
     try:
-        with open_without_redirects(request, timeout=15) as response:
-            raw = response.read(MAX_RESPONSE_BYTES + 1)
-        if len(raw) > MAX_RESPONSE_BYTES:
-            raise ValueError
-        return json.loads(raw) if raw else None
-    except urllib.error.HTTPError as exc:
+        return remote_json(
+            API + path,
+            method=method,
+            headers=headers,
+            body=body,
+            timeout=15,
+            limit=MAX_RESPONSE_BYTES,
+        )
+    except RemoteRefused as refusal:
         raise GitHubUnavailable(
-            f"GitHub answered {method} {shown} with {exc.code}", exc.code
+            f"GitHub answered {method} {shown} with {refusal.status}", refusal.status
         ) from None
-    except (OSError, ValueError, http.client.HTTPException):
+    except RemoteUnavailable:
         raise GitHubUnavailable(f"GitHub {method} {shown} failed") from None
 
 
@@ -161,13 +170,13 @@ def _mint(organization, installation_id, repositories, permissions, now):
         _app_jwt(organization, now),
         body,
     )
+    token, expires = text(result, "token"), text(result, "expires_at")
     try:
-        token = result["token"]
-        expires_at = datetime.fromisoformat(result["expires_at"]).timestamp()
-        if not isinstance(token, str) or not token:
-            raise ValueError
-    except (KeyError, TypeError, ValueError):
-        raise GitHubUnavailable("GitHub returned an unusable installation token") from None
+        expires_at = datetime.fromisoformat(expires).timestamp() if expires else None
+    except (ValueError, OverflowError):
+        expires_at = None
+    if not token or expires_at is None:
+        raise GitHubUnavailable("GitHub returned an unusable installation token")
     return token, expires_at
 
 
@@ -215,7 +224,12 @@ def ensure_app(config, interactive):
 def register(
     organization, *, open_browser=webbrowser.open, clock=time.monotonic, sleep=time.sleep
 ):
-    """GitHub's manifest flow: two owner clicks in the browser, nothing copied by hand."""
+    """GitHub's manifest flow: two owner clicks in the browser, nothing copied by hand.
+
+    The key's directory is checked before the browser opens: the manifest exchange
+    creates the App on GitHub once, and a key it could not then save would be lost.
+    """
+    _app_directory(organization)
     state = secrets.token_urlsafe(32)
     received = {}
     arrived = threading.Event()
