@@ -13,18 +13,6 @@ IDLE_REVIEW_SOURCE = (
     "AND om.sequence<m.sequence AND older.scheduling_ready_at>?)"
 )
 
-SCHEMA = """
-CREATE VIEW IF NOT EXISTS scheduling_opportunities AS
-    SELECT employee_id,reason,priority,ready_at,created_at,source_id,
-           request_id AS execution_request_id
-    FROM execution_requests
-    UNION ALL
-    SELECT d.employee_id,'message',d.scheduling_priority,d.scheduling_ready_at,
-           m.created_at,d.message_id,NULL
-    FROM message_deliveries d JOIN messages m USING(message_id)
-    WHERE d.disposition='pending' AND d.scheduling_ready_at IS NOT NULL;
-"""
-
 
 def acknowledge_opportunities(db, employee_id: str, now: float) -> None:
     """Use inside the admission transaction, after saving its reason snapshot.

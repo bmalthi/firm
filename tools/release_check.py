@@ -7,16 +7,20 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import zipfile
 from email.parser import Parser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ("firm-runtime", "firm-sandbox")
+# The sibling wheels each package's own test suite needs installed beside it.
+SDIST_TEST_DEPENDENCIES = {"firm-runtime": ("firm-sandbox",), "firm-sandbox": ()}
 FINDER_METADATA = ".DS_Store"
 
 
@@ -251,18 +255,8 @@ def verify_sdist(path: Path, name: str, expected_version: str, *, rebuild: bool)
     return report
 
 
-def smoke_install(wheels: list[Path], versions: dict[str, str], temporary: Path) -> dict:
-    wheels = [(path if path.is_absolute() else ROOT / path).resolve() for path in map(Path, wheels)]
-    missing = [path for path in wheels if not path.is_file()]
-    if missing:
-        raise RuntimeError(f"Isolated install wheel does not exist: {missing}")
-    env_root = temporary / "venv"
-    python = sys.executable
-    run(["uv", "venv", "--python", python, str(env_root)], cwd=ROOT)
-    python_path = env_root / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    scripts = env_root / ("Scripts" if os.name == "nt" else "bin")
-    firm = scripts / ("firm.exe" if os.name == "nt" else "firm")
-    firm_sandbox = scripts / ("firm-sandbox.exe" if os.name == "nt" else "firm-sandbox")
+def _isolated_environment(temporary: Path) -> dict[str, str]:
+    """This process's environment without Python, uv or provider settings, and a fresh HOME."""
     env = {
         key: value
         for key, value in os.environ.items()
@@ -295,6 +289,66 @@ def smoke_install(wheels: list[Path], versions: dict[str, str], temporary: Path)
     ):
         directory.mkdir(parents=True, exist_ok=True)
         env[name] = str(directory)
+    return env
+
+
+def _virtual_environment(env_root: Path) -> Path:
+    """Create a clean environment for this interpreter and return its Python."""
+    run(["uv", "venv", "--python", sys.executable, str(env_root)], cwd=ROOT)
+    return env_root / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def sdist_test_requirements() -> list[str]:
+    """The root development group without the workspace packages and the linter."""
+    group = tomllib.loads((ROOT / "pyproject.toml").read_text())["dependency-groups"]["dev"]
+    return [
+        requirement
+        for requirement in group
+        if re.match(r"[A-Za-z0-9._-]+", requirement).group(0).lower() not in {*PACKAGES, "ruff"}
+    ]
+
+
+def run_sdist_tests(
+    sdist: Path, name: str, dependencies: list[Path], temporary: Path
+) -> dict:
+    """Install a package from its unpacked sdist and run its own tests from that tree."""
+    extracted = temporary / "source"
+    with tarfile.open(sdist, "r:gz") as archive:
+        archive.extractall(extracted, filter="data")
+    (project,) = extracted.iterdir()
+    env = _isolated_environment(temporary)
+    python = _virtual_environment(temporary / "venv")
+    run(
+        [
+            "uv",
+            "pip",
+            "install",
+            "--python",
+            str(python),
+            str(project),
+            *(str(path) for path in dependencies),
+            *sdist_test_requirements(),
+        ],
+        cwd=temporary,
+        env=env,
+    )
+    pytest = ["-m", "pytest", "-q", "-p", "no:cacheprovider", "-m", "not integration"]
+    output = run([str(python), "-I", *pytest], cwd=project, env=env)
+    lines = output.strip().splitlines()
+    return {"package": name, "sdist": sdist.name, "result": lines[-1] if lines else ""}
+
+
+def smoke_install(wheels: list[Path], versions: dict[str, str], temporary: Path) -> dict:
+    wheels = [(path if path.is_absolute() else ROOT / path).resolve() for path in map(Path, wheels)]
+    missing = [path for path in wheels if not path.is_file()]
+    if missing:
+        raise RuntimeError(f"Isolated install wheel does not exist: {missing}")
+    env_root = temporary / "venv"
+    python_path = _virtual_environment(env_root)
+    scripts = env_root / ("Scripts" if os.name == "nt" else "bin")
+    firm = scripts / ("firm.exe" if os.name == "nt" else "firm")
+    firm_sandbox = scripts / ("firm-sandbox.exe" if os.name == "nt" else "firm-sandbox")
+    env = _isolated_environment(temporary)
     run(
         ["uv", "pip", "install", "--python", str(python_path), *(str(p) for p in wheels)],
         cwd=temporary,
@@ -475,15 +529,13 @@ def main(argv: list[str] | None = None) -> int:
         "--no-build", action="store_true", help="inspect existing package dist artifacts"
     )
     parser.add_argument(
-        "--no-install", action="store_true", help="skip the clean uv install and CLI smoke"
+        "--no-install",
+        action="store_true",
+        help="skip the clean uv installs: the sdist test runs and the CLI smoke",
     )
     args = parser.parse_args(argv)
-    runtime = __import__("tomllib").loads(
-        (ROOT / "packages/firm-runtime/pyproject.toml").read_text()
-    )
-    sandbox = __import__("tomllib").loads(
-        (ROOT / "packages/firm-sandbox/pyproject.toml").read_text()
-    )
+    runtime = tomllib.loads((ROOT / "packages/firm-runtime/pyproject.toml").read_text())
+    sandbox = tomllib.loads((ROOT / "packages/firm-sandbox/pyproject.toml").read_text())
     versions = {
         "firm-runtime": runtime["project"]["version"],
         "firm-sandbox": sandbox["project"]["version"],
@@ -500,6 +552,7 @@ def main(argv: list[str] | None = None) -> int:
         run(["uv", "build", "--all-packages"], cwd=ROOT)
     artifacts = {}
     artifact_hashes = {}
+    archives: dict[str, tuple[Path, Path]] = {}
     canonical_names = set()
     checks = {
         "package_version_equality": "passed",
@@ -522,6 +575,7 @@ def main(argv: list[str] | None = None) -> int:
             "wheel": verify_wheel(wheels[0], name, version_value),
             "sdist": verify_sdist(sdists[0], name, version_value, rebuild=True),
         }
+        archives[name] = (wheels[0], sdists[0])
         canonical_names.update({wheels[0].name, sdists[0].name})
         artifact_hashes[wheels[0].name] = artifacts[name]["wheel"]["sha256"]
         artifact_hashes[sdists[0].name] = artifacts[name]["sdist"]["sha256"]
@@ -539,13 +593,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.no_install:
         install = {"skipped": True}
+        sdist_tests = {"skipped": True}
     else:
+        sdist_tests = {}
+        for name in PACKAGES:
+            dependencies = [archives[other][0] for other in SDIST_TEST_DEPENDENCIES[name]]
+            with tempfile.TemporaryDirectory(prefix="firm-sdist-tests-") as temporary:
+                sdist_tests[name] = run_sdist_tests(
+                    archives[name][1], name, dependencies, Path(temporary)
+                )
         with tempfile.TemporaryDirectory(prefix="firm-release-install-") as temporary:
             install = smoke_install(
                 [Path(artifacts[name]["wheel"]["file"]) for name in PACKAGES],
                 versions,
                 Path(temporary),
             )
+    checks["sdist_tests"] = "skipped" if args.no_install else "passed"
     checks["isolated_install"] = "skipped" if args.no_install else "passed"
     checks["cli_help"] = "skipped" if args.no_install else "passed"
     checks["packaged_assets"] = "skipped" if args.no_install else "passed"
@@ -561,6 +624,7 @@ def main(argv: list[str] | None = None) -> int:
         "tag": args.tag,
         "artifact_details": artifacts,
         "isolated_install_details": install,
+        "sdist_test_details": sdist_tests,
     }
     destination = ROOT / "dist" / "release-evidence.json"
     destination.parent.mkdir(exist_ok=True)

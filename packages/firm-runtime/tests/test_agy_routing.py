@@ -11,6 +11,7 @@ from runtime_test_support import (
     agy_quota_stream,
     console_login,
     encode,
+    make_runtime,
 )
 from runtime_test_support import agy_account as account
 from runtime_test_support import agy_stream as stream
@@ -20,7 +21,6 @@ from firm_runtime.agy_provider import AgyProvider
 from firm_runtime.errors import FirmError
 from firm_runtime.providers import Providers, provider_adapter
 from firm_runtime.quota_observer import QuotaObserver
-from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store
 from firm_runtime.summaries import SummaryLaunch
 from firm_runtime.telemetry import context_policy
@@ -47,13 +47,14 @@ def runtime_for(tmp_path, *, staffing=False):
     config = configuration(account(tmp_path))
     if staffing:
         config.pop("staffing")
-    runtime = Runtime(Store.scratch(tmp_path / "runtime.sqlite3"))
-    runtime.lifecycle.initialize("test", "Synthetic work.", config)
+    runtime = make_runtime(
+        tmp_path, config, mandate="Synthetic work.",
+        store=Store.scratch(tmp_path / "runtime.sqlite3"),
+    )
     return runtime
 
 
-def test_defaults_and_factory_keep_model_effort_separate(tmp_path, monkeypatch):
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path)
+def test_defaults_and_factory_keep_model_effort_separate():
     config = configuration("unused")
     config["accounts"]["subscription"].pop("auth_file")
     accounts.validate_accounts(config)

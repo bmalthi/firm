@@ -50,35 +50,6 @@ PROVISION_MARKER = "/run/firm-provisioned"
 PROVISION_LOGS = ("/var/log/cloud-init-output.log", "/var/log/cloud-init.log")
 # At most this much of the end of each guest log is kept on the host.
 PROVISION_LOG_LIMIT = "4M"
-GUEST_DEPENDENCIES = (
-    "mount.cifs",
-    "setfacl",
-    "smbpasswd",
-    "smbd",
-    "smbstatus",
-    "setpriv",
-    "newuidmap",
-    "newgidmap",
-    "dbus-run-session",
-    "docker",
-    "uv",
-    "node",
-    "npm",
-    "claude",
-    "codex",
-    "agy",
-    "gh",
-    "git",
-    "curl",
-    "xz",
-    "gcc",
-    "g++",
-    "make",
-    "modprobe",
-)
-GUEST_DEPENDENCY_CHECK = "set -eu\n" + "\n".join(
-    f"command -v {command} >/dev/null" for command in GUEST_DEPENDENCIES
-) + '\ntest -x /usr/local/lib/agy/agy'
 CONTROLLER_COMMAND = (PYTHON, "-I", CONTROLLER)
 # ${SUDO_USER} is the control user, known only inside the guest; _install_controller
 # substitutes it for this placeholder without expanding $msg or $programname there.
@@ -438,7 +409,7 @@ sync
         dependencies = self._shell(
             "/bin/bash",
             "-c",
-            GUEST_DEPENDENCY_CHECK,
+            linux_base.GUEST_DEPENDENCY_CHECK,
             check=False,
             timeout=30,
         )

@@ -13,24 +13,26 @@ from typing import Any
 
 from firm_sandbox import Layout
 
-from . import analysis_history, guidance
+from . import analysis_history, github, github_app, guidance
+from .accounts import validate_accounts
+from .addresses import require_address, require_slug
 from .appointments import Appointments, validate_periods
 from .discovery import identity
 from .errors import ConfigurationError, FirmError
+from .github import validate_github
 from .levels import founder_execution, hire_execution, validate_staffing, with_staffing_defaults
 from .levels import register as register_level
+from .notify import validate_owner
 from .prompt_resources import render
 from .reminders import cancel_for_role
 from .requests import withdraw_role
 from .store import CONTROL_PRIORITY, OPERATIONS, OWNER, Store, encoded
+from .telemetry import validate_context_policy
 from .workspaces import grants_for, sandbox_role_id
 
 FOUNDER_ID = "founder"
 MAX_REASON_BYTES = 8 * 1024
 MAX_MANDATE_BYTES = 128 * 1024
-MAX_ROLE_DEPTH = 16
-MAX_ADDRESS_CHARS = 1024
-ROLE_SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 FIRM_ID = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*")
 
 
@@ -64,9 +66,7 @@ class Lifecycle:
             with self.store.read() as db:
                 initialized = db.execute("SELECT 1 FROM firm").fetchone() is not None
             if not initialized:
-                from . import github
-
-                app = github.connect(normalized_config["github"])
+                app = github_app.connect(normalized_config["github"])
 
         with self.store.transaction() as db:
             existing = db.execute("SELECT * FROM firm WHERE singleton=1").fetchone()
@@ -90,33 +90,13 @@ class Lifecycle:
                 (firm_id, config_json, mandate, now),
             )
             founder_profile, founder_effort = founder_execution(normalized_config)
-            db.execute(
-                """INSERT INTO roles(
-                       employee_id,address,manager_id,identity,public_profile,employment,
-                       execution_profile,effort,recovery_episode,created_at
-                   ) VALUES(?,?,?,?,?,'active',?,?,?,?)""",
-                (
-                    FOUNDER_ID,
-                    "founder",
-                    OWNER,
-                    "founder",
-                    "",
-                    founder_profile,
-                    founder_effort,
-                    f"{FOUNDER_ID}:1",
-                    now,
-                ),
+            _insert_role(
+                db, FOUNDER_ID, "founder", OWNER, "founder", founder_profile, founder_effort, now
             )
-            db.execute(
-                "INSERT INTO mandates(employee_id,revision,author_id,body,reason,created_at) "
-                "VALUES(?,0,?,?,?,?)",
-                (FOUNDER_ID, OWNER, mandate, "Initial owner mandate", now),
-            )
+            _insert_first_mandate(db, FOUNDER_ID, OWNER, mandate, "Initial owner mandate", now)
             if normalized_config.get("staffing"):
                 guidance.register(db, FOUNDER_ID)
             if app is not None:
-                from . import github
-
                 github.record_app(db, app)
             self.store.request_execution(
                 db,
@@ -146,7 +126,7 @@ class Lifecycle:
         """Durably hire one direct report and queue its first work period."""
         if temporary_periods is not None:
             validate_periods(temporary_periods)
-        _require_slug(slug, "role slug")
+        require_slug(slug, "role slug")
         if slug == "work":
             raise FirmError("role slug is reserved for workspace structure")
         _require_mandate(mandate)
@@ -167,7 +147,7 @@ class Lifecycle:
             actor = self.store.require_actor(db, actor_id)
             config = self.store.config(db)
             address = f"{actor['address']}/{slug}"
-            _require_address(address)
+            require_address(address)
 
             def create() -> dict:
                 if execution_profile is None:
@@ -185,29 +165,13 @@ class Lifecycle:
                 employee_id = self.store.allocate_employee_id(db)
                 now = self.store.clock()
                 try:
-                    db.execute(
-                        """INSERT INTO roles(
-                               employee_id,address,manager_id,identity,public_profile,employment,
-                               execution_profile,effort,recovery_episode,created_at
-                           ) VALUES(?,?,?,?,?,'active',?,?,?,?)""",
-                        (
-                            employee_id,
-                            address,
-                            actor_id,
-                            address,
-                            "",
-                            selected_profile,
-                            effort,
-                            f"{employee_id}:1",
-                            now,
-                        ),
+                    _insert_role(
+                        db, employee_id, address, actor_id, address, selected_profile, effort, now
                     )
                 except sqlite3.IntegrityError as exc:
                     raise FirmError("employee identity or role address is already in use") from exc
-                db.execute(
-                    "INSERT INTO mandates(employee_id,revision,author_id,body,reason,created_at) "
-                    "VALUES(?,0,?,?,?,?)",
-                    (employee_id, actor_id, mandate, "Initial delegated mandate", now),
+                _insert_first_mandate(
+                    db, employee_id, actor_id, mandate, "Initial delegated mandate", now
                 )
                 if config.get("staffing"):
                     guidance.register(db, employee_id)
@@ -230,20 +194,24 @@ class Lifecycle:
                     register_level(db, employee_id, now)
                 role = self.store.role(db, employee_id)
                 analysis_history.role_changed(db, now, None, employee_id)
-
-                access = grants_for(
-                    self.store, employee_id, self.layout_for(employee_id)
-                ).references
-                return {
-                    **self._role_view(db, role, include_execution=True, include_public_text=False),
-                    "status": "pending",
-                    "appointment": self.appointments.terms(db, employee_id),
-                    "access_on_activation": access,
-                    "related_actions": ["send", "revise_mandate", "fire"]
-                    + (["renew_temporary", "promote"] if temporary_periods is not None else []),
-                }
+                return self._hire_result(db, role, temporary_periods)
 
             return self.store.request(db, actor_id, request_id, "hire", payload, create)
+
+    def _hire_result(self, db: sqlite3.Connection, role: dict, temporary_periods) -> dict:
+        """The new hire's view, appointment terms and the access its first period gets."""
+        employee_id = role["employee_id"]
+        access = grants_for(
+            self.store, employee_id, self.layout_for(employee_id)
+        ).references
+        return {
+            **self._role_view(db, role, include_execution=True, include_public_text=False),
+            "status": "pending",
+            "appointment": self.appointments.terms(db, employee_id),
+            "access_on_activation": access,
+            "related_actions": ["send", "revise_mandate", "fire"]
+            + (["renew_temporary", "promote"] if temporary_periods is not None else []),
+        }
 
     def revise_mandate(
         self,
@@ -475,8 +443,6 @@ def validate_config(config: dict) -> dict:
         )
     ):
         raise FirmError("config.retry_delays must contain exactly three positive finite delays")
-    from .telemetry import validate_context_policy
-
     for name, profile in profiles.items():
         if not isinstance(profile, dict):
             raise FirmError(f"invalid execution profile {name}")
@@ -484,10 +450,6 @@ def validate_config(config: dict) -> dict:
         if provider is not None and not isinstance(provider, str):
             raise FirmError(f"invalid execution profile provider for {name}")
         validate_context_policy(profile, name)
-    from .accounts import validate_accounts
-    from .github import validate_github
-    from .notify import validate_owner
-
     validate_accounts(config)
     validate_github(config)
     validate_owner(config)
@@ -506,6 +468,47 @@ def _firm_view(firm: dict) -> dict:
     }
 
 
+def _insert_role(
+    db: sqlite3.Connection,
+    employee_id: str,
+    address: str,
+    manager_id: str,
+    role_identity: str,
+    profile: str,
+    effort: str | None,
+    now: float,
+) -> None:
+    """Insert an active role with no public profile, in its first recovery episode."""
+    db.execute(
+        """INSERT INTO roles(
+               employee_id,address,manager_id,identity,public_profile,employment,
+               execution_profile,effort,recovery_episode,created_at
+           ) VALUES(?,?,?,?,?,'active',?,?,?,?)""",
+        (
+            employee_id,
+            address,
+            manager_id,
+            role_identity,
+            "",
+            profile,
+            effort,
+            f"{employee_id}:1",
+            now,
+        ),
+    )
+
+
+def _insert_first_mandate(
+    db: sqlite3.Connection, employee_id: str, author_id: str, body: str, reason: str, now: float
+) -> None:
+    """Insert a role's revision-0 mandate."""
+    db.execute(
+        "INSERT INTO mandates(employee_id,revision,author_id,body,reason,created_at) "
+        "VALUES(?,0,?,?,?,?)",
+        (employee_id, author_id, body, reason, now),
+    )
+
+
 def _mandate(db: sqlite3.Connection, employee_id: str) -> dict:
     row = db.execute(
         "SELECT revision,author_id,body,reason FROM mandates "
@@ -515,21 +518,6 @@ def _mandate(db: sqlite3.Connection, employee_id: str) -> dict:
     if row is None:
         raise FirmError("employee has no authoritative mandate")
     return dict(row)
-
-
-def _require_slug(value: str, label: str) -> None:
-    if not isinstance(value, str) or ROLE_SLUG.fullmatch(value) is None:
-        raise FirmError(f"invalid {label}: {value!r}")
-
-
-def _require_address(address: str) -> None:
-    parts = address.split("/")
-    if (
-        len(address) > MAX_ADDRESS_CHARS
-        or len(parts) > MAX_ROLE_DEPTH
-        or any(ROLE_SLUG.fullmatch(part) is None for part in parts)
-    ):
-        raise FirmError(f"invalid role address: {address!r}")
 
 
 def _require_mandate(mandate: str) -> None:

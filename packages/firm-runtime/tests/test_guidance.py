@@ -54,8 +54,6 @@ def copy_packaged_guidance(target):
 
 
 def test_packaged_catalog_and_all_bodies():
-    assert len(guidance.catalog()) == 22
-    assert len(guidance.chooser_entries()) == 20
     assert all(guidance.body(e["id"]).startswith("### ") for e in guidance.catalog())
 
 
@@ -109,18 +107,19 @@ def test_catalog_ignores_dotfiles_beside_the_bodies(tmp_path, monkeypatch):
     monkeypatch.setattr(guidance, "files", lambda _: tmp_path)
     guidance.catalog.cache_clear()
     try:
-        assert len(guidance.catalog()) == 22
+        assert len(guidance.catalog()) == len(json.loads((target / "catalog.json").read_text()))
     finally:
         guidance.catalog.cache_clear()
 
 
 def test_catalog_callers_cannot_change_the_cached_catalog():
     first = guidance.catalog()
+    count = len(first)
     first[0]["title"] = "Changed by a caller"
     first.append({"id": "injected"})
     guidance.chooser_entries()[0]["applies"] = "Changed too"
     fresh = guidance.catalog()
-    assert len(fresh) == 22
+    assert len(fresh) == count
     assert fresh[0]["title"] != "Changed by a caller"
     assert guidance.chooser_entries()[0]["applies"] != "Changed too"
     # Callers serialize entries, so each must stay a plain dict.

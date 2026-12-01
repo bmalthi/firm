@@ -17,7 +17,7 @@ import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
-from firm_runtime import credential_mirror
+from firm_runtime.guest import credential_mirror
 from firm_runtime.hosting import LocalServer
 from firm_runtime.llm_service import LlmService
 from firm_runtime.mcp_http import build_http_app

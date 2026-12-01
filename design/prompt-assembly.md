@@ -6,7 +6,7 @@ This file documents their assembly from the resources in
 [`packages/firm-runtime/src/firm_runtime/prompts/`](../packages/firm-runtime/src/firm_runtime/prompts/);
 it is not an injected prompt. The [prompting design](prompting.md) explains why the
 layers are ordered this way.
-Implementation: [provider_support.py](../packages/firm-runtime/src/firm_runtime/provider_support.py).
+Implementation: [prompt_assembly.py](../packages/firm-runtime/src/firm_runtime/prompt_assembly.py).
 
 ## 1. Founder — first activation
 

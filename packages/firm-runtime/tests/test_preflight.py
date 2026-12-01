@@ -3,6 +3,7 @@ import logging
 from pathlib import Path
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime import providers as providers_module
 from firm_runtime.claude_provider import ClaudeProvider
@@ -10,7 +11,6 @@ from firm_runtime.codex_provider import CodexProvider
 from firm_runtime.credential_files import read_private_credential
 from firm_runtime.provider_contract import ProviderSetupError
 from firm_runtime.providers import Providers
-from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import OWNER, Store
 
@@ -21,10 +21,8 @@ def runtime_with_accounts(tmp_path):
     good.chmod(0o600)
     broken = tmp_path / "missing.json"
     (tmp_path / "durable").mkdir()
-    runtime = Runtime(Store.scratch(tmp_path / "durable" / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test",
-        "Build",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 2,
             "staffing": False,
@@ -42,6 +40,7 @@ def runtime_with_accounts(tmp_path):
                 }
             },
         },
+        mandate="Build", store=Store.scratch(tmp_path / "durable" / "firm.sqlite3"),
     )
     return runtime, broken
 

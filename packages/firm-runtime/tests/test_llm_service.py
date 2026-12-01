@@ -8,7 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from runtime_test_support import agy_account, agy_stream
+from runtime_test_support import agy_account, agy_stream, make_runtime
 from runtime_test_support import encode as agy_encode
 
 from firm_runtime import accounts
@@ -16,7 +16,6 @@ from firm_runtime import llm_service as llm_service_module
 from firm_runtime.errors import AuthError, FirmError, InvalidLlmTokenError
 from firm_runtime.llm_service import LEASE_TTL_SECONDS, LlmService
 from firm_runtime.mcp_http import build_http_app
-from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store
 
 
@@ -76,8 +75,7 @@ def _setup_runtime(
         config["llm"] = llm_config
 
     store = Store.scratch(tmp_path / "firm.sqlite3", **({"clock": clock} if clock else {}))
-    runtime = Runtime(store)
-    runtime.lifecycle.initialize("test", "Build helpful software.", config)
+    runtime = make_runtime(tmp_path, config, mandate="Build helpful software.", store=store)
     return runtime
 
 
@@ -603,7 +601,7 @@ def test_agy_xhigh_run_records_the_carbon_model_it_draws_on(tmp_path):
 
 
 def test_launch_settings_stage_the_guest_helper_beside_the_runner():
-    from firm_runtime import guest_support
+    from firm_runtime.guest import guest_support
 
     _env, secrets, _secret_env = LlmService.launch_settings("http://firm.local/llm")
     assert secrets["guest-support"] == Path(guest_support.__file__).read_bytes()

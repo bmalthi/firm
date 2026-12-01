@@ -445,7 +445,7 @@ def test_ready_compatible_vm_uses_dependency_check_without_new_recipe_marker(vm,
     vm._verify_guest_ready(require_provision_marker=False)
     assert len(calls) == 1
     assert linux_vm.PROVISION_MARKER not in calls[0][0]
-    for dependency in linux_vm.GUEST_DEPENDENCIES:
+    for dependency in linux_base.GUEST_DEPENDENCIES:
         assert f"command -v {dependency}" in calls[0][0][2]
 
 

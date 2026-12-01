@@ -12,7 +12,7 @@ import yaml
 
 from firm_sandbox import linux_base
 from firm_sandbox.lima_paths import LimaPaths
-from firm_sandbox.linux_vm import GUEST_DEPENDENCY_CHECK
+from firm_sandbox.linux_base import GUEST_DEPENDENCY_CHECK
 from firm_sandbox.locking import locked
 
 

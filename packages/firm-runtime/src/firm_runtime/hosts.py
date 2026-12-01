@@ -20,13 +20,6 @@ LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 # Lower-case DNS names of two or more labels whose last label is not numeric, so an IP
 # literal, a port or a bare top-level wildcard never passes.
 HOST = re.compile(rf"(?:\*\.)?(?:{LABEL}\.)+(?!\d+$){LABEL}")
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS network_hosts (
-    host TEXT PRIMARY KEY,
-    source TEXT NOT NULL CHECK(source IN ('request','owner')),
-    granted_at REAL NOT NULL
-);
-"""
 
 
 def valid_host(host):

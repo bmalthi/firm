@@ -10,7 +10,8 @@ from .provider_contract import ExecutionProvider, ProviderSetupError
 from .provider_registry import provider_implementation
 from .provider_support import activation_url
 from .store import OWNER
-from .summaries import SandboxSummaryRunner, summary_role_id
+from .summaries import summary_role_id
+from .summary_runner import SandboxSummaryRunner
 
 
 def provider_adapter(profile, account) -> ExecutionProvider:
@@ -32,15 +33,15 @@ def validate_account_credentials(provider: str, auth_file: str | Path) -> None:
     """
     path = Path(auth_file).expanduser()
     if provider == "claude":
-        from .claude_auth import validate_credentials
+        from .claude_auth import validate_credentials  # noqa: PLC0415 - lazy provider selection
 
         validate_credentials(path)
     elif provider == "codex":
-        from .codex_auth import validate_credentials
+        from .codex_auth import validate_credentials  # noqa: PLC0415 - lazy provider selection
 
         validate_credentials(path)
     elif provider == "agy":
-        from .credential_store import CredentialStore
+        from .credential_store import CredentialStore  # noqa: PLC0415 - lazy provider selection
 
         CredentialStore(provider, path).snapshot(margin=None)
     else:

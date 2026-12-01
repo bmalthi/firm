@@ -14,6 +14,13 @@ markers = [
     "darwin: requires macOS filesystem or process facilities",
     "slow: long-running synthetic scale benchmark or stress test",
 ]
+# Kept identical in both package tables; tools/tests/test_pytest_config.py checks it.
+filterwarnings = [
+    "error",
+    # Starlette 1.6's test client prefers httpx2, which is not locked.
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated:UserWarning",
+    "ignore:The anyio.abc.BlockingPortal alias is deprecated:DeprecationWarning",
+]
 
 [tool.ruff]
 target-version = "py312"
@@ -21,4 +28,11 @@ line-length = 100
 src = ["packages/firm-runtime/src", "packages/firm-sandbox/src"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B"]
+# PLC0415: a function-level import in package source needs a reason beside it.
+select = ["E", "F", "I", "UP", "B", "PLC0415"]
+
+[tool.ruff.lint.per-file-ignores]
+"packages/*/tests/**" = ["PLC0415"]
+"tools/**" = ["PLC0415"]
+# Standalone scripts copied onto the Mac station, not modules of the package.
+"packages/firm-sandbox/src/firm_sandbox/assets/**" = ["PLC0415"]

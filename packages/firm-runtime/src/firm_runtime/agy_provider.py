@@ -11,7 +11,9 @@ from uuid import NAMESPACE_URL, uuid5
 
 from firm_sandbox import Layout, RunSpec
 
-from . import agy_launch, credential_mirror, guest_support
+from .credential_store import CredentialStore
+from .guest import agy_launch, credential_mirror, guest_support
+from .prompt_assembly import render_invocation, standing, summary_instructions
 from .provider_contract import (
     ProviderError,
     ProviderResult,
@@ -33,10 +35,7 @@ from .provider_definitions import PROVIDER_DEFINITIONS, resolve_model
 from .provider_support import (
     activation_url,
     canonical_uuid,
-    render_invocation,
     role_mcp_settings,
-    standing,
-    summary_instructions,
     text_setting,
 )
 from .summaries import SummaryOutput, summary_role_id
@@ -352,8 +351,6 @@ class AgyProvider:
         self.executable = executable
 
     def validate_credentials(self):
-        from .credential_store import CredentialStore
-
         CredentialStore(self.name, self.auth_file).snapshot(margin=None)
 
     def _spec(
@@ -446,8 +443,6 @@ class AgyProvider:
         )
 
     def _access_snapshot(self):
-        from .credential_store import CredentialStore
-
         # Like other providers, stage locally; the first mirror fetch obtains headroom.
         snapshot = CredentialStore(self.name, self.auth_file).snapshot(
             margin=guest_support.AGY_STARTUP_MARGIN + 1

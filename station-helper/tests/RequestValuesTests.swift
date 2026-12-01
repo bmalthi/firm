@@ -1,8 +1,6 @@
 import CoreGraphics
 import Foundation
 
-enum HelperError: Error { case invalid(String) }
-
 func expectThrows(_ work: () throws -> Void, _ message: String) {
   do {
     try work()

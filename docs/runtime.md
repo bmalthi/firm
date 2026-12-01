@@ -24,6 +24,7 @@ and, for an optional Mac station, the [Mac station guide](mac-station.md). The
 - [Analysis](#analysis) ([Sizing a firm from its resource history](#sizing-a-firm-from-its-resource-history))
 - [Firm inventory, export and deletion](#firm-inventory-export-and-deletion) ([Moving a stopped firm](#moving-a-stopped-firm))
 - [Inspecting a firm without providers](#inspecting-a-firm-without-providers)
+- [Changing the schema](#changing-the-schema)
 - [Experimental AGY configuration](#experimental-agy-configuration)
 
 ## Firm configuration
@@ -408,17 +409,26 @@ Roles can invoke any configured provider regardless of their own provider (cross
 are allowed). One active CLI call on the role's own bound account borrows the caller's slot;
 additional concurrent calls on that account, or calls to other providers/accounts, take a free
 account slot or are refused at once (`capacity`), and calls beyond `max_concurrent` are refused
-as `busy`. Account and profile holds apply as they do to roles, and a CLI call whose login is
-refused or whose account allowance is exhausted pauses the account. A call whose own settings
-fail (an invalid model/effort, failed CLI setup, or on AGY a CLI model whose allowance is
-spent) is refused as `configuration` and pauses nothing: roles keep working, and Operations
-tells you once per model and code so you can correct `[llm.<provider>]`. Each wrapper strips
+as `busy`. Account and profile holds apply as they do to roles. The host renews the account's
+credential before it grants a call: a login refused there pauses the account, and a
+configuration error there, or on AGY a CLI model the host cannot map, refuses the call as
+`configuration` and pauses nothing; Operations tells you once per model and code so you can
+correct `[llm.<provider>]`. A failure the CLI reports from inside the VM (an invalid model,
+failed CLI setup, a refused login or a spent allowance) refuses only that call, as
+`configuration` or `provider_failure`. That report comes from the role's own account, so the
+host derives no account hold, allowance reading or owner notice from it. Each wrapper strips
 `FIRM_*`, `GH_TOKEN`, `GITHUB_TOKEN`, and raw API key environment variables, sets
-`FIRM_LLM_CHILD=1` (preventing nested CLI recursion), stages credentials only transiently
-on `/run` during the live lease, persists transcripts under `<private_home>/.firm/cli/<provider>`,
-writes only the answer to `stdout`, and prints the session ID and waiting-mail cues to `stderr`.
-A timeout or the end of the work period stops the CLI process and closes its lease. `firm
-analyze` attributes CLI calls to the calling role, with tokens counted apart from the role's own.
+`FIRM_LLM_CHILD=1` so a nested wrapper call refuses to start, stages credentials only
+transiently on `/run` during the live lease, persists transcripts under
+`<private_home>/.firm/cli/<provider>`, writes only the answer to `stdout`, and prints the
+session ID and waiting-mail cues to `stderr`. These are guardrails against accidents, not a
+boundary: the wrapper runs as the role's own account, and a role can run the provider binaries
+itself or call the broker with its own token. The host checks the caller, `max_concurrent`,
+account holds and free slots, chooses the account whose credential is issued, and renews it
+only while the call's lease is live. The wrapper stops the CLI process at the timeout and the
+host closes the lease; the end of the work period stops both. `firm analyze` attributes CLI
+calls to the calling role, with tokens counted apart from the role's own, from the usage the
+wrapper reports.
 Changes applied with `firm configure` affect later calls.
 [`tools/acceptance/llm_cli.py`](../tools/acceptance/llm_cli.py) checks this live.
 
@@ -740,7 +750,8 @@ can connect to the port: the unlock URL sets an HttpOnly session cookie holding 
 console key, and every other route requires it. The key is `durable/console-key`, created on
 first start with mode `0600` and reused afterwards. The console also checks Host and Origin,
 refusing DNS-rebinding and cross-origin requests. Its owner actions use the same durable
-services as the CLI and require explicit same-origin POSTs. Owners can send and reply to
+services as the CLI and are JSON POSTs that must carry the console's exact `Origin` and
+`Sec-Fetch-Site: same-origin`; no other marker header is needed. Owners can send and reply to
 messages, grant or deny requests, stop or resume the firm, close the stopped host, and
 browse, preview or download files under firm workspaces and shared deliverables.
 
@@ -1124,9 +1135,8 @@ Interpret the evidence by its scope:
   executions without a report, including runs without usage. `missing_model_identity` still
   counts missing **configured** model identity. Old unmeasured runs remain unknown; analysis
   does not backfill logs. The console renders unknown identities as “Unknown”.
-  This recording adds columns to `activation_usage` and `summary_runs`; there is no migration
-  for databases created by older code. Follow the schema-change procedure in
-  [development.md](development.md) before updating a firm.
+  A database created by older code is not upgraded; see
+  [Changing the schema](#changing-the-schema).
 - Timelines include overlapping executions. Open or interrupted intervals have uncertain ends, and
   observed concurrency may overstate overlap across host gaps. Clock anomalies produce unknown
   durations. Process exits do not prove task completion. Each work period includes its
@@ -1284,7 +1294,10 @@ for the copy and stops it again; a firm running under `firm start` is copied fro
 VM. The detached host remains available while a firm is stopped; close it from the console
 when you want to release its ports. Each export is
 verified and then replaces the previous one whole. Links that would point outside the export
-and special files are skipped and listed as `refused` in the manifest.
+and special files are skipped and listed as `refused` in the manifest. So is a later file or
+directory whose name differs from an earlier one only in case or Unicode normalization, such as
+`Makefile` after `makefile`, together with everything under it: on a case-insensitive host
+volume it would overwrite the earlier one.
 
 `firm discard-vms` keeps a finished run without its VMs. It requires what deletion requires,
 exports afresh, and only after the export verifies discards both VMs and every guest disk. Its
@@ -1319,8 +1332,8 @@ verified relocation the host updates the saved path; identity and runtime histor
 
 ## Inspecting a firm without providers
 
-The offline simulation dispatcher exercises the durable contracts without providers or a VM;
-it is for development and tests, not a sandbox. To inspect a persistent
+The runtime tests' offline simulation dispatcher (`packages/firm-runtime/tests/simulation_support.py`)
+exercises the durable contracts without providers or a VM; it is not a sandbox. To inspect a persistent
 stopped firm, create a mandate file and this minimal configuration — `staffing = false` is
 required, since staffing defaults otherwise demand a provider-backed founder profile:
 
@@ -1343,6 +1356,20 @@ uv run firm status firms/example
 Initialization is repeatable with identical inputs and creates only the founder, in a stopped firm.
 Owner mail queues work without starting execution. `firm_id` and role slugs use lowercase letters,
 digits, underscores and hyphens.
+
+## Changing the schema
+
+The firm database's tables, indexes and views are defined in
+`packages/firm-runtime/src/firm_runtime/schema.py`. `Store` runs every script there, each
+`CREATE ... IF NOT EXISTS`, whenever it opens a database, so a new table, index or view appears
+in an existing firm, but a change to one that already exists, such as an added column, does not.
+Firm is in development and allows breaking changes ([AGENTS.md](../AGENTS.md)):
+
+1. Change the DDL in `schema.py` and the code that reads and writes it in the same change.
+2. Add no migration, version marker or fallback for databases made by older code.
+3. Test against fresh state: the tests build new databases, and a live check uses a new
+   disposable firm (`firm init`), not one created before the change.
+4. To read an older firm the current code cannot open, use the code it was made with.
 
 ## Experimental AGY configuration
 

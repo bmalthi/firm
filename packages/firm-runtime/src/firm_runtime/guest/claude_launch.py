@@ -9,7 +9,6 @@ import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import UUID
 
 try:  # The host imports this module; the sandbox runs it beside its staged helper.
     from . import guest_support
@@ -18,12 +17,8 @@ except ImportError:
         **runpy.run_path(str(Path(__file__).with_name("guest-support")))
     )
 
-
-def _absolute(name: str) -> Path:
-    value = os.environ.get(name, "")
-    if not value.startswith("/"):
-        raise ValueError(f"{name} must be an absolute path")
-    return Path(value)
+_absolute = guest_support.absolute_env_path
+_uuid = guest_support.runtime_session_uuid
 
 
 # The sandbox entrypoint supplies FIRM_CREDENTIALS_DIR; the runtime supplies the
@@ -38,16 +33,6 @@ def _auth_source() -> Path:
 
 def _session_root() -> Path:
     return _absolute("FIRM_PRIVATE_HOME") / ".firm" / "claude-sessions"
-
-
-def _uuid(value: str) -> str:
-    try:
-        parsed = UUID(value)
-    except (TypeError, ValueError):
-        raise ValueError("runtime session must be a UUID") from None
-    if str(parsed) != value:
-        raise ValueError("runtime session must be a canonical UUID")
-    return value
 
 
 def _prepare_home(runtime_session_id: str) -> None:
@@ -86,13 +71,7 @@ def _begin_activation(url: str, token: str) -> bool:
 
 def main() -> int:
     try:
-        command = json.loads(os.environ["FIRM_CLAUDE_ARGV"])
-        if (
-            not isinstance(command, list)
-            or not command
-            or not all(isinstance(arg, str) and "\0" not in arg for arg in command)
-        ):
-            raise ValueError("invalid Claude command")
+        command = guest_support.launch_command("FIRM_CLAUDE_ARGV", "invalid Claude command")
         _prepare_home(os.environ["FIRM_RUNTIME_SESSION_ID"])
         _prepare_auth(os.environ["FIRM_CLAUDE_AUTH_KIND"])
         if os.environ.get("FIRM_SUMMARY_RUN") == "1":
@@ -114,12 +93,7 @@ def main() -> int:
         if not _begin_activation(os.environ["FIRM_ACTIVATION_START_URL"], token):
             return 70
         if llm_url := os.environ.pop("FIRM_LLM_URL", None):
-            runpy.run_path(str(_auth_source().parent / "llm-cli"))["install_shims"](
-                _absolute("FIRM_STATE_DIR"),
-                _absolute("FIRM_CREDENTIALS_DIR"),
-                _absolute("FIRM_PRIVATE_HOME"),
-                llm_url,
-            )
+            guest_support.install_llm_shims(llm_url)
 
         # The selected account token is the only provider credential source.
         for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"):

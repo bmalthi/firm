@@ -178,40 +178,6 @@ def private_directory(path: Path) -> None:
         raise RuntimeError(f"Unsafe host state directory: {path}")
 
 
-def _read_json(path: Path, *, limit: int = 4096) -> dict:
-    try:
-        value = read_private_json(path, limit=limit)
-    except UnsafePrivateFile:
-        raise RuntimeError(f"Unsafe host state record: {path}") from None
-    except FileNotFoundError:
-        raise
-    except (OSError, ValueError):
-        # An owner-owned record of mode 000 passes the checks and cannot be read.
-        raise RuntimeError(f"Invalid host state record: {path}") from None
-    if not isinstance(value, dict):
-        raise RuntimeError(f"Invalid host state record: {path}")
-    return value
-
-
-def _pid(path: Path) -> int | None:
-    try:
-        value = int(read_private_text(path, limit=32).strip())
-    except (FileNotFoundError, ValueError):
-        return None
-    return value if value > 1 else None
-
-
-def _link(link: Path, target: Path) -> None:
-    try:
-        info = link.lstat()
-    except FileNotFoundError:
-        link.symlink_to(target, target_is_directory=True)
-        return
-    if stat.S_ISLNK(info.st_mode) and os.readlink(link) == str(target):
-        return
-    raise RuntimeError(f"{link} must be an exact link to this firm's durable VM state")
-
-
 def _fcopyfile(source_fd: int, destination_fd: int) -> None:
     copy = ctypes.CDLL(None, use_errno=True).fcopyfile
     copy.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
@@ -220,7 +186,7 @@ def _fcopyfile(source_fd: int, destination_fd: int) -> None:
         raise OSError(error, os.strerror(error))
 
 
-def _copy_file(source, destination):
+def copy_file(source, destination):
     """Copy one regular file to the new path ``destination``, holes, mode and times kept.
 
     The copy is synced before it returns, so the caller may then remove the source.
@@ -245,7 +211,7 @@ def _copy_file(source, destination):
     return destination
 
 
-def _move_durably(source: Path, destination: Path) -> None:
+def move_durably(source: Path, destination: Path) -> None:
     """``os.replace(source, destination)``, kept to the same outcomes across volumes.
 
     Across volumes (``EXDEV``) a regular file replaces a missing or existing regular
@@ -282,7 +248,7 @@ def _move_durably(source: Path, destination: Path) -> None:
     if stat.S_ISREG(source_info.st_mode):
         staging = destination.parent / f".{destination.name}.{secrets.token_hex(8)}.new"
         try:
-            _copy_file(source, staging)
+            copy_file(source, staging)
             os.replace(staging, destination)
         except BaseException:
             staging.unlink(missing_ok=True)
@@ -293,7 +259,7 @@ def _move_durably(source: Path, destination: Path) -> None:
     staging = Path(tempfile.mkdtemp(dir=destination.parent, prefix=f".{destination.name}."))
     try:
         shutil.copytree(
-            source, staging, symlinks=True, copy_function=_copy_file, dirs_exist_ok=True
+            source, staging, symlinks=True, copy_function=copy_file, dirs_exist_ok=True
         )
         # rename(2) replaces an empty directory, so a destination that gained an entry
         # since the check above is refused here rather than overwritten.
@@ -317,12 +283,6 @@ def _sync_directory(path: Path) -> None:
             fcntl.fcntl(fd, full_fsync)
     finally:
         os.close(fd)
-
-
-def _transient_instance_entry(name: str) -> bool:
-    return name in {
-        "mnt", "sock", "ssh.config", "logs", "logs.previous", "logs.staging",
-    } or name.endswith((".log", ".pid", ".sock"))
 
 
 def remove_directory(parent: Path, name: str) -> None:

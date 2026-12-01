@@ -115,7 +115,11 @@ On macOS with Xcode selected, run every helper check from the repository root:
 for script in station-helper/tests/test-*.sh; do sh "$script"; done
 ```
 
-Each script runs one focused suite. `test-main.sh` serves the socket
+Each script runs one focused suite: it sources the shared `tests/suite.sh`, which makes a
+temporary build directory and compiles the suite's own source list, and then runs the
+result. `build.sh` and `test-station-helper.sh` compile every top-level `.swift` file, and
+`tools/tests/test_station_helper_suites.py` fails when a helper or test source is
+compiled by no suite. `test-main.sh` serves the socket
 protocol from a stand-in helper, `test-station-helper.sh` runs the lease lifecycle
 against a substitute process table, and `test-build.sh` checks a disposable build and
 the arguments `build.sh` refuses. `test_signing.py` checks `signing.py` against

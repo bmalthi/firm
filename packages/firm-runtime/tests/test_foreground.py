@@ -10,10 +10,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from runtime_test_support import local_runner
+from runtime_test_support import local_runner, make_runtime
 
 import firm_runtime.sandbox_dispatcher as sandbox_dispatcher
-from firm_runtime import foreground, guest_support
+from firm_runtime import foreground
 from firm_runtime.errors import FirmError
 from firm_runtime.foreground import (
     HostControl,
@@ -21,9 +21,9 @@ from firm_runtime.foreground import (
     console_announcement,
     drive_announcement,
 )
+from firm_runtime.guest import guest_support
 from firm_runtime.hosting import LocalServer
 from firm_runtime.notify import OwnerNotifier
-from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store
 from firm_sandbox import Config, Layout
 from firm_sandbox.file_server import FileServer
@@ -39,10 +39,8 @@ def test_stop_cancels_a_pending_resume_request():
 
 
 def _runtime(tmp_path, auth_file="/missing/codex-auth.json"):
-    runtime = Runtime(Store.scratch(tmp_path / "durable" / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test",
-        "Build useful things.",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 1,
             "staffing": False,
@@ -59,6 +57,7 @@ def _runtime(tmp_path, auth_file="/missing/codex-auth.json"):
                 }
             },
         },
+        store=Store.scratch(tmp_path / "durable" / "firm.sqlite3"),
     )
     return runtime
 
@@ -732,6 +731,8 @@ def test_local_server_bind_failure_reports_the_cause_and_closes_socket(monkeypat
     listener.close.assert_called_once_with()
 
 
+# The launcher leaves its host running on purpose and drops the Popen, so Python warns.
+@pytest.mark.filterwarnings("ignore:subprocess .* is still running:ResourceWarning")
 def test_detached_launcher_returns_reconnects_and_keeps_child_output_alive(tmp_path, monkeypatch):
     directory = tmp_path / "detached-firm"
     directory.mkdir()

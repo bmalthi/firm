@@ -4,6 +4,7 @@ import urllib.error
 from copy import deepcopy
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime import claude_subscription, codex_subscription, quota_observer, subscription_http
 from firm_runtime.claude_subscription import poll_subscription as claude_quota
@@ -360,14 +361,10 @@ def test_observer_keeps_last_reading_on_failure_and_expires_windows(provider):
 
 
 def test_observer_cannot_change_admission_observations(tmp_path):
-    from firm_runtime.runtime import Runtime
-    from firm_runtime.store import Store
-
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "quota-test",
-        "Work",
+    runtime = make_runtime(
+        tmp_path,
         {"max_active": 1, "staffing": False, "founder_profile": "p", "profiles": {"p": {}}},
+        name="quota-test", mandate="Work",
     )
     with runtime.store.read() as db:
         before = list(db.iterdump())
@@ -511,14 +508,10 @@ def test_codex_api_key_is_not_sent_to_subscription_endpoint(tmp_path, monkeypatc
 
 
 def test_provider_polling_failure_is_isolated_and_never_changes_admission(tmp_path):
-    from firm_runtime.runtime import Runtime
-    from firm_runtime.store import Store
-
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "quota-test",
-        "Work",
+    runtime = make_runtime(
+        tmp_path,
         {"max_active": 1, "staffing": False, "founder_profile": "p", "profiles": {"p": {}}},
+        name="quota-test", mandate="Work",
     )
     with runtime.store.read() as db:
         before = list(db.iterdump())

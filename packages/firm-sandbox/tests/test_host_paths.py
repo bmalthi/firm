@@ -11,11 +11,10 @@ import pytest
 from firm_sandbox import host_paths
 from firm_sandbox.host_paths import (
     UnsafePrivateFile,
-    _move_durably,
-    _pid,
     atomic_write_bytes,
     atomic_write_json,
     create_if_absent,
+    move_durably,
     private_directory,
     read_private_json,
     read_private_text,
@@ -108,15 +107,6 @@ def test_private_text_can_be_read_whole_past_the_default_limit(tmp_path: Path):
     with pytest.raises(UnsafePrivateFile, match="exceeds"):
         read_private_text(path)
     assert len(read_private_text(path, limit=None)) == host_paths.TEXT_FILE_LIMIT + 1
-
-
-def test_a_pid_file_that_is_a_link_is_no_evidence(tmp_path: Path):
-    target = tmp_path / "elsewhere"
-    target.write_text("4242\n")
-    assert _pid(target) == 4242
-    link = tmp_path / "ha.pid"
-    link.symlink_to(target)
-    assert _pid(link) is None
 
 
 def test_atomic_writes_are_owner_only_and_leave_no_staging(tmp_path: Path):
@@ -230,7 +220,7 @@ def test_a_directory_moves_across_volumes_into_a_missing_or_empty_destination(
     if existing:
         # mac_image.build_base_image creates and validates this empty directory first.
         destination.mkdir(mode=0o700, parents=True)
-    _move_durably(source, destination)
+    move_durably(source, destination)
     assert not source.exists()
     assert (destination / "lima.yaml").read_text() == "os: Darwin\n"
     assert (destination / "nested" / "basedisk").read_bytes() == b"base"
@@ -254,7 +244,7 @@ def test_a_directory_is_never_moved_over_an_occupied_destination(
         else:
             destination.chmod(0o777)
     with pytest.raises(RuntimeError, match="already exists"):
-        _move_durably(source, destination)
+        move_durably(source, destination)
     assert (source / "lima.yaml").read_text() == "os: Darwin\n"
     assert staging_left(tmp_path) == []
 
@@ -268,7 +258,7 @@ def test_a_file_moves_across_volumes_over_an_existing_regular_file(tmp_path: Pat
     destination = tmp_path / "durable" / "lima.yaml"
     destination.parent.mkdir()
     destination.write_text("old Lima metadata")
-    _move_durably(source, destination)
+    move_durably(source, destination)
     assert not source.exists()
     assert destination.read_text() == "new Lima metadata"
     assert destination.stat().st_mode & 0o777 == 0o644
@@ -280,7 +270,7 @@ def test_a_file_is_never_moved_over_a_directory(tmp_path: Path, cross_volume):
     source.write_text("metadata")
     (tmp_path / "durable").mkdir()
     with pytest.raises(RuntimeError, match="already exists"):
-        _move_durably(source, tmp_path / "durable")
+        move_durably(source, tmp_path / "durable")
     assert source.read_text() == "metadata"
 
 
@@ -296,7 +286,7 @@ def test_a_sparse_disk_stays_sparse_across_volumes(tmp_path: Path, cross_volume)
     if (source / "disk").stat().st_blocks * 512 >= size:
         pytest.skip("this volume does not keep sparse files")
     destination = tmp_path / "durable" / "instance"
-    _move_durably(source, destination)
+    move_durably(source, destination)
     disk = destination / "disk"
     assert disk.stat().st_size == size
     assert disk.stat().st_blocks * 512 < 16 * 1024 * 1024
@@ -336,7 +326,7 @@ def test_the_destination_directory_is_flushed_before_the_source_is_deleted(
     monkeypatch.setattr(host_paths.fcntl, "fcntl", fcntl)
     monkeypatch.setattr(host_paths.os, "fsync", fsync)
     descriptors = set(os.listdir("/dev/fd"))
-    _move_durably(source, destination)
+    move_durably(source, destination)
     assert flushed == [(destination.parent.stat().st_ino, True)]
     assert not source.exists()
     assert set(os.listdir("/dev/fd")) == descriptors
@@ -359,7 +349,7 @@ def test_a_failed_copy_closes_its_descriptors_and_leaves_the_source_whole(
     descriptors = set(os.listdir("/dev/fd"))
     destination = tmp_path / "durable" / source.name
     with pytest.raises(OSError):
-        _move_durably(source, destination)
+        move_durably(source, destination)
     assert set(os.listdir("/dev/fd")) == descriptors
     assert source.exists() and not destination.exists()
     assert staging_left(destination.parent) == []

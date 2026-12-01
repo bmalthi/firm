@@ -12,14 +12,13 @@ from .errors import FirmError
 from .inbox_context import overview as context_overview
 from .prompt_resources import render
 from .response_limits import CONTROL_RESERVE_BYTES, DETAIL_RESULT_BYTES, LIST_RESULT_BYTES
-from .store import OPERATIONS, ORDINARY_PRIORITY, OWNER, OWNER_PRIORITY, Store, encoded
-from .summaries import (
+from .store import OPERATIONS, ORDINARY_PRIORITY, OWNER, OWNER_PRIORITY, Store, encoded, utc_iso
+from .summaries import SummaryService
+from .summary_context import (
     MAX_CONTEXT_BYTES,
     MAX_CONTEXT_MESSAGES,
     ContextSnapshot,
-    SummaryService,
     select_context,
-    utc_iso,
 )
 from .workspaces import sandbox_role_id
 
@@ -36,77 +35,6 @@ DISPOSITION_BATCH = 500
 MAX_CONTINUATION_DEPTH = 5
 NO_RECIPIENT = "no active or paused role at that address"
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS message_sequence (
-    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-    sequence INTEGER NOT NULL DEFAULT 0 CHECK(sequence>=0)
-);
-INSERT OR IGNORE INTO message_sequence VALUES(1,0);
-CREATE TABLE IF NOT EXISTS conversations (
-    conversation_id TEXT PRIMARY KEY,
-    sequence INTEGER NOT NULL UNIQUE,
-    audience_key TEXT NOT NULL,
-    subject TEXT,
-    audience_json TEXT NOT NULL,
-    continues TEXT REFERENCES conversations(conversation_id),
-    created_at REAL NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS no_subject_audience
-    ON conversations(audience_key) WHERE subject IS NULL;
-CREATE TABLE IF NOT EXISTS messages (
-    message_id TEXT PRIMARY KEY,
-    sequence INTEGER NOT NULL UNIQUE,
-    conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id),
-    author_id TEXT NOT NULL,
-    author_address TEXT NOT NULL,
-    author_identity TEXT NOT NULL,
-    recipients_json TEXT NOT NULL,
-    participants_json TEXT NOT NULL,
-    subject TEXT,
-    body TEXT NOT NULL,
-    attachments_json TEXT NOT NULL DEFAULT '[]',
-    summary TEXT,
-    created_at REAL NOT NULL,
-    reply_to TEXT REFERENCES messages(message_id),
-    regarding_kind TEXT CHECK(regarding_kind IN ('incident','request')),
-    regarding_id TEXT,
-    CHECK((regarding_kind IS NULL) = (regarding_id IS NULL))
-);
-CREATE INDEX IF NOT EXISTS messages_by_conversation ON messages(conversation_id, sequence);
-CREATE TABLE IF NOT EXISTS message_deliveries (
-    message_id TEXT NOT NULL REFERENCES messages(message_id),
-    employee_id TEXT NOT NULL,
-    disposition TEXT NOT NULL DEFAULT 'pending'
-        CHECK(disposition IN ('pending','read','dismissed','undeliverable')),
-    disposition_at REAL,
-    read_sequence INTEGER,
-    read_activation_id TEXT REFERENCES activations(activation_id),
-    failure_reason TEXT,
-    action_required INTEGER NOT NULL DEFAULT 1 CHECK(action_required IN (0, 1)),
-    scheduling_priority INTEGER NOT NULL DEFAULT 0,
-    scheduling_ready_at REAL,
-    PRIMARY KEY(message_id, employee_id)
-);
-CREATE TABLE IF NOT EXISTS message_read_sequence (
-    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-    sequence INTEGER NOT NULL DEFAULT 0 CHECK(sequence>=0)
-);
-INSERT OR IGNORE INTO message_read_sequence VALUES(1,0);
-CREATE INDEX IF NOT EXISTS pending_mail
-    ON message_deliveries(employee_id, disposition, message_id);
-CREATE INDEX IF NOT EXISTS delivery_scheduling
-    ON message_deliveries(employee_id, scheduling_ready_at)
-    WHERE disposition='pending' AND scheduling_ready_at IS NOT NULL;
-CREATE INDEX IF NOT EXISTS reads_by_activation
-    ON message_deliveries(read_activation_id, disposition_at);
-CREATE TABLE IF NOT EXISTS delivery_bounces (
-    original_message_id TEXT NOT NULL REFERENCES messages(message_id),
-    recipient_id TEXT NOT NULL,
-    bounce_message_id TEXT NOT NULL REFERENCES messages(message_id),
-    PRIMARY KEY(original_message_id, recipient_id)
-);
-"""
-
 
 def _base36(value: int) -> str:
     alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
@@ -119,6 +47,38 @@ def _base36(value: int) -> str:
 
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _message_envelope(
+    *,
+    message_id: str,
+    conversation_id: str,
+    author: dict[str, str],
+    recipients: list[dict],
+    participants: list[dict],
+    subject: str | None,
+    body: str,
+    attachments: list[dict],
+    created_at: float,
+    reply_to: str | None,
+    summary: str | None,
+) -> dict:
+    """A message's envelope; Messaging.envelope and _accept's size check both build it."""
+    envelope = {
+        "message_id": message_id,
+        "conversation_id": conversation_id,
+        "author": author,
+        "recipients": recipients,
+        "participants": participants,
+        "subject": subject,
+        "body": body,
+        "attachments": attachments,
+        "created_at": created_at,
+        "reply_to": reply_to,
+    }
+    if summary is not None:
+        envelope["summary"] = summary
+    return envelope
 
 
 def _identity(role: dict[str, Any]) -> dict[str, str]:
@@ -552,6 +512,14 @@ class Messaging:
                 "reader_id": actor_id,
                 "participants": [p for p in audience if p["employee_id"] != actor_id]}
 
+    @classmethod
+    def _read_result(cls, source, audience, actor_id, *, marked_read, remaining, reread,
+                     sent_by_you):
+        """A read result before its messages; read and _accept's size check both build it."""
+        return {**cls._reading_base(source, audience, actor_id),
+                "status": "read", "marked_read": marked_read, "remaining": remaining,
+                "reread": reread, "sent_by_you": sent_by_you}
+
     def read(self, actor_id: str, message_id: str, summarize: bool = False, *,
              activation_id: str | None = None, session_id: str | None = None) -> dict:
         if not isinstance(summarize, bool):
@@ -562,9 +530,9 @@ class Messaging:
                 self._activation(db, actor_id, activation_id)
             source, _, audience = self._thread(db, actor_id, message_id)
             rows = self._unread(db, actor_id, source)
-            result = {**self._reading_base(source, audience, actor_id),
-                      "status": "read", "marked_read": [], "remaining": len(rows),
-                      "reread": not rows, "sent_by_you": source["author_id"] == actor_id}
+            result = self._read_result(source, audience, actor_id, marked_read=[],
+                                       remaining=len(rows), reread=not rows,
+                                       sent_by_you=source["author_id"] == actor_id)
             if not summarize:
                 selected = []
                 for row in rows[:MAX_SELECTION] if rows else [source]:
@@ -856,26 +824,24 @@ class Messaging:
                              for person in accepted] + [
             {**failure, "status": "failed"} for failure in failed
         ]
-        candidate = {
-            "message_id": message_id,
-            "conversation_id": conversation_id,
-            "author": author,
-            "recipients": recipient_records,
-            "participants": participants,
-            "subject": subject,
-            "body": body,
-            "attachments": attached,
-            "created_at": self.store.clock(),
-            "reply_to": reply_to,
-        }
-        if summary is not None:
-            candidate["summary"] = summary
+        candidate = _message_envelope(
+            message_id=message_id,
+            conversation_id=conversation_id,
+            author=author,
+            recipients=recipient_records,
+            participants=participants,
+            subject=subject,
+            body=body,
+            attachments=attached,
+            created_at=self.store.clock(),
+            reply_to=reply_to,
+            summary=summary,
+        )
         self._check_budget(
-            {**self._reading_base(
+            {**self._read_result(
                 candidate, json.loads(self._conversation_row(db, conversation_id)["audience_json"]),
-                "",
-            ), "status": "read", "messages": [candidate], "marked_read": [message_id],
-             "remaining": 0, "reread": False, "sent_by_you": False},
+                "", marked_read=[message_id], remaining=0, reread=False, sent_by_you=False,
+            ), "messages": [candidate]},
             MAX_RESULT_BYTES,
             "message envelope",
         )
@@ -948,25 +914,23 @@ class Messaging:
     @staticmethod
     def envelope(row: sqlite3.Row) -> dict:
         """Serialize a message row without reading or changing runtime state."""
-        envelope = {
-            "message_id": row["message_id"],
-            "conversation_id": row["conversation_id"],
-            "author": {
+        return _message_envelope(
+            message_id=row["message_id"],
+            conversation_id=row["conversation_id"],
+            author={
                 "employee_id": row["author_id"],
                 "address": row["author_address"],
                 "identity": row["author_identity"],
             },
-            "recipients": json.loads(row["recipients_json"]),
-            "participants": json.loads(row["participants_json"]),
-            "subject": row["subject"],
-            "body": row["body"],
-            "attachments": json.loads(row["attachments_json"]),
-            "created_at": row["created_at"],
-            "reply_to": row["reply_to"],
-        }
-        if row["summary"] is not None:
-            envelope["summary"] = row["summary"]
-        return envelope
+            recipients=json.loads(row["recipients_json"]),
+            participants=json.loads(row["participants_json"]),
+            subject=row["subject"],
+            body=row["body"],
+            attachments=json.loads(row["attachments_json"]),
+            created_at=row["created_at"],
+            reply_to=row["reply_to"],
+            summary=row["summary"],
+        )
 
     def _attachments(self, actor_id: str, attachments: list | None) -> list[dict[str, str]]:
         supplied = [] if attachments is None else attachments

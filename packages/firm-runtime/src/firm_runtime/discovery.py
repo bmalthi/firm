@@ -261,15 +261,7 @@ class Discovery:
             raise FirmError("section must be all, profile, or mandate")
         with self.store.read() as db:
             self.store.require_actor(db, actor_id)
-            if address is not None:
-                row = db.execute(
-                    "SELECT * FROM roles WHERE address=? AND employment!='retired'", (address,)
-                ).fetchone()
-                if row is None:
-                    raise FirmError("unknown current role address")
-                role = dict(row)
-            else:
-                role = self.store.role(db, employee_id or "")
+            role = self._target_role(db, address, employee_id)
             mandate = self._mandate(db, role["employee_id"])
             snapshot = self._source_snapshot(role, mandate)
             expected = {
@@ -290,48 +282,15 @@ class Discovery:
             selected = ["profile", "mandate"] if section == "all" else [section]
             if not 0 <= source_index < len(selected) or offset < 0:
                 raise FirmError("invalid discovery continuation position")
-            profile_status = role["public_profile_status"]
-            sources = {
-                "profile": {
-                    "status": profile_status,
-                    "author_id": role["employee_id"],
-                    "digest": role["public_profile_digest"],
-                    "body": role["public_profile"] if profile_status == "available" else "",
-                    "label": "last_recorded" if role["employment"] == "retired" else "current",
-                },
-                "mandate": {
-                    "status": mandate["status"],
-                    "author_id": mandate["author_id"],
-                    "revision": mandate["revision"],
-                    "digest": _digest(mandate["body"])
-                    if mandate["status"] == "available"
-                    else None,
-                    "body": mandate["body"],
-                    "label": "last_recorded" if role["employment"] == "retired" else "current",
-                },
-            }
+            sources = self._role_sources(role, mandate)
             if offset > len(sources[selected[source_index]]["body"]):
                 raise FirmError("invalid discovery continuation position")
 
-            direct_reports = db.execute(
-                "SELECT COUNT(*) FROM roles WHERE manager_id=? AND employment!='retired'",
-                (role["employee_id"],),
-            ).fetchone()[0]
-            base = {
-                "role": compact_role(self.store, db, role),
-                "direct_report_count": direct_reports,
-                "tree": f'org_tree(root="{role["address"]}", depth=1)',
-                "workspace": (
-                    self._workspace(db, actor_id, role, activation_id)
-                    if activation_id is not None
-                    else {"status": "owner_console_inspection"}
-                ),
-                "selection": section,
-            }
+            base = self._role_base(db, actor_id, role, activation_id, section)
 
             shown: dict[str, dict] = {}
 
-            def render(next_position: tuple[int, int] | None) -> dict:
+            def page(next_position: tuple[int, int] | None) -> dict:
                 result = {**base, "documents": shown, "complete": next_position is None}
                 if next_position is None:
                     result["continuation"] = None
@@ -354,7 +313,7 @@ class Discovery:
                 if source["status"] != "available":
                     shown[name] = {**metadata, "text": "", "character_end": 0, "complete": True}
                     if (
-                        _bytes(render((index + 1, 0) if index + 1 < len(selected) else None))
+                        _bytes(page((index + 1, 0) if index + 1 < len(selected) else None))
                         > MAX_DISCOVERY_BYTES
                     ):
                         raise FirmError("role metadata exceeds the discovery response budget")
@@ -368,30 +327,17 @@ class Discovery:
                 }
                 shown[name] = complete_doc
                 next_position = (index + 1, 0) if index + 1 < len(selected) else None
-                if _bytes(render(next_position)) <= MAX_DISCOVERY_BYTES:
+                if _bytes(page(next_position)) <= MAX_DISCOVERY_BYTES:
                     continue
 
-                low, high = 0, len(body) - start
-                while low < high:
-                    amount = (low + high + 1) // 2
-                    end = start + amount
-                    shown[name] = {
-                        **metadata,
-                        "text": body[start:end],
-                        "character_end": end,
-                        "complete": False,
-                    }
-                    if _bytes(render((index, end))) <= MAX_DISCOVERY_BYTES:
-                        low = amount
-                    else:
-                        high = amount - 1
+                low = self._longest_fit(shown, name, metadata, body, start, index, page)
                 if low == 0:
                     # A completed earlier document can legitimately consume the rest of
                     # this page. Advance to the next selected document without requiring
                     # its metadata and first character to fit on the prior page.
                     shown.pop(name)
                     if index > source_index:
-                        return render((index, start))
+                        return page((index, start))
                     raise FirmError("role metadata exceeds the discovery response budget")
                 end = start + low
                 shown[name] = {
@@ -400,11 +346,95 @@ class Discovery:
                     "character_end": end,
                     "complete": False,
                 }
-                return render((index, end))
-            result = render(None)
+                return page((index, end))
+            result = page(None)
             if _bytes(result) > MAX_DISCOVERY_BYTES:
                 raise FirmError("role metadata exceeds the discovery response budget")
             return result
+
+    def _target_role(
+        self, db: sqlite3.Connection, address: str | None, employee_id: str | None
+    ) -> dict:
+        """The current role at an address, or any role by employee ID."""
+        if address is not None:
+            row = db.execute(
+                "SELECT * FROM roles WHERE address=? AND employment!='retired'", (address,)
+            ).fetchone()
+            if row is None:
+                raise FirmError("unknown current role address")
+            return dict(row)
+        return self.store.role(db, employee_id or "")
+
+    @staticmethod
+    def _role_sources(role: dict, mandate: dict) -> dict:
+        """The role's public profile and mandate as pageable documents."""
+        profile_status = role["public_profile_status"]
+        return {
+            "profile": {
+                "status": profile_status,
+                "author_id": role["employee_id"],
+                "digest": role["public_profile_digest"],
+                "body": role["public_profile"] if profile_status == "available" else "",
+                "label": "last_recorded" if role["employment"] == "retired" else "current",
+            },
+            "mandate": {
+                "status": mandate["status"],
+                "author_id": mandate["author_id"],
+                "revision": mandate["revision"],
+                "digest": _digest(mandate["body"])
+                if mandate["status"] == "available"
+                else None,
+                "body": mandate["body"],
+                "label": "last_recorded" if role["employment"] == "retired" else "current",
+            },
+        }
+
+    def _role_base(
+        self,
+        db: sqlite3.Connection,
+        actor_id: str,
+        role: dict,
+        activation_id: str | None,
+        section: str,
+    ) -> dict:
+        """The fields every page of a role view repeats: the role, its reports and workspace."""
+        direct_reports = db.execute(
+            "SELECT COUNT(*) FROM roles WHERE manager_id=? AND employment!='retired'",
+            (role["employee_id"],),
+        ).fetchone()[0]
+        return {
+            "role": compact_role(self.store, db, role),
+            "direct_report_count": direct_reports,
+            "tree": f'org_tree(root="{role["address"]}", depth=1)',
+            "workspace": (
+                self._workspace(db, actor_id, role, activation_id)
+                if activation_id is not None
+                else {"status": "owner_console_inspection"}
+            ),
+            "selection": section,
+        }
+
+    @staticmethod
+    def _longest_fit(shown, name, metadata, body, start, index, page) -> int:
+        """Binary-search the most characters of a document that fit the page budget.
+
+        Leaves the last probe in ``shown[name]``; the caller replaces or removes it.
+        """
+        low, high = 0, len(body) - start
+        while low < high:
+            amount = (low + high + 1) // 2
+            end = start + amount
+            shown[name] = {
+                **metadata,
+                "text": body[start:end],
+                "character_end": end,
+                "complete": False,
+            }
+            if _bytes(page((index, end))) <= MAX_DISCOVERY_BYTES:
+                low = amount
+            else:
+                high = amount - 1
+        return low
 
     def _search_roles(self, db: sqlite3.Connection) -> list[_SearchRole]:
         return [

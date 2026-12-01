@@ -547,6 +547,29 @@ def test_full_read_uses_detail_byte_budget(mailroom, monkeypatch):
     assert len(encoded(result).encode()) <= 2800
 
 
+def test_send_budget_measures_the_envelope_and_read_result_a_reader_gets(mailroom, monkeypatch):
+    _, mail, founder, (alice, *_), _ = mailroom
+    checked = []
+    check = Messaging._check_budget
+
+    def capture(value, limit, label):
+        if label == "message envelope":
+            checked.append(value)
+        return check(value, limit, label)
+
+    monkeypatch.setattr(Messaging, "_check_budget", staticmethod(capture))
+    sent = mail.send(founder, [alice], [], "Body", subject="Plan", request_id="budget")
+    (estimate,) = checked
+    result = mail.read(alice, sent["message_id"])
+    assert estimate["messages"] == result["messages"]
+    assert set(estimate) == set(result)
+    # The estimate reads as nobody, so it keeps every participant the reader would drop.
+    assert {k: v for k, v in estimate.items() if k not in {"reader_id", "participants"}} == {
+        k: v for k, v in result.items() if k not in {"reader_id", "participants"}
+    }
+    assert all(p in estimate["participants"] for p in result["participants"])
+
+
 def test_summary_reads_only_covered_messages_and_reread_is_newest_first(mailroom, monkeypatch):
     import firm_runtime.messaging as module
     store, mail, founder, (alice, *_), _ = mailroom

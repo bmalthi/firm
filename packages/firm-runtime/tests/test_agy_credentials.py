@@ -227,7 +227,7 @@ def test_bad_profile_paths_raise_safe_setup_errors(path):
 def test_guest_mirror_delivers_only_native_access_file(tmp_path, monkeypatch):
     import io
 
-    from firm_runtime import credential_mirror
+    from firm_runtime.guest import credential_mirror
 
     snapshot = guest_credentials("agy", json.dumps(bundle()))
 

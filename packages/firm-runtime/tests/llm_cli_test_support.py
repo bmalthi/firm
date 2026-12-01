@@ -20,9 +20,9 @@ from unittest import mock
 
 import httpx
 import pytest
-from runtime_test_support import agy_account
+from runtime_test_support import agy_account, make_runtime
 
-from firm_runtime import credential_mirror, guest_support, llm_cli
+from firm_runtime.guest import credential_mirror, guest_support, llm_cli
 from firm_runtime.mcp_http import build_http_app
 from firm_runtime.prompt_resources import prompt
 from firm_runtime.runtime import Runtime
@@ -188,8 +188,7 @@ def llm_runtime(tmp_path: Path, *, max_active: int = 2, llm_config: dict | None 
         config["llm"] = llm_config
 
     store = Store.scratch(tmp_path / "firm.sqlite3")
-    runtime = Runtime(store)
-    runtime.lifecycle.initialize("test", "Build reliable software.", config)
+    runtime = make_runtime(tmp_path, config, mandate="Build reliable software.", store=store)
     runtime.start()
     founder = runtime.admit()
     assert founder is not None

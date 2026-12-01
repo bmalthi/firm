@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from firm_runtime import guest_support
+from firm_runtime.guest import guest_support
 
 
 def test_codex_rollout_reader_skips_hostile_lines(tmp_path):

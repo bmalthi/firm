@@ -3,13 +3,13 @@ from string import Template
 from uuid import uuid4
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime import prompt_resources
+from firm_runtime.prompt_assembly import render_invocation, standing
 from firm_runtime.prompt_resources import prompt
-from firm_runtime.provider_contract import ProviderUsage
-from firm_runtime.provider_support import render_invocation, standing
-from firm_runtime.runtime import Invocation, Runtime
-from firm_runtime.store import OWNER, Store, encoded
+from firm_runtime.provider_contract import Invocation, ProviderUsage
+from firm_runtime.store import OWNER, encoded
 from firm_runtime.telemetry import handoff_checklist
 
 
@@ -34,7 +34,7 @@ def marked_prompts(monkeypatch):
 
     # Patch the resource reader beneath render, retaining real substitution behavior.
     monkeypatch.setattr(prompt_resources, "prompt", marked)
-    monkeypatch.setattr("firm_runtime.provider_support.prompt", marked)
+    monkeypatch.setattr("firm_runtime.prompt_assembly.prompt", marked)
     prompt_resources._group.cache_clear()
     try:
         yield (
@@ -299,11 +299,10 @@ def test_temporary_appointment_is_actionable_and_provider_neutral(marked_prompts
 
 @pytest.mark.parametrize("pressure", [False, True])
 def test_drain_delivers_complete_handoff_once_even_without_measured_context(tmp_path, pressure):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test",
-        "PURPOSE",
+    runtime = make_runtime(
+        tmp_path,
         {"max_active": 1, "staffing": False, "founder_profile": "test", "profiles": {"test": {}}},
+        mandate="PURPOSE",
     )
     runtime.start()
     invocation = runtime.admit()

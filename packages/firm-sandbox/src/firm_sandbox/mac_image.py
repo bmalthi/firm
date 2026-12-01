@@ -40,7 +40,7 @@ import yaml
 
 from .commands import Commands, lima_status, mac_sudo_command, parse_lima_list
 from .guest_control import lifecycle, save
-from .host_paths import TEMP_PARENT, _move_durably, private_directory, remove_directory
+from .host_paths import TEMP_PARENT, move_durably, private_directory, remove_directory
 from .mac_station import ASSETS, DIRTY_MARKER, station_locks
 from .mac_vm import (
     CONTROL_USER,
@@ -596,7 +596,7 @@ def build_base_image(
     workspace = Path(tempfile.mkdtemp(prefix="image-", dir=WORKSPACE_PARENT))
     try:
         manifest = _build_base_image(workspace, recipe, uv_binary=uv_binary)
-        _move_durably(workspace, destination)
+        move_durably(workspace, destination)
     except BaseException as exc:
         if _discard_workspace(workspace):
             outcome = "its build VM was stopped and removed"

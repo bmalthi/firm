@@ -1,8 +1,6 @@
 import Darwin
 import Foundation
 
-enum HelperError: Error { case invalid(String); case unavailable(String) }
-
 func rejects(_ body: () throws -> Void) {
   do { try body(); fatalError("expected rejection") } catch {}
 }

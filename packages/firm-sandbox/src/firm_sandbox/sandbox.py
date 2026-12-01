@@ -15,6 +15,7 @@ from .commands import VMStateError
 from .egress_proxy import BASELINE_HOSTS, PROVIDER_BASELINE_HOSTS
 from .events import Events
 from .file_grants import TREE
+from .file_server import SERVER_PORT, FileServer
 from .firm_paths import validate_firm_directories
 from .guest_control import (
     MAX_FILE,
@@ -36,6 +37,7 @@ from .identity import ensure_runtime_id, load_runtime_id
 from .linux_vm import LinuxVM
 from .locking import lifecycle_locked, locked
 from .log_pagination import PAGE_BYTES, pages
+from .mac_station import MacStation, lease_identifier, lease_ssh_port, station_locks
 from .mac_vm import MacVM
 from .models import Config, Layout, Run, RunSpec, VMSettings, host_entries, identifier
 from .resources import host_sample, vm_process
@@ -140,8 +142,7 @@ class Sandbox:
     @property
     def file_server(self):
         if self._file_server is None:
-            from .file_server import SERVER_PORT, FileServer
-            from .tunnel import Tunnel
+            from .tunnel import Tunnel  # noqa: PLC0415 - tests patch tunnel.Tunnel
 
             def mac_forward(port, vm):
                 return Tunnel(
@@ -189,8 +190,6 @@ class Sandbox:
         if type(station) is not int or station not in self.mac.stations:
             raise ValueError(f"This firm has no Mac station {station}")
         if station not in self._mac_stations:
-            from .mac_station import MacStation
-
             # Two first uses racing keep one object, and with it one held lease.
             return self._mac_stations.setdefault(
                 station,
@@ -204,8 +203,6 @@ class Sandbox:
 
     def _station_locks(self, *, skip_busy=False):
         """Hold all account locks before a whole-machine operation touches the Mac."""
-        from .mac_station import station_locks
-
         return station_locks(
             self.firm_locks, self.mac.stations if self.mac else (), skip_busy=skip_busy
         )
@@ -270,7 +267,7 @@ class Sandbox:
                 # file server opens its host and station forwards.
                 self.file_server.start()
                 if self._runtime_port is not None:
-                    from .tunnel import runtime_tunnel
+                    from .tunnel import runtime_tunnel  # noqa: PLC0415 - tests patch it
 
                     self._runtime_tunnel = runtime_tunnel(self.linux, self._runtime_port)
                     self._runtime_tunnel.start()
@@ -408,7 +405,7 @@ class Sandbox:
         if self._runtime_tunnel is None:
             if not record.exists():
                 return
-            from .tunnel import runtime_tunnel
+            from .tunnel import runtime_tunnel  # noqa: PLC0415 - tests patch tunnel.runtime_tunnel
 
             port = int(read_record(record)["forward"][1].split(":")[1])
             self._runtime_tunnel = runtime_tunnel(self.linux, port)
@@ -696,8 +693,7 @@ class Sandbox:
         Without a station the forward is the one the tunnel's own record holds, which
         is all that closing it needs once the Mac it led to may be gone.
         """
-        from .mac_station import lease_identifier, lease_ssh_port
-        from .tunnel import Tunnel
+        from .tunnel import Tunnel  # noqa: PLC0415 - tests patch tunnel.Tunnel
 
         name = f"mac-lease-{lease_identifier(lease_id)}"
         if station is None:
@@ -724,8 +720,6 @@ class Sandbox:
 
     def _close_recorded_lease_tunnel(self, lease_id):
         """Close a lease's tunnel by its own record; none was started if it has none."""
-        from .mac_station import lease_identifier
-
         if (self.linux.root / f"mac-lease-{lease_identifier(lease_id)}.json").exists():
             self._close_tunnel(self._lease_tunnel(lease_id))
 
@@ -751,7 +745,7 @@ class Sandbox:
         Linux guest controller as the role, create-only and 0600, under the role's
         credentials directory, and the returned ``key_path`` names it.
         """
-        from .mac_station import (
+        from .mac_station import (  # noqa: PLC0415 - tests patch mac_station.generate_key_pair
             HelperNotReady,
             StationBusy,
             StationDiskFull,

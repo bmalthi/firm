@@ -9,7 +9,7 @@ from . import analysis_common
 from .accounts import incident_resolution
 from .analysis_common import (
     COUNTERS,
-    _batches,
+    batches,
     duration,
     latency,
     measured,
@@ -48,6 +48,37 @@ def events(db, start, end, employee_id, cutoffs):
 
 
 def timeline(db, now, start, end, employee_id, cutoffs):
+    rows, peak, delays, measured_tallies = _activation_rows(
+        db, now, start, end, employee_id, cutoffs
+    )
+    journal = events(db, start, end, employee_id, cutoffs)
+    journal += _incident_events(db, now, start, end, employee_id, cutoffs)
+    llms = _llm_rows(db, now, start, end, employee_id, cutoffs)
+    return {
+        "rows": rows + llms + journal,
+        "activation_count": len(rows),
+        "llm_count": len(llms),
+        "peak_observed_concurrency": peak,
+        "launch_delay": latency(delays),
+        "work_period_contents": {
+            "tallied_work_periods": measured_tallies,
+            "eligible_work_periods": len(rows),
+            "semantics": "wake_reasons is the snapshot admission saw, not the role's own "
+            "reason for what it then did. tool_calls is what the provider's log shows the "
+            "period called, by name and count, with no arguments or results; an empty "
+            "tally is unmeasured as much as it is idle. operations counts the mutating "
+            "runtime operations the period asked for by name, which is exact but covers "
+            "only operations carrying a request id: peeks, discovery, desktop work and "
+            "everything inside the guest are not in it.",
+        },
+        "concurrency_limit": (
+            "Overlap of observed intervals; uncertain exits may overstate overlap."
+        ),
+    }
+
+
+def _activation_rows(db, now, start, end, employee_id, cutoffs):
+    """The window's work periods with their markers, and the peak overlap and launch delays."""
     rows = analysis_common.activations(db, start, end, employee_id, cutoffs, overlap=True)
     rows = [r for r in rows if r["finished_at"] is not None or now >= start]
     endpoints = Counter()
@@ -104,7 +135,12 @@ def timeline(db, now, start, end, employee_id, cutoffs):
     for at in sorted(endpoints):
         concurrent += endpoints[at]
         peak = max(peak, concurrent)
-    journal = events(db, start, end, employee_id, cutoffs)
+    return rows, peak, delays, measured_tallies
+
+
+def _incident_events(db, now, start, end, employee_id, cutoffs):
+    """Journal-shaped events for incidents opened or cleared in the window."""
+    journal = []
     # Incident rows retain opening and clearance, though extensions overwrite their deadline.
     for incident in db.execute(
         "SELECT incident_id,scope,dependency,kind,created_at,until_at,resolved_at,resolved_by "
@@ -135,6 +171,11 @@ def timeline(db, now, start, end, employee_id, cutoffs):
                         "evidence": {**dict(incident), **resolution},
                     }
                 )
+    return journal
+
+
+def _llm_rows(db, now, start, end, employee_id, cutoffs):
+    """The guest llm runs that overlap the window, with their outcome and duration."""
     llms = []
     for result in db.execute(
         "SELECT t.run_id,t.caller_activation_id,a.employee_id,t.started_at,"
@@ -162,36 +203,61 @@ def timeline(db, now, start, end, employee_id, cutoffs):
             ),
         )
         llms.append(llm)
-    return {
-        "rows": rows + llms + journal,
-        "activation_count": len(rows),
-        "llm_count": len(llms),
-        "peak_observed_concurrency": peak,
-        "launch_delay": latency(delays),
-        "work_period_contents": {
-            "tallied_work_periods": measured_tallies,
-            "eligible_work_periods": len(rows),
-            "semantics": "wake_reasons is the snapshot admission saw, not the role's own "
-            "reason for what it then did. tool_calls is what the provider's log shows the "
-            "period called, by name and count, with no arguments or results; an empty "
-            "tally is unmeasured as much as it is idle. operations counts the mutating "
-            "runtime operations the period asked for by name, which is exact but covers "
-            "only operations carrying a request id: peeks, discovery, desktop work and "
-            "everything inside the guest are not in it.",
-        },
-        "concurrency_limit": (
-            "Overlap of observed intervals; uncertain exits may overstate overlap."
-        ),
-    }
+    return llms
 
 
 def usage(db, now, start, end, employee_id, cutoffs):
+    executions = _role_executions(db, start, end, employee_id, cutoffs)
+    summaries, llms = _summary_runs(db, start, end, employee_id, cutoffs)
+    all_usage = executions + summaries + llms
+    rows = _dimension_rows(all_usage, llms)
+    tool_rows, tallies, by_tool, by_group = _tool_rows(db, executions)
+    rows += tool_rows
+    session_rows, firsts, session_ids = _session_rows(db, executions, employee_id, cutoffs)
+    rows += session_rows
+    journal = events(db, start, end, employee_id, cutoffs)
+    _overlay_journal(db, rows, journal)
+    return {
+        "rows": rows,
+        "totals": measured(all_usage),
+        "role_totals": measured(executions),
+        "summary_totals": measured(summaries),
+        "llm_totals": measured(llms),
+        "missing_model_identity": sum(r.get("model") is None for r in all_usage),
+        **model_resolution(all_usage),
+        "sessions_used": len(session_ids),
+        "sessions_first_admitted": sum(start <= firsts[s][0] < end for s in session_ids),
+        "sessions_first_started": sum(
+            firsts[s][1] is not None and start <= firsts[s][1] < end for s in firsts
+        ),
+        "temporary_periods_observed": sum(e["kind"] == "appointment.started" for e in journal),
+        "tool_calls": {
+            "calls": sum(totals["calls"] for totals in by_tool.values()),
+            "by_group": dict(by_group),
+            "tallied_executions": len(tallies),
+            "eligible_executions": len(executions),
+            "semantics": "Tool names and counts from each period's provider log, grouped "
+            "by MCP server so runtime work separates from building in the guest. Names "
+            "without arguments cannot tell a product build from a doc build. Periods with "
+            "no tally are unmeasured, not idle.",
+        },
+        "semantics": "Usage of executions admitted in this window, "
+        "measured through sampled_at. "
+        "Role, summary and llm totals are disjoint; totals count each execution once. "
+        "Role/model/workload rows regroup those same executions; llm rows give caller "
+        "attribution and are not additional usage. "
+        "Session counters are lifetime totals; cache/reasoning are overlapping breakdowns.",
+    }
+
+
+def _role_executions(db, start, end, employee_id, cutoffs):
+    """The window's role executions with their usage counters and bound account and model."""
     executions = analysis_common.activations(db, start, end, employee_id, cutoffs)
     usage = {}
     usage_cols = "SELECT activation_id,resolved_model," + ",".join(COUNTERS)
     if not executions:
         db.execute(usage_cols + " FROM activation_usage WHERE 0").fetchall()
-    for batch in _batches({row["activation_id"] for row in executions}):
+    for batch in batches({row["activation_id"] for row in executions}):
         placeholders = ",".join("?" for _ in batch)
         for r in db.execute(
             usage_cols + f" FROM activation_usage WHERE activation_id IN ({placeholders})",
@@ -199,7 +265,7 @@ def usage(db, now, start, end, employee_id, cutoffs):
         ):
             usage[r["activation_id"]] = dict(r)
     bindings = {}
-    for batch in _batches({row["session_id"] for row in executions if row["session_id"]}):
+    for batch in batches({row["session_id"] for row in executions if row["session_id"]}):
         placeholders = ",".join("?" for _ in batch)
         for r in db.execute(
             "SELECT session_id,provider,account_id,settings_json FROM execution_bindings "
@@ -216,6 +282,11 @@ def usage(db, now, start, end, employee_id, cutoffs):
             model=json.loads(binding.get("settings_json", "{}")).get("model"),
             workload="role",
         )
+    return executions
+
+
+def _summary_runs(db, start, end, employee_id, cutoffs):
+    """The window's summary and llm runs, filled in from their bound identity."""
     raw_runs = []
     if cutoffs["summary_runs"]:
         raw_runs = [
@@ -234,7 +305,7 @@ def usage(db, now, start, end, employee_id, cutoffs):
         ]
     identity = {}
     if cutoffs["analysis_events"] and raw_runs:
-        for batch in _batches({r["run_id"] for r in raw_runs}):
+        for batch in batches({r["run_id"] for r in raw_runs}):
             placeholders = ",".join("?" for _ in batch)
             for r in db.execute(
                 "SELECT summary_run_id,employee_id,payload_json FROM analysis_events "
@@ -262,7 +333,11 @@ def usage(db, now, start, end, employee_id, cutoffs):
         )
         if employee_id is None or row.get("employee_id") == employee_id:
             (llms if r["kind"] == "llm" else summaries).append(row)
-    all_usage = executions + summaries + llms
+    return summaries, llms
+
+
+def _dimension_rows(all_usage, llms):
+    """Usage grouped by role, model and workload, then one row per llm run."""
     groups = defaultdict(list)
     for row in all_usage:
         for dimension, value in (
@@ -298,13 +373,18 @@ def usage(db, now, start, end, employee_id, cutoffs):
         }
         for llm in llms
     ]
+    return rows
+
+
+def _tool_rows(db, executions):
+    """One row per tool the executions called, with the tallies and per-tool and per-group calls."""
     tallies = analysis_common.tool_calls(db, {r["activation_id"] for r in executions})
     by_tool = defaultdict(lambda: {"calls": 0, "executions": 0})
     for tally in tallies.values():
         for tool, calls in tally.items():
             by_tool[tool]["calls"] += calls
             by_tool[tool]["executions"] += 1
-    rows += [
+    rows = [
         {
             "id": "tool:" + tool,
             "type": "tool",
@@ -318,6 +398,12 @@ def usage(db, now, start, end, employee_id, cutoffs):
     by_group = Counter()
     for tool, totals in by_tool.items():
         by_group[tool_group(tool)] += totals["calls"]
+    return rows, tallies, by_tool, by_group
+
+
+def _session_rows(db, executions, employee_id, cutoffs):
+    """One row per conversation the executions used, with when each was first admitted."""
+    rows = []
     firsts = {
         r[0]: (r[1], r[2])
         for r in db.execute(
@@ -338,7 +424,7 @@ def usage(db, now, start, end, employee_id, cutoffs):
         "cumulative_output_tokens,cumulative_reasoning_output_tokens,native_compactions,"
         "observed_at,source FROM context_sessions"
     )
-    for batch in _batches(session_ids):
+    for batch in batches(session_ids):
         placeholders = ",".join("?" for _ in batch)
         for r in db.execute(
             session_cols + f" WHERE session_id IN ({placeholders})", batch
@@ -357,7 +443,11 @@ def usage(db, now, start, end, employee_id, cutoffs):
                 first_started_at=firsts[r["session_id"]][1],
             )
             rows.append(row)
-    journal = events(db, start, end, employee_id, cutoffs)
+    return rows, firsts, session_ids
+
+
+def _overlay_journal(db, rows, journal):
+    """Add the journal's threshold entries to session rows and appointment terms to role rows."""
     threshold_entries = Counter(
         e["evidence"].get("session_id")
         for e in journal
@@ -386,34 +476,3 @@ def usage(db, now, start, end, employee_id, cutoffs):
                     **terms,
                     "periods_in_window": periods_in_window[row["label"]],
                 }
-    return {
-        "rows": rows,
-        "totals": measured(all_usage),
-        "role_totals": measured(executions),
-        "summary_totals": measured(summaries),
-        "llm_totals": measured(llms),
-        "missing_model_identity": sum(r.get("model") is None for r in all_usage),
-        **model_resolution(all_usage),
-        "sessions_used": len(session_ids),
-        "sessions_first_admitted": sum(start <= firsts[s][0] < end for s in session_ids),
-        "sessions_first_started": sum(
-            firsts[s][1] is not None and start <= firsts[s][1] < end for s in firsts
-        ),
-        "temporary_periods_observed": sum(e["kind"] == "appointment.started" for e in journal),
-        "tool_calls": {
-            "calls": sum(totals["calls"] for totals in by_tool.values()),
-            "by_group": dict(by_group),
-            "tallied_executions": len(tallies),
-            "eligible_executions": len(executions),
-            "semantics": "Tool names and counts from each period's provider log, grouped "
-            "by MCP server so runtime work separates from building in the guest. Names "
-            "without arguments cannot tell a product build from a doc build. Periods with "
-            "no tally are unmeasured, not idle.",
-        },
-        "semantics": "Usage of executions admitted in this window, "
-        "measured through sampled_at. "
-        "Role, summary and llm totals are disjoint; totals count each execution once. "
-        "Role/model/workload rows regroup those same executions; llm rows give caller "
-        "attribution and are not additional usage. "
-        "Session counters are lifetime totals; cache/reasoning are overlapping breakdowns.",
-    }

@@ -46,7 +46,7 @@ def wake_reasons(snapshot):
     ]
 
 
-def _batches(values, size: int = 500):
+def batches(values, size: int = 500):
     items = sorted(values)
     for start in range(0, len(items), size):
         yield items[start : start + size]
@@ -147,7 +147,7 @@ def tool_calls(db, activation_ids):
     never include a work period that page cannot show.
     """
     tallies = defaultdict(dict)
-    for batch in _batches(activation_ids):
+    for batch in batches(activation_ids):
         placeholders = ",".join("?" for _ in batch)
         for row in db.execute(
             "SELECT activation_id,tool,calls FROM activation_tool_calls "
@@ -165,7 +165,7 @@ def operations(db, activation_ids):
     never read here; it also sees only operations that carry a request id.
     """
     counts = defaultdict(dict)
-    for batch in _batches(activation_ids):
+    for batch in batches(activation_ids):
         placeholders = ",".join("?" for _ in batch)
         for row in db.execute(
             "SELECT activation_id,operation,COUNT(*) AS calls FROM requests "

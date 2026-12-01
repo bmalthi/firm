@@ -112,7 +112,6 @@ def test_accounts_are_observable_without_exposing_credentials(tmp_path):
 def test_snapshot_account_recovery_paths_and_admissions(tmp_path, monkeypatch):
     from firm_runtime import accounts
 
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "credentials")
     custom = tmp_path / "custom-login.json"
     secret = "credential-contents-must-never-reach-the-console"
     custom.write_text(json.dumps({"token": secret}))
@@ -600,7 +599,7 @@ def test_snapshot_keeps_status_and_role_facts_on_same_commit(tmp_path, monkeypat
     )
     assert readiness["activity"] == "running"
     with writer.store.read() as db:
-        assert writer._activation(db, actor.activation_id)["state"] == "completed"
+        assert writer.activation(db, actor.activation_id)["state"] == "completed"
 
 
 def test_snapshot_reads_readiness_without_an_analysis_reader_snapshot(tmp_path, monkeypatch):

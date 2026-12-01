@@ -8,7 +8,7 @@ import os
 
 import pytest
 
-from firm_runtime import guest_support, llm_cli
+from firm_runtime.guest import guest_support, llm_cli
 
 
 def _refused(capsys, provider, args, fragment):

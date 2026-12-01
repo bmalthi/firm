@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import runpy
 import stat
 import tempfile
 import time
@@ -18,6 +19,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
+from uuid import UUID
 
 GATE_TIMEOUT = 10
 # AGY reads its token once at startup; generation must end before that token expires.
@@ -166,6 +168,47 @@ def write_atomic(path: Path, data: bytes, mode: int = 0o600) -> None:
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def absolute_env_path(name: str) -> Path:
+    """The absolute path in environment variable ``name``."""
+    value = os.environ.get(name, "")
+    if not value.startswith("/"):
+        raise ValueError(f"{name} must be an absolute path")
+    return Path(value)
+
+
+def runtime_session_uuid(value: str) -> str:
+    """``value``, which must be a canonical UUID."""
+    try:
+        parsed = UUID(value)
+    except (TypeError, ValueError):
+        raise ValueError("runtime session must be a UUID") from None
+    if str(parsed) != value:
+        raise ValueError("runtime session must be a canonical UUID")
+    return value
+
+
+def launch_command(variable: str, message: str) -> list[str]:
+    """The provider command list in JSON environment variable ``variable``."""
+    command = json.loads(os.environ[variable])
+    if (
+        not isinstance(command, list)
+        or not command
+        or not all(isinstance(arg, str) and "\0" not in arg for arg in command)
+    ):
+        raise ValueError(message)
+    return command
+
+
+def install_llm_shims(llm_url: str) -> None:
+    """Install the staged guest LLM CLI's shims for this role."""
+    runpy.run_path(str(absolute_env_path("FIRM_CREDENTIALS_DIR") / "llm-cli"))["install_shims"](
+        absolute_env_path("FIRM_STATE_DIR"),
+        absolute_env_path("FIRM_CREDENTIALS_DIR"),
+        absolute_env_path("FIRM_PRIVATE_HOME"),
+        llm_url,
+    )
 
 
 def emit_launch_failed(kind: str, code: str | None = None) -> None:

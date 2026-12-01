@@ -6,17 +6,17 @@ from uuid import uuid4
 
 import pytest
 from runtime_test_support import agy_account as account
+from runtime_test_support import make_runtime
 
 from firm_runtime.agy_provider import AgyProvider
 from firm_runtime.claude_provider import ClaudeProvider
 from firm_runtime.codex_provider import CodexProvider
-from firm_runtime.mcp_server import TOOL_DESCRIPTIONS
+from firm_runtime.prompt_assembly import _orientation, render_invocation, standing
 from firm_runtime.prompt_resources import prompt, render
-from firm_runtime.provider_contract import ProviderUsage, RoleLaunchRequest
-from firm_runtime.provider_support import _orientation, render_invocation, standing
+from firm_runtime.provider_contract import Invocation, ProviderUsage, RoleLaunchRequest
 from firm_runtime.role_output import render_tool_result
-from firm_runtime.runtime import Invocation, Runtime
-from firm_runtime.store import OWNER, Store
+from firm_runtime.store import OWNER
+from firm_runtime.tool_catalog import TOOL_DESCRIPTIONS
 from firm_sandbox import Layout
 
 SOURCE = "  Exact {body} ${notes} $money {{mandate}}\n\nIndented:\n  next\n"
@@ -168,11 +168,6 @@ def test_standalone_prompt_resources_are_packaged_and_nonempty(name):
     assert prompt(name).strip()
 
 
-def test_old_standing_resource_is_not_packaged():
-    with pytest.raises(FileNotFoundError):
-        prompt("standing.md")
-
-
 def test_templates_fail_on_missing_values_and_do_not_reinterpret_inserted_text():
     with pytest.raises(KeyError):
         render("wake", "handoff")
@@ -249,8 +244,7 @@ def test_orientation_distinguishes_exclusion_empty_and_bounded_omission(
 
 
 def running(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", "Build", CONFIG)
+    runtime = make_runtime(tmp_path, CONFIG, mandate="Build")
     runtime.start()
     first = runtime.admit()
     runtime.mark_started(first.activation_id)
@@ -272,7 +266,7 @@ def test_removing_final_report_updates_retained_context(tmp_path):
     runtime.owner.send_mail(OWNER, [first.employee_id], "Continue", request_id="wake")
     empty = runtime.admit()
     assert not empty.context["fresh_session"]
-    assert "Direct reports: none." in render_invocation(empty, str(uuid4()))
+    assert empty.context["orientation"]["direct_reports"] == []
 
 
 def measured(runtime, activation, compactions=0, current=9500):
@@ -344,13 +338,6 @@ def test_saved_handoff_finishes_without_repeating_save_guidance(tmp_path, drain)
     next_work = runtime.admit()
     assert next_work.context["handoff_notes"] == SOURCE
     assert next_work.context["fresh_session"]
-
-
-def test_all_guidance_resources_are_packaged_and_nonempty():
-    from firm_runtime import guidance
-
-    for entry in guidance.catalog():
-        assert prompt("guidance/" + entry["id"] + ".md").strip()
 
 
 @pytest.mark.parametrize("extra", [

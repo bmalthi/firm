@@ -1,4 +1,5 @@
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime.errors import FirmError
 from firm_runtime.runtime import Runtime
@@ -42,11 +43,10 @@ def test_retirement_revokes_all_live_role_tools_and_preserves_old_identity(tmp_p
 
 
 def test_recovery_tokens_cannot_cross_employees_or_replay_a_completed_recovery(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test",
-        "Build",
+    runtime = make_runtime(
+        tmp_path,
         {"max_active": 3, "staffing": False, "founder_profile": "d", "profiles": {"d": {}}},
+        mandate="Build",
     )
     first = runtime.lifecycle.hire("founder", "first", "First", request_id="first")
     second = runtime.lifecycle.hire("founder", "second", "Second", request_id="second")

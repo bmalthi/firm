@@ -1,21 +1,7 @@
-"""Development state has no release gates; filesystem protections still apply."""
+"""The store refuses a database or durable directory that is a link."""
 import pytest
 
 from firm_runtime.store import Store
-
-
-@pytest.mark.parametrize("marker", [None, "malformed", '{"compatibility_generation": -1}'])
-def test_store_does_not_require_or_interpret_release_markers(tmp_path, marker):
-    path = tmp_path / "firm-release.json"
-    if marker is not None:
-        path.write_text(marker)
-    database = tmp_path / "durable" / "firm.sqlite3"
-    Store(database)
-    Store(database)
-    if marker is None:
-        assert not path.exists()
-    else:
-        assert path.read_text() == marker
 
 
 def test_store_refuses_database_symlink(tmp_path):

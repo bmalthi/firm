@@ -320,7 +320,7 @@ def run_with_passwords(argv, passwords, user=None, timeout=120):
     ``user``, a station's info, runs the command as that account. The child is started
     with ``subprocess``, not forked from this process, and its terminal is a new one.
     """
-    import termios
+    import termios  # noqa: PLC0415 - installed controller; edit with the guest
 
     master, terminal = os.openpty()
     credentials = {} if user is None else {
@@ -1720,7 +1720,7 @@ def station_command(info, argv, timeout):
     launchctl asuser enters the domain; the trusted Python drops credentials
     before exec, preserving the process group the supervisor can reap.
     """
-    import tempfile
+    import tempfile  # noqa: PLC0415 - installed controller; edit with the guest
 
     # What the command said is kept only for a failure, as its last few hundred bytes:
     # a simctl step that exits non-zero under load says why there and nowhere else.

@@ -16,7 +16,7 @@ from llm_cli_test_support import (
     write_fake_exe,
 )
 
-from firm_runtime import llm_cli
+from firm_runtime.guest import llm_cli
 from firm_runtime.prompt_resources import prompt
 from firm_runtime.store import OWNER
 

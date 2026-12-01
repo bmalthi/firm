@@ -5,7 +5,7 @@ import json
 import pytest
 from runtime_test_support import analysis_system
 
-from firm_runtime import analysis_history
+from firm_runtime import analysis_history, analysis_observer
 from firm_runtime.store import OWNER
 
 
@@ -35,7 +35,7 @@ def test_an_owner_retry_records_its_event_without_a_gap(tmp_path):
 
 def test_unchanged_sample_opens_no_write_transaction(tmp_path, monkeypatch):
     runtime, now, _ = analysis_system(tmp_path)
-    observer = analysis_history.AnalysisObserver(runtime.store, None)
+    observer = analysis_observer.AnalysisObserver(runtime.store, None)
     observer.sample()
     assert not observer.failed
 

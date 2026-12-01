@@ -7,6 +7,8 @@ from pathlib import Path
 
 from firm_sandbox.host_paths import atomic_write_bytes
 
+from .mcp_server import build_server, registered_tools
+
 
 def record_inputs(root: Path, identifier: str, spec, *, kind: str, metadata: dict) -> Path:
     if not identifier or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-_" for c in identifier):
@@ -39,8 +41,6 @@ def record_inputs(root: Path, identifier: str, spec, *, kind: str, metadata: dic
 
 def role_tool_catalog(runtime) -> list[dict]:
     """Record the offered catalog, not a claim about a provider's deferred tool loading."""
-    from .mcp_server import build_server, registered_tools
-
     server = build_server(runtime, "")
     return [
         {"name": tool.name, "description": tool.description, "inputSchema": tool.parameters}

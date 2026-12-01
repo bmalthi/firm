@@ -17,10 +17,13 @@ from firm_sandbox.firm_paths import require_owner_directory
 from firm_sandbox.host_paths import create_if_absent
 
 from .accounts import credentials_path
+from .credential_files import read_private_credential
 from .credential_store import CredentialStore
 from .errors import FirmError
+from .lifecycle import FIRM_ID
 from .provider_contract import ProviderSetupError
 from .provider_definitions import PROVIDER_DEFINITIONS
+from .setup_check import database_initialization_state
 
 
 def default_data_directory() -> Path:
@@ -59,8 +62,6 @@ def list_firms(root: Path) -> list[dict]:
             continue
         if not child.is_dir() or child.is_symlink() or info.st_uid != os.getuid():
             continue
-        from .setup_check import database_initialization_state
-
         database = child / "durable" / "firm.sqlite3"
         database_state = database_initialization_state(database)
         if database_state == "initialized":
@@ -107,8 +108,6 @@ def generated_files(directory: Path, provider: str, mandate: str) -> dict[Path, 
         raise FirmError("choose Codex, Claude or experimental AGY")
     if not isinstance(mandate, str) or not mandate.strip():
         raise FirmError("the first task must not be empty")
-    from .lifecycle import FIRM_ID
-
     # The directory names the firm. Firm IDs are lowercase, so case is folded, but any
     # other character the ID cannot hold is refused here rather than at `firm init`.
     name = Path(directory).name
@@ -192,7 +191,7 @@ def _private_credential_exists(path: Path) -> bool:
 
 def _provider_command(provider: str) -> tuple[list[str], str]:
     if provider == "agy":
-        from .agy_auth import native_command
+        from .agy_auth import native_command  # noqa: PLC0415 - tests patch agy_auth.native_command
 
         executable = native_command()
         return [executable], executable
@@ -308,43 +307,10 @@ def login_provider(
 
         home.mkdir(mode=0o700, exist_ok=True)
         _require_directory(home, f"Setup state directory {home}", private=True)
-        environment = dict(os.environ)
         if provider == "codex":
-            environment["CODEX_HOME"] = str(home)
-            environment.pop("OPENAI_API_KEY", None)
-            environment.pop("OPENAI_BASE_URL", None)
-            environment.pop("CODEX_API_KEY", None)
-            credential = home / "auth.json"
-            config = home / "config.toml"
-            if not create_if_absent(config, b'cli_auth_credentials_store = "file"\n'):
-                details = config.lstat()
-                if (
-                    not stat.S_ISREG(details.st_mode)
-                    or details.st_uid != os.getuid()
-                    or details.st_mode & 0o077
-                    or config.read_text(encoding="utf-8") != 'cli_auth_credentials_store = "file"\n'
-                ):
-                    raise FirmError(
-                        f"isolated Codex login settings changed at {config}; remove that "
-                        "setup-login directory and rerun firm start."
-                    )
+            environment, credential = _codex_environment(home)
         else:
-            environment["CLAUDE_CONFIG_DIR"] = str(home)
-            environment["DISABLE_AUTOUPDATER"] = "1"
-            for name in (
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_AUTH_TOKEN",
-                "ANTHROPIC_BASE_URL",
-                "ANTHROPIC_PROFILE",
-                "ANTHROPIC_FEDERATION_RULE_ID",
-                "ANTHROPIC_ORGANIZATION_ID",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-                "CLAUDE_CODE_USE_BEDROCK",
-                "CLAUDE_CODE_USE_VERTEX",
-                "CLAUDE_CODE_USE_FOUNDRY",
-            ):
-                environment.pop(name, None)
-            credential = temp_root / "claude-setup-token"
+            environment, credential = _claude_environment(home, temp_root)
 
         target = (
             credentials_path(account)
@@ -374,18 +340,7 @@ def login_provider(
             file=sys.stderr,
             flush=True,
         )
-        try:
-            if provider == "claude":
-                returncode, setup_token = _run_claude_setup_token(
-                    login_command, environment=environment, cwd=temp_root
-                )
-            else:
-                completed = subprocess.run(
-                    login_command, env=environment, cwd=temp_root, check=False
-                )
-                returncode, setup_token = completed.returncode, None
-        except OSError as exc:
-            raise FirmError(f"could not start the {provider.title()} login flow: {exc}") from None
+        returncode, setup_token = _run_login(provider, login_command, environment, temp_root)
         if returncode != 0:
             raise failed(
                 f"{provider.title()} login exited with status {returncode}",
@@ -423,12 +378,83 @@ def login_provider(
     return target
 
 
+def _codex_environment(home: Path) -> tuple[dict, Path]:
+    """Codex's isolated login environment and the credential it will write.
+
+    Keeps file-based credential storage in the isolated home.
+    """
+    environment = dict(os.environ)
+    environment["CODEX_HOME"] = str(home)
+    environment.pop("OPENAI_API_KEY", None)
+    environment.pop("OPENAI_BASE_URL", None)
+    environment.pop("CODEX_API_KEY", None)
+    credential = home / "auth.json"
+    config = home / "config.toml"
+    if not create_if_absent(config, b'cli_auth_credentials_store = "file"\n'):
+        details = config.lstat()
+        if (
+            not stat.S_ISREG(details.st_mode)
+            or details.st_uid != os.getuid()
+            or details.st_mode & 0o077
+            or config.read_text(encoding="utf-8") != 'cli_auth_credentials_store = "file"\n'
+        ):
+            raise FirmError(
+                f"isolated Codex login settings changed at {config}; remove that "
+                "setup-login directory and rerun firm start."
+            )
+    return environment, credential
+
+
+def _claude_environment(home: Path, temp_root: Path) -> tuple[dict, Path]:
+    """Claude's isolated login environment, without ambient keys, and its token file."""
+    environment = dict(os.environ)
+    environment["CLAUDE_CONFIG_DIR"] = str(home)
+    environment["DISABLE_AUTOUPDATER"] = "1"
+    for name in (
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_PROFILE",
+        "ANTHROPIC_FEDERATION_RULE_ID",
+        "ANTHROPIC_ORGANIZATION_ID",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ):
+        environment.pop(name, None)
+    credential = temp_root / "claude-setup-token"
+    return environment, credential
+
+
+def _run_login(
+    provider: str, login_command: list[str], environment: dict, temp_root: Path
+) -> tuple[int, str | None]:
+    """Run the provider's sign-in; Claude's setup token is captured from its output."""
+    try:
+        if provider == "claude":
+            returncode, setup_token = _run_claude_setup_token(
+                login_command, environment=environment, cwd=temp_root
+            )
+        else:
+            completed = subprocess.run(
+                login_command, env=environment, cwd=temp_root, check=False
+            )
+            returncode, setup_token = completed.returncode, None
+    except OSError as exc:
+        raise FirmError(f"could not start the {provider.title()} login flow: {exc}") from None
+    return returncode, setup_token
+
+
 def _login_agy(account, *, target_credentials_path=None, force_login=False):
     """Retain the host-owned native profile for subsequent native renewal."""
-    from .agy_auth import environment, host_argv, prepare_profile
-    from .credential_files import read_private_credential
+    from .agy_auth import (  # noqa: PLC0415 - tests patch these agy_auth helpers
+        environment,
+        host_argv,
+        prepare_profile,
+    )
 
-    target = (credentials_path(account, "agy") if target_credentials_path is None
+    target =(credentials_path(account, "agy") if target_credentials_path is None
               else Path(target_credentials_path).expanduser())
     home = prepare_profile(target)
     store = CredentialStore("agy", target)
@@ -440,7 +466,7 @@ def _login_agy(account, *, target_credentials_path=None, force_login=False):
         file=sys.stderr,
     )
     if not force_login and _private_credential_exists(target):
-        from .credential_store import guest_credentials
+        from .credential_store import guest_credentials  # noqa: PLC0415 - tests patch it
 
         try:
             guest_credentials("agy", read_private_credential(target, "AGY"))

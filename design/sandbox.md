@@ -13,6 +13,7 @@
 
 * **`firm-sandbox`** owns VM lifecycles (`LinuxVM`, `MacVM`), guest controllers, the SMB file server (`FileServer`), the userspace packet filter and egress proxy, SSH reverse forwards, and Mac station leases (`MacStation`). It has zero dependency on providers, prompts, or SQLite scheduling.
 * **`firm-runtime`** calls `Sandbox` to provision role accounts, launch uniquely identified runs, broker Mac desktop actions, update allowed network hosts, and sample VM resource counters.
+* **Import rule:** the runtime imports `firm-sandbox` only through the names the package root exports (`Config`, `Layout`, `Organization`, `Run`, `RunSpec`, `Sandbox`) and a declared list of its modules: `firm_paths`, `host_paths`, `locking`, `file_grants`, `models`, `linux_base` and `mac_station`. It never imports an underscore name. Nothing in `firm-sandbox` imports the runtime. `packages/firm-runtime/tests/test_layering.py` asserts the first two rules.
 
 ---
 

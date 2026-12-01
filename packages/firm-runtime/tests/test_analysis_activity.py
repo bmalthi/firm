@@ -14,7 +14,8 @@ from firm_runtime.analysis import SECTIONS, AnalysisQueryError
 from firm_runtime.console import build_console_app
 from firm_runtime.provider_contract import ProviderUsage
 from firm_runtime.store import OWNER
-from firm_runtime.summaries import ContextSnapshot, SummaryOutput
+from firm_runtime.summaries import SummaryOutput
+from firm_runtime.summary_context import ContextSnapshot
 
 
 @pytest.fixture

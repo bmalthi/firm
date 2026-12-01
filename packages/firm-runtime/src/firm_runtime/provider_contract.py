@@ -7,14 +7,13 @@ import math
 import re
 import time
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict
 
 if TYPE_CHECKING:
     from firm_sandbox import Layout, RunSpec
 
-    from .runtime import Invocation
     from .summaries import SummaryLaunch, SummaryOutput
 
 
@@ -101,6 +100,15 @@ MAX_TOKEN_COUNT = 2**50
 SAFE_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 # A provider's own model identifier: visible ASCII only, bounded like a short setting.
 MODEL_NAME = re.compile(r"[!-~]{1,128}\Z")
+
+
+@dataclass(frozen=True)
+class Invocation:
+    activation_id: str
+    employee_id: str
+    token: str = field(repr=False)
+    session_id: str
+    context: dict
 
 
 @dataclass(frozen=True)

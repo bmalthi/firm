@@ -2,9 +2,10 @@
 
 import json
 
-from . import analysis_history, github, guidance
+from . import analysis_history, github, github_app, guidance
+from .addresses import require_address
 from .errors import FirmError
-from .lifecycle import _require_address, validate_config
+from .lifecycle import validate_config
 from .store import OWNER, encoded
 
 
@@ -52,9 +53,9 @@ class OwnerControls:
         # eventual write is still based on current role state.
         with self.store.read() as db:
             self.validate_reconfiguration(db, config)
-        app = github.connect(config["github"]) if "github" in config else None
+        app = github_app.connect(config["github"]) if "github" in config else None
         with self.store.transaction() as db:
-            self.runtime.llm_service._sweep_expired(db, self.store.clock())
+            self.runtime.llm_service.sweep_expired(db, self.store.clock())
             self.validate_reconfiguration(db, config)
             corrected = self.runtime.context.refresh_policies(db, config)
             db.execute("UPDATE firm SET config_json=?", (encoded(config),))
@@ -123,7 +124,7 @@ class OwnerControls:
         """A role address and its subtree, or every role of the firm."""
         if address is None:
             return ""
-        _require_address(address)
+        require_address(address)
         return address
 
     def revoke_github(self, actor, repo, address=None):

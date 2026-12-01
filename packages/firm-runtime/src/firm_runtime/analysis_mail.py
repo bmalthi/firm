@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections import Counter, defaultdict
 
-from .analysis_common import _batches, duration, latency
+from .analysis_common import batches, duration, latency
 from .requests import pending_requests
 from .store import OWNER
 
@@ -13,6 +13,63 @@ from .store import OWNER
 def conversations(
     db, now, start, end, employee_id, cutoffs, *, conversation_id=None
 ):
+    messages = _load_messages(db, start, end, employee_id, cutoffs, conversation_id)
+    deliveries, started_at, notices = _delivery_facts(db, messages, cutoffs)
+    selected, backlog, edges, reads, arrivals = _classify(
+        messages, deliveries, started_at, notices, now, start, end, employee_id
+    )
+    rows = _conversation_rows(selected, now)
+    if conversation_id:
+        rows = [
+            {**m, "id": f"message:{m['sequence']:020d}", "type": "message"} for m in selected
+        ]
+    else:
+        rows += [
+            {
+                "id": f"traffic:{a}:{b}",
+                "type": "traffic",
+                "author_id": a,
+                "employee_id": b,
+                "deliveries": count,
+                "owner_or_operations": a.startswith("@") or b.startswith("@"),
+            }
+            for (a, b), count in edges.items()
+        ]
+        rows += backlog
+    return {
+        "rows": rows,
+        "message_count": len(selected),
+        "delivery_count": sum(len(m["deliveries"]) for m in selected),
+        "read_delay": latency(reads),
+        "reads_by_arrival": {
+            "while_running": latency(arrivals["while_running"]),
+            "before_work_period": latency(arrivals["before_work_period"]),
+            "unattributed": latency(arrivals["unattributed"]),
+            "after_notice": latency(arrivals["after_notice"]),
+            "read_without_notice": arrivals["never_announced"],
+            "semantics": "Recorded reads, by whether the reading work period had already "
+            "started when the message arrived. while_running and before_work_period "
+            "measure from arrival; after_notice measures from the waiting-mail notice "
+            "that first named the message. Reading records receipt, not completion or "
+            "understanding. read_without_notice counts reads without a recorded notice.",
+        },
+        "pending_deliveries_from_before_window": len(backlog),
+        "dispositions": dict(
+            Counter(d["disposition"] for m in selected for d in m["deliveries"])
+        ),
+        "undeliverable_reasons": dict(
+            Counter(
+                d["failure_reason"] or "unrecorded"
+                for m in selected
+                for d in m["deliveries"]
+                if d["disposition"] == "undeliverable"
+            )
+        ),
+    }
+
+
+def _load_messages(db, start, end, employee_id, cutoffs, conversation_id):
+    """The window's messages, or one conversation's, keyed by message id in sequence order."""
     # The conversation list shows only an 80-character preview; read whole bodies only
     # for the one conversation whose messages are returned.
     body = "m.body" if conversation_id else "substr(m.body,1,200) AS body"
@@ -51,8 +108,13 @@ def conversations(
             args,
         )
     }
+    return messages
+
+
+def _delivery_facts(db, messages, cutoffs):
+    """The messages' deliveries, when each reading work period began, and mail notices."""
     deliveries = defaultdict(list)
-    for batch in _batches(messages):
+    for batch in batches(messages):
         placeholders = ",".join("?" for _ in batch)
         for r in db.execute(
             "SELECT message_id,employee_id,disposition,disposition_at,failure_reason,"
@@ -67,7 +129,7 @@ def conversations(
         if d["read_activation_id"] is not None
     }
     started_at = {}
-    for batch in _batches(activation_ids):
+    for batch in batches(activation_ids):
         placeholders = ",".join("?" for _ in batch)
         for r in db.execute(
             "SELECT activation_id,started_at FROM activations "
@@ -83,7 +145,7 @@ def conversations(
     }
     notices = defaultdict(list)
     if cutoffs["analysis_events"] and reader_ids:
-        for batch in _batches(reader_ids):
+        for batch in batches(reader_ids):
             placeholders = ",".join("?" for _ in batch)
             for r in db.execute(
                 "SELECT employee_id,observed_at,payload_json FROM analysis_events "
@@ -96,6 +158,11 @@ def conversations(
                     notices[r["employee_id"]].append(
                         (payload.get("previous") or 0, payload["value"], r["observed_at"])
                     )
+    return deliveries, started_at, notices
+
+
+def _classify(messages, deliveries, started_at, notices, now, start, end, employee_id):
+    """Sort messages into the window's, the backlog and traffic edges, timing each read."""
 
     def announced_at(employee_id, sequence):
         """When a waiting-mail notice first named this message to this role."""
@@ -161,6 +228,18 @@ def conversations(
                             "pending_age_seconds": duration(message["created_at"], now),
                         }
                     )
+    arrivals = {
+        "while_running": while_running,
+        "before_work_period": before_work_period,
+        "unattributed": unattributed,
+        "after_notice": after_notice,
+        "never_announced": never_announced,
+    }
+    return selected, backlog, edges, reads, arrivals
+
+
+def _conversation_rows(selected, now):
+    """One row per conversation with the window's messages, delays and pending ages."""
     groups = defaultdict(list)
     for message in selected:
         groups[message["conversation_id"]].append(message)
@@ -200,53 +279,7 @@ def conversations(
                 "pending_age": latency(ages),
             }
         )
-    if conversation_id:
-        rows = [
-            {**m, "id": f"message:{m['sequence']:020d}", "type": "message"} for m in selected
-        ]
-    else:
-        rows += [
-            {
-                "id": f"traffic:{a}:{b}",
-                "type": "traffic",
-                "author_id": a,
-                "employee_id": b,
-                "deliveries": count,
-                "owner_or_operations": a.startswith("@") or b.startswith("@"),
-            }
-            for (a, b), count in edges.items()
-        ]
-        rows += backlog
-    return {
-        "rows": rows,
-        "message_count": len(selected),
-        "delivery_count": sum(len(m["deliveries"]) for m in selected),
-        "read_delay": latency(reads),
-        "reads_by_arrival": {
-            "while_running": latency(while_running),
-            "before_work_period": latency(before_work_period),
-            "unattributed": latency(unattributed),
-            "after_notice": latency(after_notice),
-            "read_without_notice": never_announced,
-            "semantics": "Recorded reads, by whether the reading work period had already "
-            "started when the message arrived. while_running and before_work_period "
-            "measure from arrival; after_notice measures from the waiting-mail notice "
-            "that first named the message. Reading records receipt, not completion or "
-            "understanding. read_without_notice counts reads without a recorded notice.",
-        },
-        "pending_deliveries_from_before_window": len(backlog),
-        "dispositions": dict(
-            Counter(d["disposition"] for m in selected for d in m["deliveries"])
-        ),
-        "undeliverable_reasons": dict(
-            Counter(
-                d["failure_reason"] or "unrecorded"
-                for m in selected
-                for d in m["deliveries"]
-                if d["disposition"] == "undeliverable"
-            )
-        ),
-    }
+    return rows
 
 
 def inbox(db, now, employee_id, cutoff):

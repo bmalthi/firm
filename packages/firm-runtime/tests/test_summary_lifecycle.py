@@ -4,18 +4,18 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from runtime_test_support import FakeProvider, FakeSandbox, summary_snapshot
+from runtime_test_support import FakeProvider, FakeSandbox, make_runtime, summary_snapshot
 from starlette.testclient import TestClient
 
-from firm_runtime import summaries
+from firm_runtime import summaries, summary_runner
 from firm_runtime.claude_provider import ClaudeProvider
 from firm_runtime.codex_provider import CodexProvider
 from firm_runtime.errors import FirmError
 from firm_runtime.mcp_http import build_http_app
-from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher, _MappingProviderPool
 from firm_runtime.store import Store
-from firm_runtime.summaries import SandboxSummaryRunner, SummaryLaunch, SummaryOutput
+from firm_runtime.summaries import SummaryLaunch, SummaryOutput
+from firm_runtime.summary_runner import SandboxSummaryRunner
 from firm_sandbox import Config, Run, RunSpec, Sandbox
 
 
@@ -67,16 +67,15 @@ class SummarySandbox(FakeSandbox):
 
 @pytest.fixture
 def setup(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "runtime" / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test",
-        "Test work",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 2,
             "staffing": False,
             "founder_profile": "codex",
             "profiles": {"codex": {}},
         },
+        mandate="Test work", store=Store.scratch(tmp_path / "runtime" / "firm.sqlite3"),
     )
     box = SummarySandbox(tmp_path / "sandbox")
     box.gate = runtime.summary_service.begin_execution
@@ -190,7 +189,7 @@ def test_unregistered_summary_prefix_does_not_bypass_inventory_ownership(setup):
 def test_failed_launch_handle_requires_inventory_after_launch_settles(setup):
     runtime, box, runner, host = setup
     run_id, _ = reserve(runtime.summary_service)
-    handle = summaries._SummaryHandle(SummaryLaunch(run_id, "fixture", 30))
+    handle = summary_runner._SummaryHandle(SummaryLaunch(run_id, "fixture", 30))
     runner._handles[run_id] = handle
     handle.launch_pending = False
     handle.result.set_exception(RuntimeError("sandbox call failed before creation"))
@@ -210,7 +209,7 @@ def test_new_failed_launch_cannot_use_inventory_from_before_its_reservation(setu
     def create_after_inventory():
         inventory = original_inventory()
         run_id, reservation = reserve(runtime.summary_service)
-        handle = summaries._SummaryHandle(SummaryLaunch(run_id, "fixture", 30))
+        handle = summary_runner._SummaryHandle(SummaryLaunch(run_id, "fixture", 30))
         handle.launch_pending = False
         handle.result.set_exception(RuntimeError("sandbox call failed after creation"))
         runner._handles[run_id] = handle
@@ -238,7 +237,7 @@ def test_one_late_summary_is_powered_off_while_another_launch_remains_pending(se
     handles = []
     for _ in range(2):
         run_id, reservation = reserve(runtime.summary_service)
-        handle = summaries._SummaryHandle(SummaryLaunch(
+        handle = summary_runner._SummaryHandle(SummaryLaunch(
             run_id, "fixture", 30, stateless_slot=reservation["stateless_slot"],
         ))
         runner._handles[run_id] = handle
@@ -338,7 +337,7 @@ def test_stream_limit_stops_collection_before_unbounded_allocation(setup):
     box.output_chunks = [b"x" * 8192] * 100
     result = runtime.summary_service.summarize(summary_snapshot())
     assert result["status"] == "unavailable"
-    assert box.read_chunks <= summaries.MAX_SUMMARY_LOG_BYTES // 8192 + 1
+    assert box.read_chunks <= summary_runner.MAX_SUMMARY_LOG_BYTES // 8192 + 1
     assert not box.retired.is_set()
     host.reconcile()
     with runtime.store.read() as db:
@@ -470,7 +469,7 @@ def test_unexpected_off_observation_does_not_release_a_launch_that_settles_after
 ):
     runtime, box, runner, host = setup
     run_id, _ = reserve(runtime.summary_service)
-    handle = summaries._SummaryHandle(SummaryLaunch(run_id, "fixture", 30))
+    handle = summary_runner._SummaryHandle(SummaryLaunch(run_id, "fixture", 30))
     runner._handles[run_id] = handle
     host.stop()
     original_status = box.infrastructure_status

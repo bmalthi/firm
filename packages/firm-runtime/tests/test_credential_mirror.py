@@ -5,11 +5,11 @@ import urllib.error
 
 import pytest
 
-from firm_runtime.credential_mirror import CredentialMirror, MirrorUnavailable
+from firm_runtime.guest.credential_mirror import CredentialMirror, MirrorUnavailable
 
 
 def test_mirror_updates_atomically_and_retains_access_on_transport_failure(tmp_path, monkeypatch):
-    from firm_runtime import credential_mirror
+    from firm_runtime.guest import credential_mirror
 
     path = tmp_path / "auth.json"
     value = {"kind": "codex-json", "data": {"tokens": {"access_token": "first"}}}
@@ -39,7 +39,7 @@ def test_mirror_updates_atomically_and_retains_access_on_transport_failure(tmp_p
 def test_mirror_writes_setup_token_into_given_env_and_polls_only_when_asked(
     tmp_path, monkeypatch
 ):
-    from firm_runtime import credential_mirror
+    from firm_runtime.guest import credential_mirror
 
     class Opener:
         def open(self, request, timeout):
@@ -96,8 +96,9 @@ def test_real_backend_projection_delivered_by_copied_standalone_assets(
     import sys
     from pathlib import Path
 
-    from firm_runtime import agy_auth, credential_mirror
+    from firm_runtime import agy_auth
     from firm_runtime.credential_store import CredentialStore
+    from firm_runtime.guest import credential_mirror
 
     source = Path(credential_mirror.__file__).parent
     guest = tmp_path / "guest"

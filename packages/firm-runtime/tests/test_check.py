@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime.cli import main
 from firm_runtime.lifecycle import validate_config
@@ -176,16 +177,15 @@ def test_database_initialization_state_distinguishes_safe_partial_and_live_data(
     assert database_initialization_state(database_path) == "invalid"
     with _connect(database_path) as connection:
         connection.execute("DROP TABLE unrecognized")
-    runtime = Runtime(Store(database_path))
-    runtime.lifecycle.initialize(
-        "demo",
-        "Build a useful firm.",
+    make_runtime(
+        tmp_path,
         validate_config(
             tomllib.loads(
                 'max_active = 1\nstaffing = false\nfounder_profile = "controlled"\n'
                 "[profiles.controlled]\n"
             )
         ),
+        name="demo", mandate="Build a useful firm.", store=Store(database_path),
     )
     assert database_initialization_state(database_path) == "initialized"
 
@@ -355,8 +355,9 @@ def test_check_initialized_firm_uses_saved_config_without_mutating_database_or_c
     (directory / "durable").mkdir()
 
 
-    Runtime(Store(directory / "durable" / "firm.sqlite3")).lifecycle.initialize(
-        "demo", mandate, validate_config(tomllib.loads(config_text))
+    make_runtime(
+        tmp_path, validate_config(tomllib.loads(config_text)), name="demo", mandate=mandate,
+        store=Store(directory / "durable" / "firm.sqlite3"),
     )
     database = directory / "durable" / "firm.sqlite3"
     database_before = database.read_bytes(), database.stat().st_mtime_ns
@@ -429,8 +430,9 @@ def test_check_and_accounts_warn_about_a_long_lived_claude_setup_token(
     (directory / "durable").mkdir()
 
 
-    Runtime(Store(directory / "durable" / "firm.sqlite3")).lifecycle.initialize(
-        "demo", "Build.", validate_config(tomllib.loads((directory / "firm.toml").read_text()))
+    make_runtime(
+        tmp_path, validate_config(tomllib.loads((directory / "firm.toml").read_text())),
+        name="demo", mandate="Build.", store=Store(directory / "durable" / "firm.sqlite3"),
     )
     monkeypatch.setattr(sys, "argv", ["firm", "accounts", str(directory)])
     main()
@@ -447,8 +449,9 @@ def test_check_reads_current_saved_configuration_from_wal(tmp_path, monkeypatch,
     database = directory / "durable" / "firm.sqlite3"
     database.parent.mkdir()
     initial = validate_config(tomllib.loads((directory / "firm.toml").read_text()))
-    Runtime(Store(database)).lifecycle.initialize(
-        "demo", (directory / "mandate.md").read_text(), initial
+    make_runtime(
+        tmp_path, initial, name="demo", mandate=(directory / "mandate.md").read_text(),
+        store=Store(database),
     )
     changed_text = (directory / "firm.toml").read_text().replace("max_active = 1", "max_active = 2")
     changed = validate_config(tomllib.loads(changed_text))
@@ -492,8 +495,9 @@ def test_check_reports_unapplied_config_and_malformed_credentials_without_secret
     (directory / "firm.toml").write_text(original_text)
     (directory / "sandbox.toml").write_text('[firm]\nid = "demo"\n')
     (directory / "durable").mkdir()
-    Runtime(Store.scratch(directory / "durable" / "firm.sqlite3")).lifecycle.initialize(
-        "demo", mandate, validate_config(tomllib.loads(original_text))
+    make_runtime(
+        tmp_path, validate_config(tomllib.loads(original_text)), name="demo", mandate=mandate,
+        store=Store.scratch(directory / "durable" / "firm.sqlite3"),
     )
     (directory / "firm.toml").write_text(original_text.replace("max_active = 1", "max_active = 2"))
 
@@ -660,16 +664,15 @@ def test_database_initialization_state_rejects_a_corrupt_sidecar(tmp_path):
     from firm_runtime.setup_check import database_initialization_state
 
     database_path = tmp_path / "durable" / "firm.sqlite3"
-    runtime = Runtime(Store(database_path))
-    runtime.lifecycle.initialize(
-        "demo",
-        "Build a useful firm.",
+    make_runtime(
+        tmp_path,
         validate_config(
             tomllib.loads(
                 'max_active = 1\nstaffing = false\nfounder_profile = "controlled"\n'
                 "[profiles.controlled]\n"
             )
         ),
+        name="demo", mandate="Build a useful firm.", store=Store(database_path),
     )
     assert database_initialization_state(database_path) == "initialized"
     sequence = database_path.with_name(database_path.name + ".employee-sequence")

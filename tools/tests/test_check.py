@@ -106,11 +106,13 @@ def test_station_helper_tests_are_discovered(tmp_path):
     _station_helper(
         tmp_path,
         "test-ledger.sh", "test-alpha.sh", "LedgerTests.swift", "test_signing.py",
-        "test-notarize.py", "helpers.py", "test_notes.txt",
+        "test-notarize.py", "helpers.py", "test_notes.txt", "suite.sh",
     )
 
     checks = {item.name: item for item in check._commands(tmp_path, build_dir=tmp_path / "out")}
 
+    # The shared runner the suites source is not a suite of its own.
+    assert {name for name in checks if name.startswith("Swift")} == {"Swift alpha", "Swift ledger"}
     assert checks["Swift alpha"].command == ("sh", "station-helper/tests/test-alpha.sh")
     assert checks["Swift ledger"].command == ("sh", "station-helper/tests/test-ledger.sh")
     assert checks["Swift ledger"].optional_probe == ("xcrun", "--find", "swiftc")

@@ -538,7 +538,7 @@ def check_setup(
     """
     directory = directory.absolute()
     checks = [_check_directory(directory)]
-    from .guidance import catalog
+    from .guidance import catalog  # noqa: PLC0415 - tests patch guidance.catalog
 
     try:
         catalog()
@@ -546,44 +546,94 @@ def check_setup(
     except FirmError as exc:
         checks.append(_result("guidance_catalog", "failure", str(exc)))
 
-    database_path = directory / "durable" / "firm.sqlite3"
+    database_check, saved, initialized = _check_database(directory / "durable" / "firm.sqlite3")
+    checks.append(database_check)
+    mandate_check, mandate = _check_mandate(directory)
+    checks.append(mandate_check)
+    config_check, local_config = _check_firm_config(directory)
+    checks.append(config_check)
+    saved_checks, active_config, expected_firm_id = _check_saved(
+        directory, saved, local_config, mandate
+    )
+    checks.extend(saved_checks)
+    sandbox_check, sandbox_settings = _check_sandbox_config(directory, expected_firm_id)
+    checks.append(sandbox_check)
+
+    checks.append(_check_host_platform())
+    checks.append(_check_lima())
+    checks.append(_check_linux_base(directory))
+    if sandbox_settings is not None:
+        checks.extend(
+            _check_vm_resources(directory, sandbox_settings.memory_gib, sandbox_settings.disk_gib)
+        )
+    else:
+        checks.append(
+            _result(
+                "host_memory",
+                "skipped",
+                "VM resource needs cannot be checked until sandbox.toml is valid.",
+            )
+        )
+        checks.append(
+            _result(
+                "host_disk",
+                "skipped",
+                "VM resource needs cannot be checked until sandbox.toml is valid.",
+            )
+        )
+
+    checks.extend(_check_credentials(active_config))
+    if check_ports is None:
+        check_ports = not initialized
+    if check_ports:
+        checks.extend(_check_ports((("mcp_port", mcp_port), ("console_port", console_port))))
+    failures = sum(check["status"] == "failure" for check in checks)
+    return {
+        "directory": str(directory),
+        "initialized": initialized and saved is not None,
+        "ok": failures == 0,
+        "failure_count": failures,
+        "checks": checks,
+        "credential_scope": "local format and readability only; remote validity is not tested",
+    }
+
+
+def _check_database(database_path: Path) -> tuple[dict, dict | None, bool]:
+    """Classify the firm database; returns its check, the saved firm, and whether it is set up."""
     database_state = database_initialization_state(database_path)
     initialized = database_state == "initialized"
     saved = None
     if initialized:
         saved, database_check = _read_database(database_path)
-        checks.append(database_check)
     elif database_state == "missing":
-        checks.append(
-            _result(
-                "database",
-                "skipped",
-                "No firm database exists yet; checking files for initialization.",
-            )
+        database_check = _result(
+            "database",
+            "skipped",
+            "No firm database exists yet; checking files for initialization.",
         )
     elif database_state == "partial":
-        checks.append(
-            _result(
-                "database",
-                "skipped",
-                "Firm initialization was interrupted before its first durable record; `firm init` "
-                "can resume it.",
-            )
+        database_check = _result(
+            "database",
+            "skipped",
+            "Firm initialization was interrupted before its first durable record; `firm init` "
+            "can resume it.",
         )
     else:
-        checks.append(
-            _result(
-                "database",
-                "failure",
-                "durable/firm.sqlite3 is not a Firm database that can be opened or resumed, "
-                "or it or its durable parent is not a safe owner-controlled path.",
-                action=(
-                    "Keep the durable directory and database owner-controlled, and restore the "
-                    "database from a matching Firm export or use a new directory."
-                ),
-            )
+        database_check = _result(
+            "database",
+            "failure",
+            "durable/firm.sqlite3 is not a Firm database that can be opened or resumed, "
+            "or it or its durable parent is not a safe owner-controlled path.",
+            action=(
+                "Keep the durable directory and database owner-controlled, and restore the "
+                "database from a matching Firm export or use a new directory."
+            ),
         )
+    return database_check, saved, initialized
 
+
+def _check_mandate(directory: Path) -> tuple[dict, str | None]:
+    """Check mandate.md; returns the check and the mandate text, even when it is invalid."""
     mandate = None
     mandate_path = directory / "mandate.md"
     try:
@@ -591,34 +641,44 @@ def check_setup(
         if not mandate.strip() or len(mandate.encode()) > MAX_MANDATE_BYTES:
             raise ValueError
     except (OSError, UnicodeError, ValueError):
-        checks.append(
-            _result(
-                "mandate",
-                "failure",
-                "mandate.md must be a readable, non-empty UTF-8 regular file up to "
-                f"{MAX_MANDATE_BYTES // 1024} KiB.",
-                action="Write a bounded regular mandate.md file in the firm directory.",
-            )
+        check = _result(
+            "mandate",
+            "failure",
+            "mandate.md must be a readable, non-empty UTF-8 regular file up to "
+            f"{MAX_MANDATE_BYTES // 1024} KiB.",
+            action="Write a bounded regular mandate.md file in the firm directory.",
         )
     else:
-        checks.append(_result("mandate", "good", "mandate.md is readable and non-empty."))
+        check = _result("mandate", "good", "mandate.md is readable and non-empty.")
+    return check, mandate
 
+
+def _check_firm_config(directory: Path) -> tuple[dict, dict | None]:
+    """Check firm.toml; returns the check and the validated config, or None."""
     local_config = None
     config_path = directory / "firm.toml"
     try:
         local_config = validate_config(tomllib.loads(read_text_file(config_path)))
     except (OSError, UnicodeError, tomllib.TOMLDecodeError, ValueError, TypeError):
-        checks.append(
-            _result(
-                "firm_config",
-                "failure",
-                "firm.toml must be readable, valid UTF-8 TOML in a regular file up to 1 MiB.",
-                action="Write a bounded regular firm.toml using documented configuration fields.",
-            )
+        check = _result(
+            "firm_config",
+            "failure",
+            "firm.toml must be readable, valid UTF-8 TOML in a regular file up to 1 MiB.",
+            action="Write a bounded regular firm.toml using documented configuration fields.",
         )
     else:
-        checks.append(_result("firm_config", "good", "firm.toml is valid."))
+        check = _result("firm_config", "good", "firm.toml is valid.")
+    return check, local_config
 
+
+def _check_saved(
+    directory: Path, saved: dict | None, local_config: dict | None, mandate: str | None
+) -> tuple[list[dict], dict | None, str]:
+    """Check an initialized firm's saved settings against the local files.
+
+    Returns the checks, the config firm start will use, and the expected firm ID.
+    """
+    checks = []
     active_config = local_config
     expected_firm_id = directory.resolve().name
     if saved is not None:
@@ -693,85 +753,44 @@ def check_setup(
                     "mandate.md matches the initialized mandate.",
                 )
             )
+    return checks, active_config, expected_firm_id
 
+
+def _check_sandbox_config(directory: Path, expected_firm_id: str) -> tuple[dict, Config | None]:
+    """Check sandbox.toml; returns the check and the settings when they identify this firm."""
     sandbox_path = directory / "sandbox.toml"
     sandbox_settings = None
     try:
         sandbox_config = Config.load(sandbox_path)
     except (OSError, UnicodeError, tomllib.TOMLDecodeError, ValueError, TypeError):
-        checks.append(
-            _result(
-                "sandbox_config",
-                "failure",
-                "sandbox.toml must be readable, valid UTF-8 TOML in a regular file up to 1 MiB.",
-                action=(
-                    "Write a bounded regular sandbox.toml using documented configuration fields."
-                ),
-            )
+        check = _result(
+            "sandbox_config",
+            "failure",
+            "sandbox.toml must be readable, valid UTF-8 TOML in a regular file up to 1 MiB.",
+            action=(
+                "Write a bounded regular sandbox.toml using documented configuration fields."
+            ),
         )
     else:
         if sandbox_config.root != directory.resolve():
-            checks.append(
-                _result(
-                    "sandbox_config",
-                    "failure",
-                    "sandbox.toml belongs to a different firm directory.",
-                    action="Keep sandbox.toml inside the firm directory.",
-                )
+            check = _result(
+                "sandbox_config",
+                "failure",
+                "sandbox.toml belongs to a different firm directory.",
+                action="Keep sandbox.toml inside the firm directory.",
             )
         elif sandbox_config.firm_id != expected_firm_id:
-            checks.append(
-                _result(
-                    "sandbox_config",
-                    "failure",
-                    "sandbox.toml firm.id does not match the expected firm ID.",
-                    action=f"Set sandbox.toml [firm].id to {expected_firm_id!r}.",
-                )
+            check = _result(
+                "sandbox_config",
+                "failure",
+                "sandbox.toml firm.id does not match the expected firm ID.",
+                action=f"Set sandbox.toml [firm].id to {expected_firm_id!r}.",
             )
         else:
             sandbox_settings = sandbox_config
-            checks.append(
-                _result(
-                    "sandbox_config",
-                    "good",
-                    "sandbox.toml is valid and identifies this firm.",
-                )
+            check = _result(
+                "sandbox_config",
+                "good",
+                "sandbox.toml is valid and identifies this firm.",
             )
-
-    checks.append(_check_host_platform())
-    checks.append(_check_lima())
-    checks.append(_check_linux_base(directory))
-    if sandbox_settings is not None:
-        checks.extend(
-            _check_vm_resources(directory, sandbox_settings.memory_gib, sandbox_settings.disk_gib)
-        )
-    else:
-        checks.append(
-            _result(
-                "host_memory",
-                "skipped",
-                "VM resource needs cannot be checked until sandbox.toml is valid.",
-            )
-        )
-        checks.append(
-            _result(
-                "host_disk",
-                "skipped",
-                "VM resource needs cannot be checked until sandbox.toml is valid.",
-            )
-        )
-
-    checks.extend(_check_credentials(active_config))
-    if check_ports is None:
-        check_ports = not initialized
-    if check_ports:
-        checks.extend(_check_ports((("mcp_port", mcp_port), ("console_port", console_port))))
-    failures = sum(check["status"] == "failure" for check in checks)
-    return {
-        "directory": str(directory),
-        "initialized": initialized and saved is not None,
-        "ok": failures == 0,
-        "failure_count": failures,
-        "checks": checks,
-        "credential_scope": "local format and readability only; remote validity is not tested",
-    }
+    return check, sandbox_settings

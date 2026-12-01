@@ -78,12 +78,12 @@ def test_console_serves_every_module_its_pages_import(tmp_path):
 
 def test_console_resources_route_carries_current_per_machine_disk_state(tmp_path):
     """System health's disk line is fed by this same, already-polled route."""
-    from firm_runtime import analysis_history
+    from firm_runtime import analysis_observer
 
     runtime, _, _, app = _system(tmp_path)
     with runtime.store.transaction() as db:
         for machine in ("mac", "mac-1", "mac-2"):
-            analysis_history.record_resources(
+            analysis_observer.record_resources(
                 db,
                 time.time(),
                 machine,

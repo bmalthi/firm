@@ -213,7 +213,10 @@ scratch, and the contents of the station user's Darwin temp directory (`.../T`, 
 deleted simulators, as `Deleting-*` trees whose background removal release stops; the
 directory itself, the Darwin cache directory (`.../C`, still used by the logged-in
 session) and other users' directories stay. Temp bytes appear under `temp` and count in
-`disk_reclaimed`.
+`disk_reclaimed`. A hard-linked name, such as a file a local `git clone` shares with its
+source, is removed like any other; its bytes count in `disk_reclaimed` only when it was the
+last name. Only a hard link that is also user-immutable (`uchg`) is kept, because clearing
+the flag would change the other name too.
 What stays in the home is that station's, and a later lease may be granted
 another station; what lands in Homebrew is every station's, and every role in the firm
 shares it ([why](../design/sandbox.md#the-mac-lease)). A service started with `brew services`

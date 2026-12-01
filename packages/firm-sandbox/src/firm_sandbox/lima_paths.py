@@ -19,13 +19,11 @@ from pathlib import Path
 from .commands import VMStateError
 from .host_paths import (
     TEMP_PARENT,
-    _link,
-    _move_durably,
-    _pid,
-    _read_json,
-    _transient_instance_entry,
+    UnsafePrivateFile,
     atomic_write_json,
+    move_durably,
     private_directory,
+    read_private_json,
     read_private_text,
     remove_directory,
 )
@@ -33,6 +31,46 @@ from .host_paths import (
 logger = logging.getLogger(__name__)
 
 RUNTIME_PARENT = TEMP_PARENT / "lima"
+
+
+def _read_json(path: Path, *, limit: int = 4096) -> dict:
+    try:
+        value = read_private_json(path, limit=limit)
+    except UnsafePrivateFile:
+        raise RuntimeError(f"Unsafe host state record: {path}") from None
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError):
+        # An owner-owned record of mode 000 passes the checks and cannot be read.
+        raise RuntimeError(f"Invalid host state record: {path}") from None
+    if not isinstance(value, dict):
+        raise RuntimeError(f"Invalid host state record: {path}")
+    return value
+
+
+def _pid(path: Path) -> int | None:
+    try:
+        value = int(read_private_text(path, limit=32).strip())
+    except (FileNotFoundError, ValueError):
+        return None
+    return value if value > 1 else None
+
+
+def _link(link: Path, target: Path) -> None:
+    try:
+        info = link.lstat()
+    except FileNotFoundError:
+        link.symlink_to(target, target_is_directory=True)
+        return
+    if stat.S_ISLNK(info.st_mode) and os.readlink(link) == str(target):
+        return
+    raise RuntimeError(f"{link} must be an exact link to this firm's durable VM state")
+
+
+def _transient_instance_entry(name: str) -> bool:
+    return name in {
+        "mnt", "sock", "ssh.config", "logs", "logs.previous", "logs.staging",
+    } or name.endswith((".log", ".pid", ".sock"))
 
 
 class LimaPaths:
@@ -244,7 +282,7 @@ class LimaPaths:
             self._validate_persistent(entry)
             if entry.name.endswith((".pid", ".sock")):
                 raise RuntimeError("Cannot adopt VM instance with process or socket evidence")
-        _move_durably(self.instance, self.durable_instance)
+        move_durably(self.instance, self.durable_instance)
         self.synchronize()
 
     def synchronize(self):
@@ -265,7 +303,7 @@ class LimaPaths:
                 self._validate_persistent(target)
             # Lima replaces some regular metadata files atomically. Bring that
             # new file back into the firm, then restore its runtime projection.
-            _move_durably(entry, target)
+            move_durably(entry, target)
         for entry in self.durable_instance.iterdir():
             if _transient_instance_entry(entry.name):
                 continue

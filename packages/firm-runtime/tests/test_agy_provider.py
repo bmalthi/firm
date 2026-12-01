@@ -11,7 +11,6 @@ from runtime_test_support import agy_stream as stream
 from runtime_test_support import encode, fake_agy, stage_stub_credential_mirror
 from runtime_test_support import sample_invocation as invocation
 
-from firm_runtime import agy_launch, guest_support
 from firm_runtime.agy_provider import (
     AgyProvider,
     native_model_id,
@@ -20,11 +19,12 @@ from firm_runtime.agy_provider import (
     parse_tool_calls,
     parse_usage,
 )
-from firm_runtime.mcp_server import TOOL_DESCRIPTIONS
+from firm_runtime.guest import agy_launch, guest_support
+from firm_runtime.prompt_assembly import render_invocation, standing, summary_instructions
 from firm_runtime.prompt_records import record_inputs
 from firm_runtime.provider_contract import ProviderSetupError, RoleLaunchRequest
-from firm_runtime.provider_support import render_invocation, standing, summary_instructions
 from firm_runtime.summaries import SummaryLaunch
+from firm_runtime.tool_catalog import TOOL_DESCRIPTIONS
 from firm_sandbox import Layout
 
 
@@ -722,7 +722,7 @@ print(json.dumps({'event': 'result', 'result': {'conversation_id': identifier,
     launcher = [
         sys.executable,
         "-c",
-        "from firm_runtime import agy_launch; "
+        "from firm_runtime.guest import agy_launch; "
         "agy_launch._begin_activation = lambda *_: True; "
         "raise SystemExit(agy_launch.main())",
     ]
@@ -996,7 +996,7 @@ def test_parser_api_matches_the_other_providers():
 
 
 def test_specs_stage_the_guest_helper(tmp_path):
-    from firm_runtime import guest_support
+    from firm_runtime.guest import guest_support
 
     credential = account(tmp_path, expiry=4102444800)
     adapter = AgyProvider(model="gemini-4-neon", effort="high", auth_file=credential)

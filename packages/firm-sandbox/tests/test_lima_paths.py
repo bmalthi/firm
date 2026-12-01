@@ -707,3 +707,12 @@ def test_non_projected_firm_needs_no_log_preservation():
         assert not (paths.durable_instance / "logs").exists()
     finally:
         shutil.rmtree(root)
+
+
+def test_a_pid_file_that_is_a_link_is_no_evidence(tmp_path: Path):
+    target = tmp_path / "elsewhere"
+    target.write_text("4242\n")
+    assert paths_module._pid(target) == 4242
+    link = tmp_path / "ha.pid"
+    link.symlink_to(target)
+    assert paths_module._pid(link) is None

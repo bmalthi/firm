@@ -5,12 +5,11 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime import claude_provider, codex_provider
 from firm_runtime.providers import Providers
-from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher
-from firm_runtime.store import Store
 
 
 def allowance(provider, *, empty=False):
@@ -67,10 +66,8 @@ def completed(provider):
 def observation_system(request, tmp_path):
     provider = request.param
     now = [1000]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize(
-        "test",
-        "Work",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 1,
             "staffing": False,
@@ -80,6 +77,7 @@ def observation_system(request, tmp_path):
             },
             "accounts": {"a": {"provider": provider, "auth_file": "/unused", "max_active": 1}},
         },
+        mandate="Work", clock=lambda: now[0],
     )
     return runtime, now, provider
 

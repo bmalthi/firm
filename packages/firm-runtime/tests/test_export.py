@@ -4,6 +4,7 @@ import fcntl
 import json
 import sqlite3
 import sys
+from contextlib import closing
 
 import pytest
 
@@ -336,7 +337,7 @@ def test_discard_rerun_refuses_an_export_from_another_firm(firm, monkeypatch, ca
     invoke(monkeypatch, capsys, "export", firm, "--homes")
     (firm / "discarded").touch()
     export = firm / "export"
-    with sqlite3.connect(export / "firm.sqlite3") as db:
+    with closing(sqlite3.connect(export / "firm.sqlite3")) as db, db:
         db.execute("UPDATE firm SET firm_id='other'")
     manifest_path = export / "manifest.json"
     manifest = json.loads(manifest_path.read_text())

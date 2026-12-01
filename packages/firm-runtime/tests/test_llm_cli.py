@@ -19,7 +19,7 @@ from llm_cli_test_support import (
     write_fake_exe,
 )
 
-from firm_runtime import llm_cli
+from firm_runtime.guest import llm_cli
 
 
 def test_install_shims_layout_permissions_and_symlink_guards(tmp_path, monkeypatch):

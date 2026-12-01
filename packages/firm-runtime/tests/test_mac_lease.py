@@ -4,14 +4,13 @@ import json
 import threading
 
 import pytest
-from runtime_test_support import mail_to, rows
+from runtime_test_support import mail_to, make_runtime, rows
 
 from firm_runtime.errors import FirmError
 from firm_runtime.mac_lease import ROLE_MESSAGES, MacLease
 from firm_runtime.prompt_resources import prompt, render
 from firm_runtime.role_output import render_tool_result
-from firm_runtime.runtime import Runtime
-from firm_runtime.store import OWNER, Store
+from firm_runtime.store import OWNER
 from firm_sandbox.mac_station import (
     HelperNotReady,
     StationBusy,
@@ -242,10 +241,10 @@ class Macs:
 
 
 def build(tmp_path, stations):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test", "Build",
+    runtime = make_runtime(
+        tmp_path,
         {"max_active": 4, "staffing": False, "founder_profile": "d", "profiles": {"d": {}}},
+        mandate="Build",
     )
     macs = Macs(stations)
     runtime.mac = runtime.requests.kinds["mac_station"] = MacLease(runtime)
@@ -1308,10 +1307,10 @@ def test_lease_calls_require_a_live_token(environment):
 
 
 def test_unconfigured_lease_is_unavailable(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test", "Build",
+    runtime = make_runtime(
+        tmp_path,
         {"max_active": 4, "staffing": False, "founder_profile": "d", "profiles": {"d": {}}},
+        mandate="Build",
     )
     runtime.start()
     founder = runtime.admit()

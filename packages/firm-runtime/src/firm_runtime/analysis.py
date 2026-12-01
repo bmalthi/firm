@@ -100,44 +100,12 @@ class AnalysisReader:
         }
         if row_type is not None and row_type not in allowed_types.get(section, set()):
             raise AnalysisQueryError("Invalid row type for this section")
-        token = None
-        if cursor:
-            try:
-                if len(cursor) > 8192:
-                    raise ValueError
-                token = json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
-                if not isinstance(token, dict) or token["section"] != section:
-                    raise ValueError
-                if (
-                    token["employee_id"] != employee_id
-                    or token["conversation_id"] != conversation_id
-                ):
-                    raise ValueError
-                if token.get("row_type") != row_type:
-                    raise ValueError
-                if not isinstance(token["after"], str):
-                    raise ValueError
-                if set(token["cutoffs"]) != set(TABLES):
-                    raise ValueError
-                if any(type(v) is not int or v < 0 for v in token["cutoffs"].values()):
-                    raise ValueError
-                for supplied, saved in ((from_at, token["from"]), (until, token["until"])):
-                    if supplied is not None and float(supplied) != saved:
-                        raise ValueError
-                from_at, until = token["from"], token["until"]
-            except (ValueError, TypeError, KeyError, UnicodeError) as exc:
-                raise AnalysisQueryError("Invalid cursor or cursor filters do not match") from exc
+        token, from_at, until = _decode_cursor(
+            cursor, section, employee_id, conversation_id, row_type, from_at, until
+        )
         with self.snapshot() as (db, now):
             firm = dict(db.execute("SELECT firm_id,state,created_at FROM firm").fetchone())
-            try:
-                end = now if until is None else float(until)
-                start = end - 86400 if from_at is None else float(from_at)
-                if not math.isfinite(start) or not math.isfinite(end) or start >= end:
-                    raise ValueError
-            except (ValueError, TypeError) as exc:
-                raise AnalysisQueryError(
-                    "from and until must be finite UTC epochs with from < until"
-                ) from exc
+            start, end = _window(now, from_at, until)
             if (
                 employee_id
                 and not db.execute(
@@ -175,61 +143,10 @@ class AnalysisReader:
             )
             result = dict(meta)
             for name in sections:
-                if name == "overview":
-                    data = self.overview(*context, readiness=roles)
-                elif name == "timeline":
-                    data = self.timeline(*context)
-                elif name == "usage":
-                    data = self.usage(*context)
-                elif name == "conversations":
-                    data = self.conversations(*context, conversation_id=conversation_id)
-                elif name == "inbox":
-                    data = self.inbox(db, now, employee_id, cutoffs["messages"])
-                elif name == "mac":
-                    data = self.mac(*context)
-                elif name == "resources":
-                    data = self.resources(*context)
-                elif name == "network":
-                    data = self.network(db, now)
-                    result["coverage"]["limits"].extend(data.pop("coverage_limits"))
-                elif roles is not None:
-                    data = {"rows": roles}
-                else:
-                    data = {"rows": self.readiness(db, now, employee_id, cutoffs["roles"])}
-                rows = sorted(data.pop("rows", []), key=lambda r: r["id"])
-                if row_type is not None:
-                    rows = [r for r in rows if r["type"] == row_type]
-                # Activity reads newest first: work periods by request, LLM calls by start.
-                newest_first = name == "timeline" and row_type in {"activation", "llm"}
-                if newest_first:
-                    at = "created_at" if row_type == "activation" else "started_at"
-                    rows.sort(key=lambda r: (-r[at], r["id"]))
-                total_rows = len(rows)
-                if token:
-                    if newest_first:
-                        after = next(
-                            (i for i, row in enumerate(rows) if row["id"] == token["after"]), None
-                        )
-                        if after is None:
-                            raise AnalysisQueryError("Cursor work period no longer exists")
-                        rows = rows[after + 1 :]
-                    else:
-                        rows = [r for r in rows if r["id"] > token["after"]]
-                shown = rows[:limit]
-                has_more = len(rows) > limit
-                next_cursor = None
-                if has_more:
-                    value = {
-                        "section": name,
-                        "employee_id": employee_id,
-                        "conversation_id": conversation_id,
-                        "row_type": row_type,
-                        "from": start,
-                        "until": end,
-                        "cutoffs": cutoffs,
-                        "after": shown[-1]["id"],
-                    }
-                    next_cursor = base64.urlsafe_b64encode(json.dumps(value).encode()).decode()
+                data = self._section_data(name, context, roles, conversation_id, result)
+                shown, total_rows, has_more, next_cursor = _page(
+                    data.pop("rows", []), name, context, conversation_id, row_type, token, limit
+                )
                 data.update(
                     rows=shown,
                     total_rows=total_rows,
@@ -242,6 +159,32 @@ class AnalysisReader:
                 else:
                     result.update(data)
             return result
+
+    def _section_data(self, name, context, roles, conversation_id, result):
+        """Compute one section on the snapshot; the network section adds coverage limits."""
+        db, now, _, _, employee_id, cutoffs = context
+        if name == "overview":
+            data = self.overview(*context, readiness=roles)
+        elif name == "timeline":
+            data = self.timeline(*context)
+        elif name == "usage":
+            data = self.usage(*context)
+        elif name == "conversations":
+            data = self.conversations(*context, conversation_id=conversation_id)
+        elif name == "inbox":
+            data = self.inbox(db, now, employee_id, cutoffs["messages"])
+        elif name == "mac":
+            data = self.mac(*context)
+        elif name == "resources":
+            data = self.resources(*context)
+        elif name == "network":
+            data = self.network(db, now)
+            result["coverage"]["limits"].extend(data.pop("coverage_limits"))
+        elif roles is not None:
+            data = {"rows": roles}
+        else:
+            data = {"rows": self.readiness(db, now, employee_id, cutoffs["roles"])}
+        return data
 
     def coverage(self, db, now):
         boundary = db.execute("SELECT MIN(observed_at) FROM analysis_events").fetchone()[0]
@@ -323,3 +266,92 @@ class AnalysisReader:
             "admitted_executions": len(activations),
             "outcomes": dict(Counter(a["state"] for a in activations)),
         }
+
+
+def _decode_cursor(cursor, section, employee_id, conversation_id, row_type, from_at, until):
+    """Check a cursor against the query's filters; returns its token and the saved window."""
+    token = None
+    if cursor:
+        try:
+            if len(cursor) > 8192:
+                raise ValueError
+            token = json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
+            if not isinstance(token, dict) or token["section"] != section:
+                raise ValueError
+            if (
+                token["employee_id"] != employee_id
+                or token["conversation_id"] != conversation_id
+            ):
+                raise ValueError
+            if token.get("row_type") != row_type:
+                raise ValueError
+            if not isinstance(token["after"], str):
+                raise ValueError
+            if set(token["cutoffs"]) != set(TABLES):
+                raise ValueError
+            if any(type(v) is not int or v < 0 for v in token["cutoffs"].values()):
+                raise ValueError
+            for supplied, saved in ((from_at, token["from"]), (until, token["until"])):
+                if supplied is not None and float(supplied) != saved:
+                    raise ValueError
+            from_at, until = token["from"], token["until"]
+        except (ValueError, TypeError, KeyError, UnicodeError) as exc:
+            raise AnalysisQueryError("Invalid cursor or cursor filters do not match") from exc
+    return token, from_at, until
+
+
+def _window(now, from_at, until):
+    """The query window, defaulting to the day before now."""
+    try:
+        end = now if until is None else float(until)
+        start = end - 86400 if from_at is None else float(from_at)
+        if not math.isfinite(start) or not math.isfinite(end) or start >= end:
+            raise ValueError
+    except (ValueError, TypeError) as exc:
+        raise AnalysisQueryError(
+            "from and until must be finite UTC epochs with from < until"
+        ) from exc
+    return start, end
+
+
+def _page(rows, name, context, conversation_id, row_type, token, limit):
+    """Order and filter a section's rows and cut the page after the cursor.
+
+    Returns the page, the total before the cursor, and the next cursor if more remain.
+    """
+    _, _, start, end, employee_id, cutoffs = context
+    rows = sorted(rows, key=lambda r: r["id"])
+    if row_type is not None:
+        rows = [r for r in rows if r["type"] == row_type]
+    # Activity reads newest first: work periods by request, LLM calls by start.
+    newest_first = name == "timeline" and row_type in {"activation", "llm"}
+    if newest_first:
+        at = "created_at" if row_type == "activation" else "started_at"
+        rows.sort(key=lambda r: (-r[at], r["id"]))
+    total_rows = len(rows)
+    if token:
+        if newest_first:
+            after = next(
+                (i for i, row in enumerate(rows) if row["id"] == token["after"]), None
+            )
+            if after is None:
+                raise AnalysisQueryError("Cursor work period no longer exists")
+            rows = rows[after + 1 :]
+        else:
+            rows = [r for r in rows if r["id"] > token["after"]]
+    shown = rows[:limit]
+    has_more = len(rows) > limit
+    next_cursor = None
+    if has_more:
+        value = {
+            "section": name,
+            "employee_id": employee_id,
+            "conversation_id": conversation_id,
+            "row_type": row_type,
+            "from": start,
+            "until": end,
+            "cutoffs": cutoffs,
+            "after": shown[-1]["id"],
+        }
+        next_cursor = base64.urlsafe_b64encode(json.dumps(value).encode()).decode()
+    return shown, total_rows, has_more, next_cursor

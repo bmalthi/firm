@@ -6,6 +6,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from firm_sandbox.firm_paths import validate_firm_directories
+
 from .analysis import SECTIONS, AnalysisNotFound, AnalysisQueryError, AnalysisReader
 from .console_context import ConsoleContext, error_response
 from .errors import FirmError
@@ -97,8 +99,6 @@ def routes(ctx: ConsoleContext) -> list[Route]:
                     409, "infrastructure_not_stopped", "VM shutdown is not confirmed."
                 )
             try:
-                from firm_sandbox.firm_paths import validate_firm_directories
-
                 await ctx.run(validate_firm_directories, runtime.store.path.parent.parent)
             except (FirmError, OSError, ValueError, RuntimeError) as exc:
                 return error_response(409, "unsafe_firm_directory", str(exc))

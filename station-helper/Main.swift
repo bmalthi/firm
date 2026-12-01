@@ -229,23 +229,6 @@ func encodedJSON(_ object: [String: Any]) -> Data? {
   return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
 }
 
-func pid(_ r: [String: Any]) throws -> pid_t {
-  let v = try integer(r, "pid")
-  guard v > 0, v <= Int(Int32.max) else { throw HelperError.invalid("pid must be positive") }
-  return pid_t(v)
-}
-/// A pid, or nil when absent or null.
-func optionalPID(_ r: [String: Any]) throws -> pid_t? {
-  guard let raw = r["pid"], !(raw is NSNull) else { return nil }
-  return try pid(r)
-}
-func windowID(_ r: [String: Any]) throws -> CGWindowID {
-  let value = try integer(r, "window_id")
-  guard value >= 0, value <= Int(UInt32.max) else {
-    throw HelperError.invalid("window_id must be an unsigned 32-bit integer")
-  }
-  return CGWindowID(value)
-}
 @MainActor func feed(_ data: Data, buffer: inout Data, server: JSONServer) -> Bool {
   // An ending connection takes no more requests; its reader stops.
   guard !server.isDisconnecting else { return false }

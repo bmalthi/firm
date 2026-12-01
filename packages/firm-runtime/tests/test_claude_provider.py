@@ -5,7 +5,6 @@ import pytest
 from runtime_test_support import sample_invocation as invocation
 from runtime_test_support import stage_stub_credential_mirror
 
-from firm_runtime import claude_launch
 from firm_runtime.claude_provider import (
     ClaudeProvider,
     parse_result,
@@ -13,7 +12,7 @@ from firm_runtime.claude_provider import (
     parse_tool_calls,
     parse_usage,
 )
-from firm_runtime.mcp_server import TOOL_DESCRIPTIONS
+from firm_runtime.guest import claude_launch
 from firm_runtime.prompt_resources import prompt
 from firm_runtime.provider_contract import (
     MAX_RETRY_AFTER_SECONDS,
@@ -24,6 +23,7 @@ from firm_runtime.provider_contract import (
     retry_after_seconds,
 )
 from firm_runtime.summaries import SummaryLaunch
+from firm_runtime.tool_catalog import TOOL_DESCRIPTIONS
 from firm_sandbox import Layout
 
 
@@ -1382,7 +1382,7 @@ def test_launcher_setup_failure_is_local_and_opens_no_shared_hold():
 def test_role_and_summary_specs_stage_the_guest_helper(tmp_path):
     from pathlib import Path
 
-    from firm_runtime import guest_support
+    from firm_runtime.guest import guest_support
 
     adapter = provider(tmp_path)
     role = adapter.build_spec(
@@ -1404,7 +1404,7 @@ def test_role_and_summary_specs_stage_the_guest_helper(tmp_path):
 def test_gate_refuses_redirects_so_the_bearer_token_never_moves(monkeypatch, capsys):
     import urllib.error
 
-    from firm_runtime import guest_support
+    from firm_runtime.guest import guest_support
 
     class Redirecting:
         def open(self, request, timeout):

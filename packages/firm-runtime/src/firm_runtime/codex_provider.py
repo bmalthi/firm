@@ -5,44 +5,39 @@ from __future__ import annotations
 import json
 import math
 from collections import Counter
-from dataclasses import replace
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from firm_sandbox import Layout, RunSpec
 
-from . import codex_auth, codex_launch, credential_mirror, guest_support
+from . import codex_auth
 from .credential_store import access_credentials
-from .guest_support import safe_call_id, safe_limit_id
+from .guest import codex_launch, credential_mirror, guest_support
+from .guest.guest_support import safe_call_id, safe_limit_id
+from .prompt_assembly import summary_instructions
 from .provider_contract import (
     ErrorKind,
     ProviderError,
     ProviderResult,
-    ProviderSetupError,
     ProviderUsage,
     RoleLaunchRequest,
     SubscriptionObservation,
     SubscriptionWindow,
-    category_for_code,
     iter_events,
     log_text,
     model_name,
-    reset_at,
-    retry_after_seconds,
     safe_code,
-    summary_error,
     token_count,
     tool_name,
 )
-from .provider_definitions import PROVIDER_DEFINITIONS, resolve_model
 from .provider_support import (
-    activation_url,
+    adapter_settings,
     canonical_uuid,
-    render_invocation,
-    role_mcp_settings,
-    standing,
-    summary_instructions,
-    text_setting,
+    provider_error,
+    role_launch_inputs,
+    summary_output,
+    summary_settings,
+    with_launch_model,
 )
 from .summaries import SummaryLaunch, SummaryOutput, summary_role_id
 
@@ -64,25 +59,9 @@ class CodexProvider:
         effort: str,
         auth_file: Path,
     ) -> None:
-        try:
-            self.model = resolve_model("codex", text_setting(model, "model"))
-        except ValueError as exc:
-            raise ProviderSetupError(
-                category="config", code="invalid_model", message=str(exc)
-            ) from None
-        if effort not in PROVIDER_DEFINITIONS["codex"].supported_efforts:
-            raise ProviderSetupError(
-                category="config",
-                code="invalid_effort",
-                message=(
-                    "effort must be one of "
-                    + ", ".join(sorted(PROVIDER_DEFINITIONS["codex"].supported_efforts))
-                ),
-            )
-        self.effort = effort
-        if not isinstance(auth_file, Path):
-            raise TypeError("auth_file must be a Path")
-        self.auth_file = auth_file
+        self.model, self.effort, self.auth_file = adapter_settings(
+            "codex", model, effort, auth_file
+        )
 
     def _executable(self, layout: Layout) -> str:
         return f"{layout.tools}/codex"
@@ -94,22 +73,17 @@ class CodexProvider:
         invocation = request.invocation
         role_id, run_id = request.role_id, request.run_id
         mcp_url, provider_session_id = request.mcp_url, request.provider_session_id
-        try:
-            offered_tools, mcp_timeout = role_mcp_settings(request)
-            runtime_session_id = canonical_uuid(invocation.session_id, "runtime session ID")
-            if provider_session_id is not None:
-                provider_session_id = canonical_uuid(
-                    provider_session_id, "Codex provider session ID"
-                )
-            if not isinstance(invocation.token, str) or not invocation.token:
-                raise ValueError("invocation token must be a non-empty string")
-            start_url = activation_url(mcp_url)
-            instructions = standing(invocation.context)
-            prompt = render_invocation(invocation, provider_session_id)
-        except ValueError as exc:
-            raise ProviderSetupError(
-                category="config", code="invalid_invocation", message=str(exc)
-            ) from None
+        (
+            offered_tools,
+            mcp_timeout,
+            runtime_session_id,
+            provider_session_id,
+            start_url,
+            instructions,
+            prompt,
+        ) = role_launch_inputs(
+            request, invocation, mcp_url, provider_session_id, "Codex provider session ID"
+        )
 
         config = [
             "-c",
@@ -206,12 +180,7 @@ class CodexProvider:
         )
 
     def parse_result(self, logs: bytes | str, exit_code: int) -> ProviderResult:
-        result = parse_result(logs, exit_code)
-        if result.error is None:
-            return result
-        # Only this instance knows which configured model launched the run; a
-        # rejected-model failure is otherwise indistinguishable from any other.
-        return replace(result, error=replace(result.error, model=self.model))
+        return with_launch_model(parse_result(logs, exit_code), self.model)
 
     def parse_usage(self, logs: bytes | str) -> ProviderUsage | None:
         return parse_usage(logs)
@@ -226,28 +195,7 @@ class CodexProvider:
 
     def build_summary_spec(self, request: SummaryLaunch, layout: Layout) -> RunSpec:
         """Build a foreground summary run with no role authority or tools."""
-        if request.provider not in (None, self.name):
-            raise ProviderSetupError(
-                category="config", code="provider_mismatch", message="summary provider mismatch"
-            )
-        model = resolve_model(self.name, request.model) if request.model else self.model
-        effort = request.effort or self.effort
-        if effort not in PROVIDER_DEFINITIONS["codex"].supported_efforts:
-            raise ProviderSetupError(
-                category="config", code="invalid_effort", message="invalid summary effort"
-            )
-        if not isinstance(request.start_url, str) or not request.start_url:
-            raise ProviderSetupError(
-                category="config",
-                code="summary_gate_missing",
-                message="summary gate URL is required",
-            )
-        if not isinstance(request.start_token, str) or not request.start_token:
-            raise ProviderSetupError(
-                category="config",
-                code="summary_gate_missing",
-                message="summary gate token is required",
-            )
+        model, effort = summary_settings(request, self.name, self.model, self.effort)
         command = [
             self._executable(layout),
             "--model",
@@ -329,14 +277,7 @@ class CodexProvider:
 
     @staticmethod
     def parse_summary(logs: bytes | str, exit_code: int) -> SummaryOutput:
-        parsed = parse_result(logs, exit_code)
-        usage = parse_usage(logs)
-        return SummaryOutput(
-            parsed.final_text,
-            output_tokens=usage.output_tokens if usage else None,
-            usage=(usage.__dict__ if usage else None),
-            error=summary_error(parsed, exit_code),
-        )
+        return summary_output(parse_result(logs, exit_code), parse_usage(logs), exit_code)
 
 
 def _error(
@@ -352,21 +293,7 @@ def _error(
         "process_exit": "Codex exited before completing the turn",
         "invalid_output": "Codex did not produce a valid completed turn",
     }
-    # Firm's own launch failures (a closed activation gate, a replaced session link, a
-    # full disk) never name a shared provider fault, and a role can print one, so they
-    # hold nothing.
-    category = (
-        "unknown" if kind in {"activation_gate", "launcher_setup"} else category_for_code(code)
-    )
-    return ProviderError(
-        kind=kind,
-        category=category,
-        message=messages[kind],
-        exit_code=exit_code,
-        code=code,
-        retry_after_seconds=retry_after_seconds(*evidence),
-        reset_at=reset_at(*evidence),
-    )
+    return provider_error(messages, kind, exit_code, code, *evidence)
 
 
 def _event_code(event: dict) -> str | None:

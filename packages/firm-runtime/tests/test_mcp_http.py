@@ -4,7 +4,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
-from runtime_test_support import MCP_ALLOWED, MCP_BASE_URL, mcp_session, summary_snapshot
+from runtime_test_support import (
+    MCP_ALLOWED,
+    MCP_BASE_URL,
+    make_runtime,
+    mcp_session,
+    summary_snapshot,
+)
 
 from firm_runtime.mcp_http import build_http_app
 from firm_runtime.runtime import Runtime
@@ -105,7 +111,7 @@ def test_catalog_receipt_is_authenticated_durable_and_activation_scoped(tmp_path
 
     def receipt(activation_id):
         with runtime.store.read() as db:
-            return runtime._activation(db, activation_id)["mcp_catalog_listed_at"]
+            return runtime.activation(db, activation_id)["mcp_catalog_listed_at"]
 
     async def check():
         async with app.router.lifespan_context(app):
@@ -157,7 +163,7 @@ def test_catalog_receipt_and_completion_serialize_without_late_success(tmp_path,
             with pytest.raises(FirmError):
                 pending.result(timeout=2)
     with runtime.store.read() as db:
-        result = runtime._activation(db, invocation.activation_id)
+        result = runtime.activation(db, invocation.activation_id)
     assert result["state"] == ("completed" if catalog_first else "failed")
     assert (result["mcp_catalog_listed_at"] is not None) is catalog_first
 
@@ -196,10 +202,8 @@ def test_host_origin_validation_and_explicit_allowlists(tmp_path):
 
 
 def test_activation_start_accepts_only_authorized_admitted_token(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test",
-        "Build useful things.",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 1,
             "staffing": False,
@@ -243,11 +247,14 @@ def test_activation_start_accepts_only_authorized_admitted_token(tmp_path):
 def test_launch_gate_waiting_for_real_writer_keeps_http_loop_responsive(
     tmp_path, monkeypatch, gate, close_while_waiting
 ):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", "Work", {
-        "max_active": 1, "staffing": False, "founder_profile": "default",
-        "profiles": {"default": {}},
-    })
+    runtime = make_runtime(
+        tmp_path,
+        {
+            "max_active": 1, "staffing": False, "founder_profile": "default",
+            "profiles": {"default": {}},
+        },
+        mandate="Work",
+    )
     runtime.start()
     invocation = runtime.admit()
     runtime.mark_launch_attempted(invocation.activation_id)
@@ -325,10 +332,8 @@ def test_credential_endpoint_auth_failure_opens_the_hold_with_its_code(tmp_path,
     from firm_runtime.credential_store import CredentialStore
     from firm_runtime.provider_contract import ProviderSetupError
 
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test",
-        "Work",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 1,
             "staffing": False,
@@ -340,6 +345,7 @@ def test_credential_endpoint_auth_failure_opens_the_hold_with_its_code(tmp_path,
                 "a": {"provider": "claude", "auth_file": str(tmp_path / "a"), "max_active": 1}
             },
         },
+        mandate="Work",
     )
     runtime.start()
     invocation = runtime.admit()
@@ -383,10 +389,8 @@ def test_credential_endpoint_is_bound_revocable_and_access_only(
         )
     )
     auth.chmod(0o600)
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test",
-        "Work",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 1,
             "staffing": False,
@@ -396,6 +400,7 @@ def test_credential_endpoint_is_bound_revocable_and_access_only(
             },
             "accounts": {"a": {"provider": "claude", "auth_file": str(auth), "max_active": 1}},
         },
+        mandate="Work",
     )
     runtime.start()
     invocation = runtime.admit()
@@ -559,16 +564,19 @@ def test_credentials_auth_pause_offloads_under_write_lock(tmp_path, monkeypatch)
     from firm_runtime.credential_store import CredentialStore
     from firm_runtime.provider_contract import ProviderSetupError
 
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", "Work", {
-        "max_active": 1, "staffing": False, "founder_profile": "p",
-        "profiles": {
-            "p": {"provider": "claude", "model": "opus", "effort": "high", "accounts": ["a"]}
+    runtime = make_runtime(
+        tmp_path,
+        {
+            "max_active": 1, "staffing": False, "founder_profile": "p",
+            "profiles": {
+                "p": {"provider": "claude", "model": "opus", "effort": "high", "accounts": ["a"]}
+            },
+            "accounts": {
+                "a": {"provider": "claude", "auth_file": str(tmp_path / "a"), "max_active": 1}
+            },
         },
-        "accounts": {
-            "a": {"provider": "claude", "auth_file": str(tmp_path / "a"), "max_active": 1}
-        },
-    })
+        mandate="Work",
+    )
     runtime.start()
     invocation = runtime.admit()
     runtime.mark_started(invocation.activation_id)

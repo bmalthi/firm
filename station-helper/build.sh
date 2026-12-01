@@ -34,14 +34,7 @@ helper_app="$helper_build/Firm Station Helper.app"
 mkdir -p "$helper_app/Contents/MacOS" "$helper_build/module-cache"
 xcrun swiftc -parse-as-library -O -target "$(uname -m)-apple-macos14.0" \
   -module-cache-path "$helper_build/module-cache" \
-  "$helper_source/Main.swift" "$helper_source/RequestFraming.swift" \
-  "$helper_source/PeerAuthentication.swift" "$helper_source/UnixSocketListener.swift" \
-  "$helper_source/StationHelper.swift" "$helper_source/StationRuntime.swift" \
-  "$helper_source/HandleStore.swift" "$helper_source/LaunchReply.swift" \
-  "$helper_source/InspectionBudget.swift" "$helper_source/Ledger.swift" \
-  "$helper_source/RequestValues.swift" "$helper_source/HeldInput.swift" \
-  "$helper_source/LaunchPolicy.swift" "$helper_source/ProcessIdentity.swift" \
-  "$helper_source/ExecutableCode.swift" -o "$helper_app/Contents/MacOS/FirmStationHelper"
+  "$helper_source"/*.swift -o "$helper_app/Contents/MacOS/FirmStationHelper"
 cat > "$helper_app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -60,9 +53,9 @@ cat > "$helper_app/Contents/Info.plist" <<PLIST
 PLIST
 if [ -n "${FIRM_HELPER_SIGN_KEYCHAIN:-}" ]; then
   codesign --force --options runtime --timestamp=none --keychain "$FIRM_HELPER_SIGN_KEYCHAIN" \
-    --sign "${FIRM_HELPER_SIGN_IDENTITY:--}" "$helper_app"
+    --sign "$FIRM_HELPER_SIGN_IDENTITY" "$helper_app"
 else
-  codesign --force --options runtime --timestamp=none --sign "${FIRM_HELPER_SIGN_IDENTITY:--}" "$helper_app"
+  codesign --force --options runtime --timestamp=none --sign "$FIRM_HELPER_SIGN_IDENTITY" "$helper_app"
 fi
 codesign --verify --strict "$helper_app"
 printf '%s\n' "$helper_app"

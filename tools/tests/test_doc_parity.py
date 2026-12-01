@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import argparse
 import re
+import tomllib
 from pathlib import Path
 from urllib.parse import unquote
 
 import pytest
 import yaml
 
+from firm_runtime.cli import _build_parser as runtime_parser
 from firm_runtime.provider_definitions import MODEL_ALIASES, PROVIDER_DEFINITIONS
+from firm_sandbox.cli import _build_parser as sandbox_parser
 from firm_sandbox.egress_proxy import (
     BASELINE_HOSTS,
     PROVIDER_BASELINE_HOSTS,
@@ -19,6 +23,18 @@ from firm_sandbox.egress_proxy import (
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
 LINUX_BASE = ROOT / "packages/firm-sandbox/src/firm_sandbox/assets/linux-base.yaml"
+PACKAGE_READMES = sorted((ROOT / "packages").glob("*/README.md"))
+# Every document an owner or a coding agent follows; examples are recorded history.
+OPERATOR_DOCUMENTS = [
+    ROOT / "README.md",
+    ROOT / "AGENTS.md",
+    *sorted(DOCS.glob("*.md")),
+    *sorted((ROOT / "design").glob("*.md")),
+    *PACKAGE_READMES,
+    ROOT / "station-helper/README.md",
+    ROOT / "tools/README.md",
+    *sorted((ROOT / "tools/acceptance").rglob("*.md")),
+]
 PROVIDER_LABELS = {"Claude": "claude", "Codex": "codex", "AGY": "agy"}
 BACKTICKED = re.compile(r"`([^`]+)`")
 
@@ -124,20 +140,28 @@ def _guest_tool_versions() -> dict[str, str]:
 # How each document states a guest tool version; the host's own Node is not the guest's.
 VERSION_PHRASES = {
     "Claude Code": (r"\bClaude Code (\d+\.\d+\.\d+)\b",),
-    "Codex CLI": (r"\bCodex CLI (\d+\.\d+\.\d+)\b",),
+    "Codex CLI": (r"\bCodex(?: CLI)? (\d+\.\d+\.\d+)\b",),
     "AGY CLI": (r"\bAGY CLI (\d+\.\d+\.\d+)\b", r"guest package pins CLI (\d+\.\d+\.\d+)"),
     "Node": (r"newest Node (\d+)\b",),
 }
 
 
+def _prose(document: Path) -> str:
+    """The document's text with bold markers dropped and whitespace normalized."""
+    return " ".join(_text(document).replace("**", "").split())
+
+
 def test_documented_guest_tool_versions_match_linux_base():
     versions = _guest_tool_versions()
     documents = [
-        ROOT / "README.md", *sorted(DOCS.glob("*.md")), *sorted((ROOT / "design").glob("*.md"))
+        ROOT / "README.md",
+        *sorted(DOCS.glob("*.md")),
+        *sorted((ROOT / "design").glob("*.md")),
+        *PACKAGE_READMES,
     ]
     found: dict[str, set[tuple[str, str]]] = {name: set() for name in versions}
     for document in documents:
-        text = " ".join(_text(document).split())
+        text = _prose(document)
         for name, patterns in VERSION_PHRASES.items():
             for pattern in patterns:
                 found[name].update(
@@ -148,6 +172,92 @@ def test_documented_guest_tool_versions_match_linux_base():
         assert found[name], f"no document states the {name} guest version"
         stale = sorted(entry for entry in found[name] if entry[1] != version)
         assert not stale, f"{name} is {version} in linux-base.yaml: {stale}"
+    # The guest recipe's own README states each provider CLI it pins.
+    sandbox_readme = "packages/firm-sandbox/README.md"
+    for name in ("Claude Code", "Codex CLI", "AGY CLI"):
+        assert any(document == sandbox_readme for document, _ in found[name]), name
+
+
+def _release_version() -> str:
+    versions = {
+        tomllib.loads(_text(ROOT / package / "pyproject.toml"))["project"]["version"]
+        for package in ("packages/firm-runtime", "packages/firm-sandbox")
+    }
+    (version,) = versions
+    return version
+
+
+# Archive names and release tags the docs tell an operator to type.
+RELEASE_NAMES = (
+    re.compile(r"\bfirm_(?:runtime|sandbox)-([^\s\"'/]+?)-py3-none-any\.whl\b"),
+    re.compile(r"\bfirm_(?:runtime|sandbox)-(\d[^\s\"'/]*?)\.tar\.gz\b"),
+    re.compile(r"--tag v(\d\S*)"),
+)
+
+
+def test_documented_archive_names_and_tags_match_the_package_version():
+    version = _release_version()
+    found = []
+    for document in OPERATOR_DOCUMENTS:
+        text = _text(document)
+        for pattern in RELEASE_NAMES:
+            found.extend(
+                (document.relative_to(ROOT).as_posix(), match)
+                for match in pattern.findall(text)
+            )
+    assert any(name.endswith(".md") for name, _ in found), "no document names a wheel"
+    stale = sorted(entry for entry in found if entry[1] != version)
+    assert not stale, f"the packages are version {version}: {stale}"
+
+
+def _subcommands(parser: argparse.ArgumentParser) -> set[str]:
+    (choices,) = [
+        action.choices for action in parser._actions
+        if isinstance(action, argparse._SubParsersAction)
+    ]
+    return set(choices)
+
+
+# A code span or code-block line that starts with `firm VERB` or
+# `firm-sandbox [--config PATH] VERB`, optionally behind `uv run` or the tool's install path.
+COMMAND = re.compile(
+    r"^\s*(?:\$\s+)?(?:uv run (?:--[\w-]+ )*|~/\.local/bin/)?(firm|firm-sandbox)"
+    r"(?:\s+--[\w-]+(?:[ =](?!-)\S+)?)*\s+([a-z][\w-]*)"
+)
+FENCED = re.compile(r"^```[^\n]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
+
+
+def _documented_commands() -> dict[tuple[str, str], set[str]]:
+    commands: dict[tuple[str, str], set[str]] = {}
+    for document in OPERATOR_DOCUMENTS:
+        text = _text(document)
+        chunks = BACKTICKED.findall(FENCE.sub("", text))
+        chunks += [line for block in FENCED.findall(text) for line in block.splitlines()]
+        for chunk in chunks:
+            if match := COMMAND.match(chunk):
+                commands.setdefault(match.groups(), set()).add(
+                    document.relative_to(ROOT).as_posix()
+                )
+    return commands
+
+
+def test_documented_cli_commands_exist_and_every_command_is_documented():
+    known = {"firm": _subcommands(runtime_parser()), "firm-sandbox": _subcommands(sandbox_parser())}
+    documented = _documented_commands()
+    unknown = sorted(
+        (program, verb, sorted(where)) for (program, verb), where in documented.items()
+        if verb not in known[program]
+    )
+    assert not unknown, f"documents name commands the CLIs do not have: {unknown}"
+    shown = {program: {verb for name, verb in documented if name == program} for program in known}
+    # The sandbox README lists its verbs by name under "Operator verbs".
+    readme = _text(ROOT / "packages/firm-sandbox/README.md")
+    start = readme.index("### Operator verbs")
+    section = readme[start : readme.index("\n## ", start)]
+    shown["firm-sandbox"] |= {span.split()[0] for span in BACKTICKED.findall(section)}
+    for program, verbs in known.items():
+        missing = sorted(verbs - shown[program])
+        assert not missing, f"no document shows `{program}` command(s): {missing}"
 
 
 def _markdown_files() -> list[Path]:

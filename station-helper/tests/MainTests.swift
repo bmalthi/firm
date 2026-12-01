@@ -5,23 +5,6 @@ import Foundation
 // Main.swift's socket protocol, served from a stand-in helper: a real listening socket,
 // the real accept and reader threads and the real JSONServer, without a desktop session.
 
-// StationHelper.swift normally supplies this error type.
-enum HelperError: Error, CustomStringConvertible {
-  case invalid(String), unavailable(String), operation(String)
-  var description: String {
-    switch self {
-    case .invalid(let text), .unavailable(let text), .operation(let text): return text
-    }
-  }
-  var code: String {
-    switch self {
-    case .invalid: return "invalid_request"
-    case .unavailable: return "not_ready"
-    case .operation: return "operation_failed"
-    }
-  }
-}
-
 struct TestFailure: Error, CustomStringConvertible {
   let description: String
 }

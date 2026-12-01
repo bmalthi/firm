@@ -1,11 +1,12 @@
+from runtime_test_support import make_runtime
+
 from firm_runtime.lifecycle import FOUNDER_ID
 from firm_runtime.orientation import (
     MAX_NEIGHBORS,
     MAX_ORIENTATION_BYTES,
     build_orientation,
 )
-from firm_runtime.runtime import Runtime
-from firm_runtime.store import OWNER, Store, encoded
+from firm_runtime.store import OWNER, encoded
 
 CONFIG = {
     "max_active": 2,
@@ -26,8 +27,7 @@ def _hire(runtime, manager, slug, request_id=None):
 
 
 def test_birth_orientation_has_manager_reports_and_top_level_with_honest_references(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", "Build useful things.", CONFIG)
+    runtime = make_runtime(tmp_path, CONFIG)
     manager = _hire(runtime, FOUNDER_ID, "delivery")
     sibling = _hire(runtime, FOUNDER_ID, "research")
     analyst = _hire(runtime, manager["employee_id"], "api")
@@ -57,8 +57,7 @@ def test_birth_orientation_has_manager_reports_and_top_level_with_honest_referen
 
 
 def test_orientation_combines_report_and_top_level_limits_with_omission_counts(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", "Build useful things.", CONFIG)
+    runtime = make_runtime(tmp_path, CONFIG)
     manager = _hire(runtime, FOUNDER_ID, "manager")
     actor = _hire(runtime, manager["employee_id"], "actor")
     for index in range(24):
@@ -92,8 +91,7 @@ def test_orientation_combines_report_and_top_level_limits_with_omission_counts(t
 
 def test_retained_orientation_only_repeats_changed_facts_after_successful_begin(tmp_path):
     now = [1_000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize("test", "Build useful things.", CONFIG)
+    runtime = make_runtime(tmp_path, CONFIG, clock=lambda: now[0])
     manager = _hire(runtime, FOUNDER_ID, "manager")
     actor = _hire(runtime, manager["employee_id"], "actor")
     _hire(runtime, actor["employee_id"], "report")
@@ -144,8 +142,7 @@ def test_retained_orientation_only_repeats_changed_facts_after_successful_begin(
 
 
 def test_nonbirth_fresh_session_restores_bounded_top_level_neighborhood(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", "Build useful things.", CONFIG)
+    runtime = make_runtime(tmp_path, CONFIG)
     actor = _hire(runtime, FOUNDER_ID, "actor")
     sibling = _hire(runtime, FOUNDER_ID, "sibling")
     with runtime.store.transaction() as db:

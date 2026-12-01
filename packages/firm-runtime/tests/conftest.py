@@ -51,7 +51,9 @@ class MarkedPrompts:
 def temporary_home(tmp_path_factory, monkeypatch):
     """Point HOME, and so ``Path.home()`` and ``~``, at a fresh directory for every test.
 
-    No runtime test may read or write the developer's real home. A test that needs a
+    No runtime test may read or write the developer's real home. The owner credentials
+    directory (``accounts.CREDENTIALS_DIR``, also used by ``github_app``) is a ``~`` path
+    expanded at use, so saved logins and App keys land here too. A test that needs a
     particular home sets HOME itself afterwards, which overrides this one. Module-level
     constants computed at import time keep the value they were built with.
     """

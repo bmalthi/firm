@@ -7,8 +7,9 @@ supply process reconciliation and confirmed termination before using these trans
 import fcntl
 from dataclasses import dataclass
 
-from .errors import FirmError
-from .runtime import Invocation, Runtime
+from firm_runtime.errors import FirmError
+from firm_runtime.provider_contract import Invocation
+from firm_runtime.runtime import Runtime
 
 
 @dataclass(frozen=True)

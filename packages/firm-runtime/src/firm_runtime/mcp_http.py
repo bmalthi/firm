@@ -24,7 +24,8 @@ from starlette.types import ASGIApp
 
 from .credential_store import CredentialStore
 from .errors import AuthError, FirmError
-from .github import GitHubRefused, GitHubUnavailable
+from .github import GitHubRefused
+from .github_app import GitHubUnavailable
 from .mcp_server import register_tools
 from .provider_contract import ProviderSetupError
 from .runtime import Runtime

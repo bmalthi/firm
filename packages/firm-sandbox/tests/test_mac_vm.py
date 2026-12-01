@@ -1248,7 +1248,7 @@ def test_image_files_are_cloned_on_one_volume_and_sparsely_copied_across(
     destination.parent.mkdir()
     ran, copied = [], []
     commands = SimpleNamespace(run=lambda argv, **kwargs: ran.append(argv))
-    monkeypatch.setattr(mac_vm, "_copy_file", lambda *paths: copied.append(paths))
+    monkeypatch.setattr(mac_vm, "copy_file", lambda *paths: copied.append(paths))
     if not same_volume:
         device = destination.parent.stat().st_dev
         real_stat = Path.stat

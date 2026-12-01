@@ -8,8 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from firm_runtime import credential_files, guest_support, oauth_auth
+from firm_runtime import credential_files, oauth_auth
 from firm_runtime.credential_store import CredentialStore, guest_credentials
+from firm_runtime.guest import guest_support
 from firm_runtime.oauth_auth import refresh_credentials
 from firm_runtime.provider_contract import ProviderSetupError
 

@@ -1,9 +1,8 @@
 
 import pytest
-from runtime_test_support import local_runner
+from runtime_test_support import local_runner, make_runtime
 
 from firm_runtime.errors import FirmError
-from firm_runtime.runtime import Runtime
 from firm_runtime.store import Store
 from firm_runtime.workspaces import (
     ensure_runtime_role,
@@ -35,16 +34,15 @@ def work(files, employee_id):
 def firm(tmp_path):
     tmp_path.chmod(0o700)
     files = file_server(tmp_path)
-    runtime = Runtime(Store.scratch(tmp_path / ".state/runtime.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test",
-        "Build",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 8,
             "staffing": False,
             "founder_profile": "default",
             "profiles": {"default": {}},
         },
+        mandate="Build", store=Store.scratch(tmp_path / ".state/runtime.sqlite3"),
     )
     runtime.discovery.files = files
     provision_runtime_role(runtime.store, tmp_path, "founder", files=files)
@@ -186,16 +184,16 @@ def test_workspace_ownership_cannot_be_adopted_by_a_different_runtime_database(f
     employee = hire(runtime, "founder", "analyst")
     original = work(runtime.discovery.files, employee)
     (original / "retained.md").write_text("belongs to original firm")
-    other = Runtime(Store.scratch(tmp_path / "different/runtime.sqlite3"))
-    other.lifecycle.initialize(
-        "other",
-        "Other work",
+    other = make_runtime(
+        tmp_path,
         {
             "max_active": 1,
             "staffing": False,
             "founder_profile": "default",
             "profiles": {"default": {}},
         },
+        name="other", mandate="Other work",
+        store=Store.scratch(tmp_path / "different/runtime.sqlite3"),
     )
     with pytest.raises(FirmError, match="different runtime database"):
         provision_runtime_role(other.store, root, "founder", files=runtime.discovery.files)

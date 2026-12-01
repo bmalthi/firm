@@ -9,7 +9,7 @@ import urllib.request
 
 from . import claude_auth, codex_auth
 from .credential_files import MAX_AUTH_BYTES, failure
-from .guest_support import open_without_redirects
+from .guest.guest_support import open_without_redirects
 from .provider_contract import ProviderSetupError
 
 REFRESH_MARGIN = 600

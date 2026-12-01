@@ -3,13 +3,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from runtime_test_support import FakeProvider, FakeSandbox, make_runtime
+from simulation_support import ControlledExecutor, SimulationDispatcher
 
 from firm_runtime.errors import AuthError, FirmError
 from firm_runtime.lifecycle import FOUNDER_ID
 from firm_runtime.role_output import person, render_tool_result
 from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher
-from firm_runtime.simulation import ControlledExecutor, SimulationDispatcher
 from firm_runtime.store import OWNER, Store, encoded
 
 
@@ -207,10 +207,8 @@ def test_retry_delay_and_budget_survive_restart_and_mail(system):
 
 def test_retry_delays_are_configurable_and_persisted(tmp_path):
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize(
-        "test",
-        "Build",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 1,
             "staffing": False,
@@ -218,6 +216,7 @@ def test_retry_delays_are_configurable_and_persisted(tmp_path):
             "profiles": {"default": {}},
             "retry_delays": [2, 4, 6],
         },
+        mandate="Build", clock=lambda: now[0],
     )
     runtime.start()
     invocation = run(runtime)
@@ -273,7 +272,7 @@ def test_completed_execution_rejects_failure_classification_without_side_effects
         runtime.finish(invocation.activation_id, "completed", category="auth")
 
     with runtime.store.read() as db:
-        activation = runtime._activation(db, invocation.activation_id)
+        activation = runtime.activation(db, invocation.activation_id)
         assert activation["state"] == "running"
         assert db.execute("SELECT COUNT(*) FROM execution_incidents").fetchone()[0] == 0
         assert runtime.store.role(db, founder)["hold_reason"] is None
@@ -288,11 +287,11 @@ def test_unstarted_completion_is_refused_unless_a_missing_catalog_downgrades_it(
     with pytest.raises(FirmError, match="unstarted execution cannot complete"):
         runtime.finish(invocation.activation_id, "completed")
     with runtime.store.read() as db:
-        assert runtime._activation(db, invocation.activation_id)["state"] == "admitted"
+        assert runtime.activation(db, invocation.activation_id)["state"] == "admitted"
 
     runtime.finish(invocation.activation_id, "completed", require_mcp_catalog=True)
     with runtime.store.read() as db:
-        activation = runtime._activation(db, invocation.activation_id)
+        activation = runtime.activation(db, invocation.activation_id)
     assert activation["state"] == "failed"
     assert activation["failure_category"] == "transient"
     assert activation["failure"] == "provider: mcp_connection_unavailable"
@@ -370,16 +369,6 @@ def test_auth_and_mutation_rollback_share_transaction(system):
         raise RuntimeError("after nested service write")
     assert count(runtime, "messages") == before
     assert count(runtime, "requests") == 0
-
-
-def test_only_one_dispatcher(system):
-    runtime, _, _ = system
-    with (
-        SimulationDispatcher(runtime, ControlledExecutor()),
-        pytest.raises(FirmError, match="another"),
-    ):
-        with SimulationDispatcher(runtime, ControlledExecutor()):
-            pass
 
 
 def test_recovery_reads_latest_five_across_activations_without_bodies(system):
@@ -788,7 +777,7 @@ def test_handoff_cleanup_intent_replays_only_the_applied_request(system):
         assert len(rows) == 1 and rows[0]["activation_id"] == actor.activation_id
         assert json.loads(rows[0]["payload_json"]) == {
             "notes": "Done", "next": "continue", "clean_up": True}
-        activation = runtime._activation(db, actor.activation_id)
+        activation = runtime.activation(db, actor.activation_id)
         assert activation["handoff_notes"] == "Done" and activation["next_intent"] == "continue"
     # Non-sandbox completion ignores the flag and performs normal handoff.
     runtime.finish(actor.activation_id)
@@ -914,10 +903,10 @@ def test_guidance_initial_wait_is_only_for_unborn_roles_with_staffing_and_select
 def test_ordinary_events_reuse_guidance_without_an_assessment(tmp_path, event):
     from firm_runtime import guidance
 
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", "Build", {
-        "max_active": 4, "profiles": {"main": {"provider": "codex", "model": "test"}},
-    })
+    runtime = make_runtime(
+        tmp_path, {"max_active": 4, "profiles": {"main": {"provider": "codex", "model": "test"}}},
+        mandate="Build",
+    )
     calls = []
     runtime.levels.chooser = lambda p: calls.append(p) or {
         "model_class": "low", "effort": "low", "scope_guidance": None,
@@ -982,10 +971,10 @@ def test_mandate_revision_with_unchanged_guidance_has_no_guidance_notice(system)
 
 
 def test_hire_birth_waits_for_guidance_after_its_level_succeeds(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", "Build", {
-        "max_active": 4, "profiles": {"main": {"provider": "codex", "model": "test"}},
-    })
+    runtime = make_runtime(
+        tmp_path, {"max_active": 4, "profiles": {"main": {"provider": "codex", "model": "test"}}},
+        mandate="Build",
+    )
     runtime.owner.set_guidance(OWNER, "founder", "firm-leader", [], "founder")
     employee = runtime.lifecycle.hire("founder", "worker", "Work", request_id="hire")["employee_id"]
     runtime.levels.chooser = lambda _: {"model_class": "low", "effort": "low"}
@@ -1433,8 +1422,7 @@ def accounts_configuration():
 
 
 def test_retry_reports_a_blocked_dependency_without_routing_the_role(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: 1000.0))
-    runtime.lifecycle.initialize("test", "Build useful things.", accounts_configuration())
+    runtime = make_runtime(tmp_path, accounts_configuration(), clock=lambda: 1000.0)
     runtime.start()
     invocation = run(runtime)
     runtime.finish(invocation.activation_id, "failed", category="refusal")
@@ -1464,10 +1452,9 @@ def test_retry_reports_a_blocked_dependency_without_routing_the_role(tmp_path):
 
 def test_reconfiguration_keeps_accounts_held_by_active_work(tmp_path):
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
     config = accounts_configuration()
     config["accounts"]["b"] = {"provider": "codex", "auth_file": "/missing/b", "max_active": 1}
-    runtime.lifecycle.initialize("test", "Build useful things.", config)
+    runtime = make_runtime(tmp_path, config, clock=lambda: now[0])
     runtime.start()
     invocation = runtime.admit()
     with runtime.store.read() as db:
@@ -1751,13 +1738,13 @@ def test_firing_a_running_report_stops_its_run_frees_the_slot_and_allows_a_rehir
 
         tools.fire(report.employee_id, "No longer needed", "fire")
         with runtime.store.read() as db:
-            assert runtime._activation(db, report.activation_id)["token_hash"] is None
+            assert runtime.activation(db, report.activation_id)["token_hash"] is None
         with pytest.raises(AuthError):
             runtime.tools(report.token).peek()
         assert dispatcher.tick() == []
 
         with runtime.store.read() as db:
-            activation = runtime._activation(db, report.activation_id)
+            activation = runtime.activation(db, report.activation_id)
             assert db.execute(
                 "SELECT stop_cause FROM sandbox_runs WHERE activation_id=?",
                 (report.activation_id,),

@@ -24,6 +24,35 @@ MAX_AGE_DAYS = 30
 BUILD_TIMEOUT = 20 * 60
 INSTANCE = "linux"
 LOGGER = logging.getLogger(__name__)
+GUEST_DEPENDENCIES = (
+    "mount.cifs",
+    "setfacl",
+    "smbpasswd",
+    "smbd",
+    "smbstatus",
+    "setpriv",
+    "newuidmap",
+    "newgidmap",
+    "dbus-run-session",
+    "docker",
+    "uv",
+    "node",
+    "npm",
+    "claude",
+    "codex",
+    "agy",
+    "gh",
+    "git",
+    "curl",
+    "xz",
+    "gcc",
+    "g++",
+    "make",
+    "modprobe",
+)
+GUEST_DEPENDENCY_CHECK = "set -eu\n" + "\n".join(
+    f"command -v {command} >/dev/null" for command in GUEST_DEPENDENCIES
+) + '\ntest -x /usr/local/lib/agy/agy'
 
 
 def cache_directory() -> Path:
@@ -95,8 +124,6 @@ def _build(limactl: str, directory: Path, image: Path, checkpoint) -> None:
         builder.boot()
         # cloud-init still runs its per-boot stages; let them finish before generalizing.
         builder.wait_cloud_init()
-        from .linux_vm import GUEST_DEPENDENCY_CHECK
-
         builder.shell("bash", "-c", GUEST_DEPENDENCY_CHECK)
         builder.shell("sudo", "-n", "bash", "-s", input=GENERALIZE.read_bytes(), timeout=120)
         builder.stop()

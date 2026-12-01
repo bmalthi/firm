@@ -11,12 +11,12 @@ from uuid import uuid4
 import pytest
 from runtime_test_support import agy_account as account
 from runtime_test_support import agy_stream as stream
-from runtime_test_support import encode
+from runtime_test_support import encode, make_runtime
 from runtime_test_support import sample_invocation as invocation
 
-from firm_runtime import agy_launch
 from firm_runtime.errors import FirmError
-from firm_runtime.mcp_server import TOOL_DESCRIPTIONS
+from firm_runtime.guest import agy_launch
+from firm_runtime.prompt_assembly import render_invocation, standing
 from firm_runtime.provider_contract import (
     ProviderSetupError,
     RoleLaunchRequest,
@@ -24,11 +24,10 @@ from firm_runtime.provider_contract import (
     incident_code,
 )
 from firm_runtime.provider_registry import provider_implementation
-from firm_runtime.provider_support import MCP_TIMEOUT_SECONDS, render_invocation, standing
+from firm_runtime.provider_support import MCP_TIMEOUT_SECONDS
 from firm_runtime.providers import Providers, provider_adapter
-from firm_runtime.runtime import Runtime
-from firm_runtime.store import Store
 from firm_runtime.summaries import SummaryLaunch, summary_role_id
+from firm_runtime.tool_catalog import TOOL_DESCRIPTIONS
 from firm_sandbox import Layout
 
 
@@ -264,11 +263,14 @@ def test_real_summary_builders_disable_tools_and_have_no_role_authority(real_pro
 
 
 def provider_runtime(tmp_path, profile, account_settings):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("contract", "Build.", {
-        "max_active": 2, "staffing": False, "founder_profile": "main",
-        "profiles": {"main": profile}, "accounts": {"personal": account_settings},
-    })
+    runtime = make_runtime(
+        tmp_path,
+        {
+            "max_active": 2, "staffing": False, "founder_profile": "main",
+            "profiles": {"main": profile}, "accounts": {"personal": account_settings},
+        },
+        name="contract", mandate="Build.",
+    )
     return runtime
 
 
@@ -418,7 +420,7 @@ def test_every_spec_stages_guest_support_and_launchers_load_it_without_the_host(
 ):
     from pathlib import Path
 
-    from firm_runtime import guest_support
+    from firm_runtime.guest import guest_support
     from firm_runtime.llm_service import LlmService
 
     name, adapter, _, _ = real_provider

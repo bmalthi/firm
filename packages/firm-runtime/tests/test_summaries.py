@@ -6,20 +6,19 @@ import pytest
 from runtime_test_support import summary_snapshot
 
 from firm_runtime.codex_provider import CodexProvider
+from firm_runtime.schema import MAX_SUMMARY_CONCURRENCY
 from firm_runtime.store import Store
 from firm_runtime.summaries import (
-    MAX_CONTEXT_BYTES,
-    MAX_SUMMARY_CONCURRENCY,
     MAX_SUMMARY_PROMPT_BYTES,
     MAX_SUMMARY_TEXT_BYTES,
-    SandboxSummaryRunner,
     SummaryInputTooLarge,
     SummaryLaunch,
     SummaryOutput,
     SummaryService,
     SummaryTimedOut,
-    select_context,
 )
+from firm_runtime.summary_context import MAX_CONTEXT_BYTES, select_context
+from firm_runtime.summary_runner import SandboxSummaryRunner
 
 
 def row(message_id, sequence, participants, body="body"):
@@ -665,7 +664,7 @@ def test_reconcile_uses_the_dispatchers_own_inventory_status_without_asking_agai
     settle a still-active summary run from that same reading rather than asking
     the guest for it a second time.
     """
-    from firm_runtime import summaries as summaries_module
+    from firm_runtime import summary_runner
     from firm_sandbox import Run
 
     class Sandbox:
@@ -679,7 +678,7 @@ def test_reconcile_uses_the_dispatchers_own_inventory_status_without_asking_agai
     sandbox = Sandbox()
     runner = SandboxSummaryRunner(sandbox, lambda request: None, lambda *args: None)
     run = Run("s-" + "a" * 32, "run-" + "a" * 32, "g" * 64)
-    handle = summaries_module._SummaryHandle(SummaryLaunch(run.run_id, "fixture", 30))
+    handle = summary_runner._SummaryHandle(SummaryLaunch(run.run_id, "fixture", 30))
     handle.launch_pending = False
     runner._handles[run.run_id] = handle
     maintenance = []

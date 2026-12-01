@@ -2,11 +2,11 @@ import subprocess
 import sys
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime.errors import FirmError
 from firm_runtime.notify import OwnerNotifier, script, validate_owner
-from firm_runtime.runtime import Runtime
-from firm_runtime.store import OWNER, Store
+from firm_runtime.store import OWNER
 
 
 def notifier(**kwargs):
@@ -89,11 +89,10 @@ def test_finished_notifier_processes_are_reaped_without_waiting():
 
 
 def test_a_rolled_back_message_posts_no_banner(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test",
-        "Build",
+    runtime = make_runtime(
+        tmp_path,
         {"max_active": 1, "staffing": False, "founder_profile": "d", "profiles": {"d": {}}},
+        mandate="Build",
     )
     posted = []
     runtime.messaging.notifier = OwnerNotifier(runner=posted.append, platform="darwin")

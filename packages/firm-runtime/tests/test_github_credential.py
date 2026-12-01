@@ -10,8 +10,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from firm_runtime import github_credential
-from firm_runtime.github_credential import repository
+from firm_runtime.guest import github_credential
+from firm_runtime.guest.github_credential import repository
 from firm_sandbox.linux_base import RECIPE
 
 ACTIVATION_TOKEN = "activation-secret"
@@ -50,6 +50,7 @@ def route():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_address[1]}/github/token", calls
     server.shutdown()
+    server.server_close()
 
 
 @pytest.fixture

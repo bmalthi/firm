@@ -9,7 +9,7 @@ from collections import defaultdict
 from . import analysis_common
 from .analysis_common import (
     COUNTER_FIELDS,
-    _batches,
+    batches,
     counter_delta,
     duration,
     percentile,
@@ -308,7 +308,7 @@ def resources(db, now, start, end, employee_id, cutoffs):
     }
     runs, by_role = [], defaultdict(list)
     if cutoffs["sandbox_runs"]:
-        for batch in _batches(activations):
+        for batch in batches(activations):
             placeholders = ",".join("?" for _ in batch)
             for row in db.execute(
                 "SELECT activation_id,role_id,memory_peak_bytes,cpu_usec,oom_kills "

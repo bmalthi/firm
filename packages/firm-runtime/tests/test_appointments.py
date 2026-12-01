@@ -2,7 +2,7 @@ import pytest
 from runtime_test_support import make_runtime
 
 from firm_runtime.errors import FirmError
-from firm_runtime.provider_support import render_invocation
+from firm_runtime.prompt_assembly import render_invocation
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store
 from firm_runtime.workspaces import sandbox_role_id

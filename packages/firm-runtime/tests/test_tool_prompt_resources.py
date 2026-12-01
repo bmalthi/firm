@@ -1,14 +1,15 @@
-import json
 from importlib.resources import files
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime.errors import ConfigurationError, FirmError
-from firm_runtime.mcp_server import MANDATE_GUIDANCE, TOOL_DESCRIPTIONS, _rendered
+from firm_runtime.mcp_server import _rendered
 from firm_runtime.prompt_resources import prompt, render
 from firm_runtime.role_output import render_tool_result
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import Store
+from firm_runtime.tool_catalog import TOOL_DESCRIPTIONS
 
 
 def common_standing() -> str:
@@ -18,8 +19,7 @@ def common_standing() -> str:
     ))
 
 
-def test_tool_descriptions_are_resource_backed_and_keep_registered_operations():
-    resources = json.loads(prompt("tools.json"))
+def test_tool_descriptions_keep_registered_operations_and_fill_every_template():
     expected_names = {
         "send",
         "reply",
@@ -50,13 +50,6 @@ def test_tool_descriptions_are_resource_backed_and_keep_registered_operations():
         "desktop_tap_sequence", "desktop_close_apps",
     }
     assert set(TOOL_DESCRIPTIONS) == expected_names
-    assert MANDATE_GUIDANCE == resources["mandate_guidance"]
-    for name in expected_names - {"hire", "revise_mandate"}:
-        assert TOOL_DESCRIPTIONS[name] == resources[name]
-    assert TOOL_DESCRIPTIONS["hire"] == render("tools", "hire", mandate_guidance=MANDATE_GUIDANCE)
-    assert TOOL_DESCRIPTIONS["revise_mandate"] == render(
-        "tools", "revise_mandate", mandate_guidance=MANDATE_GUIDANCE
-    )
     assert "${" not in "".join(TOOL_DESCRIPTIONS.values())
 
 
@@ -71,7 +64,6 @@ def test_request_access_names_its_kinds_resources_and_refusals(marked_prompts):
         "access_kind_unknown", "access_resource_invalid", "github_not_configured",
         "github_unavailable", "access_denied",
     } <= marked_prompts.identifiers(kinds)
-    assert "ask the owner" not in text.lower()
 
 
 def test_mail_tool_descriptions_explain_deliverable_attachments(marked_prompts):
@@ -80,19 +72,10 @@ def test_mail_tool_descriptions_explain_deliverable_attachments(marked_prompts):
     assert "attachments" not in TOOL_DESCRIPTIONS["introduce"]
 
 
-def test_role_text_describes_pending_answers_and_never_sends_a_role_to_the_owner(
-    marked_prompts,
-):
-    common = " ".join(common_standing().split()).lower()
-    assert "tell your manager so the owner" not in common
-    assert "ask the owner" not in common
-    assert "`access_denied`" not in common
+def test_role_text_describes_pending_answers(marked_prompts):
     assert {"pending", "request_id", "cause"} <= marked_prompts.identifiers(
         prompt("standing-physics.md")
     )
-    tools = json.loads(prompt("tools.json"))
-    for name in ("mac_acquire", "request_access", "configuration_error"):
-        assert "ask the owner" not in tools[name].lower()
     assert {"pending", "request_id", "cause"} <= marked_prompts.identifiers(
         TOOL_DESCRIPTIONS["mac_acquire"]
     )
@@ -114,10 +97,10 @@ def test_a_configuration_error_renders_as_one_message_and_other_errors_pass_thro
 
 
 def test_hiring_with_an_unconfigured_profile_is_a_configuration_error(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test", "Build",
+    runtime = make_runtime(
+        tmp_path,
         {"max_active": 2, "staffing": False, "founder_profile": "d", "profiles": {"d": {}}},
+        mandate="Build",
     )
     runtime.start()
     founder = runtime.admit()
@@ -140,16 +123,6 @@ def test_template_values_are_substituted_once_and_user_text_stays_literal():
                       "body": marker}],
     })
     assert marker in rendered
-
-
-def test_mac_guidance_describes_the_account_and_shared_machine_boundaries():
-    standing = common_standing()
-    acquire = TOOL_DESCRIPTIONS["mac_acquire"]
-    lowered = " ".join(acquire.lower().split())
-    assert "your own account" in lowered
-    assert "ports, cpu and homebrew are shared" in lowered
-    assert "not private" in lowered
-    assert "optional Mac capability" not in standing
 
 
 def test_capture_description_reports_success_path_and_save_failure(marked_prompts):
@@ -221,12 +194,6 @@ def test_handoff_keeps_baseline_mcp_annotations(tmp_path):
     assert tool.annotations.destructiveHint is False
     assert tool.annotations.idempotentHint is True
     assert tool.annotations.openWorldHint is False
-
-
-def test_disk_owner_mails_are_resource_backed():
-    resources = json.loads(prompt("notices.json"))
-    assert resources["linux_disk_low_subject"] == "Linux disk low"
-    assert resources["linux_disk_recovered_subject"] == "Linux disk recovered"
 
 
 def test_physics_and_limits_do_not_duplicate_authority_rules(marked_prompts):

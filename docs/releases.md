@@ -27,7 +27,9 @@ Run focused tests while changing a component, then this full batch after integra
 `--required` fails when Node or the Swift toolchain is missing instead of skipping.
 The package check verifies one version and dependency pin, the four exact archives,
 packaged assets/license/notice, wheel metadata, wheels rebuilt from extracted source
-archives, and clean installed CLI/resource checks outside the checkout. The installed
+archives, each package's own test suite run from its extracted source archive in a
+clean environment, and clean installed CLI/resource checks outside the checkout. These
+clean environments resolve third-party packages from the index. The installed
 smoke also runs `firm init`, `firm check` and `firm analyze` on a disposable,
 provider-free firm with isolated home/configuration directories. It requires valid
 local state and skipped credential checks, records host-prerequisite failures

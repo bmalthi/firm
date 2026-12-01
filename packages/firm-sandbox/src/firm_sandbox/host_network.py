@@ -16,6 +16,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import resource
 import select
 import signal
 import socket
@@ -677,8 +678,6 @@ def _attach_nic(connection, *, link, upstream: Path, port, subnet, stop, traffic
 
 
 def serve(configuration: Path) -> None:
-    import resource
-
     # The limit is inherited (launchd's default is 256), and each of the proxy's
     # MAX_CONNECTIONS may hold up to five descriptors while it dials. Out of descriptors,
     # the control socket's accept fails and every command, egress off included, is lost.

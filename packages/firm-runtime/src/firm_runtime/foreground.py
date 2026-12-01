@@ -15,9 +15,10 @@ import webbrowser
 from pathlib import Path
 
 from firm_sandbox import Config, Sandbox
+from firm_sandbox.firm_paths import validate_firm_directories
 from firm_sandbox.host_paths import atomic_write_json
 
-from .analysis_history import AnalysisObserver
+from .analysis_observer import AnalysisObserver
 from .console import build_console_app
 from .console_context import (
     console_cookie_name,
@@ -27,7 +28,7 @@ from .console_context import (
 )
 from .errors import FirmError
 from .execution_activity import DEFAULT_IDLE_TIMEOUT
-from .guest_support import open_without_redirects
+from .guest.guest_support import open_without_redirects
 from .hosting import LocalServer
 from .mcp_http import build_http_app
 from .notify import OwnerNotifier
@@ -279,6 +280,208 @@ def console_announcement(port: int, key: str) -> str:
     )
 
 
+class _HostLoop:
+    """The foreground host's lifecycle state and the passes of its loop."""
+
+    def __init__(self, runtime, sandbox, dispatcher, observer, host_control, wait_for_resume):
+        self.runtime = runtime
+        self.sandbox = sandbox
+        self.dispatcher = dispatcher
+        self.observer = observer
+        self.host_control = host_control
+        self.wait_for_resume = wait_for_resume
+        self.shutdown = False
+        self.signal_drain_applied = False
+        self.drive_announced = False
+        self.start_pending = False
+        self.startup_failure = None
+        self.last_error = None
+
+    def interrupt(self, signum, frame):
+        # A signal can interrupt BEGIN before Store records its active connection.
+        # Never reenter SQLite (or other blocking work) from the signal handler.
+        self.shutdown = True
+
+    def apply_signal_request(self):
+        """Drain once after a signal, dropping any pending start."""
+        if self.shutdown and not self.signal_drain_applied:
+            self.start_pending = False
+            self.dispatcher.stop()
+            self.signal_drain_applied = True
+            print(
+                "Draining before closing the host. "
+                "Use firm stop <directory> --force in another terminal to hard stop.",
+                flush=True,
+            )
+
+    def announce_drive(self):
+        """Print the drive's connection details once, as soon as the drive reports them."""
+        # The address, login and password are stable for the life of the firm.
+        if self.drive_announced:
+            return
+        try:
+            access = self.sandbox.data_status()
+        except RuntimeError:
+            return
+        self.drive_announced = True
+        print(drive_announcement(access), flush=True)
+
+    def run(self):
+        """Run passes until the firm is stopped and the host should close."""
+        self.start_pending = self.runtime.status()["state"] not in {"draining", "stopping"}
+        self.last_error = None
+        while True:
+            firm_state = self.runtime.status()["state"]
+            infrastructure_state = None
+            if self.startup_failure:
+                infrastructure_state = self._infrastructure_state()
+            waited, close = self._wait_for_owner(firm_state, infrastructure_state)
+            if close:
+                print("The owner closed the Firm host.", flush=True)
+                return
+            self._retry_failed_start_shutdown(firm_state, infrastructure_state)
+            self._step()
+            # Resource history is independent of the tick's outcome: a failing
+            # tick is exactly when the machines' counters are worth having.
+            self.observer.resources()
+            # A local or external drain has finished; release the host's ports.
+            if self.runtime.status()["state"] == "stopped" and not self.start_pending:
+                if self.shutdown:
+                    print(
+                        "The Firm is stopped; closing the host after the signal.",
+                        flush=True,
+                    )
+                    return
+                if not self.wait_for_resume:
+                    print("The firm is stopped; closing the host.", flush=True)
+                    return
+                if waited:
+                    continue  # consume() already paced this pass.
+            time.sleep(1)
+
+    def _infrastructure_state(self):
+        """The execution host's recorded infrastructure state; no row reads as stopped."""
+        with self.runtime.store.read() as db:
+            host = db.execute(
+                "SELECT infrastructure_state FROM execution_host "
+                "WHERE singleton=1"
+            ).fetchone()
+        return host["infrastructure_state"] if host is not None else "stopped"
+
+    def _wait_for_owner(self, firm_state, infrastructure_state):
+        """Wait for the console's resume or close while a resumable host is stopped.
+
+        Returns whether this pass waited and whether the owner closed the host.
+        """
+        if (
+            self.wait_for_resume
+            and not self.start_pending
+            and not self.shutdown
+            and firm_state == "stopped"
+            and (not self.startup_failure or infrastructure_state == "stopped")
+        ):
+            if self.startup_failure:
+                self.host_control.set_startup_error(
+                    f"{self.startup_failure}. VM shutdown is confirmed; correct the "
+                    "cause, then retry."
+                )
+            resume, close = self.host_control.consume()
+            if close:
+                return True, True
+            if resume:
+                self.start_pending = True
+            return True, False
+        return False, False
+
+    def _retry_failed_start_shutdown(self, firm_state, infrastructure_state):
+        """After a failed start, ask again for a forced stop until VM shutdown is confirmed."""
+        # A forced stop already in progress finishes through tick(); asking
+        # again every second would only rewrite the same stopping state.
+        if (
+            self.startup_failure
+            and firm_state != "stopping"
+            and (firm_state != "stopped" or infrastructure_state != "stopped")
+        ):
+            try:
+                self.dispatcher.stop(force=True)
+            except (
+                FirmError,
+                OSError,
+                RuntimeError,
+                subprocess.SubprocessError,
+            ) as stop_error:
+                self.host_control.set_startup_error(
+                    f"{self.startup_failure}. The host could not close admission: "
+                    f"{stop_error}. VM shutdown is not confirmed, so retry "
+                    "remains disabled."
+                )
+
+    def _step(self):
+        """Apply a signal, start if asked, then tick the dispatcher and sample once."""
+        starting = self.start_pending
+        try:
+            self.apply_signal_request()
+            if self.start_pending:
+                self.start_pending = False
+                self.dispatcher.start()
+                self.startup_failure = None
+                self.host_control.clear_startup_error()
+                starting = False
+                self.announce_drive()
+            self.apply_signal_request()
+            self.dispatcher.tick()
+            self.observer.sample()
+            self.last_error = None
+        except (
+            FirmError,
+            OSError,
+            RuntimeError,
+            subprocess.SubprocessError,
+        ) as exc:
+            if starting and not self.shutdown:
+                if not self.wait_for_resume:
+                    raise  # Non-persistent serve reports to its caller.
+                self._record_startup_failure(exc)
+                starting = False
+            else:
+                self._report_tick_error(exc)
+
+    def _record_startup_failure(self, exc):
+        """Show the failed start and force a stop, so retry waits for VM shutdown."""
+        self.startup_failure = f"Firm startup failed: {exc}"
+        status_message = (
+            f"{self.startup_failure}. The host is confirming VM shutdown "
+            "before allowing retry."
+        )
+        self.host_control.set_startup_error(status_message)
+        print(status_message, flush=True)
+        try:
+            self.dispatcher.stop(force=True)
+        except (
+            FirmError,
+            OSError,
+            RuntimeError,
+            subprocess.SubprocessError,
+        ) as stop_error:
+            self.host_control.set_startup_error(
+                f"{self.startup_failure}. The shutdown request failed: "
+                f"{stop_error}. Resume remains disabled until VM "
+                "shutdown is confirmed."
+            )
+
+    def _report_tick_error(self, exc):
+        """Print a changed tick error, and keep retry disabled while shutdown is unconfirmed."""
+        message = f"Execution host: {exc}"
+        if self.startup_failure and self.runtime.status()["state"] != "stopped":
+            self.host_control.set_startup_error(
+                f"{self.startup_failure}. VM shutdown is not yet confirmed: "
+                f"{exc}. Resume remains disabled."
+            )
+        if message != self.last_error:
+            print(message, flush=True)
+            self.last_error = message
+
+
 def serve(
     runtime,
     *,
@@ -306,31 +509,8 @@ def serve(
     host_address = sandbox.host_address()
     endpoint = f"{host_address}:{mcp_port}"
     sandbox.configure_runtime(mcp_port)
-    shutdown = False
-    signal_drain_applied = False
-    drive_announced = False
-    start_pending = False
-    startup_failure = None
     host_control = None
     host_record = runtime.store.path.parent / HOST_RECORD
-
-    def interrupt(signum, frame):
-        nonlocal shutdown
-        # A signal can interrupt BEGIN before Store records its active connection.
-        # Never reenter SQLite (or other blocking work) from the signal handler.
-        shutdown = True
-
-    def apply_signal_request():
-        nonlocal signal_drain_applied, start_pending
-        if shutdown and not signal_drain_applied:
-            start_pending = False
-            dispatcher.stop()
-            signal_drain_applied = True
-            print(
-                "Draining before closing the host. "
-                "Use firm stop <directory> --force in another terminal to hard stop.",
-                flush=True,
-            )
 
     def console_app(port):
         app = build_console_app(
@@ -341,18 +521,6 @@ def serve(
         )
         print(console_announcement(port, app.state.console_key), flush=True)
         return app
-
-    def announce_drive():
-        # The address, login and password are stable for the life of the firm.
-        nonlocal drive_announced
-        if drive_announced:
-            return
-        try:
-            access = sandbox.data_status()
-        except RuntimeError:
-            return
-        drive_announced = True
-        print(drive_announcement(access), flush=True)
 
     def mcp_app(port):
         return build_http_app(
@@ -387,141 +555,97 @@ def serve(
                         ),
                     },
                 )
+                loop = _HostLoop(
+                    runtime, sandbox, dispatcher, observer, host_control, wait_for_resume
+                )
                 previous = {
-                    sig: signal.signal(sig, interrupt) for sig in (signal.SIGINT, signal.SIGTERM)
+                    sig: signal.signal(sig, loop.interrupt)
+                    for sig in (signal.SIGINT, signal.SIGTERM)
                 }
                 try:
-                    start_pending = runtime.status()["state"] not in {"draining", "stopping"}
-                    last_error = None
-                    while True:
-                        firm_state = runtime.status()["state"]
-                        infrastructure_state = None
-                        waited = False
-                        if startup_failure:
-                            with runtime.store.read() as db:
-                                host = db.execute(
-                                    "SELECT infrastructure_state FROM execution_host "
-                                    "WHERE singleton=1"
-                                ).fetchone()
-                            infrastructure_state = (
-                                host["infrastructure_state"] if host is not None else "stopped"
-                            )
-                        if (
-                            wait_for_resume
-                            and not start_pending
-                            and not shutdown
-                            and firm_state == "stopped"
-                            and (not startup_failure or infrastructure_state == "stopped")
-                        ):
-                            if startup_failure:
-                                host_control.set_startup_error(
-                                    f"{startup_failure}. VM shutdown is confirmed; correct the "
-                                    "cause, then retry."
-                                )
-                            resume, close = host_control.consume()
-                            waited = True
-                            if close:
-                                print("The owner closed the Firm host.", flush=True)
-                                return
-                            if resume:
-                                start_pending = True
-                        # A forced stop already in progress finishes through tick(); asking
-                        # again every second would only rewrite the same stopping state.
-                        if (
-                            startup_failure
-                            and firm_state != "stopping"
-                            and (firm_state != "stopped" or infrastructure_state != "stopped")
-                        ):
-                            try:
-                                dispatcher.stop(force=True)
-                            except (
-                                FirmError,
-                                OSError,
-                                RuntimeError,
-                                subprocess.SubprocessError,
-                            ) as stop_error:
-                                host_control.set_startup_error(
-                                    f"{startup_failure}. The host could not close admission: "
-                                    f"{stop_error}. VM shutdown is not confirmed, so retry "
-                                    "remains disabled."
-                                )
-                        starting = start_pending
-                        try:
-                            apply_signal_request()
-                            if start_pending:
-                                start_pending = False
-                                dispatcher.start()
-                                startup_failure = None
-                                host_control.clear_startup_error()
-                                starting = False
-                                announce_drive()
-                            apply_signal_request()
-                            dispatcher.tick()
-                            observer.sample()
-                            last_error = None
-                        except (
-                            FirmError,
-                            OSError,
-                            RuntimeError,
-                            subprocess.SubprocessError,
-                        ) as exc:
-                            if starting and not shutdown:
-                                if not wait_for_resume:
-                                    raise  # Non-persistent serve reports to its caller.
-                                startup_failure = f"Firm startup failed: {exc}"
-                                status_message = (
-                                    f"{startup_failure}. The host is confirming VM shutdown "
-                                    "before allowing retry."
-                                )
-                                host_control.set_startup_error(status_message)
-                                print(status_message, flush=True)
-                                try:
-                                    dispatcher.stop(force=True)
-                                except (
-                                    FirmError,
-                                    OSError,
-                                    RuntimeError,
-                                    subprocess.SubprocessError,
-                                ) as stop_error:
-                                    host_control.set_startup_error(
-                                        f"{startup_failure}. The shutdown request failed: "
-                                        f"{stop_error}. Resume remains disabled until VM "
-                                        "shutdown is confirmed."
-                                    )
-                                starting = False
-                            else:
-                                message = f"Execution host: {exc}"
-                                if startup_failure and runtime.status()["state"] != "stopped":
-                                    host_control.set_startup_error(
-                                        f"{startup_failure}. VM shutdown is not yet confirmed: "
-                                        f"{exc}. Resume remains disabled."
-                                    )
-                                if message != last_error:
-                                    print(message, flush=True)
-                                    last_error = message
-                        # Resource history is independent of the tick's outcome: a failing
-                        # tick is exactly when the machines' counters are worth having.
-                        observer.resources()
-                        # A local or external drain has finished; release the host's ports.
-                        if runtime.status()["state"] == "stopped" and not start_pending:
-                            if shutdown:
-                                print(
-                                    "The Firm is stopped; closing the host after the signal.",
-                                    flush=True,
-                                )
-                                return
-                            if not wait_for_resume:
-                                print("The firm is stopped; closing the host.", flush=True)
-                                return
-                            if waited:
-                                continue  # consume() already paced this pass.
-                        time.sleep(1)
+                    loop.run()
                 finally:
                     for sig, handler in previous.items():
                         signal.signal(sig, handler)
         finally:
             observer.stop()
             host_record.unlink(missing_ok=True)
+
+
+def _wait_for_foreign_host(directory: Path, record: Path, durable: Path) -> dict | None:
+    """Wait up to 20 s for the host holding this firm's lock to bring its console up.
+
+    Returns its live record, or None if it released the lock first.
+    """
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        existing = _read_host_record(record)
+        if existing and _console_alive(existing, durable):
+            return existing
+        if not _host_lock_active(directory):
+            return None
+        time.sleep(0.05)
+    raise FirmError(
+        "A Firm host owns this firm but its console did not become reachable; "
+        "inspect the existing host before starting another."
+    )
+
+
+def _spawn_host(
+    directory: Path,
+    durable: Path,
+    record: Path,
+    *,
+    sandbox_config: Path,
+    mcp_port,
+    console_port,
+    timeout,
+) -> dict:
+    """Start a detached foreground host and wait up to 20 s for its console; return its record."""
+    record.unlink(missing_ok=True)
+    log_path = durable / HOST_LOG
+    command = [
+        sys.executable,
+        "-m",
+        "firm_runtime.cli",
+        "start",
+        str(directory),
+        "--foreground",
+        "--no-browser",
+        "--mcp-port",
+        str(mcp_port),
+        "--console-port",
+        str(console_port),
+        "--timeout",
+        str(timeout),
+        "--sandbox-config",
+        str(Path(sandbox_config).resolve()),
+    ]
+    environment = os.environ.copy()
+    environment[HOST_LOG_ENV] = str(log_path)
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+        env=environment,
+    )
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        existing = _read_host_record(record)
+        if existing and _console_alive(existing, durable):
+            break
+        if process.poll() is not None:
+            raise FirmError(
+                "The local host exited before its console was ready; "
+                f"inspect {log_path}"
+            )
+        time.sleep(0.05)
+    else:
+        raise FirmError(f"The local host did not become ready; inspect {log_path}")
+    return existing
 
 
 def launch_local_host(
@@ -535,8 +659,6 @@ def launch_local_host(
 ) -> dict:
     """Start one detached host or reconnect to its still-live local console."""
     directory = Path(directory).resolve()
-    from firm_sandbox.firm_paths import validate_firm_directories
-
     validate_firm_directories(directory)
     durable = directory / "durable"
     durable.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -553,83 +675,26 @@ def launch_local_host(
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         existing = _read_host_record(record)
         reused = bool(existing and _console_alive(existing, durable))
-        if reused:
-            pid, actual_mcp, actual_console = (
-                existing["pid"],
-                existing["mcp_port"],
-                existing["console_port"],
-            )
-        else:
+        if not reused:
             if _host_lock_active(directory):
-                deadline = time.monotonic() + 20
-                while time.monotonic() < deadline:
-                    existing = _read_host_record(record)
-                    if existing and _console_alive(existing, durable):
-                        reused = True
-                        break
-                    if not _host_lock_active(directory):
-                        break
-                    time.sleep(0.05)
-                else:
-                    raise FirmError(
-                        "A Firm host owns this firm but its console did not become reachable; "
-                        "inspect the existing host before starting another."
-                    )
-            if reused:
-                pid, actual_mcp, actual_console = (
-                    existing["pid"],
-                    existing["mcp_port"],
-                    existing["console_port"],
+                foreign = _wait_for_foreign_host(directory, record, durable)
+                if foreign is not None:
+                    existing, reused = foreign, True
+            if not reused:
+                existing = _spawn_host(
+                    directory,
+                    durable,
+                    record,
+                    sandbox_config=sandbox_config,
+                    mcp_port=mcp_port,
+                    console_port=console_port,
+                    timeout=timeout,
                 )
-            else:
-                record.unlink(missing_ok=True)
-                log_path = durable / HOST_LOG
-                command = [
-                    sys.executable,
-                    "-m",
-                    "firm_runtime.cli",
-                    "start",
-                    str(directory),
-                    "--foreground",
-                    "--no-browser",
-                    "--mcp-port",
-                    str(mcp_port),
-                    "--console-port",
-                    str(console_port),
-                    "--timeout",
-                    str(timeout),
-                    "--sandbox-config",
-                    str(Path(sandbox_config).resolve()),
-                ]
-                environment = os.environ.copy()
-                environment[HOST_LOG_ENV] = str(log_path)
-                process = subprocess.Popen(
-                    command,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                    close_fds=True,
-                    env=environment,
-                )
-                deadline = time.monotonic() + 20
-                while time.monotonic() < deadline:
-                    existing = _read_host_record(record)
-                    if existing and _console_alive(existing, durable):
-                        break
-                    if process.poll() is not None:
-                        raise FirmError(
-                            "The local host exited before its console was ready; "
-                            f"inspect {log_path}"
-                        )
-                    time.sleep(0.05)
-                else:
-                    raise FirmError(f"The local host did not become ready; inspect {log_path}")
-                pid, actual_mcp, actual_console = (
-                    existing["pid"],
-                    existing["mcp_port"],
-                    existing["console_port"],
-                )
+        pid, actual_mcp, actual_console = (
+            existing["pid"],
+            existing["mcp_port"],
+            existing["console_port"],
+        )
     url = f"http://127.0.0.1:{actual_console}/"
     key = read_console_key(durable)
     if key is None:

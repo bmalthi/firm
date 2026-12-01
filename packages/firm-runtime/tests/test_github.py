@@ -12,13 +12,13 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from runtime_test_support import make_runtime
 
-from firm_runtime import github
+from firm_runtime import github, github_app
 from firm_runtime.errors import AuthError, FirmError
 from firm_runtime.github import GitHubRefused, grants_for, validate_github
 from firm_runtime.requests import withdraw_role
-from firm_runtime.runtime import Runtime
-from firm_runtime.store import OWNER, Store
+from firm_runtime.store import OWNER
 
 PERMISSIONS = {"contents": "write", "pull_requests": "write", "issues": "write"}
 
@@ -126,16 +126,15 @@ class FakeGitHub:
 
 
 @pytest.fixture
-def credentials(monkeypatch, tmp_path):
-    directory = tmp_path / "credentials"
-    monkeypatch.setattr(github, "CREDENTIALS_DIR", directory)
-    return directory
+def credentials():
+    """The App's credential directory under the test's temporary home."""
+    return github_app.CREDENTIALS_DIR.expanduser()
 
 
 @pytest.fixture
 def key(credentials):
     private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    github.save_app("firmery", 1234567, "firmery-roles", pem(private).decode())
+    github_app.save_app("firmery", 1234567, "firmery-roles", pem(private).decode())
     return private.public_key()
 
 
@@ -150,9 +149,10 @@ def clock():
 @pytest.fixture
 def fake(monkeypatch, clock):
     server = FakeGitHub(clock)
-    monkeypatch.setattr(github, "API", server.url)
+    monkeypatch.setattr(github_app, "API", server.url)
     yield server
     server.server.shutdown()
+    server.server.server_close()
 
 
 def settings(grants=None, **policy):
@@ -166,10 +166,8 @@ def settings(grants=None, **policy):
 
 
 def firm(tmp_path, clock, grants=None, **policy):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=clock))
-    runtime.lifecycle.initialize(
-        "test",
-        "Build useful things.",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 2,
             "staffing": False,
@@ -177,6 +175,7 @@ def firm(tmp_path, clock, grants=None, **policy):
             "profiles": {"default": {}},
             "github": settings(grants, **policy),
         },
+        clock=clock,
     )
     runtime.start()
     founder = runtime.admit()
@@ -267,18 +266,18 @@ def test_grants_cover_the_address_subtree_requests_the_exact_address_and_widest_
 
 
 def test_the_app_is_saved_host_wide_per_organization_and_privately(credentials, key):
-    assert github.saved_app("Firmery") == {"app_id": 1234567, "slug": "firmery-roles"}
+    assert github_app.saved_app("Firmery") == {"app_id": 1234567, "slug": "firmery-roles"}
     for name in ("github-firmery.pem", "github-firmery.json"):
         assert stat.S_IMODE((credentials / name).stat().st_mode) == 0o600
     assert stat.S_IMODE(credentials.stat().st_mode) == 0o700
-    assert github.saved_app("other") is None
+    assert github_app.saved_app("other") is None
     (credentials / "github-firmery.pem").chmod(0o644)
-    with pytest.raises(github.GitHubUnavailable, match="private"):
-        github.read_key(credentials / "github-firmery.pem")
+    with pytest.raises(github_app.GitHubUnavailable, match="private"):
+        github_app.read_key(credentials / "github-firmery.pem")
 
 
 def test_connect_resolves_identity_and_probes_every_grant(fake, key, clock):
-    app = github.connect(settings(), now=clock())
+    app = github_app.connect(settings(), now=clock())
     assert app == {
         "app_id": 1234567,
         "organization": "firmery",
@@ -303,15 +302,15 @@ def test_connect_resolves_identity_and_probes_every_grant(fake, key, clock):
 
     fake.unreachable.add("firm-github-check")
     with pytest.raises(FirmError, match="cannot reach every granted repository"):
-        github.connect(settings(), now=clock())
+        github_app.connect(settings(), now=clock())
     fake.pending_installation_checks = 1
     with pytest.raises(FirmError, match="apps/firmery-roles/installations/new"):
-        github.connect(settings(), now=clock())
+        github_app.connect(settings(), now=clock())
 
 
 def test_connect_without_a_saved_app_says_how_to_register(credentials):
     with pytest.raises(FirmError, match="in a terminal to register"):
-        github.connect(settings())
+        github_app.connect(settings())
 
 
 def test_registration_posts_the_manifest_saves_the_app_and_waits_for_installation(
@@ -354,10 +353,10 @@ def test_registration_posts_the_manifest_saves_the_app_and_waits_for_installatio
         slept.append(seconds)
         clock.now[0] += seconds
 
-    github.register("firmery", open_browser=browser, clock=clock, sleep=sleep)
+    github_app.register("firmery", open_browser=browser, clock=clock, sleep=sleep)
     assert opened[1] == "https://github.com/apps/firmery-roles/installations/new"
     assert slept == [2, 2]
-    assert github.saved_app("firmery") == {"app_id": 1234567, "slug": "firmery-roles"}
+    assert github_app.saved_app("firmery") == {"app_id": 1234567, "slug": "firmery-roles"}
     assert (credentials / "github-firmery.pem").read_text() == fake.pem
     saved = (credentials / "github-firmery.json").read_text()
     assert "secret" not in saved and "client" not in saved
@@ -368,7 +367,7 @@ def test_registration_gives_up_when_the_app_is_never_installed(
 ):
     fake.pem = pem(rsa.generate_private_key(public_exponent=65537, key_size=2048)).decode()
     fake.pending_installation_checks = 100
-    monkeypatch.setattr(github, "REGISTRATION_TIMEOUT", 6)
+    monkeypatch.setattr(github_app, "REGISTRATION_TIMEOUT", 6)
 
     def browser(url):
         if "/installations/new" in url:
@@ -382,8 +381,8 @@ def test_registration_gives_up_when_the_app_is_never_installed(
         clock.now[0] += seconds
 
     with pytest.raises(FirmError, match="not installed on firmery"):
-        github.register("firmery", open_browser=browser, clock=clock, sleep=sleep)
-    assert github.saved_app("firmery") is not None
+        github_app.register("firmery", open_browser=browser, clock=clock, sleep=sleep)
+    assert github_app.saved_app("firmery") is not None
 
 
 def test_init_and_configure_record_the_app_or_refuse_before_saving(tmp_path, fake, key, clock):
@@ -455,7 +454,7 @@ def test_an_unusable_key_is_reported_to_the_owner(fake, key, clock, credentials)
         b"-----BEGIN PRIVATE KEY-----\nnot a key\n-----END PRIVATE KEY-----\n"
     )
     with pytest.raises(FirmError, match="not a usable RSA key"):
-        github.connect(settings(), now=clock())
+        github_app.connect(settings(), now=clock())
 
 
 def test_refusals_are_recorded_and_ungranted_roles_mint_nothing(tmp_path, fake, key, clock):
@@ -778,7 +777,7 @@ def test_requests_for_other_repositories_are_checked_then_decided_by_the_owner(
     fake.unreachable.clear()
 
     def unavailable(*args):
-        raise github.GitHubUnavailable("GitHub answered with 503", 503)
+        raise github_app.GitHubUnavailable("GitHub answered with 503", 503)
 
     monkeypatch.setattr(github, "_mint", unavailable)
     down = ask(tools, "down", "firmery/other-repo")
@@ -1135,12 +1134,11 @@ def test_a_configured_grant_outlives_a_revocation_of_requested_access(tmp_path, 
 
 
 def test_a_firm_without_github_refuses_requests(tmp_path, clock):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=clock))
-    runtime.lifecycle.initialize(
-        "test",
-        "Build useful things.",
+    runtime = make_runtime(
+        tmp_path,
         {"max_active": 2, "staffing": False, "founder_profile": "default",
          "profiles": {"default": {}}},
+        clock=clock,
     )
     runtime.start()
     founder = runtime.admit()

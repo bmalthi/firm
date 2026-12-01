@@ -30,17 +30,6 @@ def clip_text(text: str, limit: int) -> str:
         return text
     return text[: max(0, limit - len(TRUNCATION_MARKER))] + TRUNCATION_MARKER
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS role_guidance (
-    employee_id TEXT PRIMARY KEY REFERENCES roles(employee_id),
-    state TEXT NOT NULL CHECK(state IN ('pending','chosen','defaulted','owner')),
-    revision INTEGER,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    retry_at REAL,
-    reason TEXT
-);
-"""
-
 
 def record(db, employee_id: str) -> dict | None:
     row = db.execute(

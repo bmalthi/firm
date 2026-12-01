@@ -32,7 +32,8 @@ from .commands import (
 )
 from .guest_control import GuestControl, lifecycle, read_record, save
 from .host_network import HostNetwork
-from .host_paths import _copy_file, atomic_write_bytes, private_directory
+from .host_paths import atomic_write_bytes, copy_file, private_directory
+from .lima_paths import lima_paths
 from .models import VMSettings
 
 INSTANCE = "mac"
@@ -72,7 +73,7 @@ def copy_image_file(commands, source: Path, destination: Path):
     if source.lstat().st_dev == destination.parent.stat().st_dev:
         commands.run(["/bin/cp", "-c", str(source), str(destination)], timeout=600)
     else:
-        _copy_file(source, destination)
+        copy_file(source, destination)
 
 
 def copy_private_file(source: Path, destination: Path):
@@ -107,8 +108,6 @@ class MacVM(GuestControl):
         self.settings = settings
         self.root = settings.root
         self.firm_locks = settings.firm_locks
-        from .lima_paths import lima_paths
-
         self.paths = lima_paths(self.root, instance=INSTANCE)
         self.home = self.root / "lima"
         self.instance = self.home / INSTANCE

@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime import accounts, onboarding
 from firm_runtime.errors import FirmError
@@ -66,13 +67,13 @@ def test_resume_fills_only_missing_files_and_lists_initialized_or_incomplete(tmp
     database = root / "2026-10-28_ready"
     onboarding.create_firm_files(database, "codex", "Build a firm.")
 
-    from firm_runtime.runtime import Runtime
     from firm_runtime.store import Store
 
-    Runtime(Store(database / "durable" / "firm.sqlite3")).lifecycle.initialize(
-        database.name,
-        "Build a firm.\n",
+    make_runtime(
+        tmp_path,
         validate_config(__import__("tomllib").loads((database / "firm.toml").read_text())),
+        name=database.name, mandate="Build a firm.\n",
+        store=Store(database / "durable" / "firm.sqlite3"),
     )
 
     listing = onboarding.list_firms(root)
@@ -101,7 +102,6 @@ def test_empty_database_is_listed_as_incomplete(tmp_path):
 def test_provider_login_saves_valid_credential_and_removes_temp_state(
     tmp_path, monkeypatch, capsys
 ):
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "owner-credentials")
     monkeypatch.setattr(onboarding, "_provider_command", lambda provider: (["codex"], "codex"))
     monkeypatch.setenv("CODEX_API_KEY", "ambient-executor-key-must-not-be-used")
     state = tmp_path / "firm" / ".setup-login" / "codex"
@@ -132,7 +132,6 @@ def test_provider_login_saves_valid_credential_and_removes_temp_state(
 def test_claude_setup_token_is_captured_and_never_reads_global_keychain(
     tmp_path, monkeypatch, capsys
 ):
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "owner-credentials")
     monkeypatch.setattr(onboarding, "_provider_command", lambda provider: (["claude"], "claude"))
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "ambient-token-must-not-be-used")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "ambient-api-key-must-not-be-used")
@@ -162,7 +161,6 @@ def test_claude_setup_token_is_captured_and_never_reads_global_keychain(
 def test_interrupted_claude_setup_stops_and_reaps_child_preserving_setup_state(
     tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "owner-credentials")
     monkeypatch.setattr(onboarding, "_provider_command", lambda provider: (["claude"], "claude"))
     state = tmp_path / "firm" / ".setup-login" / "claude"
     stopped = []
@@ -208,7 +206,7 @@ def test_interrupted_claude_setup_stops_and_reaps_child_preserving_setup_state(
         "stdout closed",
     ]
     assert state.is_dir()
-    assert not (accounts.CREDENTIALS_DIR / "claude-personal.json").exists()
+    assert not accounts.credentials_path("claude-personal").exists()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="bounded signal escalation uses POSIX child signals")
@@ -238,7 +236,6 @@ def test_stop_child_kills_and_reaps_a_real_child_ignoring_termination():
 
 
 def test_failed_claude_setup_does_not_persist_or_print_a_token(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "owner-credentials")
     monkeypatch.setattr(onboarding, "_provider_command", lambda provider: (["claude"], "claude"))
     state = tmp_path / "firm" / ".setup-login" / "claude"
     token = "sk-ant-oat01-untrusted-failed-output"
@@ -254,7 +251,7 @@ def test_failed_claude_setup_does_not_persist_or_print_a_token(tmp_path, monkeyp
         onboarding.login_provider("claude", "claude-personal", state_directory=state)
     output = capsys.readouterr()
     assert token not in str(error.value) + output.out + output.err
-    assert not (accounts.CREDENTIALS_DIR / "claude-personal.json").exists()
+    assert not accounts.credentials_path("claude-personal").exists()
     assert not (state / "claude-setup-token").exists()
     assert state.is_dir()
 
@@ -265,7 +262,6 @@ def test_claude_setup_token_is_saved_private_and_resumes_after_owner_save_failur
     from firm_runtime import credential_store
     from firm_runtime.provider_contract import ProviderSetupError
 
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "owner-credentials")
     monkeypatch.setattr(onboarding, "_provider_command", lambda provider: (["claude"], "claude"))
     state = tmp_path / "firm" / ".setup-login" / "claude"
     token = "sk-ant-oat01-resumable-token"
@@ -301,7 +297,6 @@ def test_claude_setup_token_is_saved_private_and_resumes_after_owner_save_failur
 
 
 def test_provider_login_failure_retains_isolated_state_and_resume_saves_it(tmp_path, monkeypatch):
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "owner-credentials")
     monkeypatch.setattr(onboarding, "_provider_command", lambda provider: (["codex"], "codex"))
     state = tmp_path / "firm" / ".setup-login" / "codex"
 
@@ -362,7 +357,7 @@ def test_forced_provider_login_uses_configured_destination_and_ignores_cached_lo
 
 
 def test_agy_selection_discloses_experimental_subscription_limits(tmp_path, capsys):
-    from firm_runtime.cli import _announce_first_run, _choose_provider
+    from firm_runtime.guided_start import _announce_first_run, _choose_provider
 
     assert _choose_provider(input_fn=lambda _: "3") == "agy"
     _announce_first_run("agy", directory=tmp_path)
@@ -384,7 +379,7 @@ def test_agy_selection_discloses_experimental_subscription_limits(tmp_path, caps
     ],
 )
 def test_provider_choice_is_case_insensitive(choice, provider):
-    from firm_runtime.cli import _choose_provider
+    from firm_runtime.guided_start import _choose_provider
 
     assert _choose_provider(input_fn=lambda _: choice) == provider
 
@@ -455,7 +450,6 @@ def test_an_unusable_saved_agy_login_signs_in_again(tmp_path, monkeypatch):
 
 
 def test_failed_owner_login_removes_its_temporary_state(tmp_path, monkeypatch):
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "owner-credentials")
     monkeypatch.setattr(onboarding, "_provider_command", lambda provider: (["codex"], "codex"))
     temporary = tmp_path / "firm-codex-login"
 
@@ -479,7 +473,6 @@ def test_failed_owner_login_removes_its_temporary_state(tmp_path, monkeypatch):
 def test_an_owner_login_that_stops_anywhere_removes_its_temporary_state(
     tmp_path, monkeypatch, failure
 ):
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "owner-credentials")
     temporary = tmp_path / "firm-codex-login"
 
     def mkdtemp(*, prefix):

@@ -10,11 +10,11 @@ import time
 
 import pytest
 from runtime_test_support import make_runtime
+from simulation_support import ControlledExecutor, SimulationDispatcher
 
 from firm_runtime import guidance, levels
 from firm_runtime.errors import FirmError
 from firm_runtime.runtime import Runtime
-from firm_runtime.simulation import ControlledExecutor, SimulationDispatcher
 from firm_runtime.store import OWNER, Store
 from firm_runtime.summaries import MAX_SUMMARY_PROMPT_BYTES, SummaryOutput, SummaryService
 
@@ -77,8 +77,7 @@ def test_founder_defaults_to_high_class_at_high_effort(system):
 
 def test_explicit_founder_profile_keeps_its_own_effort(tmp_path):
     config = {**copy.deepcopy(CONFIG), "founder_profile": "sonnet"}
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", "Build useful things.", config)
+    runtime = make_runtime(tmp_path, config)
     founder = role(runtime, "founder")
     assert (founder["execution_profile"], founder["effort"]) == ("sonnet", None)
 
@@ -141,14 +140,13 @@ def test_omitted_staffing_enables_chooser_with_same_provider_and_accounts(tmp_pa
 
 
 def test_default_staffing_can_choose_founder_from_single_profile(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test",
-        "Build.",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 2,
             "profiles": {"main": {"provider": "codex", "model": "owner-model"}},
         },
+        mandate="Build.",
     )
     assert (role(runtime, "founder")["execution_profile"], role(runtime, "founder")["effort"]) == (
         "staffing-high",
@@ -173,9 +171,7 @@ def test_default_staffing_rejects_malformed_route_names(tmp_path, edit, message)
     edit(config)
 
     with pytest.raises(FirmError, match=message):
-        Runtime(Store.scratch(tmp_path / "firm.sqlite3")).lifecycle.initialize(
-            "test", "Build.", config
-        )
+        make_runtime(tmp_path, config, mandate="Build.")
 
 
 @pytest.mark.parametrize(
@@ -203,9 +199,7 @@ def test_staffing_configuration_is_validated(tmp_path, edit, message):
     config = copy.deepcopy(CONFIG)
     edit(config)
     with pytest.raises(FirmError, match=message):
-        Runtime(Store.scratch(tmp_path / "firm.sqlite3")).lifecycle.initialize(
-            "t", "Build.", config
-        )
+        make_runtime(tmp_path, config, name="t", mandate="Build.")
 
 
 def test_hire_waits_for_the_chooser_then_starts_at_the_chosen_level(system):
@@ -326,8 +320,7 @@ def test_build_prompt_preserves_hire_mandate_and_bounds_contextual_mandates(tmp_
     manager_mandate = "manager-start\n" + "m" * 6000 + manager_constraint + "m" * 2100
     founder_mandate = "owner-start\n" + "o" * 6000 + founder_constraint + "o" * 2100
     hire_mandate = "{literal}\n" + "h" * 9000 + "\n{{placeholder}}"
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", founder_mandate, copy.deepcopy(CONFIG))
+    runtime = make_runtime(tmp_path, copy.deepcopy(CONFIG), mandate=founder_mandate)
     manager = runtime.lifecycle.hire("founder", "lead", manager_mandate, request_id="hire-lead")
     analyst = runtime.lifecycle.hire(
         manager["employee_id"], "analyst", hire_mandate, request_id="hire-analyst"
@@ -643,7 +636,6 @@ def test_a_late_decision_never_overwrites_an_owner_route(system):
 
 
 def test_explicit_fixed_hiring_takes_the_default_profile(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
     config = {
         "max_active": 2,
         "staffing": False,
@@ -651,7 +643,7 @@ def test_explicit_fixed_hiring_takes_the_default_profile(tmp_path):
         "default_profile": "sonnet",
         "profiles": {"fable": {"model": "fable"}, "sonnet": {"model": "sonnet"}},
     }
-    runtime.lifecycle.initialize("test", "Build useful things.", config)
+    runtime = make_runtime(tmp_path, config)
     analyst = runtime.lifecycle.hire("founder", "w", "Work.", request_id="h")["employee_id"]
     assert record(runtime, analyst) is None
     hired = role(runtime, analyst)
@@ -741,8 +733,7 @@ def test_binding_and_staffing_reservation_use_configured_accounts(tmp_path):
         "effort": "medium",
         "accounts": ["b"],
     }
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", "Build useful things.", config)
+    runtime = make_runtime(tmp_path, config)
     runtime.start()
     # The founder's high-effort default overrides its profile's low effort at binding.
     founder = runtime.admit()
@@ -1152,10 +1143,11 @@ def test_pending_guidance_settles_without_notice_when_selection_is_unavailable(s
 
 
 def test_staffing_off_lifecycle_makes_no_guidance_requests_or_calls(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", "Work", {
-        "max_active": 2, "staffing": False, "founder_profile": "main", "profiles": {"main": {}}
-    })
+    runtime = make_runtime(
+        tmp_path,
+        {"max_active": 2, "staffing": False, "founder_profile": "main", "profiles": {"main": {}}},
+        mandate="Work",
+    )
     employee = runtime.lifecycle.hire("founder", "worker", "Work", request_id="h")["employee_id"]
     runtime.lifecycle.revise_mandate("founder", employee, 0, "New work", request_id="r")
     runtime.lifecycle.revise_mandate(OWNER, "founder", 0, "New firm", request_id="rf")
@@ -1214,8 +1206,7 @@ def test_long_default_reason_is_whole_in_storage_notice_and_inspection(system):
 
 def _staffed_runtime(tmp_path):
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize("test", "Build.", copy.deepcopy(CONFIG))
+    runtime = make_runtime(tmp_path, copy.deepcopy(CONFIG), mandate="Build.", clock=lambda: now[0])
     runtime.owner.set_guidance(OWNER, "founder", "firm-leader", [], "founder-guidance")
     return runtime, now
 

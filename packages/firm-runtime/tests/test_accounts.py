@@ -9,8 +9,7 @@ from runtime_test_support import make_runtime
 from firm_runtime import accounts, owner
 from firm_runtime.errors import AuthError, FirmError, InvalidLlmTokenError
 from firm_runtime.prompt_resources import render
-from firm_runtime.runtime import Runtime
-from firm_runtime.store import ORDINARY_PRIORITY, OWNER, Store
+from firm_runtime.store import ORDINARY_PRIORITY, OWNER
 
 
 def configuration():
@@ -132,9 +131,8 @@ def test_hold_stores_code_and_status_carries_recovery(system, code, repair):
     assert row["login_command"] == "firm login a --provider codex --auth-file /missing/a"
 
 
-def test_login_command_omits_auth_file_for_the_default_path(system, monkeypatch):
+def test_login_command_omits_auth_file_for_the_default_path(system):
     runtime, _ = system
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", Path("~/creds"))
     config = configuration()
     del config["accounts"]["c"]["auth_file"]
     runtime.owner.configure(OWNER, config)
@@ -326,10 +324,7 @@ def test_a_pinned_role_is_load_the_choosers_balance_around_and_nothing_more(tmp_
     sessions leave no trace, so a founder that has cycled many times does not push
     later choosers anywhere."""
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize(
-        "test", "Build useful things.", pinned_and_choosing_configuration()
-    )
+    runtime = make_runtime(tmp_path, pinned_and_choosing_configuration(), clock=lambda: now[0])
     runtime.start()
     for index in range(3):
         founder = start(runtime)
@@ -351,10 +346,7 @@ def test_a_pinned_role_is_load_the_choosers_balance_around_and_nothing_more(tmp_
 
 def test_low_quota_ranks_last_but_a_sole_option_runs_to_empty(tmp_path):
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize(
-        "test", "Build useful things.", pinned_and_choosing_configuration()
-    )
+    runtime = make_runtime(tmp_path, pinned_and_choosing_configuration(), clock=lambda: now[0])
     runtime.start()
     observe(runtime, now, "a", 0.01)
     founder = start(runtime)
@@ -552,8 +544,7 @@ def one_provider_configuration(a_slots):
 
 def test_retained_conversations_outlive_a_lowered_limit_and_fresh_work_goes_elsewhere(tmp_path):
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize("test", "Build useful things.", one_provider_configuration(1))
+    runtime = make_runtime(tmp_path, one_provider_configuration(1), clock=lambda: now[0])
     runtime.start()
     founder = start(runtime)
     assert binding(runtime, founder)["account_id"] == "a"
@@ -743,10 +734,7 @@ def two_profiles_one_account_configuration():
 
 def test_model_quota_refusal_pauses_only_the_profile_and_spends_no_attempt(tmp_path):
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize(
-        "test", "Build useful things.", two_profiles_one_account_configuration()
-    )
+    runtime = make_runtime(tmp_path, two_profiles_one_account_configuration(), clock=lambda: now[0])
     runtime.start()
     founder = start(runtime)
     assert binding(runtime, founder)["profile"] == "first"
@@ -787,9 +775,8 @@ def agy_two_profiles(model, effort):
 
 def model_quota_system(tmp_path, effort=None, config=None):
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize(
-        "test", "Build useful things.", config or two_profiles_one_account_configuration()
+    runtime = make_runtime(
+        tmp_path, config or two_profiles_one_account_configuration(), clock=lambda: now[0],
     )
     runtime.start()
     if effort:
@@ -1087,10 +1074,8 @@ def test_is_role_blocked_counts_a_crossed_threshold_before_its_hold_exists(syste
 
 
 def test_is_role_blocked_is_false_without_named_accounts(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test",
-        "Build useful things.",
+    runtime = make_runtime(
+        tmp_path,
         {"max_active": 2, "staffing": False, "founder_profile": "default",
          "profiles": {"default": {}}},
     )
@@ -1213,9 +1198,8 @@ def test_configuration_accepts_context_policy_and_rejects_mismatched_accounts(sy
         runtime.owner.configure(OWNER, config)
 
 
-def test_accounts_without_auth_file_record_the_default_credentials_path(system, monkeypatch):
+def test_accounts_without_auth_file_record_the_default_credentials_path(system):
     runtime, _ = system
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", Path("~/creds"))
     config = configuration()
     del config["accounts"]["c"]["auth_file"]
     supplied = copy.deepcopy(config)
@@ -1223,7 +1207,8 @@ def test_accounts_without_auth_file_record_the_default_credentials_path(system, 
     assert config == supplied
     with runtime.store.read() as db:
         stored = runtime.store.config(db)["accounts"]
-    assert stored["c"]["auth_file"] == str(Path.home() / "creds" / "c.json")
+    default = Path.home() / ".config" / "firm-runtime" / "credentials" / "c.json"
+    assert stored["c"]["auth_file"] == str(default)
     assert stored["a"]["auth_file"] == "/missing/a"
     config = configuration()
     config["accounts"]["../c"] = config["accounts"].pop("c")
@@ -1251,7 +1236,7 @@ def test_invalid_reconfiguration_is_rejected_before_github_setup(system, monkeyp
     config["founder_profile"] = "alternate"
     del config["profiles"]["primary"]
     called = []
-    monkeypatch.setattr(owner.github, "connect", lambda settings: called.append(settings))
+    monkeypatch.setattr(owner.github_app, "connect",lambda settings: called.append(settings))
 
     with pytest.raises(FirmError, match="retain current roles"):
         runtime.owner.configure(OWNER, config)
@@ -1455,8 +1440,7 @@ def test_fresh_selection_reads_one_clock_for_holds_and_eligibility(tmp_path):
             now[0] += 1.0
         return now[0]
 
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=clock))
-    runtime.lifecycle.initialize("test", "Build useful things.", configuration())
+    runtime = make_runtime(tmp_path, configuration(), clock=clock)
     runtime.start()
     with runtime.store.transaction() as db:
         for account_id in ("a", "b"):

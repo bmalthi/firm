@@ -1,10 +1,6 @@
 import Darwin
 import Foundation
 
-enum HelperError: Error {
-  case invalid(String), unavailable(String), operation(String)
-}
-
 func expectFailure(_ action: () throws -> Void) {
   do { try action(); fatalError("expected refusal") } catch {}
 }

@@ -8,6 +8,8 @@ import shlex
 from pathlib import Path
 from uuid import uuid4
 
+from .agy_auth import TOKEN_PATH
+from .claude_auth import setup_token_warning
 from .errors import FirmError
 from .prompt_resources import render
 from .provider_contract import MAX_RETRY_AFTER_SECONDS, auth_repair, incident_code
@@ -66,57 +68,6 @@ def llm_settings(value):
     return result
 
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS execution_bindings (
-    session_id TEXT PRIMARY KEY,
-    employee_id TEXT NOT NULL REFERENCES roles(employee_id),
-    profile TEXT NOT NULL,
-    account_id TEXT NOT NULL,
-    provider TEXT NOT NULL,
-    settings_json TEXT NOT NULL,
-    account_json TEXT NOT NULL,
-    created_at REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS execution_incidents (
-    incident_id TEXT PRIMARY KEY,
-    scope TEXT NOT NULL CHECK(scope IN ('account','profile')),
-    dependency TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK(kind IN ('auth','config','quota','outage')),
-    until_at REAL,
-    created_at REAL NOT NULL,
-    resolved_at REAL,
-    resolved_by TEXT CHECK(resolved_by IN ('owner','expired','superseded')),
-    -- The recognized provider or credential code that opened the hold, when one was reported.
-    code TEXT
-);
-CREATE UNIQUE INDEX IF NOT EXISTS one_dependency_incident
-    ON execution_incidents(scope,dependency) WHERE resolved_at IS NULL;
-CREATE TABLE IF NOT EXISTS incident_roles (
-    incident_id TEXT NOT NULL REFERENCES execution_incidents(incident_id),
-    employee_id TEXT NOT NULL REFERENCES roles(employee_id),
-    manager_id TEXT NOT NULL,
-    PRIMARY KEY(incident_id,employee_id,manager_id)
-);
-CREATE TABLE IF NOT EXISTS account_observations (
-    account_id TEXT PRIMARY KEY,
-    remaining_fraction REAL,
-    observed_at REAL NOT NULL,
-    valid_for REAL NOT NULL,
-    source TEXT NOT NULL
-);
--- Latest allowance windows copied from provider streams; admission uses only fresh windows.
-CREATE TABLE IF NOT EXISTS subscription_readings (
-    account_id TEXT PRIMARY KEY,
-    windows_json TEXT NOT NULL,
-    observed_at REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS role_dependencies (
-    employee_id TEXT PRIMARY KEY REFERENCES roles(employee_id),
-    incident_id TEXT NOT NULL REFERENCES execution_incidents(incident_id)
-);
-"""
-
-
 def incident_resolution(row, now):
     """Effective first resolution, including expiry not yet materialized by admission."""
     if row["resolved_at"] is not None:
@@ -162,8 +113,6 @@ def credentials_path(account, provider=None):
     if not isinstance(account, str) or ACCOUNT_NAME.fullmatch(account) is None:
         raise FirmError("account names must use letters, digits, '-' and '_'")
     if provider == "agy":
-        from .agy_auth import TOKEN_PATH
-
         return CREDENTIALS_DIR.expanduser() / f"{account}-agy" / "home" / TOKEN_PATH
     return CREDENTIALS_DIR.expanduser() / f"{account}.json"
 
@@ -177,103 +126,118 @@ def validate_accounts(config):
     config["llm"] = llm_settings(config.get("llm", {}))
     summary = config.get("summary")
     if summary is not None:
-        if not isinstance(summary, dict) or set(summary) - set(PROVIDER_DEFINITIONS):
-            raise FirmError("summary must contain only codex, claude and agy settings")
-        for provider, definition in PROVIDER_DEFINITIONS.items():
-            defaults = definition.summary.as_dict()
-            setting = summary.get(provider, defaults)
-            if not isinstance(setting, dict) or set(setting) - set(defaults):
-                raise FirmError(f"summary.{provider} has unsupported settings")
-            if not isinstance(setting.get("model"), str) or not setting["model"].strip():
-                raise FirmError(f"summary.{provider}.model must be non-empty")
-            effort = setting.get("effort")
-            if (
-                not isinstance(effort, str)
-                or effort not in PROVIDER_DEFINITIONS[provider].supported_efforts
-            ):
-                raise FirmError(f"unsupported summary effort for {provider}")
+        _validate_summary(summary)
     if "accounts" not in config:
         return
     accounts, profiles = config["accounts"], config["profiles"]
     if not isinstance(accounts, dict) or not accounts:
         raise FirmError("accounts must be a nonempty mapping")
     for name, account in accounts.items():
-        if not isinstance(name, str) or not name or not isinstance(account, dict):
-            raise FirmError("each account needs a name and settings")
-        if ACCOUNT_NAME.fullmatch(name) is None:
-            raise FirmError("account names must use letters, digits, '-' and '_'")
-        if set(account) - {
-            "provider", "auth_file", "max_active", "min_fresh_fraction", "stop_admitting_at"
-        }:
-            raise FirmError(f"unknown account setting for {name}")
-        provider = account.get("provider")
-        if not isinstance(provider, str) or provider not in PROVIDER_DEFINITIONS:
-            raise FirmError(f"invalid account provider for {name}")
-        if "auth_file" not in account:
-            account["auth_file"] = str(credentials_path(name, provider))
-        auth = account["auth_file"]
-        try:
-            auth_path = Path(auth).expanduser() if isinstance(auth, str) else None
-        except RuntimeError as exc:
-            raise FirmError(f"account {name} requires an absolute auth_file") from exc
-        if auth_path is None or not auth_path.is_absolute():
-            raise FirmError(f"account {name} requires an absolute auth_file")
-        if type(account.get("max_active")) is not int or account["max_active"] <= 0:
-            raise FirmError(f"account {name} requires positive integer max_active")
-        threshold = account.get("min_fresh_fraction", 0.1)
-        if (
-            isinstance(threshold, bool)
-            or not isinstance(threshold, (int, float))
-            or not math.isfinite(threshold)
-            or not 0 <= threshold <= 1
-        ):
-            raise FirmError("min_fresh_fraction must be between zero and one")
-        stop_at = account.get("stop_admitting_at")
-        if stop_at is not None and (
-            isinstance(stop_at, bool)
-            or not isinstance(stop_at, (int, float))
-            or not math.isfinite(stop_at)
-            or not 0 <= stop_at <= 1
-        ):
-            raise FirmError("stop_admitting_at must be between zero and one")
+        _validate_account(name, account)
     for name, profile in profiles.items():
-        if not isinstance(profile, dict):
-            raise FirmError(f"invalid execution profile {name}")
-        if set(profile) - {
-            "provider",
-            "model",
-            "effort",
-            "accounts",
-            "alternates",
-            *CONTEXT_POLICY_KEYS,
-        }:
-            raise FirmError(f"unsupported execution setting in {name}")
-        provider = profile.get("provider")
-        if not isinstance(provider, str) or provider not in PROVIDER_DEFINITIONS:
-            raise FirmError(f"invalid profile provider for {name}")
-        if not isinstance(profile.get("model"), str) or not profile["model"].strip():
-            raise FirmError(f"profile {name} requires a model")
-        effort = profile.get("effort")
+        _validate_profile(name, profile, accounts, profiles)
+
+
+def _validate_summary(summary):
+    """Check the [summary] table's per-provider model and effort."""
+    if not isinstance(summary, dict) or set(summary) - set(PROVIDER_DEFINITIONS):
+        raise FirmError("summary must contain only codex, claude and agy settings")
+    for provider, definition in PROVIDER_DEFINITIONS.items():
+        defaults = definition.summary.as_dict()
+        setting = summary.get(provider, defaults)
+        if not isinstance(setting, dict) or set(setting) - set(defaults):
+            raise FirmError(f"summary.{provider} has unsupported settings")
+        if not isinstance(setting.get("model"), str) or not setting["model"].strip():
+            raise FirmError(f"summary.{provider}.model must be non-empty")
+        effort = setting.get("effort")
         if (
             not isinstance(effort, str)
             or effort not in PROVIDER_DEFINITIONS[provider].supported_efforts
         ):
-            raise FirmError(f"unsupported effort for {name}")
-        names = profile.get("accounts")
-        if not isinstance(names, list) or not names or any(not isinstance(n, str) for n in names):
-            raise FirmError(f"profile {name} requires named accounts")
-        if len(set(names)) != len(names) or any(
-            n not in accounts or accounts[n]["provider"] != provider for n in names
-        ):
-            raise FirmError(f"profile {name} references invalid accounts")
-        alternates = profile.get("alternates", [])
-        if (
-            not isinstance(alternates, list)
-            or any(not isinstance(n, str) for n in alternates)
-            or len(set(alternates)) != len(alternates)
-            or any(n not in profiles or n == name for n in alternates)
-        ):
-            raise FirmError(f"invalid alternate profiles for {name}")
+            raise FirmError(f"unsupported summary effort for {provider}")
+
+
+def _validate_account(name, account):
+    """Check one account's settings, filling in its default auth_file in place."""
+    if not isinstance(name, str) or not name or not isinstance(account, dict):
+        raise FirmError("each account needs a name and settings")
+    if ACCOUNT_NAME.fullmatch(name) is None:
+        raise FirmError("account names must use letters, digits, '-' and '_'")
+    if set(account) - {
+        "provider", "auth_file", "max_active", "min_fresh_fraction", "stop_admitting_at"
+    }:
+        raise FirmError(f"unknown account setting for {name}")
+    provider = account.get("provider")
+    if not isinstance(provider, str) or provider not in PROVIDER_DEFINITIONS:
+        raise FirmError(f"invalid account provider for {name}")
+    if "auth_file" not in account:
+        account["auth_file"] = str(credentials_path(name, provider))
+    auth = account["auth_file"]
+    try:
+        auth_path = Path(auth).expanduser() if isinstance(auth, str) else None
+    except RuntimeError as exc:
+        raise FirmError(f"account {name} requires an absolute auth_file") from exc
+    if auth_path is None or not auth_path.is_absolute():
+        raise FirmError(f"account {name} requires an absolute auth_file")
+    if type(account.get("max_active")) is not int or account["max_active"] <= 0:
+        raise FirmError(f"account {name} requires positive integer max_active")
+    threshold = account.get("min_fresh_fraction", 0.1)
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+        or not math.isfinite(threshold)
+        or not 0 <= threshold <= 1
+    ):
+        raise FirmError("min_fresh_fraction must be between zero and one")
+    stop_at = account.get("stop_admitting_at")
+    if stop_at is not None and (
+        isinstance(stop_at, bool)
+        or not isinstance(stop_at, (int, float))
+        or not math.isfinite(stop_at)
+        or not 0 <= stop_at <= 1
+    ):
+        raise FirmError("stop_admitting_at must be between zero and one")
+
+
+def _validate_profile(name, profile, accounts, profiles):
+    """Check one execution profile against the accounts and the other profiles."""
+    if not isinstance(profile, dict):
+        raise FirmError(f"invalid execution profile {name}")
+    if set(profile) - {
+        "provider",
+        "model",
+        "effort",
+        "accounts",
+        "alternates",
+        *CONTEXT_POLICY_KEYS,
+    }:
+        raise FirmError(f"unsupported execution setting in {name}")
+    provider = profile.get("provider")
+    if not isinstance(provider, str) or provider not in PROVIDER_DEFINITIONS:
+        raise FirmError(f"invalid profile provider for {name}")
+    if not isinstance(profile.get("model"), str) or not profile["model"].strip():
+        raise FirmError(f"profile {name} requires a model")
+    effort = profile.get("effort")
+    if (
+        not isinstance(effort, str)
+        or effort not in PROVIDER_DEFINITIONS[provider].supported_efforts
+    ):
+        raise FirmError(f"unsupported effort for {name}")
+    names = profile.get("accounts")
+    if not isinstance(names, list) or not names or any(not isinstance(n, str) for n in names):
+        raise FirmError(f"profile {name} requires named accounts")
+    if len(set(names)) != len(names) or any(
+        n not in accounts or accounts[n]["provider"] != provider for n in names
+    ):
+        raise FirmError(f"profile {name} references invalid accounts")
+    alternates = profile.get("alternates", [])
+    if (
+        not isinstance(alternates, list)
+        or any(not isinstance(n, str) for n in alternates)
+        or len(set(alternates)) != len(alternates)
+        or any(n not in profiles or n == name for n in alternates)
+    ):
+        raise FirmError(f"invalid alternate profiles for {name}")
 
 
 def usage(db, account_id, now):
@@ -1077,8 +1041,6 @@ class Accounts:
                     (self.store.clock(),),
                 )
             ]
-        from .claude_auth import setup_token_warning
-
         warnings = [
             warning
             for name, account in config.get("accounts", {}).items()

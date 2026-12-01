@@ -8,7 +8,6 @@ import pytest
 from runtime_test_support import sample_invocation as invocation
 from runtime_test_support import stage_stub_credential_mirror
 
-from firm_runtime import codex_launch, guest_support
 from firm_runtime.codex_provider import (
     CodexProvider,
     parse_result,
@@ -16,15 +15,16 @@ from firm_runtime.codex_provider import (
     parse_tool_calls,
     parse_usage,
 )
-from firm_runtime.mcp_server import TOOL_DESCRIPTIONS
+from firm_runtime.guest import codex_launch, guest_support
+from firm_runtime.prompt_assembly import standing
 from firm_runtime.prompt_resources import prompt as resource_prompt
 from firm_runtime.provider_contract import (
     ProviderSetupError,
     RoleLaunchRequest,
     SubscriptionObservation,
 )
-from firm_runtime.provider_support import standing
 from firm_runtime.summaries import SummaryLaunch
+from firm_runtime.tool_catalog import TOOL_DESCRIPTIONS
 from firm_sandbox import Layout
 
 

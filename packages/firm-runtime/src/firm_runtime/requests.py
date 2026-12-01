@@ -23,23 +23,6 @@ MAX_RESOURCE = 1024
 # The owner's note is quoted in a notice body bounded in bytes; 1000 characters are at
 # most 4000 UTF-8 bytes, so this limit bounds both.
 MAX_REASON = 1000
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS owner_requests (
-    request_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    employee_id TEXT NOT NULL REFERENCES roles(employee_id),
-    activation_id TEXT REFERENCES activations(activation_id),
-    payload_json TEXT NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('pending','granted','denied','withdrawn')),
-    created_at REAL NOT NULL,
-    decided_at REAL,
-    decided_by TEXT CHECK(decided_by IN ('owner','runtime')),
-    decision_note TEXT
-);
-CREATE UNIQUE INDEX IF NOT EXISTS one_open_request_per_role_kind_and_resource
-    ON owner_requests(employee_id,kind,json_extract(payload_json,'$.resource'))
-    WHERE status='pending';
-"""
 
 
 class AskOwner(NamedTuple):

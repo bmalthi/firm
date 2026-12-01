@@ -2,7 +2,7 @@ import hashlib
 import json
 
 import pytest
-from runtime_test_support import local_runner
+from runtime_test_support import local_runner, make_runtime
 
 from firm_runtime.discovery import (
     MAX_DISCOVERY_BYTES,
@@ -27,8 +27,7 @@ CONFIG = {
 
 
 def _runtime(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", "Build the company.", CONFIG)
+    runtime = make_runtime(tmp_path, CONFIG, mandate="Build the company.")
     runtime.discovery = Discovery(runtime.store)
     return runtime
 

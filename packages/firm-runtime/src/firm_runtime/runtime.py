@@ -4,7 +4,6 @@ import hashlib
 import json
 import secrets
 from contextlib import contextmanager
-from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -23,12 +22,14 @@ from .messaging import Messaging
 from .orientation import orientation_for_admission
 from .owner import OwnerControls
 from .prompt_resources import render
+from .provider_contract import Invocation
 from .reminders import Reminders
 from .requests import OwnerRequests
 from .scheduling import IDLE_REVIEW_SOURCE, acknowledge_opportunities
 from .store import CONTROL_PRIORITY, OPERATIONS, ORDINARY_PRIORITY, OWNER, Store, encoded
 from .summaries import SummaryService
 from .telemetry import ContextTelemetry, handoff_checklist
+from .tools import RoleTools
 
 ACTIVE = ("admitted", "running")
 RETRY_DELAYS = (60, 300, 1800)
@@ -47,15 +48,6 @@ WAKE_REASONS = {
 def _next_recovery(role: dict) -> str:
     revision = int(role["recovery_episode"].rsplit(":", 1)[1]) + 1
     return f"{role['employee_id']}:{revision}"
-
-
-@dataclass(frozen=True)
-class Invocation:
-    activation_id: str
-    employee_id: str
-    token: str = field(repr=False)
-    session_id: str
-    context: dict
 
 
 class Runtime:
@@ -220,7 +212,7 @@ class Runtime:
     ) -> dict:
         """Attach only controls targeting this call's activation; presentation isn't reading."""
         with self.store.transaction() as db:
-            activation = self._activation(db, activation_id)
+            activation = self.activation(db, activation_id)
             presented = dict(result)
             if activation["state"] not in ACTIVE:
                 # The work period ended while the operation ran; it has no controls left.
@@ -309,45 +301,9 @@ class Runtime:
             if active >= self.store.config(db)["max_active"]:
                 return None
             now = self.store.clock()
-            self.llm_service._sweep_expired(db, now)
+            self.llm_service.sweep_expired(db, now)
             managed = self.accounts.enabled(db)
-
-            def select(candidates):
-                for candidate in candidates:
-                    if not self.appointments.eligible(db, candidate["employee_id"]):
-                        continue
-                    candidate_role = self.store.role(db, candidate["employee_id"])
-                    account = self.accounts.select(db, candidate_role) if managed else None
-                    if not managed or account is not None:
-                        return candidate_role, account
-                return None, None
-
-            attempted_normal = set()
-
-            def select_normal():
-                # A blocked account may notify its manager, whose own failed selection
-                # may notify another manager. Refresh until every newly runnable role
-                # has been considered, attempting each identity only once.
-                while True:
-                    candidate = next((candidate for candidate in
-                                      self.admission_candidates(db, now=now)
-                                      if candidate["employee_id"] not in attempted_normal), None)
-                    if candidate is None:
-                        return None, None
-                    attempted_normal.add(candidate["employee_id"])
-                    chosen, account = select([candidate])
-                    if chosen is not None:
-                        return chosen, account
-
-            role, selected = select_normal()
-            idle_review = False
-            if role is None and active == 0:
-                role, selected = select(self.admission_candidates(db, now=now, idle=True))
-                idle_review = role is not None
-                # Even failed account selection can create actionable Operations mail.
-                normal_role, normal_account = select_normal()
-                if normal_role is not None:
-                    role, selected, idle_review = normal_role, normal_account, False
+            role, selected, idle_review = self._select_role(db, now, active, managed)
             if role is None:
                 return None
             reasons = ([{"reason": "idle_inbox_review"}] if idle_review else [
@@ -358,59 +314,7 @@ class Runtime:
                     (role["employee_id"], now),
                 )
             ])
-            public = self.lifecycle.get_role(role["employee_id"], role["employee_id"])
-            author = self.store.resolve(db, public["mandate"]["author_id"])
-            if author:
-                public["mandate"]["author_address"] = author["address"]
-            fresh = role["session_id"] is None
-            manager = self.store.resolve(db, role["manager_id"])
-            selection = guidance.encoded(
-                guidance.effective(db, role, self.store.config(db))
-            )
-            context = {
-                "guidance": selection,
-                "guidance_changed": not fresh and guidance.encoded(
-                    json.loads(role["session_guidance"]) if role["session_guidance"] else None
-                ) != selection,
-                "employee_id": role["employee_id"],
-                "address": role["address"],
-                "identity": identity(role),
-                "manager_id": role["manager_id"],
-                "manager_address": manager["address"] if manager else role["manager_id"],
-                "mandate_revision": public["mandate"]["revision"],
-                "mandate": public["mandate"],
-                "mandate_changed": not fresh
-                and role["session_mandate_revision"] != public["mandate"]["revision"],
-                "birth": not bool(role["birth_delivered"]),
-                "fresh_session": fresh,
-                "wake_reason": " ".join(
-                    dict.fromkeys(
-                        render("wake", item["reason"])
-                        for item in reasons
-                        if item["reason"] in WAKE_REASONS
-                    )
-                )
-                or render("wake", "default"),
-            }
-            context["inbox_frontier_before"] = role["last_offered_message_sequence"]
-            if idle_review:
-                context["idle_inbox_review"] = True
-            terms = self.appointments.terms(db, role["employee_id"])
-            if terms["kind"] == "temporary":
-                context["temporary_appointment"] = terms
-            if fresh and role["handoff_notes"] is not None:
-                context["handoff_notes"] = role["handoff_notes"]
-            if role["recovery_json"] is not None:
-                context["recovery"] = json.loads(role["recovery_json"])
-            orientation = orientation_for_admission(
-                self.store,
-                db,
-                role["employee_id"],
-                birth=context["birth"],
-                fresh_session=fresh,
-            )
-            if orientation is not None:
-                context["orientation"] = orientation
+            context, fresh = self._wake_context(db, role, reasons, idle_review)
             session_id = role["session_id"] or str(uuid4())
             if managed:
                 self.accounts.bind(db, role, session_id, selected)
@@ -458,6 +362,109 @@ class Runtime:
                 (encoded(context), inbox_observation, activation_id),
             )
             return Invocation(activation_id, role["employee_id"], token, session_id, context)
+
+    def _select_role(self, db, now, active, managed):
+        """Choose the next role and its account: normal work first, else an idle review.
+
+        Returns ``(role, account, idle_review)``, with ``role`` None when nothing is runnable.
+        """
+        def select(candidates):
+            for candidate in candidates:
+                if not self.appointments.eligible(db, candidate["employee_id"]):
+                    continue
+                candidate_role = self.store.role(db, candidate["employee_id"])
+                account = self.accounts.select(db, candidate_role) if managed else None
+                if not managed or account is not None:
+                    return candidate_role, account
+            return None, None
+
+        attempted_normal = set()
+
+        def select_normal():
+            # A blocked account may notify its manager, whose own failed selection
+            # may notify another manager. Refresh until every newly runnable role
+            # has been considered, attempting each identity only once.
+            while True:
+                candidate = next((candidate for candidate in
+                                  self.admission_candidates(db, now=now)
+                                  if candidate["employee_id"] not in attempted_normal), None)
+                if candidate is None:
+                    return None, None
+                attempted_normal.add(candidate["employee_id"])
+                chosen, account = select([candidate])
+                if chosen is not None:
+                    return chosen, account
+
+        role, selected = select_normal()
+        idle_review = False
+        if role is None and active == 0:
+            role, selected = select(self.admission_candidates(db, now=now, idle=True))
+            idle_review = role is not None
+            # Even failed account selection can create actionable Operations mail.
+            normal_role, normal_account = select_normal()
+            if normal_role is not None:
+                role, selected, idle_review = normal_role, normal_account, False
+        return role, selected, idle_review
+
+    def _wake_context(self, db, role, reasons, idle_review):
+        """Build the admitted role's launch context, before its inbox is attached.
+
+        Returns ``(context, fresh)``, where ``fresh`` means the role has no retained session.
+        """
+        public = self.lifecycle.get_role(role["employee_id"], role["employee_id"])
+        author = self.store.resolve(db, public["mandate"]["author_id"])
+        if author:
+            public["mandate"]["author_address"] = author["address"]
+        fresh = role["session_id"] is None
+        manager = self.store.resolve(db, role["manager_id"])
+        selection = guidance.encoded(
+            guidance.effective(db, role, self.store.config(db))
+        )
+        context = {
+            "guidance": selection,
+            "guidance_changed": not fresh and guidance.encoded(
+                json.loads(role["session_guidance"]) if role["session_guidance"] else None
+            ) != selection,
+            "employee_id": role["employee_id"],
+            "address": role["address"],
+            "identity": identity(role),
+            "manager_id": role["manager_id"],
+            "manager_address": manager["address"] if manager else role["manager_id"],
+            "mandate_revision": public["mandate"]["revision"],
+            "mandate": public["mandate"],
+            "mandate_changed": not fresh
+            and role["session_mandate_revision"] != public["mandate"]["revision"],
+            "birth": not bool(role["birth_delivered"]),
+            "fresh_session": fresh,
+            "wake_reason": " ".join(
+                dict.fromkeys(
+                    render("wake", item["reason"])
+                    for item in reasons
+                    if item["reason"] in WAKE_REASONS
+                )
+            )
+            or render("wake", "default"),
+        }
+        context["inbox_frontier_before"] = role["last_offered_message_sequence"]
+        if idle_review:
+            context["idle_inbox_review"] = True
+        terms = self.appointments.terms(db, role["employee_id"])
+        if terms["kind"] == "temporary":
+            context["temporary_appointment"] = terms
+        if fresh and role["handoff_notes"] is not None:
+            context["handoff_notes"] = role["handoff_notes"]
+        if role["recovery_json"] is not None:
+            context["recovery"] = json.loads(role["recovery_json"])
+        orientation = orientation_for_admission(
+            self.store,
+            db,
+            role["employee_id"],
+            birth=context["birth"],
+            fresh_session=fresh,
+        )
+        if orientation is not None:
+            context["orientation"] = orientation
+        return context, fresh
 
     @staticmethod
     def _hash(token: str) -> str:
@@ -530,7 +537,7 @@ class Runtime:
     def mark_launch_attempted(self, activation_id: str) -> None:
         """Count actual launch attempts, never mere capacity reservations."""
         with self.store.transaction() as db:
-            row = self._activation(db, activation_id)
+            row = self.activation(db, activation_id)
             if row["state"] != "admitted":
                 raise FirmError("activation is not awaiting launch")
             if self.store.firm(db)["state"] != "running":
@@ -550,7 +557,7 @@ class Runtime:
     def mark_started(self, activation_id: str) -> None:
         with self.store.transaction() as db:
             self.mark_launch_attempted(activation_id)
-            row = self._activation(db, activation_id)
+            row = self.activation(db, activation_id)
             context = json.loads(row["context_json"])
             if row["started_at"] is None:
                 self.appointments.consume(db, row["employee_id"])
@@ -564,7 +571,7 @@ class Runtime:
                 (context["mandate_revision"], context["guidance"], row["employee_id"]),
             )
 
-    def _activation(self, db, activation_id: str) -> dict:
+    def activation(self, db, activation_id: str) -> dict:
         row = db.execute("SELECT * FROM activations WHERE activation_id=?", (activation_id,))
         result = row.fetchone()
         if result is None:
@@ -641,7 +648,7 @@ class Runtime:
         }:
             raise FirmError("failure category requires a provider/account adapter")
         with self.store.transaction() as db:
-            activation = self._activation(db, activation_id)
+            activation = self.activation(db, activation_id)
             if activation["state"] not in ACTIVE:
                 return
             if outcome == "completed" and category != "unknown":
@@ -680,22 +687,9 @@ class Runtime:
                 ),
                 default=ORDINARY_PRIORITY,
             )
-            if category in {"auth", "config", "quota"}:
-                if (
-                    self.accounts.record_failure(
-                        db, activation["session_id"], category, retry_after, code=failure_code
-                    )
-                    is None
-                ):
-                    if failure_code != "model_quota_reached":
-                        raise FirmError(
-                            "an account failure with no bound account requires a "
-                            "provider/account adapter"
-                        )
-                    # Nothing shared stands for this session's model, so it is this role's
-                    # own failure: the ordinary bounded retries and, if they run out, a
-                    # role hold its manager is told about.
-                    category, retry_after = "unknown", None
+            category, retry_after = self._record_account_failure(
+                db, activation, category, retry_after, failure_code
+            )
             db.execute(
                 "UPDATE activations SET state=?,token_hash=NULL,finished_at=?,failure_category=?,"
                 "failure=? WHERE activation_id=?",
@@ -706,151 +700,21 @@ class Runtime:
                 "DELETE FROM discovery_continuations WHERE activation_id=?", (activation_id,)
             )
             if outcome == "completed":
-                db.execute(
-                    "UPDATE roles SET attempt_count=0,recovery_episode=?,retry_at=NULL "
-                    "WHERE employee_id=?",
-                    (_next_recovery(role), role["employee_id"]),
-                )
-                if activation["next_intent"] is not None:
-                    db.execute(
-                        "UPDATE roles SET session_id=NULL,handoff_notes=? WHERE employee_id=?",
-                        (activation["handoff_notes"], role["employee_id"]),
-                    )
-                    if activation["next_intent"] == "continue" and role["employment"] != "retired":
-                        self.store.request_execution(db, role["employee_id"], "handoff")
-                elif not session_resumable:
-                    db.execute(
-                        "UPDATE roles SET session_id=NULL WHERE employee_id=?",
-                        (role["employee_id"],),
-                    )
+                self._settle_completed(db, activation, role, session_resumable)
             else:
-                if activation["started_at"] is None:
-                    db.execute(
-                        "UPDATE roles SET last_offered_message_sequence=? WHERE employee_id=?",
-                        (activation["inbox_frontier_before"], role["employee_id"]),
-                    )
-                    if not session_resumable and role["recovery_json"]:
-                        recovery = json.loads(role["recovery_json"])
-                        recovery["context_retained"] = False
-                        db.execute(
-                            "UPDATE roles SET session_id=NULL,recovery_json=? WHERE employee_id=?",
-                            (encoded(recovery), role["employee_id"]),
-                        )
-                    elif activation["fresh_session"] or not session_resumable:
-                        db.execute(
-                            "UPDATE roles SET session_id=NULL WHERE employee_id=?",
-                            (role["employee_id"],),
-                        )
-                if activation["started_at"] is not None:
-                    recovery = {
-                        "cause": category,
-                        "time_utc": datetime.fromtimestamp(now, UTC).isoformat(),
-                        "time_is_detection": True,
-                        "context_retained": session_resumable,
-                        "recent_reads": self.messaging.recent_reads(
-                            db, role["employee_id"], activation["session_id"]
-                        ),
-                    }
-                    if session_resumable:
-                        db.execute(
-                            "UPDATE roles SET recovery_json=?,handoff_notes=NULL "
-                            "WHERE employee_id=?",
-                            (encoded(recovery), role["employee_id"]),
-                        )
-                    else:
-                        db.execute(
-                            "UPDATE roles SET session_id=NULL,recovery_json=?,handoff_notes=NULL "
-                            "WHERE employee_id=?",
-                            (encoded(recovery), role["employee_id"]),
-                        )
-                setup_retry = category == "transient" and activation["launch_attempted_at"] is None
-                attempts = role["attempt_count"] + int(setup_retry)
-                if setup_retry:
-                    db.execute(
-                        "UPDATE roles SET attempt_count=? WHERE employee_id=?",
-                        (attempts, role["employee_id"]),
-                    )
-                unstarted_idle_review = (
-                    activation["started_at"] is None
-                    and bool(snapshot_items)
-                    and all(item["reason"] == "idle_inbox_review" for item in snapshot_items)
+                self._record_interruption(db, activation, role, now, category, session_resumable)
+                self._schedule_followup(
+                    db,
+                    activation,
+                    role,
+                    now,
+                    outcome=outcome,
+                    category=category,
+                    failure_code=failure_code,
+                    retry_after=retry_after,
+                    snapshot_items=snapshot_items,
+                    wake_priority=wake_priority,
                 )
-
-                def restore_unstarted_reasons(ready_at: float | None = None) -> None:
-                    if activation["started_at"] is not None:
-                        return
-                    for item in snapshot_items:
-                        # These came from execution_requests, so priority and source are set.
-                        if item["reason"] in WAKE_REASONS - {"message", "idle_inbox_review"}:
-                            self.store.request_execution(
-                                db,
-                                role["employee_id"],
-                                item["reason"],
-                                item["priority"],
-                                ready_at=ready_at,
-                                source_id=item["source_id"],
-                            )
-
-                if (category == "owner_stop"
-                        or (activation["launch_attempted_at"] is None and not setup_retry)
-                        or (outcome == "interrupted"
-                            and category == "transient" and not setup_retry)):
-                    if activation["launch_attempted_at"] is not None:
-                        db.execute(
-                            "UPDATE roles SET attempt_count=MAX(0,attempt_count-1) "
-                            "WHERE employee_id=?",
-                            (role["employee_id"],),
-                        )
-                    if role["employment"] != "retired" and not unstarted_idle_review:
-                        self.store.request_execution(
-                            db, role["employee_id"], "interrupted_work", wake_priority
-                        )
-                        restore_unstarted_reasons()
-                elif category in {"auth", "config", "quota"}:
-                    db.execute(
-                        "UPDATE roles SET attempt_count=MAX(0,attempt_count-1) WHERE employee_id=?",
-                        (role["employee_id"],),
-                    )
-                    if role["employment"] != "retired" and not unstarted_idle_review:
-                        self.store.request_execution(
-                            db, role["employee_id"], "dependency_recovery", wake_priority
-                        )
-                        restore_unstarted_reasons()
-                elif role["employment"] != "retired":
-                    if category == "refusal" or attempts >= 4:
-                        reason = "refusal" if category == "refusal" else "attempts_exhausted"
-                        db.execute(
-                            "UPDATE roles SET hold_reason=?,retry_at=NULL WHERE employee_id=?",
-                            (reason, role["employee_id"]),
-                        )
-                        self.messaging.notice(
-                            db,
-                            [role["manager_id"]],
-                            render(
-                                "notices",
-                                "held",
-                                address=role["address"],
-                                reason=reason,
-                                episode=role["recovery_episode"],
-                                detail=(render("notices", "held_mcp_connection")
-                                        if failure_code == "mcp_connection_unavailable" else ""),
-                            ),
-                            subject=render("notices", "held_subject"),
-                            priority=CONTROL_PRIORITY,
-                        )
-                    else:
-                        config = self.store.config(db)
-                        delays = config.get("retry_delays", RETRY_DELAYS)
-                        ready = max(now + delays[attempts - 1], retry_after or 0)
-                        db.execute(
-                            "UPDATE roles SET retry_at=? WHERE employee_id=?",
-                            (ready, role["employee_id"]),
-                        )
-                        if not unstarted_idle_review:
-                            self.store.request_execution(
-                                db, role["employee_id"], "recovery", wake_priority, ready_at=ready
-                            )
-                            restore_unstarted_reasons(ready_at=ready)
             analysis_history.role_changed(
                 db,
                 now,
@@ -859,9 +723,199 @@ class Runtime:
                 activation_id=activation_id,
                 category=category,
             )
-            self._settle_stop(db)
+            self.settle_stop(db)
 
-    def _settle_stop(self, db):
+    def _record_account_failure(self, db, activation, category, retry_after, failure_code):
+        """Hold the bound account for an account failure; return the category and retry time.
+
+        A model quota with no bound account becomes the role's own failure.
+        """
+        if category in {"auth", "config", "quota"}:
+            if (
+                self.accounts.record_failure(
+                    db, activation["session_id"], category, retry_after, code=failure_code
+                )
+                is None
+            ):
+                if failure_code != "model_quota_reached":
+                    raise FirmError(
+                        "an account failure with no bound account requires a "
+                        "provider/account adapter"
+                    )
+                # Nothing shared stands for this session's model, so it is this role's
+                # own failure: the ordinary bounded retries and, if they run out, a
+                # role hold its manager is told about.
+                category, retry_after = "unknown", None
+        return category, retry_after
+
+    def _settle_completed(self, db, activation, role, session_resumable):
+        """Start a new recovery episode and apply any handoff the completed period made."""
+        db.execute(
+            "UPDATE roles SET attempt_count=0,recovery_episode=?,retry_at=NULL "
+            "WHERE employee_id=?",
+            (_next_recovery(role), role["employee_id"]),
+        )
+        if activation["next_intent"] is not None:
+            db.execute(
+                "UPDATE roles SET session_id=NULL,handoff_notes=? WHERE employee_id=?",
+                (activation["handoff_notes"], role["employee_id"]),
+            )
+            if activation["next_intent"] == "continue" and role["employment"] != "retired":
+                self.store.request_execution(db, role["employee_id"], "handoff")
+        elif not session_resumable:
+            db.execute(
+                "UPDATE roles SET session_id=NULL WHERE employee_id=?",
+                (role["employee_id"],),
+            )
+
+    def _record_interruption(self, db, activation, role, now, category, session_resumable):
+        """Roll back an unstarted period's inbox frontier, or save a started one's recovery."""
+        if activation["started_at"] is None:
+            db.execute(
+                "UPDATE roles SET last_offered_message_sequence=? WHERE employee_id=?",
+                (activation["inbox_frontier_before"], role["employee_id"]),
+            )
+            if not session_resumable and role["recovery_json"]:
+                recovery = json.loads(role["recovery_json"])
+                recovery["context_retained"] = False
+                db.execute(
+                    "UPDATE roles SET session_id=NULL,recovery_json=? WHERE employee_id=?",
+                    (encoded(recovery), role["employee_id"]),
+                )
+            elif activation["fresh_session"] or not session_resumable:
+                db.execute(
+                    "UPDATE roles SET session_id=NULL WHERE employee_id=?",
+                    (role["employee_id"],),
+                )
+        if activation["started_at"] is not None:
+            recovery = {
+                "cause": category,
+                "time_utc": datetime.fromtimestamp(now, UTC).isoformat(),
+                "time_is_detection": True,
+                "context_retained": session_resumable,
+                "recent_reads": self.messaging.recent_reads(
+                    db, role["employee_id"], activation["session_id"]
+                ),
+            }
+            if session_resumable:
+                db.execute(
+                    "UPDATE roles SET recovery_json=?,handoff_notes=NULL "
+                    "WHERE employee_id=?",
+                    (encoded(recovery), role["employee_id"]),
+                )
+            else:
+                db.execute(
+                    "UPDATE roles SET session_id=NULL,recovery_json=?,handoff_notes=NULL "
+                    "WHERE employee_id=?",
+                    (encoded(recovery), role["employee_id"]),
+                )
+
+    def _schedule_followup(
+        self,
+        db,
+        activation,
+        role,
+        now,
+        *,
+        outcome,
+        category,
+        failure_code,
+        retry_after,
+        snapshot_items,
+        wake_priority,
+    ):
+        """After an unfinished period: re-request the work, wait on a dependency, back off
+        and retry, or hold the role and tell its manager. ``role`` is the pre-update row."""
+        setup_retry = category == "transient" and activation["launch_attempted_at"] is None
+        attempts = role["attempt_count"] + int(setup_retry)
+        if setup_retry:
+            db.execute(
+                "UPDATE roles SET attempt_count=? WHERE employee_id=?",
+                (attempts, role["employee_id"]),
+            )
+        unstarted_idle_review = (
+            activation["started_at"] is None
+            and bool(snapshot_items)
+            and all(item["reason"] == "idle_inbox_review" for item in snapshot_items)
+        )
+
+        def restore_unstarted_reasons(ready_at: float | None = None) -> None:
+            if activation["started_at"] is not None:
+                return
+            for item in snapshot_items:
+                # These came from execution_requests, so priority and source are set.
+                if item["reason"] in WAKE_REASONS - {"message", "idle_inbox_review"}:
+                    self.store.request_execution(
+                        db,
+                        role["employee_id"],
+                        item["reason"],
+                        item["priority"],
+                        ready_at=ready_at,
+                        source_id=item["source_id"],
+                    )
+
+        if (category == "owner_stop"
+                or (activation["launch_attempted_at"] is None and not setup_retry)
+                or (outcome == "interrupted"
+                    and category == "transient" and not setup_retry)):
+            if activation["launch_attempted_at"] is not None:
+                db.execute(
+                    "UPDATE roles SET attempt_count=MAX(0,attempt_count-1) "
+                    "WHERE employee_id=?",
+                    (role["employee_id"],),
+                )
+            if role["employment"] != "retired" and not unstarted_idle_review:
+                self.store.request_execution(
+                    db, role["employee_id"], "interrupted_work", wake_priority
+                )
+                restore_unstarted_reasons()
+        elif category in {"auth", "config", "quota"}:
+            db.execute(
+                "UPDATE roles SET attempt_count=MAX(0,attempt_count-1) WHERE employee_id=?",
+                (role["employee_id"],),
+            )
+            if role["employment"] != "retired" and not unstarted_idle_review:
+                self.store.request_execution(
+                    db, role["employee_id"], "dependency_recovery", wake_priority
+                )
+                restore_unstarted_reasons()
+        elif role["employment"] != "retired":
+            if category == "refusal" or attempts >= 4:
+                reason = "refusal" if category == "refusal" else "attempts_exhausted"
+                db.execute(
+                    "UPDATE roles SET hold_reason=?,retry_at=NULL WHERE employee_id=?",
+                    (reason, role["employee_id"]),
+                )
+                self.messaging.notice(
+                    db,
+                    [role["manager_id"]],
+                    render(
+                        "notices",
+                        "held",
+                        address=role["address"],
+                        reason=reason,
+                        episode=role["recovery_episode"],
+                        detail=(render("notices", "held_mcp_connection")
+                                if failure_code == "mcp_connection_unavailable" else ""),
+                    ),
+                    subject=render("notices", "held_subject"),
+                    priority=CONTROL_PRIORITY,
+                )
+            else:
+                config = self.store.config(db)
+                delays = config.get("retry_delays", RETRY_DELAYS)
+                ready = max(now + delays[attempts - 1], retry_after or 0)
+                db.execute(
+                    "UPDATE roles SET retry_at=? WHERE employee_id=?",
+                    (ready, role["employee_id"]),
+                )
+                if not unstarted_idle_review:
+                    self.store.request_execution(
+                        db, role["employee_id"], "recovery", wake_priority, ready_at=ready
+                    )
+                    restore_unstarted_reasons(ready_at=ready)
+
+    def settle_stop(self, db):
         if not db.execute(
             "SELECT 1 FROM activations WHERE state IN ('admitted','running')"
         ).fetchone():
@@ -950,8 +1004,6 @@ class Runtime:
             )
 
     def tools(self, token: str):
-        from .tools import RoleTools
-
         return RoleTools(self, token)
 
     def record_usage(self, activation_id: str, usage, *, historical: bool = False) -> bool:

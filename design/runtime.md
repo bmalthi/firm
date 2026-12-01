@@ -61,6 +61,48 @@ The mandate is the single authoritative delegation document managed through MCP:
 
 ---
 
+## Module layers
+
+`firm_runtime` is a flat package plus one subpackage, `guest/`. Its modules fall into
+these layers, lowest first; a module imports only from its own layer or the ones below.
+
+1. **Foundations:** `errors`, `schema` (the database DDL), `store`, `prompt_resources`,
+   `addresses`, `tool_catalog`, `role_output`, `provider_contract`, `provider_definitions`,
+   `response_limits`, `disk_policy`, `execution_activity`, `scheduling`, `analysis_history`
+   (the event log), `notify`, `hosting`.
+2. **Guest payload:** `guest/` (`guest_support`, `credential_mirror`, `github_credential`,
+   `llm_cli`, `agy_launch`, `claude_launch`, `codex_launch`). The host copies these files
+   into the VM; they import only the standard library and `guest_support`.
+3. **Credentials:** `credential_files`, then `claude_auth`, `codex_auth`, `agy_auth`, then
+   `oauth_auth`, then `credential_store`.
+4. **Domain services:** `workspaces`, `discovery`, `appointments`, `guidance`,
+   `prompt_assembly`, `requests`, `telemetry`, `summary_context`, `summaries`,
+   `summary_runner`, `inbox_context`, `accounts`, `github_app`, `hosts`, `reminders`,
+   `levels`, `messaging`, `mac_lease`, `github`, `public_profiles`, `lifecycle`,
+   `orientation`, `owner`.
+5. **Provider adapters:** `provider_support`, then `claude_provider`, `codex_provider`,
+   `agy_provider`; `subscription_http` and the `*_subscription` modules; then
+   `provider_registry` and `provider_subscription`; then `llm_service` and
+   `quota_observer`.
+6. **Read-only reporting:** `analysis_common`, `analysis_activity`, `analysis_infra`,
+   `analysis_mail`, `analysis_readiness`, `analysis`. They read the database and never
+   import `runtime`.
+7. **Composition root:** `tools`, the role tool facade, and `runtime`, whose `Runtime`
+   builds the domain services and a `RoleTools` for each activation token.
+8. **Interfaces over the runtime:** `mcp_server` and `mcp_http` (role tools); the
+   `console_*` modules and `console` (owner console); `fleet` and `export`.
+9. **Host process:** `providers`, `prompt_records`, `sandbox_dispatcher`,
+   `analysis_observer`, and `foreground`, the process's own composition root.
+10. **Entry points:** `setup_check`, `onboarding`, `guided_start`, and `cli` (`firm`).
+
+`packages/firm-runtime/tests/test_layering.py` guards the parts that can be checked from
+source: the import graph, function-level imports included, has no cycle; the `guest/`
+modules import only the standard library and `guest_support`; and the runtime imports
+only the sandbox package's declared surface. The layer order itself is a reading aid,
+not a test.
+
+---
+
 ## Credential backend boundaries
 
 `credential_store.py` is the public account credential facade. Its explicit backend
@@ -205,12 +247,12 @@ Active roles parse results through their model-bound adapter instance, preservin
 
 ## Guest LLM CLIs
 
-Roles can invoke host-brokered non-interactive `claude` (`-p`), `codex` (`exec`), and `agy` (`-p`) CLIs directly from Linux shell scripts via shims installed on `PATH` (`<state_dir>/bin/{claude,codex,agy}` -> `llm_cli.py`) backed by `LlmService` (`llm_service.py`) over `/llm/start`, `/llm/heartbeat`, `/llm/finish`, and lease-gated `/credentials`:
-* **No Firm authority or secret bleed:** Guest CLI shims scrub `FIRM_*`, `GH_TOKEN`, `GITHUB_TOKEN`, and raw API key env vars, inject `FIRM_LLM_CHILD=1` (preventing nested CLI recursion), pass no Firm MCP configuration, and stage short-lived credentials transiently under `<state_dir>/llm/<run_id>/<provider>` on `/run` tmpfs (deleted in `finally:`).
+Roles can invoke host-brokered non-interactive `claude` (`-p`), `codex` (`exec`), and `agy` (`-p`) CLIs directly from Linux shell scripts via shims installed on `PATH` (`<state_dir>/bin/{claude,codex,agy}` -> `guest/llm_cli.py`) backed by `LlmService` (`llm_service.py`) over `/llm/start`, `/llm/heartbeat`, `/llm/finish`, and lease-gated `/credentials`:
+* **No Firm authority or secret bleed by accident:** Guest CLI shims scrub `FIRM_*`, `GH_TOKEN`, `GITHUB_TOKEN`, and raw API key env vars, set `FIRM_LLM_CHILD=1` (so a nested shim call refuses to start), pass no Firm MCP configuration, and stage the issued credentials transiently under `<state_dir>/llm/<run_id>/<provider>` on `/run` tmpfs (deleted in `finally:`). These are cooperative guardrails, not a boundary: the shim runs as the role's own account, so the role can run the provider binaries itself, unset `FIRM_LLM_CHILD`, or call `/llm/start` with its activation token. Refresh tokens never leave the host, but a Claude setup token or Codex API key is issued as it is and does not expire with the call.
 * **Cross-provider routing & slot borrowing:** Roles may invoke any configured CLI provider regardless of the role's own provider. At most one active CLI call on the caller's own bound account borrows the waiting caller's slot; additional concurrent calls (`max_concurrent = 2`) or calls to other accounts require a free account slot.
 * **Session persistence & output:** Conversations persist across calls and work periods under `<private_home>/.firm/cli/<provider>`. Shims write only the final answer to `stdout` and emit session IDs (`firm: session <id>`) and waiting-mail/control cues on `stderr`.
 * **Defaults:** Uses `[llm.codex]` (`gpt-6.2-sol`, `medium`), `[llm.claude]` (`opus`, `medium`), or `[llm.agy]` (`gemini-4-neon`, `medium`), as defined in `provider_definitions.py`.
-* **Why host-brokered CLIs instead of provider-native subagents?** Provider-native subagents can inherit parent instructions and Firm MCP authority. Brokering CLI runs through the host runtime lets Firm enforce slot accounting, ephemeral credential leases, recursion prevention, model/MCP pinning, and clean stdout/stderr separation. Native tool behavior remains provider-specific.
+* **Why host-brokered CLIs instead of provider-native subagents?** Provider-native subagents can inherit parent instructions and Firm MCP authority. Brokering CLI runs through the host runtime gives them no Firm MCP authority and keeps the account choice on the host. The host enforces admission (an active role in a live work period), the per-role `max_concurrent` bound, account holds and free slots, which account's credential is issued, and renewal only while the run is live; it records the usage the guest reports. Model and MCP pinning, recursion prevention, the call timeout as a process kill, and the stdout/stderr separation are the shim's, in the role's own account. Native tool behavior remains provider-specific.
 
 ---
 

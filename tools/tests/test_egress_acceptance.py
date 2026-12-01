@@ -10,8 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from firm_runtime.mcp_server import TOOL_DESCRIPTIONS
 from firm_runtime.provider_contract import RoleLaunchRequest
+from firm_runtime.tool_catalog import TOOL_DESCRIPTIONS
 
 ACCEPTANCE = Path(__file__).resolve().parents[1] / "acceptance"
 

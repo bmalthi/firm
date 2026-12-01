@@ -1,6 +1,6 @@
 """The analysis facade and its history: schema checks, export, query and
 paging rules, routes, recording and the observer (``analysis``,
-``analysis_history``).
+``analysis_history``, ``analysis_observer``).
 """
 
 import ast
@@ -16,7 +16,7 @@ from runtime_test_support import start_and_admit as start
 from runtime_test_support import store_dump as dump
 from starlette.testclient import TestClient
 
-from firm_runtime import analysis_history, cli
+from firm_runtime import analysis_history, analysis_observer, cli
 from firm_runtime.analysis import AnalysisNotFound, AnalysisQueryError, AnalysisReader
 from firm_runtime.console import build_console_app
 from firm_runtime.errors import FirmError
@@ -87,7 +87,7 @@ def test_resource_machine_names_are_not_constrained_by_the_database(system):
             "SELECT sql FROM sqlite_schema WHERE type='table' AND name='resource_samples'"
         ).fetchone()[0]
         assert "CHECK" not in sql
-        analysis_history.record_resources(db, 1000, "future-mac", {"boot": "one"})
+        analysis_observer.record_resources(db, 1000, "future-mac", {"boot": "one"})
 
 
 def test_empty_analysis_history_reports_unknown_coverage(system):
@@ -197,7 +197,7 @@ def recorded_samples(runtime):
 def test_resource_samples_are_recorded_once_a_minute_while_a_vm_runs(system, caplog):
     runtime, now, reader = system
     machines = FakeMachines(STOPPED)
-    observer = analysis_history.AnalysisObserver(runtime.store, machines)
+    observer = analysis_observer.AnalysisObserver(runtime.store, machines)
     observer.resources()
     assert recorded_samples(runtime) == []  # a stopped firm's host counters say nothing
     now[0] += 61
@@ -223,7 +223,7 @@ def test_resource_samples_are_recorded_once_a_minute_while_a_vm_runs(system, cap
 
 def test_observer_deduplicates_and_marks_new_epoch(system):
     runtime, now, reader = system
-    observer = analysis_history.AnalysisObserver(runtime.store, FakeMachines(STOPPED))
+    observer = analysis_observer.AnalysisObserver(runtime.store, FakeMachines(STOPPED))
     observer.start()
     observer.sample()
     before = dump(runtime)
@@ -233,7 +233,7 @@ def test_observer_deduplicates_and_marks_new_epoch(system):
     runtime.start()
     observer.sample()
     observer.stop()
-    next_host = analysis_history.AnalysisObserver(runtime.store, FakeMachines(STOPPED))
+    next_host = analysis_observer.AnalysisObserver(runtime.store, FakeMachines(STOPPED))
     next_host.start()
     next_host.sample()
     events = [r for r in read(reader, "timeline")["rows"] if r.get("kind") == "readiness.observed"]
@@ -417,7 +417,7 @@ def disk_mails(runtime):
 
 def record_linux_disk(runtime, now, used, *, config=None):
     with runtime.store.transaction() as db:
-        analysis_history.record_resources(
+        analysis_observer.record_resources(
             db, now, "linux",
             {"disk_used_bytes": used * 1024**3 if used is not None else None,
              "disk_total_bytes": 100 * 1024**3},
@@ -461,7 +461,7 @@ def test_linux_owner_disk_mail_ignores_unknown_and_other_machines(system):
     runtime, now, _ = system
     record_linux_disk(runtime, now[0], None)
     with runtime.store.transaction() as db:
-        analysis_history.record_resources(
+        analysis_observer.record_resources(
             db, now[0], "mac", {"disk_used_bytes": 95, "disk_total_bytes": 100},
             notice=runtime.messaging.notice)
     assert disk_mails(runtime) == []
@@ -479,7 +479,7 @@ def test_linux_owner_disk_notice_and_sample_commit_together(system):
     runtime, now, _ = system
     with pytest.raises(RuntimeError, match="rollback"):
         with runtime.store.transaction() as db:
-            analysis_history.record_resources(
+            analysis_observer.record_resources(
                 db, now[0], "linux", {"disk_used_bytes": 90, "disk_total_bytes": 100},
                 notice=runtime.messaging.notice)
             assert db.execute("SELECT COUNT(*) FROM resource_samples").fetchone()[0] == 1
@@ -502,7 +502,7 @@ def test_observer_disk_mail_uses_config_and_survives_observer_restart(system):
     # Even with admissions stopped, a running VM supplies resource samples.
     assert runtime.status()["state"] == "stopped"
     for _ in range(2):
-        observer = analysis_history.AnalysisObserver(
+        observer = analysis_observer.AnalysisObserver(
             runtime.store, machines, messaging=runtime.messaging,
             sandbox_toml="/firm/sandbox.toml")
         observer.resources()
@@ -525,7 +525,7 @@ def test_disk_alert_survives_hours_in_band_and_restart_then_recovers_and_reenter
     assert [m["body"].splitlines()[0] for m in disk_mails(runtime)] == ["Linux disk low"]
     now[0] += 86400
     sample = {"linux": {"disk_used_bytes": 90 * 1024**3, "disk_total_bytes": 100 * 1024**3}}
-    analysis_history.AnalysisObserver(
+    analysis_observer.AnalysisObserver(
         runtime.store, FakeMachines(sample), messaging=runtime.messaging).resources()
     assert len(disk_mails(runtime)) == 1
     now[0] += 600
@@ -539,7 +539,7 @@ def test_disk_alert_survives_hours_in_band_and_restart_then_recovers_and_reenter
     assert [m["body"].splitlines()[0] for m in disk_mails(runtime)] == [
         "Linux disk low", "Linux disk recovered", "Linux disk low"]
     with runtime.store.read() as db:
-        assert analysis_history._linux_disk_alerted(db)
+        assert analysis_observer._linux_disk_alerted(db)
         index = db.execute("PRAGMA index_info(resource_samples_by_machine)").fetchall()
         assert [column["name"] for column in index] == ["machine", "observed_at"]
 
@@ -565,8 +565,8 @@ def _runtime_imports(path):
 def test_analysis_history_never_reaches_the_analysis_facade():
     """The recording side reads readiness directly; it must not import the reader back."""
     package = Path(analysis_history.__file__).parent
-    parents = {"analysis_history": None}
-    pending = ["analysis_history"]
+    parents = {"analysis_history": None, "analysis_observer": None}
+    pending = ["analysis_history", "analysis_observer"]
     while pending:
         current = pending.pop()
         for name in _runtime_imports(package / f"{current}.py"):
@@ -578,3 +578,5 @@ def test_analysis_history_never_reaches_the_analysis_facade():
         chain.append(parents[chain[-1]])
     assert "analysis" not in parents, " <- ".join(chain)
     assert "analysis_readiness" in parents
+    # The event log itself imports nothing from the package; only the observer reads readiness.
+    assert _runtime_imports(package / "analysis_history.py") == set()

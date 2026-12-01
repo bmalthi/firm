@@ -6,16 +6,19 @@ import os
 import secrets
 import sqlite3
 import stat
-import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from firm_sandbox.firm_paths import validate_firm_directories
+
 from .errors import AuthError, FirmError
+from .schema import SCHEMAS
 
 LOGGER = logging.getLogger(__name__)
 
@@ -25,197 +28,14 @@ ORDINARY_PRIORITY = 0
 OWNER_PRIORITY = 1
 CONTROL_PRIORITY = 2
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS firm (
-    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-    firm_id TEXT NOT NULL UNIQUE,
-    config_json TEXT NOT NULL,
-    initial_mandate TEXT NOT NULL,
-    state TEXT NOT NULL DEFAULT 'stopped'
-        CHECK(state IN ('stopped','running','draining','stopping')),
-    created_at REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS roles (
-    employee_id TEXT PRIMARY KEY,
-    address TEXT NOT NULL,
-    manager_id TEXT NOT NULL,
-    identity TEXT NOT NULL,
-    public_profile TEXT NOT NULL DEFAULT '',
-    public_profile_status TEXT NOT NULL DEFAULT 'missing',
-    public_profile_digest TEXT,
-    employment TEXT NOT NULL DEFAULT 'active'
-        CHECK(employment IN ('active','paused','retired')),
-    execution_profile TEXT NOT NULL,
-    effort TEXT,
-    session_id TEXT,
-    session_mandate_revision INTEGER NOT NULL DEFAULT 0 CHECK(session_mandate_revision >= 0),
-    scope_guidance TEXT,
-    functional_guidance TEXT NOT NULL DEFAULT '[]',
-    session_guidance TEXT,
-    birth_delivered INTEGER NOT NULL DEFAULT 0 CHECK(birth_delivered IN (0, 1)),
-    last_offered_message_sequence INTEGER NOT NULL DEFAULT 0
-        CHECK(last_offered_message_sequence >= 0),
-    handoff_notes TEXT,
-    recovery_json TEXT,
-    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),
-    recovery_episode TEXT NOT NULL,
-    hold_reason TEXT,
-    retry_at REAL,
-    created_at REAL NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS current_address ON roles(address)
-    WHERE employment != 'retired';
-CREATE TABLE IF NOT EXISTS mandates (
-    employee_id TEXT NOT NULL REFERENCES roles(employee_id),
-    revision INTEGER NOT NULL,
-    author_id TEXT NOT NULL,
-    body TEXT NOT NULL,
-    reason TEXT NOT NULL DEFAULT '',
-    created_at REAL NOT NULL,
-    PRIMARY KEY(employee_id, revision)
-);
-CREATE TABLE IF NOT EXISTS activations (
-    activation_id TEXT PRIMARY KEY,
-    employee_id TEXT NOT NULL REFERENCES roles(employee_id),
-    session_id TEXT NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('admitted','running','completed','failed','interrupted')),
-    token_hash TEXT UNIQUE,
-    wake_snapshot TEXT NOT NULL,
-    context_json TEXT NOT NULL,
-    created_at REAL NOT NULL,
-    launch_attempted_at REAL,
-    started_at REAL,
-    mcp_catalog_listed_at REAL,
-    finished_at REAL,
-    handoff_notes TEXT,
-    next_intent TEXT CHECK(next_intent IN ('continue','wait')),
-    drain_requested_at REAL,
-    drain_presented_at REAL,
-    handoff_presented_compactions INTEGER,
-    mail_presented_sequence INTEGER,
-    clean_up INTEGER NOT NULL DEFAULT 0 CHECK(clean_up IN (0, 1)),
-    cleaned_up_at REAL,
-    fresh_session INTEGER NOT NULL DEFAULT 0 CHECK(fresh_session IN (0, 1)),
-    inbox_frontier_before INTEGER NOT NULL DEFAULT 0,
-    failure_category TEXT,
-    failure TEXT
-);
-CREATE UNIQUE INDEX IF NOT EXISTS one_active_execution ON activations(employee_id)
-    WHERE state IN ('admitted','running');
-CREATE INDEX IF NOT EXISTS activations_by_role_start ON activations(employee_id, started_at);
-CREATE TABLE IF NOT EXISTS discovery_continuations (
-    number INTEGER PRIMARY KEY AUTOINCREMENT,
-    activation_id TEXT NOT NULL REFERENCES activations(activation_id),
-    cursor TEXT NOT NULL,
-    UNIQUE(activation_id,cursor)
-);
-CREATE TABLE IF NOT EXISTS execution_requests (
-    request_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    employee_id TEXT NOT NULL REFERENCES roles(employee_id),
-    reason TEXT NOT NULL CHECK(reason != 'message'),
-    priority INTEGER NOT NULL,
-    ready_at REAL NOT NULL,
-    created_at REAL NOT NULL,
-    source_id TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS execution_request_by_employee
-    ON execution_requests(employee_id, ready_at);
-CREATE TABLE IF NOT EXISTS requests (
-    actor_id TEXT NOT NULL,
-    request_id TEXT NOT NULL,
-    operation TEXT NOT NULL,
-    payload_json TEXT NOT NULL,
-    result_json TEXT NOT NULL,
-    activation_id TEXT REFERENCES activations(activation_id),
-    created_at REAL NOT NULL,
-    PRIMARY KEY(actor_id, request_id)
-);
-CREATE INDEX IF NOT EXISTS requests_by_activation ON requests(activation_id);
-CREATE TABLE IF NOT EXISTS sandbox_runs (
-    activation_id TEXT PRIMARY KEY REFERENCES activations(activation_id),
-    role_id TEXT NOT NULL,
-    run_id TEXT NOT NULL UNIQUE,
-    vm_generation TEXT,
-    execution_profile TEXT NOT NULL,
-    deadline REAL NOT NULL,
-    idle_timeout REAL NOT NULL CHECK(idle_timeout > 0),
-    output_digest TEXT,
-    stop_cause TEXT,
-    memory_peak_bytes INTEGER,
-    cpu_usec INTEGER,
-    oom_kills INTEGER
-);
-CREATE TABLE IF NOT EXISTS sandbox_run_settlements (
-    run_id TEXT PRIMARY KEY,
-    role_id TEXT NOT NULL,
-    vm_generation TEXT NOT NULL,
-    recorded_at REAL NOT NULL,
-    usage_json TEXT
-);
-CREATE TABLE IF NOT EXISTS provider_sessions (
-    session_id TEXT PRIMARY KEY,
-    execution_profile TEXT NOT NULL,
-    native_session_id TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS execution_host (
-    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-    sandbox_root TEXT NOT NULL,
-    sandbox_firm_id TEXT NOT NULL,
-    sandbox_identity TEXT NOT NULL,
-    infrastructure_state TEXT NOT NULL DEFAULT 'unknown'
-);
-CREATE TABLE IF NOT EXISTS runtime_secrets (
-    name TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS employee_sequence (
-    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-    next_number INTEGER NOT NULL CHECK(next_number>0)
-);
-INSERT OR IGNORE INTO employee_sequence VALUES(1,1);
-"""
-
-
-def schema_modules():
-    """Ordered runtime schema modules (core tables first, views after base tables)."""
-    from . import (
-        accounts,
-        analysis_history,
-        appointments,
-        github,
-        guidance,
-        hosts,
-        levels,
-        mac_lease,
-        messaging,
-        reminders,
-        requests,
-        scheduling,
-        summaries,
-        telemetry,
-    )
-
-    return (
-        sys.modules[__name__],
-        messaging,
-        scheduling,
-        accounts,
-        telemetry,
-        reminders,
-        appointments,
-        analysis_history,
-        summaries,
-        levels,
-        guidance,
-        mac_lease,
-        github,
-        requests,
-        hosts,
-    )
-
 
 def encoded(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def utc_iso(seconds: float) -> str:
+    """An epoch time as ISO-8601 UTC with second precision, e.g. 2026-09-16T17:24:43Z."""
+    return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def read_employee_sequence(path: Path) -> int | None:
@@ -312,8 +132,6 @@ class Store:
         firm_directory = (
             absolute.parent.parent if absolute.parent.name == "durable" else absolute.parent
         )
-        from firm_sandbox.firm_paths import validate_firm_directories
-
         validate_firm_directories(firm_directory)
         self._require_regular_database_path(absolute)
         self._initialize(absolute, clock)
@@ -338,8 +156,8 @@ class Store:
         )
         with self._connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
-            for module in schema_modules():
-                db.executescript(module.SCHEMA)
+            for script in SCHEMAS:
+                db.executescript(script)
             # The file server binds its ledgers to this value; only a new database draws it.
             db.execute(
                 "INSERT OR IGNORE INTO runtime_secrets VALUES('file_server_identity',?)",

@@ -30,7 +30,8 @@ from .provider_support import activation_url
 from .public_profiles import ingest_public_profiles
 from .runtime import Runtime
 from .store import encoded
-from .summaries import SandboxSummaryRunner, summary_role_id
+from .summaries import summary_role_id
+from .summary_runner import SandboxSummaryRunner
 from .workspaces import (
     ensure_runtime_role,
     grants_for,
@@ -309,7 +310,7 @@ class SandboxDispatcher:
             )
 
     def start(self):
-        from .guidance import catalog
+        from .guidance import catalog  # noqa: PLC0415 - tests patch guidance.catalog
 
         catalog()
         self._require_open()
@@ -429,7 +430,7 @@ class SandboxDispatcher:
             ).fetchone()
         if stale is not None:
             with self.runtime.store.transaction() as db:
-                self.runtime.llm_service._sweep_expired(db, self.runtime.store.clock())
+                self.runtime.llm_service.sweep_expired(db, self.runtime.store.clock())
 
     def reconcile(self):
         """Reattach matching runs. Missing runs count as exited only after a healthy inventory."""
@@ -767,22 +768,10 @@ class SandboxDispatcher:
         if info.get("unresolved"):
             raise FirmError("sandbox has not confirmed execution cleanup")
         with self.runtime.store.read() as db:
-            activation = self.runtime._activation(db, row["activation_id"])
+            activation = self.runtime.activation(db, row["activation_id"])
             row = {**row, "state": activation["state"], "started_at": activation["started_at"]}
         if row["stop_cause"] == "host_restart":
-            logs = self._read_logs(row, run, info)
-            if logs is not None:
-                self._observe_usage(row, logs, historical=True)
-                self._record_tool_calls(row, logs)
-            # Runtime loss is established when the host locks are reacquired;
-            # partial provider output is not needed to classify interruption.
-            self.runtime.finish(
-                row["activation_id"],
-                "interrupted",
-                category="host_restart",
-                check_provider_session=True,
-            )
-            self._forget_log(row["activation_id"])
+            self._finish_after_restart(row, run, info)
             return
         if parsed is None:
             logs = self._read_logs(row, run, info)
@@ -834,21 +823,7 @@ class SandboxDispatcher:
                 check_provider_session=True,
             )
         else:
-            kind = parsed.error.kind if parsed.error else "invalid_output"
-            category = getattr(parsed.error, "category", "unknown") if parsed.error else "unknown"
-            retry_at = getattr(parsed.error, "reset_at", None)
-            retry_seconds = getattr(parsed.error, "retry_after_seconds", None)
-            if retry_seconds is not None:
-                retry_at = max(retry_at or 0, self.runtime.store.clock() + retry_seconds)
-            # Raw provider text can contain secrets. Persist only the bounded
-            # classification, plus the bounded provider code and configured model
-            # when the adapter supplied them - e.g. "provider: result_error
-            # not_found_error model=claude-x" names exactly what was rejected.
-            failure = f"provider: {kind}"
-            if code := getattr(parsed.error, "code", None):
-                failure += f" {code}"
-            if model := getattr(parsed.error, "model", None):
-                failure += f" model={model}"
+            kind, category, retry_at, failure = self._provider_failure(parsed)
             self.runtime.finish(
                 row["activation_id"],
                 "failed",
@@ -860,6 +835,41 @@ class SandboxDispatcher:
                 discard_session=(self._provider(row).name == "agy" and kind == "result_error"),
             )
         self._forget_log(row["activation_id"])
+
+    def _finish_after_restart(self, row, run, info):
+        """Settle a run a host restart interrupted, backfilling what its log still shows."""
+        logs = self._read_logs(row, run, info)
+        if logs is not None:
+            self._observe_usage(row, logs, historical=True)
+            self._record_tool_calls(row, logs)
+        # Runtime loss is established when the host locks are reacquired;
+        # partial provider output is not needed to classify interruption.
+        self.runtime.finish(
+            row["activation_id"],
+            "interrupted",
+            category="host_restart",
+            check_provider_session=True,
+        )
+        self._forget_log(row["activation_id"])
+
+    def _provider_failure(self, parsed):
+        """A failed result's kind, category, retry time and bounded failure text."""
+        kind = parsed.error.kind if parsed.error else "invalid_output"
+        category = getattr(parsed.error, "category", "unknown") if parsed.error else "unknown"
+        retry_at = getattr(parsed.error, "reset_at", None)
+        retry_seconds = getattr(parsed.error, "retry_after_seconds", None)
+        if retry_seconds is not None:
+            retry_at = max(retry_at or 0, self.runtime.store.clock() + retry_seconds)
+        # Raw provider text can contain secrets. Persist only the bounded
+        # classification, plus the bounded provider code and configured model
+        # when the adapter supplied them - e.g. "provider: result_error
+        # not_found_error model=claude-x" names exactly what was rejected.
+        failure = f"provider: {kind}"
+        if code := getattr(parsed.error, "code", None):
+            failure += f" {code}"
+        if model := getattr(parsed.error, "model", None):
+            failure += f" model={model}"
+        return kind, category, retry_at, failure
 
     def _poll_run(self, row, run, info):
         if info.get("unresolved"):
@@ -877,10 +887,7 @@ class SandboxDispatcher:
                 raise FirmError("interrupted execution has not confirmed cleanup")
             self._finish_run(row, run, info)
             return
-        logs = self._read_logs(row, run, info)
-        if logs is not None:
-            record_activity(self.runtime.store, row["activation_id"], output=logs)
-            self._observe_usage(row, logs)
+        logs = self._read_activity(row, run, info)
         if not info["running"]:
             self._finish_exited_run(row, run, info, logs)
             return
@@ -907,10 +914,7 @@ class SandboxDispatcher:
         # settled by its own exit, and output the refresh picks up can still push the
         # deadline past the claim that follows.
         info = self.sandbox.status(run)
-        logs = self._read_logs(row, run, info)
-        if logs is not None:
-            record_activity(self.runtime.store, row["activation_id"], output=logs)
-            self._observe_usage(row, logs)
+        logs = self._read_activity(row, run, info)
         if not info["running"]:
             self._finish_exited_run(row, run, info, logs)
             return
@@ -941,6 +945,14 @@ class SandboxDispatcher:
             if info["running"]:
                 raise FirmError("sandbox has not confirmed execution termination")
             self._finish_run({**row, "stop_cause": cause}, run, info)
+
+    def _read_activity(self, row, run, info):
+        """Read the run's log and record any output as activity and usage; return the log."""
+        logs = self._read_logs(row, run, info)
+        if logs is not None:
+            record_activity(self.runtime.store, row["activation_id"], output=logs)
+            self._observe_usage(row, logs)
+        return logs
 
     def _finish_exited_run(self, row, run, info, logs):
         """Settle a run whose status already shows it not running, by its own exit."""
@@ -1029,7 +1041,7 @@ class SandboxDispatcher:
             self._infrastructure_state("stopped")
             self.runtime.levels.close(wait=True)
             with self.runtime.store.transaction() as db:
-                self.runtime._settle_stop(db)
+                self.runtime.settle_stop(db)
             self.runtime.github.settle()
         return []
 
@@ -1169,30 +1181,14 @@ class SandboxDispatcher:
             self._infrastructure_state("stopped")
             self.runtime.levels.close(wait=True)
             with self.runtime.store.transaction() as db:
-                self.runtime._settle_stop(db)
+                self.runtime.settle_stop(db)
             if state == "running":
                 raise FirmError("firm VMs stopped unexpectedly; restart the execution host")
             return []
         if self._probe_failed:
             self._infrastructure_state("running")
             self._probe_failed = False
-        for aid, future in list(self._launches.items()):
-            if not future.done():
-                continue
-            del self._launches[aid]
-            try:
-                run = future.result()
-            except Exception as exc:
-                # A failed sandbox call does not establish that creation/launch failed.
-                # The reconciliation below settles the deterministic run ID against a
-                # healthy engine. Only the kind is logged: the message may carry secrets.
-                LOGGER.warning(
-                    "Sandbox launch call for %s failed (%s); reconciling its run",
-                    aid,
-                    type(exc).__name__,
-                )
-            else:
-                self._save_run(aid, run)
+        self._harvest_launches()
         # Reconciliation also sweeps expired guest LLM runs before anything else.
         inventory = self.reconcile()
         # After reconciliation has ended this tick's exited activations: free their
@@ -1219,7 +1215,7 @@ class SandboxDispatcher:
                     raise FirmError("firm VM shutdown is not confirmed")
                 with self.runtime.store.transaction() as db:
                     db.execute("UPDATE execution_host SET infrastructure_state='stopped'")
-                    self.runtime._settle_stop(db)
+                    self.runtime.settle_stop(db)
             return []
         if state["state"] != "running":
             return []
@@ -1231,165 +1227,207 @@ class SandboxDispatcher:
         launched = []
         while invocation := self.runtime.admit():
             try:
-                ensure_runtime_role(
-                    self.runtime.store,
-                    self.sandbox.config.root,
-                    invocation.employee_id,
-                    files=self.sandbox.file_server,
-                )
-                role_id, run_id = (
-                    sandbox_role_id(invocation.employee_id),
-                    sandbox_run_id(invocation.activation_id),
-                )
-                layout = self.sandbox.layout(role_id)
-                grants = grants_for(self.runtime.store, invocation.employee_id, layout)
-                invocation.context["workspace_references"] = grants.references
-                with self.runtime.store.read() as db:
-                    role = self.runtime.store.role(db, invocation.employee_id)
-                    config = self.runtime.store.config(db)
-                    session = db.execute(
-                        "SELECT * FROM provider_sessions WHERE session_id=?",
-                        (invocation.session_id,),
-                    ).fetchone()
-                    binding = self.runtime.accounts.binding(db, invocation.session_id)
-                invocation.context["capabilities"] = {
-                    "mac": self.sandbox.mac is not None,
-                    "github": bool(config.get("github")),
-                    "llm": self.runtime.llm_service.enabled_clis(config),
-                    "llm_max_concurrent": config.get("llm", {}).get("max_concurrent", 2),
-                }
-                offered = _offered_catalog(self._tool_catalog, invocation.context["capabilities"])
-                profile = binding["profile"] if binding else role["execution_profile"]
-                if session and session["execution_profile"] != profile:
-                    raise FirmError("retained conversation cannot silently change providers")
-                adapter = self.providers.for_session(invocation.session_id)
-                spec = adapter.build_spec(
-                    RoleLaunchRequest(
-                        invocation=invocation,
-                        role_id=role_id,
-                        run_id=run_id,
-                        mcp_url=self.mcp_url,
-                        provider_session_id=session["native_session_id"] if session else None,
-                        offered_tools=tuple(tool["name"] for tool in offered),
-                    ),
-                    layout=layout,
-                )
-                spec = replace(
-                    spec,
-                    organization=grants.organization,
-                    clean_up=self._clean_up(invocation),
-                )
-                for settings in (
-                    self.runtime.github.launch_settings(
-                        invocation.employee_id,
-                        activation_url(self.mcp_url).replace("/activation/start", "/github/token"),
-                    ),
-                    (
-                        self.runtime.llm_service.launch_settings(
-                            activation_url(self.mcp_url).replace("/activation/start", "/llm")
-                        )
-                        if "accounts" in config
-                        else None
-                    ),
-                ):
-                    if settings is None:
-                        continue
-                    env, secrets, secret_env = settings
-                    spec = replace(
-                        spec,
-                        env={**spec.env, **env},
-                        secrets={**spec.secrets, **secrets},
-                        secret_env={**spec.secret_env, **secret_env},
-                    )
-                record_inputs(
-                    self.runtime.store.path.parent / "inputs",
-                    invocation.activation_id,
-                    spec,
-                    kind="activations",
-                    metadata={
-                        "activation_id": invocation.activation_id,
-                        "employee_id": invocation.employee_id,
-                        "session_id": invocation.session_id,
-                        "native_session_id": session["native_session_id"] if session else None,
-                        "execution_profile": profile,
-                        "offered_role_tools": offered,
-                    },
-                )
+                role_id, run_id, profile, spec = self._build_launch(invocation)
             except Exception as exc:
-                with self.runtime.store.read() as db:
-                    managed = self.runtime.accounts.binding(db, invocation.session_id) is not None
-                if managed:
-                    if isinstance(exc, ProviderSetupError):
-                        # A setup error's code is Firm's own bounded token, never provider
-                        # text; its category says which shared dependency needs repair.
-                        code = exc.code
-                        category = (
-                            exc.category
-                            if exc.category in {"auth", "config", "transient"}
-                            else "config"
-                        )
-                    else:
-                        # Anything else (a full disk, a failed input record) says nothing
-                        # about a shared account or profile, so it holds none: the role
-                        # retries within its own bounded budget. Only the kind is logged.
-                        LOGGER.warning(
-                            "Launch setup for %s failed (%s); the role will retry",
-                            invocation.activation_id,
-                            type(exc).__name__,
-                        )
-                        code, category = None, "transient"
-                    self.runtime.finish(
-                        invocation.activation_id,
-                        "interrupted",
-                        category=category,
-                        failure=f"setup: {code}" if code else None,
-                        failure_code=code,
-                    )
-                    continue
-                # Owner/configuration repair is required. Close admission before
-                # returning the unlaunched reservation to its durable wake state.
-                self.runtime.stop()
-                self.runtime.finish(
-                    invocation.activation_id, "interrupted", category="host_restart"
-                )
-                # Only Firm's own errors carry owner-facing text; any other
-                # exception may hold credential material, so only its kind is named.
-                detail = str(exc) if isinstance(exc, FirmError) else type(exc).__name__
-                raise FirmError(
-                    f"provider setup failed ({detail}); firm admission is closed until the "
-                    "owner corrects the configuration and explicitly restarts it"
-                ) from None
-            with self.runtime.store.transaction() as db:
-                # Stop can arrive while credentials and the launch spec are assembled.
-                # No external call has occurred yet, so release this reservation directly.
-                if (
-                    self.runtime.store.firm(db)["state"] != "running"
-                    or self.runtime.store.role(db, invocation.employee_id)["employment"] != "active"
-                ):
-                    self.runtime.finish(
-                        invocation.activation_id, "interrupted", category="owner_stop"
-                    )
-                    continue
-                db.execute(
-                    "UPDATE activations SET context_json=? WHERE activation_id=?",
-                    (encoded(invocation.context), invocation.activation_id),
-                )
-                self.runtime.mark_launch_attempted(invocation.activation_id)
-                db.execute(
-                    "INSERT INTO sandbox_runs(activation_id,role_id,run_id,execution_profile,"
-                    "deadline,idle_timeout) VALUES(?,?,?,?,?,?)",
-                    (
-                        invocation.activation_id,
-                        role_id,
-                        run_id,
-                        profile,
-                        self.runtime.store.clock() + self.execution_timeout,
-                        self.execution_timeout,
-                    ),
-                )
+                self._launch_setup_failed(invocation, exc)
+                continue
+            if not self._reserve_launch(invocation, role_id, run_id, profile):
+                continue
             self._launches[invocation.activation_id] = self._pool.submit(self.sandbox.start, spec)
             launched.append(invocation)
         return launched
+
+    def _harvest_launches(self):
+        """Take finished launch calls: save each run, or log the failure for reconciliation."""
+        for aid, future in list(self._launches.items()):
+            if not future.done():
+                continue
+            del self._launches[aid]
+            try:
+                run = future.result()
+            except Exception as exc:
+                # A failed sandbox call does not establish that creation/launch failed.
+                # The reconciliation below settles the deterministic run ID against a
+                # healthy engine. Only the kind is logged: the message may carry secrets.
+                LOGGER.warning(
+                    "Sandbox launch call for %s failed (%s); reconciling its run",
+                    aid,
+                    type(exc).__name__,
+                )
+            else:
+                self._save_run(aid, run)
+
+    def _build_launch(self, invocation):
+        """Assemble an admitted invocation's launch spec and record its inputs.
+
+        Returns ``(role_id, run_id, profile, spec)``; any exception is a setup failure.
+        """
+        ensure_runtime_role(
+            self.runtime.store,
+            self.sandbox.config.root,
+            invocation.employee_id,
+            files=self.sandbox.file_server,
+        )
+        role_id, run_id = (
+            sandbox_role_id(invocation.employee_id),
+            sandbox_run_id(invocation.activation_id),
+        )
+        layout = self.sandbox.layout(role_id)
+        grants = grants_for(self.runtime.store, invocation.employee_id, layout)
+        invocation.context["workspace_references"] = grants.references
+        with self.runtime.store.read() as db:
+            role = self.runtime.store.role(db, invocation.employee_id)
+            config = self.runtime.store.config(db)
+            session = db.execute(
+                "SELECT * FROM provider_sessions WHERE session_id=?",
+                (invocation.session_id,),
+            ).fetchone()
+            binding = self.runtime.accounts.binding(db, invocation.session_id)
+        invocation.context["capabilities"] = {
+            "mac": self.sandbox.mac is not None,
+            "github": bool(config.get("github")),
+            "llm": self.runtime.llm_service.enabled_clis(config),
+            "llm_max_concurrent": config.get("llm", {}).get("max_concurrent", 2),
+        }
+        offered = _offered_catalog(self._tool_catalog, invocation.context["capabilities"])
+        profile = binding["profile"] if binding else role["execution_profile"]
+        if session and session["execution_profile"] != profile:
+            raise FirmError("retained conversation cannot silently change providers")
+        adapter = self.providers.for_session(invocation.session_id)
+        spec = adapter.build_spec(
+            RoleLaunchRequest(
+                invocation=invocation,
+                role_id=role_id,
+                run_id=run_id,
+                mcp_url=self.mcp_url,
+                provider_session_id=session["native_session_id"] if session else None,
+                offered_tools=tuple(tool["name"] for tool in offered),
+            ),
+            layout=layout,
+        )
+        spec = replace(
+            spec,
+            organization=grants.organization,
+            clean_up=self._clean_up(invocation),
+        )
+        for settings in (
+            self.runtime.github.launch_settings(
+                invocation.employee_id,
+                activation_url(self.mcp_url).replace("/activation/start", "/github/token"),
+            ),
+            (
+                self.runtime.llm_service.launch_settings(
+                    activation_url(self.mcp_url).replace("/activation/start", "/llm")
+                )
+                if "accounts" in config
+                else None
+            ),
+        ):
+            if settings is None:
+                continue
+            env, secrets, secret_env = settings
+            spec = replace(
+                spec,
+                env={**spec.env, **env},
+                secrets={**spec.secrets, **secrets},
+                secret_env={**spec.secret_env, **secret_env},
+            )
+        record_inputs(
+            self.runtime.store.path.parent / "inputs",
+            invocation.activation_id,
+            spec,
+            kind="activations",
+            metadata={
+                "activation_id": invocation.activation_id,
+                "employee_id": invocation.employee_id,
+                "session_id": invocation.session_id,
+                "native_session_id": session["native_session_id"] if session else None,
+                "execution_profile": profile,
+                "offered_role_tools": offered,
+            },
+        )
+        return role_id, run_id, profile, spec
+
+    def _launch_setup_failed(self, invocation, exc):
+        """Return a reservation whose launch could not be built to its wake state.
+
+        A managed role retries on its own; otherwise admission closes and this raises.
+        """
+        with self.runtime.store.read() as db:
+            managed = self.runtime.accounts.binding(db, invocation.session_id) is not None
+        if managed:
+            if isinstance(exc, ProviderSetupError):
+                # A setup error's code is Firm's own bounded token, never provider
+                # text; its category says which shared dependency needs repair.
+                code = exc.code
+                category = (
+                    exc.category
+                    if exc.category in {"auth", "config", "transient"}
+                    else "config"
+                )
+            else:
+                # Anything else (a full disk, a failed input record) says nothing
+                # about a shared account or profile, so it holds none: the role
+                # retries within its own bounded budget. Only the kind is logged.
+                LOGGER.warning(
+                    "Launch setup for %s failed (%s); the role will retry",
+                    invocation.activation_id,
+                    type(exc).__name__,
+                )
+                code, category = None, "transient"
+            self.runtime.finish(
+                invocation.activation_id,
+                "interrupted",
+                category=category,
+                failure=f"setup: {code}" if code else None,
+                failure_code=code,
+            )
+            return
+        # Owner/configuration repair is required. Close admission before
+        # returning the unlaunched reservation to its durable wake state.
+        self.runtime.stop()
+        self.runtime.finish(
+            invocation.activation_id, "interrupted", category="host_restart"
+        )
+        # Only Firm's own errors carry owner-facing text; any other
+        # exception may hold credential material, so only its kind is named.
+        detail = str(exc) if isinstance(exc, FirmError) else type(exc).__name__
+        raise FirmError(
+            f"provider setup failed ({detail}); firm admission is closed until the "
+            "owner corrects the configuration and explicitly restarts it"
+        ) from None
+
+    def _reserve_launch(self, invocation, role_id, run_id, profile):
+        """Record the launch reservation; False when a stop or firing released it instead."""
+        with self.runtime.store.transaction() as db:
+            # Stop can arrive while credentials and the launch spec are assembled.
+            # No external call has occurred yet, so release this reservation directly.
+            if (
+                self.runtime.store.firm(db)["state"] != "running"
+                or self.runtime.store.role(db, invocation.employee_id)["employment"] != "active"
+            ):
+                self.runtime.finish(
+                    invocation.activation_id, "interrupted", category="owner_stop"
+                )
+                return False
+            db.execute(
+                "UPDATE activations SET context_json=? WHERE activation_id=?",
+                (encoded(invocation.context), invocation.activation_id),
+            )
+            self.runtime.mark_launch_attempted(invocation.activation_id)
+            db.execute(
+                "INSERT INTO sandbox_runs(activation_id,role_id,run_id,execution_profile,"
+                "deadline,idle_timeout) VALUES(?,?,?,?,?,?)",
+                (
+                    invocation.activation_id,
+                    role_id,
+                    run_id,
+                    profile,
+                    self.runtime.store.clock() + self.execution_timeout,
+                    self.execution_timeout,
+                ),
+            )
+        return True
 
     def stop(self, force=False):
         self._require_open()

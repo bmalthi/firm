@@ -12,7 +12,7 @@ from runtime_test_support import analysis_system
 from runtime_test_support import start_and_admit as start
 from runtime_test_support import store_dump as dump
 
-from firm_runtime import analysis_history, cli
+from firm_runtime import analysis_history, analysis_observer, cli
 from firm_runtime.analysis import AnalysisReader
 from firm_runtime.disk_policy import RESOURCE_INTERVAL, disk_state
 from firm_runtime.store import OWNER
@@ -81,7 +81,7 @@ GIB = 1 << 30
 def add_samples(runtime, machine, samples):
     with runtime.store.transaction() as db:
         for observed_at, sample in samples:
-            analysis_history.record_resources(db, observed_at, machine, sample)
+            analysis_observer.record_resources(db, observed_at, machine, sample)
 
 
 def add_run(runtime, activation_id, **usage):
@@ -524,12 +524,12 @@ def test_overview_names_low_machines_without_blocking_any_role(system):
     runtime, now, reader = system
     before = read(reader, "readiness")["rows"][0]
     with runtime.store.transaction() as db:
-        analysis_history.record_resources(
+        analysis_observer.record_resources(
             db, 1000, "mac", {"disk_used_bytes": 52 * GIB, "disk_total_bytes": 60 * GIB}
         )
         # The host is the owner's own Mac, not a firm resource: excluded here even though
         # its own reading is past the threshold.
-        analysis_history.record_resources(
+        analysis_observer.record_resources(
             db, 1000, "host", {"disk_used_bytes": 59 * GIB, "disk_total_bytes": 60 * GIB}
         )
     now[0] = 1010
@@ -545,7 +545,7 @@ def test_overview_names_low_machines_without_blocking_any_role(system):
 def test_coverage_notes_a_stale_or_unknown_disk_reading(system):
     runtime, now, reader = system
     with runtime.store.transaction() as db:
-        analysis_history.record_resources(
+        analysis_observer.record_resources(
             db, 100, "mac", {"disk_used_bytes": 10 * GIB, "disk_total_bytes": 60 * GIB}
         )
     now[0] = 100 + 3 * RESOURCE_INTERVAL + 1  # older than three sampling intervals

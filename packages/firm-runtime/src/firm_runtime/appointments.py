@@ -3,15 +3,6 @@
 from . import analysis_history
 from .errors import FirmError
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS appointments (
-    employee_id TEXT PRIMARY KEY REFERENCES roles(employee_id),
-    kind TEXT NOT NULL CHECK(kind IN ('temporary','durable')),
-    remaining_periods INTEGER NOT NULL CHECK(remaining_periods>=0),
-    used_periods INTEGER NOT NULL DEFAULT 0
-);
-"""
-
 
 def validate_periods(periods):
     if type(periods) is not int or not 1 <= periods <= 1000:

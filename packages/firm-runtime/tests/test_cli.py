@@ -130,10 +130,8 @@ def test_status_does_not_create_an_unknown_firm(tmp_path, monkeypatch, capsys):
 def test_starter_configuration_initializes_using_directory_defaults(
     tmp_path, monkeypatch, capsys, provider
 ):
-    from firm_runtime import accounts
     from firm_runtime.onboarding import generated_files
 
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "credentials")
     directory = tmp_path / "2026-09-22_miniature-city"
     directory.mkdir()
     mandate = "# Miniature city\n\nBuild a small, playable city simulation.\n"
@@ -179,7 +177,6 @@ def test_init_resumes_a_marked_database_schema_before_firm_record(tmp_path, monk
 
     assert result["firm"]["firm_id"] == directory.name
     assert result["firm"]["state"] == "stopped"
-    assert not (directory / "firm-release.json").exists()
 
 
 
@@ -218,7 +215,7 @@ def test_init_rejects_invalid_control_files_without_blocking_or_creating_state(
 
 @pytest.mark.parametrize("unsafe", ["symlink", "writable_by_others"])
 def test_init_checks_directory_before_registering_github(tmp_path, monkeypatch, capsys, unsafe):
-    from firm_runtime import github
+    from firm_runtime import github_app
 
     target = tmp_path / "target"
     target.mkdir()
@@ -234,7 +231,7 @@ def test_init_checks_directory_before_registering_github(tmp_path, monkeypatch, 
     else:
         target.chmod(0o770)
     registrations = []
-    monkeypatch.setattr(github, "ensure_app", lambda *args: registrations.append(args))
+    monkeypatch.setattr(github_app, "ensure_app", lambda *args: registrations.append(args))
     monkeypatch.setattr(sys, "argv", ["firm", "init", str(directory)])
     with pytest.raises(SystemExit) as error:
         main()
@@ -362,7 +359,7 @@ def test_guided_start_creates_starter_firm_and_starts_it(tmp_path, monkeypatch, 
     import builtins
 
     import firm_runtime.cli as cli
-    from firm_runtime import accounts
+    from firm_runtime import accounts, guided_start
 
     class FakeTTY(io.StringIO):
         def isatty(self):
@@ -372,10 +369,9 @@ def test_guided_start_creates_starter_firm_and_starts_it(tmp_path, monkeypatch, 
     monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers))
     monkeypatch.setattr(sys, "stdin", FakeTTY())
     data_dir = tmp_path / "Firm Data"
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "credentials")
     logins = []
     monkeypatch.setattr(
-        cli,
+        guided_start,
         "login_provider",
         lambda provider, account, **kwargs: logins.append((provider, account, kwargs))
         or data_dir / "credential.json",
@@ -412,7 +408,6 @@ def test_guided_start_creates_starter_firm_and_starts_it(tmp_path, monkeypatch, 
     assert (firm / "mandate.md").read_text().startswith("# Make a useful weekly planner")
     assert 'model = "gpt-6.1-terra"' in (firm / "firm.toml").read_text()
     assert (firm / "durable" / "firm.sqlite3").is_file()
-    assert not (firm / "firm-release.json").exists()
     assert "Owner console: http://127.0.0.1:8766/unlock/test-key" in output
     assert "Owner console is ready; the firm is starting." in output
     assert f"Firm data directory: {firm}" in output
@@ -427,7 +422,7 @@ def test_guided_start_folds_a_capitalized_directory_name_into_the_firm_id(
     import builtins
 
     import firm_runtime.cli as cli
-    from firm_runtime import accounts
+    from firm_runtime import guided_start
     from firm_runtime.store import Store
 
     class FakeTTY(io.StringIO):
@@ -438,10 +433,13 @@ def test_guided_start_folds_a_capitalized_directory_name_into_the_firm_id(
     monkeypatch.setattr(builtins, "input", lambda _prompt="": next(answers))
     monkeypatch.setattr(sys, "stdin", FakeTTY())
     data_dir = tmp_path / "firms"
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "credentials")
-    monkeypatch.setattr(cli, "choose_directory", lambda root, task: root / "Weekly-Planner")
     monkeypatch.setattr(
-        cli, "login_provider", lambda provider, account, **kwargs: data_dir / "credential.json"
+        guided_start, "choose_directory", lambda root, task: root / "Weekly-Planner"
+    )
+    monkeypatch.setattr(
+        guided_start,
+        "login_provider",
+        lambda provider, account, **kwargs: data_dir / "credential.json",
     )
     monkeypatch.setattr(
         "firm_runtime.setup_check.check_setup", lambda *args, **kwargs: {"ok": True, "checks": []}
@@ -501,7 +499,6 @@ def test_guided_resume_checks_credentials_without_rejecting_live_console_ports(
         def isatty(self):
             return True
 
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "credentials")
     root = tmp_path / "firms"
     firm = root / "2026-10-28_codex"
     onboarding.create_firm_files(firm, "codex", "Build a useful firm.")
@@ -547,7 +544,7 @@ class _GuidedResume:
         import builtins
 
         import firm_runtime.cli as cli
-        from firm_runtime import foreground, onboarding
+        from firm_runtime import foreground, guided_start, onboarding
         from firm_runtime.runtime import Runtime
         from firm_runtime.store import Store
 
@@ -588,7 +585,7 @@ class _GuidedResume:
             lambda *args, **kwargs: {"ok": True, "checks": []},
         )
         self.logins, self.launched, self.on_login = [], [], None
-        monkeypatch.setattr(cli, "login_provider", self._login)
+        monkeypatch.setattr(guided_start, "login_provider", self._login)
         monkeypatch.setattr(
             foreground,
             "launch_local_host",
@@ -778,7 +775,7 @@ def test_guided_resume_signs_in_an_account_only_the_llm_clis_use(tmp_path, monke
 
 
 def test_provider_for_directory_follows_staffing_when_founder_profile_is_omitted(tmp_path):
-    from firm_runtime.cli import _provider_for_directory
+    from firm_runtime.guided_start import _provider_for_directory
 
     (tmp_path / "firm.toml").write_text(
         'max_active = 1\n[profiles.codex]\nprovider = "codex"\nmodel = "gpt-6.1-terra"\n'
@@ -821,8 +818,7 @@ def test_login_says_a_paused_firm_stays_paused_until_resumed(tmp_path, monkeypat
 def test_save_credentials_installs_private_default_file(tmp_path, monkeypatch, capsys):
     from firm_runtime import accounts
 
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "credentials")
-    target = tmp_path / "credentials" / "claude-personal.json"
+    target = accounts.credentials_path("claude-personal")
     bundle = b'{"claudeAiOauth":{"accessToken":"secret","expiresAt":1}}\n'
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(bundle)))
     result = _invoke(
@@ -847,13 +843,12 @@ def test_save_credentials_installs_private_default_file(tmp_path, monkeypatch, c
 
 @pytest.mark.parametrize("terminal", [False, True])
 def test_init_registers_a_github_app_only_from_a_terminal(tmp_path, monkeypatch, capsys, terminal):
-    from firm_runtime import github
+    from firm_runtime import github_app
 
-    monkeypatch.setattr(github, "CREDENTIALS_DIR", tmp_path / "credentials")
     registered = []
-    monkeypatch.setattr(github, "register", registered.append)
+    monkeypatch.setattr(github_app, "register", registered.append)
     monkeypatch.setattr(
-        github,
+        github_app,
         "connect",
         lambda settings: {
             "app_id": 1,
@@ -967,7 +962,7 @@ def test_github_revoke_and_grant_move_access_for_a_repository_the_firm_created(
 def test_configure_rejects_local_errors_before_registering_github(
     tmp_path, monkeypatch, capsys, change
 ):
-    from firm_runtime import github
+    from firm_runtime import github_app
 
     directory = _init_firm(tmp_path, monkeypatch, capsys, "demo")
     config = tmp_path / "replacement.toml"
@@ -977,7 +972,7 @@ def test_configure_rejects_local_errors_before_registering_github(
         '[profiles.replacement]\n[github]\norganization = "firmery"\n'
     )
     registrations = []
-    monkeypatch.setattr(github, "ensure_app", lambda *args: registrations.append(args))
+    monkeypatch.setattr(github_app, "ensure_app", lambda *args: registrations.append(args))
     monkeypatch.setattr(sys, "argv", ["firm", "configure", str(directory), "--config", str(config)])
     with pytest.raises(SystemExit) as error:
         main()
@@ -1028,9 +1023,10 @@ def test_status_reports_sandbox_state_when_configured(tmp_path, monkeypatch, cap
 def test_status_reports_host_startup_error_until_cleared(tmp_path, monkeypatch, capsys, flags):
     from starlette.testclient import TestClient
 
-    from firm_runtime import foreground, guest_support
+    from firm_runtime import foreground
     from firm_runtime.console import build_console_app
     from firm_runtime.console_context import console_scope
+    from firm_runtime.guest import guest_support
     from firm_runtime.runtime import Runtime
     from firm_runtime.store import Store
     from firm_sandbox.host_paths import atomic_write_json
@@ -1429,10 +1425,10 @@ def test_guidance_cli_refuses_invalid_selection(tmp_path, monkeypatch, capsys, f
 
 
 def test_init_rejects_a_bad_firm_id_before_creating_the_database(tmp_path, monkeypatch, capsys):
-    from firm_runtime import github
+    from firm_runtime import github_app
 
     registrations = []
-    monkeypatch.setattr(github, "ensure_app", lambda *args: registrations.append(args))
+    monkeypatch.setattr(github_app, "ensure_app", lambda *args: registrations.append(args))
     mandate = tmp_path / "mandate.md"
     mandate.write_text("Build a useful firm.")
     config = tmp_path / "firm.toml"

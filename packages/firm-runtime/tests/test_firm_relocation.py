@@ -2,7 +2,7 @@ import shutil
 from dataclasses import replace
 
 import pytest
-from runtime_test_support import FakeSandbox
+from runtime_test_support import FakeSandbox, make_runtime
 
 from firm_runtime.errors import FirmError
 from firm_runtime.runtime import Runtime
@@ -16,16 +16,15 @@ def dispatcher(runtime, sandbox):
 
 def bound_firm(tmp_path):
     root = tmp_path / "original" / "2026-09-09_move-test"
-    runtime = Runtime(Store.scratch(root / ".state" / "runtime.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test",
-        "Keep useful work",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 1,
             "staffing": False,
             "founder_profile": "default",
             "profiles": {"default": {}},
         },
+        mandate="Keep useful work", store=Store.scratch(root / ".state" / "runtime.sqlite3"),
     )
     sandbox = FakeSandbox(root)
     with dispatcher(runtime, sandbox) as host:

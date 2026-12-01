@@ -398,6 +398,92 @@ def _managed_codex_config(value: str) -> str | None:
     return None
 
 
+def _codex_parsed(
+    forwarded_head: list[str],
+    tail: list[str],
+    has_dd: bool,
+    effort: str | None,
+    resumed: bool,
+    no_tools: bool,
+) -> dict | int:
+    """Split Codex's forwarded arguments around ``exec``; refuse a call that has no ``exec``."""
+    pre_exec: list[str] = []
+    post_exec: list[str] = []
+    codex_positionals: list[str] = []
+    exec_found = False
+    seen_positional = False
+    j = 0
+    while j < len(forwarded_head):
+        tok = forwarded_head[j]
+        if not exec_found:
+            if tok in CODEX_VALUE_FLAGS and j + 1 < len(forwarded_head):
+                pre_exec.extend([tok, forwarded_head[j + 1]])
+                j += 2
+                continue
+            if tok.startswith("-"):
+                pre_exec.append(tok)
+                j += 1
+                continue
+            if tok != "exec":
+                print(
+                    'firm: interactive mode is unavailable; use codex exec "instruction" '
+                    '(or codex exec resume SESSION_ID "follow-up")',
+                    file=sys.stderr,
+                )
+                return 2
+            exec_found = True
+            j += 1
+            continue
+        if tok in {"-C", "--cd"} and j + 1 < len(forwarded_head):
+            pre_exec.extend([tok, forwarded_head[j + 1]])
+            j += 2
+            continue
+        if tok.startswith(("-C=", "--cd=")):
+            pre_exec.append(tok)
+            j += 1
+            continue
+        if tok == "resume" and not seen_positional:
+            resumed = True
+            seen_positional = True
+            j += 1
+            continue
+        if tok in CODEX_VALUE_FLAGS and j + 1 < len(forwarded_head):
+            post_exec.extend([tok, forwarded_head[j + 1]])
+            j += 2
+            continue
+        if tok in {"--json", "--ephemeral", "--dangerously-bypass-approvals-and-sandbox"}:
+            j += 1
+            continue
+        if not tok.startswith("-") or tok == "-":
+            seen_positional = True
+            codex_positionals.append(tok)
+        post_exec.append(tok)
+        j += 1
+    if not exec_found:
+        print(
+            'firm: interactive mode is unavailable; use codex exec "instruction" '
+            '(or codex exec resume SESSION_ID "follow-up")',
+            file=sys.stderr,
+        )
+        return 2
+    if has_dd:
+        post_exec.append("--")
+        post_exec.extend(tail)
+        codex_positionals.extend(tail)
+    wants_stdin = ("-" in codex_positionals) or (
+        len(codex_positionals) <= (1 if resumed else 0)
+    )
+    return {
+        "help_or_version": False,
+        "effort": effort,
+        "resumed": resumed,
+        "wants_stdin": wants_stdin,
+        "tools_enabled": not no_tools,
+        "pre_exec": pre_exec,
+        "post_exec": post_exec,
+    }
+
+
 def _validate_and_parse(provider: str, args: list[str]) -> dict | int:
     head, tail, has_dd = _split_double_dash(args)
     if _is_help_or_version(provider, head):
@@ -562,81 +648,7 @@ def _validate_and_parse(provider: str, args: list[str]) -> dict | int:
         return 2
 
     if provider == "codex":
-        pre_exec: list[str] = []
-        post_exec: list[str] = []
-        codex_positionals: list[str] = []
-        exec_found = False
-        seen_positional = False
-        j = 0
-        while j < len(forwarded_head):
-            tok = forwarded_head[j]
-            if not exec_found:
-                if tok in CODEX_VALUE_FLAGS and j + 1 < len(forwarded_head):
-                    pre_exec.extend([tok, forwarded_head[j + 1]])
-                    j += 2
-                    continue
-                if tok.startswith("-"):
-                    pre_exec.append(tok)
-                    j += 1
-                    continue
-                if tok != "exec":
-                    print(
-                        'firm: interactive mode is unavailable; use codex exec "instruction" '
-                        '(or codex exec resume SESSION_ID "follow-up")',
-                        file=sys.stderr,
-                    )
-                    return 2
-                exec_found = True
-                j += 1
-                continue
-            if tok in {"-C", "--cd"} and j + 1 < len(forwarded_head):
-                pre_exec.extend([tok, forwarded_head[j + 1]])
-                j += 2
-                continue
-            if tok.startswith(("-C=", "--cd=")):
-                pre_exec.append(tok)
-                j += 1
-                continue
-            if tok == "resume" and not seen_positional:
-                resumed = True
-                seen_positional = True
-                j += 1
-                continue
-            if tok in CODEX_VALUE_FLAGS and j + 1 < len(forwarded_head):
-                post_exec.extend([tok, forwarded_head[j + 1]])
-                j += 2
-                continue
-            if tok in {"--json", "--ephemeral", "--dangerously-bypass-approvals-and-sandbox"}:
-                j += 1
-                continue
-            if not tok.startswith("-") or tok == "-":
-                seen_positional = True
-                codex_positionals.append(tok)
-            post_exec.append(tok)
-            j += 1
-        if not exec_found:
-            print(
-                'firm: interactive mode is unavailable; use codex exec "instruction" '
-                '(or codex exec resume SESSION_ID "follow-up")',
-                file=sys.stderr,
-            )
-            return 2
-        if has_dd:
-            post_exec.append("--")
-            post_exec.extend(tail)
-            codex_positionals.extend(tail)
-        wants_stdin = ("-" in codex_positionals) or (
-            len(codex_positionals) <= (1 if resumed else 0)
-        )
-        return {
-            "help_or_version": False,
-            "effort": effort,
-            "resumed": resumed,
-            "wants_stdin": wants_stdin,
-            "tools_enabled": not no_tools,
-            "pre_exec": pre_exec,
-            "post_exec": post_exec,
-        }
+        return _codex_parsed(forwarded_head, tail, has_dd, effort, resumed, no_tools)
 
     if provider == "agy":
         positionals = list(forwarded_head)
@@ -774,81 +786,85 @@ class _TelemetryBuffer:
             return b"".join(self._lines).decode("utf-8", errors="replace")
 
 
-def _project_event(
-    provider: str, event: dict, telemetry: _TelemetryBuffer, state: dict
-) -> None:
-    if provider == "claude":
-        etype = event.get("type")
-        if etype == "firm.launch_failed":
-            telemetry.add(json.dumps(event, separators=(",", ":")))
-            return
-        projected: dict[str, object] = {}
-        for key in ("type", "subtype", "is_error", "session_id", "uuid", "model_context_window",
-                    "context_window"):
+def _compact(value: object) -> str:
+    """One telemetry line: ``value`` as JSON without spaces."""
+    return json.dumps(value, separators=(",", ":"))
+
+
+def _project_claude_event(event: dict, telemetry: _TelemetryBuffer, state: dict) -> None:
+    """Keep Claude's session, usage and error fields; take the answer from a successful result."""
+    etype = event.get("type")
+    if etype == "firm.launch_failed":
+        telemetry.add(_compact(event))
+        return
+    projected: dict[str, object] = {}
+    for key in ("type", "subtype", "is_error", "session_id", "uuid", "model_context_window",
+                "context_window"):
+        if key in event:
+            projected[key] = event[key]
+    if etype == "assistant":
+        msg = event.get("message")
+        if isinstance(msg, dict):
+            projected["message"] = {
+                k: msg[k]
+                for k in ("id", "model", "usage", "stop_reason")
+                if k in msg
+            }
+        for key in ("error", "code", "error_code"):
             if key in event:
                 projected[key] = event[key]
-        if etype == "assistant":
-            msg = event.get("message")
-            if isinstance(msg, dict):
-                projected["message"] = {
-                    k: msg[k]
-                    for k in ("id", "model", "usage", "stop_reason")
-                    if k in msg
-                }
-            for key in ("error", "code", "error_code"):
-                if key in event:
-                    projected[key] = event[key]
-            telemetry.add(json.dumps(projected, separators=(",", ":")))
-        elif etype == "result":
-            res_text = event.get("result")
-            if event.get("is_error") is False and event.get("subtype") == "success":
-                if isinstance(res_text, str):
-                    state["answer"] = res_text
-                elif "structured_output" in event:
-                    state["answer"] = json.dumps(event["structured_output"])
-                projected["result"] = ""
-            else:
-                if isinstance(res_text, str):
-                    projected["result"] = res_text[:512]
-                elif res_text is not None:
-                    projected["result"] = res_text
-            for key in ("usage", "model", "modelUsage", "error", "code", "error_code"):
-                if key in event:
-                    projected[key] = event[key]
-            telemetry.add(json.dumps(projected, separators=(",", ":")))
-        elif etype in {"rate_limit_event", "error", "turn.failed", "system"}:
-            telemetry.add(json.dumps(event, separators=(",", ":")))
-        elif "session_id" in event:
-            telemetry.add(json.dumps(projected, separators=(",", ":")))
-        return
+        telemetry.add(_compact(projected))
+    elif etype == "result":
+        res_text = event.get("result")
+        if event.get("is_error") is False and event.get("subtype") == "success":
+            if isinstance(res_text, str):
+                state["answer"] = res_text
+            elif "structured_output" in event:
+                state["answer"] = json.dumps(event["structured_output"])
+            projected["result"] = ""
+        else:
+            if isinstance(res_text, str):
+                projected["result"] = res_text[:512]
+            elif res_text is not None:
+                projected["result"] = res_text
+        for key in ("usage", "model", "modelUsage", "error", "code", "error_code"):
+            if key in event:
+                projected[key] = event[key]
+        telemetry.add(_compact(projected))
+    elif etype in {"rate_limit_event", "error", "turn.failed", "system"}:
+        telemetry.add(_compact(event))
+    elif "session_id" in event:
+        telemetry.add(_compact(projected))
 
-    if provider == "codex":
-        etype = event.get("type")
-        if etype in {"firm.launch_failed", "firm.telemetry", "thread.started", "turn.completed",
-                     "turn.failed", "error"}:
-            telemetry.add(json.dumps(event, separators=(",", ":")))
-        elif etype == "item.completed":
-            item = event.get("item")
-            if isinstance(item, dict) and item.get("type") == "agent_message":
-                text = item.get("text")
-                if isinstance(text, str):
-                    state["answer"] = text
-                    telemetry.add(
-                        json.dumps(
-                            {
-                                "type": "item.completed",
-                                "item": {"type": "agent_message", "text": ""},
-                            },
-                            separators=(",", ":"),
-                        )
+
+def _project_codex_event(event: dict, telemetry: _TelemetryBuffer, state: dict) -> None:
+    """Keep Codex's thread, turn and error events; take the answer from an agent message."""
+    etype = event.get("type")
+    if etype in {"firm.launch_failed", "firm.telemetry", "thread.started", "turn.completed",
+                 "turn.failed", "error"}:
+        telemetry.add(_compact(event))
+    elif etype == "item.completed":
+        item = event.get("item")
+        if isinstance(item, dict) and item.get("type") == "agent_message":
+            text = item.get("text")
+            if isinstance(text, str):
+                state["answer"] = text
+                telemetry.add(
+                    _compact(
+                        {
+                            "type": "item.completed",
+                            "item": {"type": "agent_message", "text": ""},
+                        }
                     )
-                else:
-                    telemetry.add(json.dumps(event, separators=(",", ":")))
-        return
+                )
+            else:
+                telemetry.add(_compact(event))
 
-    # agy
+
+def _project_agy_event(event: dict, telemetry: _TelemetryBuffer, state: dict) -> None:
+    """Keep AGY's init, response-step and result events; take the answer from the result."""
     if event.get("type") in {"firm.launch_failed", "error"}:
-        telemetry.add(json.dumps(event, separators=(",", ":")))
+        telemetry.add(_compact(event))
         return
     kind = event.get("event")
     payload = event.get(kind) if isinstance(kind, str) else None
@@ -856,18 +872,17 @@ def _project_event(
         return
     if kind == "init":
         telemetry.add(
-            json.dumps(
+            _compact(
                 {
                     "event": "init",
                     "conversation_id": event.get("conversation_id"),
                     "init": {"model": payload.get("model")},
-                },
-                separators=(",", ":"),
+                }
             )
         )
     elif kind == "step_update" and payload.get("step_type") == "agent_response":
         telemetry.add(
-            json.dumps(
+            _compact(
                 {
                     "event": "step_update",
                     "step_update": {
@@ -875,8 +890,7 @@ def _project_event(
                         for k in ("conversation_id", "step_index", "step_type", "usage")
                         if k in payload
                     },
-                },
-                separators=(",", ":"),
+                }
             )
         )
     elif kind == "result":
@@ -895,9 +909,22 @@ def _project_event(
             projected_payload["error"] = payload["error"][:512]
         elif "error" in payload:
             projected_payload["error"] = payload["error"]
-        telemetry.add(
-            json.dumps({"event": "result", "result": projected_payload}, separators=(",", ":"))
-        )
+        telemetry.add(_compact({"event": "result", "result": projected_payload}))
+
+
+def _project_event(
+    provider: str, event: dict, telemetry: _TelemetryBuffer, state: dict
+) -> None:
+    if provider == "claude":
+        _project_claude_event(event, telemetry, state)
+        return
+
+    if provider == "codex":
+        _project_codex_event(event, telemetry, state)
+        return
+
+    # agy
+    _project_agy_event(event, telemetry, state)
 
 
 def _stage_credentials(provider: str, creds: dict, run_dir: Path, env: dict[str, str]) -> Path:
@@ -963,6 +990,512 @@ def _load_pdeathsig():
     return apply
 
 
+def _prepare_run(
+    provider: str,
+    parsed: dict,
+    creds: dict,
+    run_root: Path,
+    private_home: Path,
+    creds_dir: Path,
+    child_env: dict[str, str],
+) -> tuple[Path, Path, str, Path]:
+    """Make the run's directories and session links and stage the granted credential.
+
+    Returns the run directory, the persisted session directory, the full instructions and
+    the staged credential path.
+    """
+    run_dir = _directory(run_root / provider)
+
+    cli_root = _directory(private_home / ".firm")
+    cli_base = _directory(cli_root / "cli")
+    provider_persist = _directory(cli_base / provider)
+    persist_sub = {"claude": "projects", "codex": "sessions", "agy": "conversations"}[provider]
+    persist_dir = _directory(provider_persist / persist_sub)
+
+    worker_instructions = (creds_dir / "llm-instructions").read_text(encoding="utf-8")
+    caller_prompt = parsed.get("system_prompt")
+    full_instructions = (
+        f"{worker_instructions.rstrip()}\n\n{caller_prompt}"
+        if caller_prompt
+        else worker_instructions
+    )
+
+    if provider == "agy":
+        _directory(run_dir / ".gemini")
+        _directory(run_dir / ".gemini" / "antigravity-cli")
+        _directory(run_dir / ".gemini" / "config")
+        _directory(run_dir / ".gemini" / "config" / "agents")
+
+    auth_path = _stage_credentials(provider, creds, run_dir, child_env)
+    if provider == "claude":
+        (run_dir / "projects").symlink_to(persist_dir, target_is_directory=True)
+    elif provider == "codex":
+        images_dir = _directory(provider_persist / "generated_images")
+        (run_dir / "sessions").symlink_to(persist_dir, target_is_directory=True)
+        (run_dir / "generated_images").symlink_to(images_dir, target_is_directory=True)
+    else:
+        brain_dir = _directory(provider_persist / "brain")
+        (run_dir / ".gemini" / "antigravity-cli" / "conversations").symlink_to(
+            persist_dir, target_is_directory=True
+        )
+        (run_dir / ".gemini" / "antigravity-cli" / "brain").symlink_to(
+            brain_dir, target_is_directory=True
+        )
+    return run_dir, persist_dir, full_instructions, auth_path
+
+
+def _enter_mirror(
+    creds_dir: Path, auth_path: Path, credentials_url: str, run_token: str, child_env: dict
+):
+    """Load the staged credential mirror and enter it, with polling left for after the spawn."""
+    mirror_mod = runpy.run_path(str(creds_dir / "credential-mirror"))
+    try:
+        # Polling starts only after the child is spawned from this one thread.
+        mirror = mirror_mod["CredentialMirror"](
+            auth_path,
+            url=credentials_url,
+            token=run_token,
+            env=child_env,
+            start_polling=False,
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            mirror.__enter__()
+    except mirror_mod["MirrorUnavailable"]:
+        raise _CredentialsUnavailable from None
+    return mirror
+
+
+def _claude_command(
+    real_exe: str,
+    parsed: dict,
+    model: str,
+    effort: str,
+    run_dir: Path,
+    full_instructions: str,
+    child_env: dict[str, str],
+) -> tuple[list[str], dict[str, str], int | object, bytes | None]:
+    """Write Claude's instructions file and build its command, stdin and environment."""
+    if _claude_use_stdin(bool(parsed["has_positional"])):
+        popen_stdin = sys.stdin
+    else:
+        popen_stdin = subprocess.DEVNULL
+    child_env["CLAUDE_CONFIG_DIR"] = str(run_dir)
+    child_env["CLAUDE_CODE_MAX_RETRIES"] = "0"
+    child_env["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] = "1"
+    child_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    child_env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "0"
+    instructions_file = run_dir / "instructions.md"
+    _write_atomic(instructions_file, full_instructions.encode("utf-8"), 0o600)
+    settings_json = json.dumps(
+        {
+            "autoMemoryEnabled": False,
+            "claudeMdExcludes": ["**"],
+            "crossSessionInbound": "refuse",
+            "attribution": {"commit": "", "pr": ""},
+        }
+    )
+    command = [
+        real_exe,
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        model,
+        "--effort",
+        effort,
+        "--setting-sources",
+        "",
+        "--permission-mode",
+        "bypassPermissions",
+        "--permission-prompts",
+        "none",
+        "--dangerously-skip-permissions",
+        *(
+            []
+            if parsed["tools_set"]
+            else ["--tools", DEFAULT_CLAUDE_TOOLS]
+        ),
+        "--disallowedTools",
+        "SendMessage",
+        "ListAgents",
+        "Task",
+        "Agent",
+        "Skill",
+        "--settings",
+        settings_json,
+        "--system-prompt-file",
+        str(instructions_file),
+        "--system-prompt-snapshot",
+        "off",
+        "--disable-slash-commands",
+        "--strict-mcp-config",
+        "--mcp-config",
+        '{"mcpServers":{}}',
+        *parsed["forwarded"],
+    ]
+    return command, child_env, popen_stdin, None
+
+
+def _codex_command(
+    real_exe: str,
+    parsed: dict,
+    model: str,
+    effort: str,
+    resumed: bool,
+    run_dir: Path,
+    full_instructions: str,
+    child_env: dict[str, str],
+) -> tuple[list[str], dict[str, str], int | object, bytes | None]:
+    """Write Codex's instructions file and build its command, stdin and environment."""
+    if parsed["wants_stdin"] and not sys.stdin.isatty():
+        popen_stdin = sys.stdin
+    else:
+        popen_stdin = subprocess.DEVNULL
+    child_env["CODEX_HOME"] = str(run_dir)
+    instructions_file = run_dir / "instructions.md"
+    _write_atomic(instructions_file, full_instructions.encode("utf-8"), 0o600)
+    tools_enabled = bool(parsed["tools_enabled"])
+    firm_cfg = [
+        "-c",
+        'approval_policy="never"',
+        "-c",
+        'sandbox_mode="danger-full-access"',
+        "-c",
+        f"model_instructions_file={json.dumps(str(instructions_file))}",
+        "-c",
+        "include_collaboration_mode_instructions=false",
+        "-c",
+        "project_doc_max_bytes=0",
+        "-c",
+        "skills.include_instructions=false",
+        "-c",
+        f"features.shell_tool={str(tools_enabled).lower()}",
+        "-c",
+        f"features.view_image={str(tools_enabled).lower()}",
+        "-c",
+        f"features.image_generation={str(tools_enabled).lower()}",
+        "-c",
+        'web_search="live"' if tools_enabled else 'web_search="disabled"',
+        "-c",
+        "project_root_markers=[]",
+        "-c",
+        "features.multi_agent=false",
+        "-c",
+        "agents.enabled=false",
+        "-c",
+        "mcp_servers={}",
+        "-c",
+        "features.memories=false",
+        "-c",
+        "features.plugins=false",
+        "-c",
+        "features.skill_search=false",
+        "-c",
+        "features.skip_host_skill_discovery=true",
+        "-c",
+        "features.hooks=false",
+        "-c",
+        'cli_auth_credentials_store="file"',
+        "-c",
+        f"model_reasoning_effort={json.dumps(effort)}",
+    ]
+    exec_opts = [
+        "--json",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--skip-git-repo-check",
+        *(
+            ["--dangerously-bypass-approvals-and-sandbox"]
+            if tools_enabled
+            else []
+        ),
+    ]
+    command = [
+        real_exe,
+        "--model",
+        model,
+        *parsed["pre_exec"],
+        *firm_cfg,
+        "exec",
+        *(["resume"] if resumed else []),
+        *exec_opts,
+        *parsed["post_exec"],
+    ]
+    return command, child_env, popen_stdin, None
+
+
+def _agy_command(
+    real_exe: str,
+    parsed: dict,
+    model: str,
+    effort: str,
+    timeout_seconds: int,
+    run_dir: Path,
+    auth_path: Path,
+    full_instructions: str,
+    child_env: dict[str, str],
+    agy_prompt: str,
+    telemetry: _TelemetryBuffer,
+) -> tuple[list[str], dict[str, str], int | object, bytes | None]:
+    """Write AGY's settings and agent files and build its command, stdin and environment.
+
+    Raises ``_CredentialsUnavailable`` when the token is too close to expiry to start.
+    """
+    try:
+        print_timeout = min(
+            timeout_seconds, guest_support.agy_print_timeout(auth_path)
+        )
+    except (ValueError, OSError):
+        raise _CredentialsUnavailable from None
+    tool_free = not parsed["tools_enabled"]
+    agent_name = "firm-tool_free" if tool_free else "firm-llm"
+    agent_tools = _agy_agent_tools(not tool_free, parsed["tools_value"])
+    _write_atomic(
+        run_dir / ".gemini" / "antigravity-cli" / "settings.json",
+        json.dumps(
+            guest_support.agy_settings("tool_free" if tool_free else "llm")
+        ).encode("utf-8"),
+        0o600,
+    )
+    _write_atomic(
+        run_dir / ".gemini" / "config" / "config.json",
+        json.dumps({"userSettings": {"useAiCredits": False}}).encode("utf-8"),
+        0o600,
+    )
+    _write_atomic(
+        run_dir / ".gemini" / "config" / "agents" / f"{agent_name}.md",
+        (
+            f"---\nname: {agent_name}\n"
+            "description: Firm-owned LLM CLI agent.\n"
+            f"tools: {json.dumps(agent_tools)}\ninheritCustomizations: false\n"
+            "mainAgent: true\nsubagent: false\n---\n" + full_instructions
+        ).encode("utf-8"),
+        0o600,
+    )
+    child_env = {
+        **guest_support.agy_environment(run_dir, child_env, "llm"),
+        "FIRM_LLM_CHILD": "1",
+    }
+
+    child_stdin = (
+        json.dumps({"event": "user", "message": {"content": agy_prompt}}) + "\n"
+    ).encode("utf-8")
+    popen_stdin = subprocess.PIPE
+    if parsed["resume_id"]:
+        telemetry.add(
+            json.dumps(
+                {
+                    "type": "firm.agy_expected_session",
+                    "conversation_id": parsed["resume_id"],
+                },
+                separators=(",", ":"),
+            )
+        )
+    command = [
+        real_exe,
+        "--print=",
+        "--input-format=stream-json",
+        "--output-format=stream-json",
+        "--disable-slash-commands",
+        "--agent",
+        agent_name,
+        "--model",
+        _agy_native_model(model, effort),
+        *(["--conversation", parsed["resume_id"]] if parsed["resume_id"] else []),
+        "--print-timeout",
+        f"{print_timeout}s",
+    ]
+    return command, child_env, popen_stdin, child_stdin
+
+
+@contextlib.contextmanager
+def _supervised_child(
+    provider: str,
+    command: list[str],
+    child_env: dict[str, str],
+    popen_stdin: int | object,
+    child_stdin: bytes | None,
+    mirror,
+    *,
+    timeout_seconds: int,
+    llm_url: str,
+    run_token: str,
+    persist_dir: Path,
+    rollout_offsets: dict,
+    telemetry: _TelemetryBuffer,
+):
+    """Spawn the child under heartbeat, deadline and signal supervision; stop and reap it on exit.
+
+    Yields the process, the progress marker for each output line and the stop-reason box.
+    """
+    progress_lock = threading.Lock()
+    progress_flag = {"dirty": False}
+    stop_event = threading.Event()
+    stop_reason: dict[str, str | None] = {"value": None}
+    deadline_mono = time.monotonic() + timeout_seconds
+    process = None
+    hb_thread = None
+    # Self-pipe: the signal handler only writes a byte; the heartbeat thread,
+    # never the interrupted main thread, takes locks and stops the child.
+    wake_read, wake_write = os.pipe()
+    os.set_blocking(wake_write, False)
+
+    def wake(marker: bytes) -> None:
+        try:
+            os.write(wake_write, marker)
+        except OSError:
+            pass
+
+    def mark_progress() -> None:
+        with progress_lock:
+            progress_flag["dirty"] = True
+
+    def terminate_child(why: str) -> None:
+        with progress_lock:
+            if stop_reason["value"] is None:
+                stop_reason["value"] = why
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            return
+        kill_at = time.monotonic() + 5.0
+        while process.poll() is None and time.monotonic() < kill_at:
+            time.sleep(0.1)
+        if process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    def heartbeat_loop() -> None:
+        next_beat = time.monotonic() + HEARTBEAT_INTERVAL
+        while not stop_event.is_set():
+            if select.select([wake_read], [], [], 0.25)[0]:
+                if b"s" in os.read(wake_read, 64):
+                    terminate_child("cancelled")
+                    return
+            if stop_event.is_set():
+                return
+            now_m = time.monotonic()
+            if now_m >= deadline_mono:
+                terminate_child("timeout")
+                return
+            if now_m >= next_beat:
+                with progress_lock:
+                    had_progress = progress_flag["dirty"]
+                    progress_flag["dirty"] = False
+                status, hb_body = _http_json(
+                    llm_url + "/heartbeat",
+                    run_token,
+                    {"progress": had_progress},
+                    timeout=10.0,
+                )
+                if status == 200 and hb_body.get("status") == "stop":
+                    terminate_child(hb_body.get("reason") or "cancelled")
+                    return
+                if provider == "codex":
+                    guest_support.codex_scan_rollouts(
+                        persist_dir, rollout_offsets, telemetry.add
+                    )
+                next_beat = time.monotonic() + HEARTBEAT_INTERVAL
+
+    def forward_signal(_signum, _frame):
+        wake(b"s")
+
+    previous = {
+        sig: signal.signal(sig, forward_signal)
+        for sig in (signal.SIGTERM, signal.SIGINT)
+    }
+    try:
+        # preexec_fn forks safely only while this is the process's one thread,
+        # so the mirror's poller and the heartbeat start after the spawn.
+        process = subprocess.Popen(
+            command,
+            env=child_env,
+            stdin=popen_stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            preexec_fn=_load_pdeathsig(),
+        )
+        mirror.start_polling()
+        hb_thread = threading.Thread(target=heartbeat_loop, daemon=True)
+        hb_thread.start()
+        if child_stdin is not None and process.stdin is not None:
+            try:
+                process.stdin.write(child_stdin)
+                process.stdin.close()
+            except BrokenPipeError:
+                pass
+        yield process, mark_progress, stop_reason
+    finally:
+        stop_event.set()
+        wake(b"x")
+        if hb_thread is not None:
+            hb_thread.join(timeout=6.0)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        if process is not None and process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            process.wait()
+        if process is not None and process.stdout is not None:
+            process.stdout.close()
+        if hb_thread is None or not hb_thread.is_alive():
+            os.close(wake_read)
+        os.close(wake_write)
+
+
+def _report_outcome(
+    provider: str,
+    effort: str,
+    timeout_seconds: int,
+    answer: object,
+    finish_body: dict,
+    status_code: int,
+    reason: str | None,
+    exit_code: int,
+) -> int:
+    """Print the answer or the failure, then the host's notices; return the exit status."""
+    finish_status = finish_body.get("status")
+    session_id = finish_body.get("session_id")
+    controls_notice = finish_body.get("controls_notice") or ""
+    # A settled or unreachable host returns no reason; fall back to the local one.
+    effective_reason = finish_body.get("reason") or reason
+
+    if finish_status == "completed" and isinstance(answer, str):
+        if answer:
+            sys.stdout.write(answer if answer.endswith("\n") else answer + "\n")
+            sys.stdout.flush()
+    else:
+        if effective_reason == "configuration":
+            print(_format_refusal(provider, {"reason": "configuration"}, effort), file=sys.stderr)
+        elif effective_reason == "provider_failure":
+            print(
+                _format_refusal(provider, {"reason": "provider_failure"}, effort), file=sys.stderr
+            )
+        elif effective_reason == "timeout" or reason == "timeout":
+            print(f"firm: {provider} CLI call timed out after {timeout_seconds}s", file=sys.stderr)
+        elif effective_reason == "cancelled" or reason == "cancelled":
+            print(f"firm: {provider} CLI call was cancelled", file=sys.stderr)
+        elif status_code != 200:
+            print(f"firm: failed to finalize {provider} CLI call", file=sys.stderr)
+
+    if session_id:
+        print(f"firm: session {session_id}", file=sys.stderr)
+    if controls_notice:
+        print(controls_notice, file=sys.stderr)
+
+    if finish_status == "completed":
+        return 0
+    if effective_reason in _TRANSIENT_REFUSALS or reason in {"timeout", "cancelled"}:
+        return 75
+    return exit_code if exit_code else 1
+
+
 def _run_managed(
     provider: str,
     parsed: dict,
@@ -998,264 +1531,26 @@ def _run_managed(
     try:
         llm_root = _directory(state_dir / "llm")
         run_root = _directory(llm_root / run_id)
-        run_dir = _directory(run_root / provider)
-
-        cli_root = _directory(private_home / ".firm")
-        cli_base = _directory(cli_root / "cli")
-        provider_persist = _directory(cli_base / provider)
-        persist_sub = {"claude": "projects", "codex": "sessions", "agy": "conversations"}[provider]
-        persist_dir = _directory(provider_persist / persist_sub)
-
-        worker_instructions = (creds_dir / "llm-instructions").read_text(encoding="utf-8")
-        caller_prompt = parsed.get("system_prompt")
-        full_instructions = (
-            f"{worker_instructions.rstrip()}\n\n{caller_prompt}"
-            if caller_prompt
-            else worker_instructions
+        run_dir, persist_dir, full_instructions, auth_path = _prepare_run(
+            provider, parsed, creds, run_root, private_home, creds_dir, child_env
         )
-
-        if provider == "agy":
-            _directory(run_dir / ".gemini")
-            _directory(run_dir / ".gemini" / "antigravity-cli")
-            _directory(run_dir / ".gemini" / "config")
-            _directory(run_dir / ".gemini" / "config" / "agents")
-
-        auth_path = _stage_credentials(provider, creds, run_dir, child_env)
-        if provider == "claude":
-            (run_dir / "projects").symlink_to(persist_dir, target_is_directory=True)
-        elif provider == "codex":
-            images_dir = _directory(provider_persist / "generated_images")
-            (run_dir / "sessions").symlink_to(persist_dir, target_is_directory=True)
-            (run_dir / "generated_images").symlink_to(images_dir, target_is_directory=True)
-        else:
-            brain_dir = _directory(provider_persist / "brain")
-            (run_dir / ".gemini" / "antigravity-cli" / "conversations").symlink_to(
-                persist_dir, target_is_directory=True
-            )
-            (run_dir / ".gemini" / "antigravity-cli" / "brain").symlink_to(
-                brain_dir, target_is_directory=True
-            )
-
-        mirror_mod = runpy.run_path(str(creds_dir / "credential-mirror"))
-        try:
-            # Polling starts only after the child is spawned from this one thread.
-            mirror = mirror_mod["CredentialMirror"](
-                auth_path,
-                url=credentials_url,
-                token=run_token,
-                env=child_env,
-                start_polling=False,
-            )
-            with contextlib.redirect_stdout(io.StringIO()):
-                mirror.__enter__()
-        except mirror_mod["MirrorUnavailable"]:
-            raise _CredentialsUnavailable from None
+        mirror = _enter_mirror(creds_dir, auth_path, credentials_url, run_token, child_env)
 
         try:
-            child_stdin: bytes | None = None
-            popen_stdin: int | object = subprocess.DEVNULL
-
             if provider == "claude":
-                if _claude_use_stdin(bool(parsed["has_positional"])):
-                    popen_stdin = sys.stdin
-                else:
-                    popen_stdin = subprocess.DEVNULL
-                child_env["CLAUDE_CONFIG_DIR"] = str(run_dir)
-                child_env["CLAUDE_CODE_MAX_RETRIES"] = "0"
-                child_env["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] = "1"
-                child_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
-                child_env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "0"
-                instructions_file = run_dir / "instructions.md"
-                _write_atomic(instructions_file, full_instructions.encode("utf-8"), 0o600)
-                settings_json = json.dumps(
-                    {
-                        "autoMemoryEnabled": False,
-                        "claudeMdExcludes": ["**"],
-                        "crossSessionInbound": "refuse",
-                        "attribution": {"commit": "", "pr": ""},
-                    }
+                command, child_env, popen_stdin, child_stdin = _claude_command(
+                    real_exe, parsed, model, effort, run_dir, full_instructions, child_env
                 )
-                command = [
-                    real_exe,
-                    "-p",
-                    "--output-format",
-                    "stream-json",
-                    "--verbose",
-                    "--model",
-                    model,
-                    "--effort",
-                    effort,
-                    "--setting-sources",
-                    "",
-                    "--permission-mode",
-                    "bypassPermissions",
-                    "--permission-prompts",
-                    "none",
-                    "--dangerously-skip-permissions",
-                    *(
-                        []
-                        if parsed["tools_set"]
-                        else ["--tools", DEFAULT_CLAUDE_TOOLS]
-                    ),
-                    "--disallowedTools",
-                    "SendMessage",
-                    "ListAgents",
-                    "Task",
-                    "Agent",
-                    "Skill",
-                    "--settings",
-                    settings_json,
-                    "--system-prompt-file",
-                    str(instructions_file),
-                    "--system-prompt-snapshot",
-                    "off",
-                    "--disable-slash-commands",
-                    "--strict-mcp-config",
-                    "--mcp-config",
-                    '{"mcpServers":{}}',
-                    *parsed["forwarded"],
-                ]
             elif provider == "codex":
-                if parsed["wants_stdin"] and not sys.stdin.isatty():
-                    popen_stdin = sys.stdin
-                else:
-                    popen_stdin = subprocess.DEVNULL
-                child_env["CODEX_HOME"] = str(run_dir)
-                instructions_file = run_dir / "instructions.md"
-                _write_atomic(instructions_file, full_instructions.encode("utf-8"), 0o600)
-                tools_enabled = bool(parsed["tools_enabled"])
-                firm_cfg = [
-                    "-c",
-                    'approval_policy="never"',
-                    "-c",
-                    'sandbox_mode="danger-full-access"',
-                    "-c",
-                    f"model_instructions_file={json.dumps(str(instructions_file))}",
-                    "-c",
-                    "include_collaboration_mode_instructions=false",
-                    "-c",
-                    "project_doc_max_bytes=0",
-                    "-c",
-                    "skills.include_instructions=false",
-                    "-c",
-                    f"features.shell_tool={str(tools_enabled).lower()}",
-                    "-c",
-                    f"features.view_image={str(tools_enabled).lower()}",
-                    "-c",
-                    f"features.image_generation={str(tools_enabled).lower()}",
-                    "-c",
-                    'web_search="live"' if tools_enabled else 'web_search="disabled"',
-                    "-c",
-                    "project_root_markers=[]",
-                    "-c",
-                    "features.multi_agent=false",
-                    "-c",
-                    "agents.enabled=false",
-                    "-c",
-                    "mcp_servers={}",
-                    "-c",
-                    "features.memories=false",
-                    "-c",
-                    "features.plugins=false",
-                    "-c",
-                    "features.skill_search=false",
-                    "-c",
-                    "features.skip_host_skill_discovery=true",
-                    "-c",
-                    "features.hooks=false",
-                    "-c",
-                    'cli_auth_credentials_store="file"',
-                    "-c",
-                    f"model_reasoning_effort={json.dumps(effort)}",
-                ]
-                exec_opts = [
-                    "--json",
-                    "--ignore-user-config",
-                    "--ignore-rules",
-                    "--skip-git-repo-check",
-                    *(
-                        ["--dangerously-bypass-approvals-and-sandbox"]
-                        if tools_enabled
-                        else []
-                    ),
-                ]
-                command = [
-                    real_exe,
-                    "--model",
-                    model,
-                    *parsed["pre_exec"],
-                    *firm_cfg,
-                    "exec",
-                    *(["resume"] if resumed else []),
-                    *exec_opts,
-                    *parsed["post_exec"],
-                ]
+                command, child_env, popen_stdin, child_stdin = _codex_command(
+                    real_exe, parsed, model, effort, resumed, run_dir, full_instructions,
+                    child_env,
+                )
             else:
-                # agy
-                try:
-                    print_timeout = min(
-                        timeout_seconds, guest_support.agy_print_timeout(auth_path)
-                    )
-                except (ValueError, OSError):
-                    raise _CredentialsUnavailable from None
-                tool_free = not parsed["tools_enabled"]
-                agent_name = "firm-tool_free" if tool_free else "firm-llm"
-                agent_tools = _agy_agent_tools(not tool_free, parsed["tools_value"])
-                _write_atomic(
-                    run_dir / ".gemini" / "antigravity-cli" / "settings.json",
-                    json.dumps(
-                        guest_support.agy_settings("tool_free" if tool_free else "llm")
-                    ).encode("utf-8"),
-                    0o600,
+                command, child_env, popen_stdin, child_stdin = _agy_command(
+                    real_exe, parsed, model, effort, timeout_seconds, run_dir, auth_path,
+                    full_instructions, child_env, agy_prompt, telemetry,
                 )
-                _write_atomic(
-                    run_dir / ".gemini" / "config" / "config.json",
-                    json.dumps({"userSettings": {"useAiCredits": False}}).encode("utf-8"),
-                    0o600,
-                )
-                _write_atomic(
-                    run_dir / ".gemini" / "config" / "agents" / f"{agent_name}.md",
-                    (
-                        f"---\nname: {agent_name}\n"
-                        "description: Firm-owned LLM CLI agent.\n"
-                        f"tools: {json.dumps(agent_tools)}\ninheritCustomizations: false\n"
-                        "mainAgent: true\nsubagent: false\n---\n" + full_instructions
-                    ).encode("utf-8"),
-                    0o600,
-                )
-                child_env = {
-                    **guest_support.agy_environment(run_dir, child_env, "llm"),
-                    "FIRM_LLM_CHILD": "1",
-                }
-
-                child_stdin = (
-                    json.dumps({"event": "user", "message": {"content": agy_prompt}}) + "\n"
-                ).encode("utf-8")
-                popen_stdin = subprocess.PIPE
-                if parsed["resume_id"]:
-                    telemetry.add(
-                        json.dumps(
-                            {
-                                "type": "firm.agy_expected_session",
-                                "conversation_id": parsed["resume_id"],
-                            },
-                            separators=(",", ":"),
-                        )
-                    )
-                command = [
-                    real_exe,
-                    "--print=",
-                    "--input-format=stream-json",
-                    "--output-format=stream-json",
-                    "--disable-slash-commands",
-                    "--agent",
-                    agent_name,
-                    "--model",
-                    _agy_native_model(model, effort),
-                    *(["--conversation", parsed["resume_id"]] if parsed["resume_id"] else []),
-                    "--print-timeout",
-                    f"{print_timeout}s",
-                ]
 
             rollout_offsets = (
                 {p: p.stat().st_size for p in guest_support.codex_rollouts(persist_dir)}
@@ -1263,105 +1558,20 @@ def _run_managed(
                 else {}
             )
 
-            progress_lock = threading.Lock()
-            progress_flag = {"dirty": False}
-            stop_event = threading.Event()
-            stop_reason: dict[str, str | None] = {"value": None}
-            deadline_mono = time.monotonic() + timeout_seconds
-            process = None
-            hb_thread = None
-            # Self-pipe: the signal handler only writes a byte; the heartbeat thread,
-            # never the interrupted main thread, takes locks and stops the child.
-            wake_read, wake_write = os.pipe()
-            os.set_blocking(wake_write, False)
-
-            def wake(marker: bytes) -> None:
-                try:
-                    os.write(wake_write, marker)
-                except OSError:
-                    pass
-
-            def mark_progress() -> None:
-                with progress_lock:
-                    progress_flag["dirty"] = True
-
-            def terminate_child(why: str) -> None:
-                with progress_lock:
-                    if stop_reason["value"] is None:
-                        stop_reason["value"] = why
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError):
-                    return
-                kill_at = time.monotonic() + 5.0
-                while process.poll() is None and time.monotonic() < kill_at:
-                    time.sleep(0.1)
-                if process.poll() is None:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        pass
-
-            def heartbeat_loop() -> None:
-                next_beat = time.monotonic() + HEARTBEAT_INTERVAL
-                while not stop_event.is_set():
-                    if select.select([wake_read], [], [], 0.25)[0]:
-                        if b"s" in os.read(wake_read, 64):
-                            terminate_child("cancelled")
-                            return
-                    if stop_event.is_set():
-                        return
-                    now_m = time.monotonic()
-                    if now_m >= deadline_mono:
-                        terminate_child("timeout")
-                        return
-                    if now_m >= next_beat:
-                        with progress_lock:
-                            had_progress = progress_flag["dirty"]
-                            progress_flag["dirty"] = False
-                        status, hb_body = _http_json(
-                            llm_url + "/heartbeat",
-                            run_token,
-                            {"progress": had_progress},
-                            timeout=10.0,
-                        )
-                        if status == 200 and hb_body.get("status") == "stop":
-                            terminate_child(hb_body.get("reason") or "cancelled")
-                            return
-                        if provider == "codex":
-                            guest_support.codex_scan_rollouts(
-                                persist_dir, rollout_offsets, telemetry.add
-                            )
-                        next_beat = time.monotonic() + HEARTBEAT_INTERVAL
-
-            def forward_signal(_signum, _frame):
-                wake(b"s")
-
-            previous = {
-                sig: signal.signal(sig, forward_signal)
-                for sig in (signal.SIGTERM, signal.SIGINT)
-            }
-            try:
-                # preexec_fn forks safely only while this is the process's one thread,
-                # so the mirror's poller and the heartbeat start after the spawn.
-                process = subprocess.Popen(
-                    command,
-                    env=child_env,
-                    stdin=popen_stdin,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                    preexec_fn=_load_pdeathsig(),
-                )
-                mirror.start_polling()
-                hb_thread = threading.Thread(target=heartbeat_loop, daemon=True)
-                hb_thread.start()
-                if child_stdin is not None and process.stdin is not None:
-                    try:
-                        process.stdin.write(child_stdin)
-                        process.stdin.close()
-                    except BrokenPipeError:
-                        pass
+            with _supervised_child(
+                provider,
+                command,
+                child_env,
+                popen_stdin,
+                child_stdin,
+                mirror,
+                timeout_seconds=timeout_seconds,
+                llm_url=llm_url,
+                run_token=run_token,
+                persist_dir=persist_dir,
+                rollout_offsets=rollout_offsets,
+                telemetry=telemetry,
+            ) as (process, mark_progress, stop_reason):
                 assert process.stdout is not None
                 for raw_line in iter(process.stdout.readline, b""):
                     mark_progress()
@@ -1375,24 +1585,6 @@ def _run_managed(
                     if isinstance(event, dict):
                         _project_event(provider, event, telemetry, state)
                 exit_code = process.wait()
-            finally:
-                stop_event.set()
-                wake(b"x")
-                if hb_thread is not None:
-                    hb_thread.join(timeout=6.0)
-                for sig, handler in previous.items():
-                    signal.signal(sig, handler)
-                if process is not None and process.poll() is None:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        pass
-                    process.wait()
-                if process is not None and process.stdout is not None:
-                    process.stdout.close()
-                if hb_thread is None or not hb_thread.is_alive():
-                    os.close(wake_read)
-                os.close(wake_write)
 
             if provider == "codex":
                 guest_support.codex_scan_rollouts(persist_dir, rollout_offsets, telemetry.add)
@@ -1426,41 +1618,16 @@ def _run_managed(
         if run_root is not None:
             shutil.rmtree(run_root, ignore_errors=True)
 
-    answer = state.get("answer")
-    finish_status = finish_body.get("status")
-    session_id = finish_body.get("session_id")
-    controls_notice = finish_body.get("controls_notice") or ""
-    # A settled or unreachable host returns no reason; fall back to the local one.
-    effective_reason = finish_body.get("reason") or reason
-
-    if finish_status == "completed" and isinstance(answer, str):
-        if answer:
-            sys.stdout.write(answer if answer.endswith("\n") else answer + "\n")
-            sys.stdout.flush()
-    else:
-        if effective_reason == "configuration":
-            print(_format_refusal(provider, {"reason": "configuration"}, effort), file=sys.stderr)
-        elif effective_reason == "provider_failure":
-            print(
-                _format_refusal(provider, {"reason": "provider_failure"}, effort), file=sys.stderr
-            )
-        elif effective_reason == "timeout" or reason == "timeout":
-            print(f"firm: {provider} CLI call timed out after {timeout_seconds}s", file=sys.stderr)
-        elif effective_reason == "cancelled" or reason == "cancelled":
-            print(f"firm: {provider} CLI call was cancelled", file=sys.stderr)
-        elif status_code != 200:
-            print(f"firm: failed to finalize {provider} CLI call", file=sys.stderr)
-
-    if session_id:
-        print(f"firm: session {session_id}", file=sys.stderr)
-    if controls_notice:
-        print(controls_notice, file=sys.stderr)
-
-    if finish_status == "completed":
-        return 0
-    if effective_reason in _TRANSIENT_REFUSALS or reason in {"timeout", "cancelled"}:
-        return 75
-    return exit_code if exit_code else 1
+    return _report_outcome(
+        provider,
+        effort,
+        timeout_seconds,
+        state.get("answer"),
+        finish_body,
+        status_code,
+        reason,
+        exit_code,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

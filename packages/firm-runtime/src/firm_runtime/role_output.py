@@ -76,7 +76,7 @@ def _time(value) -> str:
     return str(value)
 
 
-def _controls(
+def controls(
     result: dict,
     *,
     include_checklist: bool = True,
@@ -102,7 +102,7 @@ def _controls(
     return lines
 
 
-def _mail_waiting(result: dict) -> list[str]:
+def mail_waiting(result: dict) -> list[str]:
     """One line for mail that arrived during this work, ordered by whose mail it is."""
     control = result.get("mail_waiting")
     if not isinstance(control, dict) or not control.get("senders"):
@@ -182,8 +182,8 @@ def render_inbox(result: dict) -> str:
         key = "inbox_omitted_one" if result["omitted_threads"] == 1 else "inbox_omitted"
         lines.append(render("results", key, count=result["omitted_threads"]))
     lines.extend(_awareness(result.get("context", {})))
-    lines.extend(_controls(result))
-    lines.extend(_mail_waiting(result))
+    lines.extend(controls(result))
+    lines.extend(mail_waiting(result))
     return "\n".join(lines)
 
 
@@ -341,7 +341,7 @@ def render_tool_result(name: str, result: dict) -> str:
         return render_inbox(result) or render("results", "no_unread_mail")
     if name == "handoff" and result.get("next") in {"continue", "wait"}:
         saved = render("controls", "saved")
-        lines = _controls(
+        lines = controls(
             result,
             include_checklist=False,
             excluded_instructions={saved},
@@ -447,7 +447,7 @@ def render_tool_result(name: str, result: dict) -> str:
         if result.get("continuation"):
             lines.append(render("results", "continuation", cursor=result["continuation"]))
     if not (name == "handoff" and result.get("next") in {"continue", "wait"}):
-        lines.extend(_controls(result))
-        lines.extend(_mail_waiting(result))
+        lines.extend(controls(result))
+        lines.extend(mail_waiting(result))
     separator = "\n" if name in {"read", "dismiss", "clear"} else "\n\n"
     return separator.join(lines) or render("results", "done")

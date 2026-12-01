@@ -1,12 +1,6 @@
 import Darwin
 import Foundation
 
-// Ledger.swift normally receives this error type from StationHelper.swift.
-enum HelperError: Error {
-  case unavailable(String)
-  case operation(String)
-}
-
 func expectThrows(_ work: () throws -> Void, _ message: String) {
   do {
     try work()

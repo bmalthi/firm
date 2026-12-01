@@ -4,21 +4,8 @@ import math
 
 from .errors import FirmError
 from .prompt_resources import render
-from .summaries import utc_iso
+from .store import utc_iso
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS reminders (
-    number INTEGER PRIMARY KEY AUTOINCREMENT,
-    reminder_id TEXT NOT NULL UNIQUE,
-    employee_id TEXT NOT NULL REFERENCES roles(employee_id),
-    due_at REAL NOT NULL,
-    note TEXT NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('pending','released','cancelled')),
-    created_at REAL NOT NULL,
-    resolved_at REAL
-);
-CREATE INDEX IF NOT EXISTS due_reminders ON reminders(state,due_at);
-"""
 # Measured in bytes so the released notice always fits a message body.
 MAX_NOTE_BYTES = 4096
 # 9999-12-31T23:59:59Z: the latest time a released reminder can render as a date.

@@ -18,7 +18,10 @@ class SubscriptionSupport:
 
 def subscription_support(provider: str) -> SubscriptionSupport:
     if provider == "claude":
-        from .claude_subscription import poll_subscription, stream_windows
+        from .claude_subscription import (  # noqa: PLC0415 - lazy provider selection
+            poll_subscription,
+            stream_windows,
+        )
 
         return SubscriptionSupport(
             True,
@@ -28,7 +31,10 @@ def subscription_support(provider: str) -> SubscriptionSupport:
             stream_windows,
         )
     if provider == "codex":
-        from .codex_subscription import poll_subscription, stream_windows
+        from .codex_subscription import (  # noqa: PLC0415 - lazy provider selection
+            poll_subscription,
+            stream_windows,
+        )
 
         return SubscriptionSupport(
             True, poll_subscription, "Codex role stream", "Codex subscription usage", stream_windows
