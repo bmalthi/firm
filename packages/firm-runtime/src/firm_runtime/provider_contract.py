@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict
+
+from firm_sandbox.strict_json import integer, number, text
+
+from .guest.guest_support import MAX_TOKEN_COUNT
 
 if TYPE_CHECKING:
     from firm_sandbox import Layout, RunSpec
 
-    from .runtime import Invocation
     from .summaries import SummaryLaunch, SummaryOutput
 
 
@@ -94,6 +97,17 @@ SetupCategory = Literal["auth", "config", "transient"]
 
 MAX_RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60
 SAFE_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+# A provider's own model identifier: visible ASCII only, bounded like a short setting.
+MODEL_NAME = re.compile(r"[!-~]{1,128}\Z")
+
+
+@dataclass(frozen=True)
+class Invocation:
+    activation_id: str
+    employee_id: str
+    token: str = field(repr=False)
+    session_id: str
+    context: dict
 
 
 @dataclass(frozen=True)
@@ -246,16 +260,16 @@ class ProviderUsage:
             "native_compactions",
         ):
             value = getattr(self, name)
-            if value is not None and (type(value) is not int or value < 0):
-                raise ValueError(f"{name} must be a non-negative integer or unknown")
+            if value is not None and (
+                type(value) is not int or not 0 <= value <= MAX_TOKEN_COUNT
+            ):
+                raise ValueError(f"{name} must be a bounded non-negative integer or unknown")
             if name == "provider_context_window" and value == 0:
                 raise ValueError("provider_context_window must be positive or unknown")
         if not isinstance(self.source, str) or not SAFE_CODE.fullmatch(self.source):
             raise ValueError("usage source must be a bounded safe token")
-        if self.resolved_model is not None and (
-            not isinstance(self.resolved_model, str) or not self.resolved_model.strip()
-        ):
-            raise ValueError("resolved_model must be a non-empty string or unknown")
+        if self.resolved_model is not None and model_name(self.resolved_model) is None:
+            raise ValueError("resolved_model must be a bounded model name or unknown")
 
 
 class ProviderSetupError(ValueError):
@@ -303,12 +317,25 @@ def tool_name(value: object) -> str:
     return safe_code(value) or "other"
 
 
-def token_count(mapping: Mapping[str, object] | None, key: str) -> int | None:
-    """Accept only explicit, non-negative integral provider counters."""
-    if not isinstance(mapping, Mapping):
+def model_name(value: object) -> str | None:
+    """A provider-reported model identifier, or None when it is not a bounded one."""
+    if isinstance(value, str) and MODEL_NAME.fullmatch(value):
+        return value
+    return None
+
+
+def token_count(value: dict | None, key: str) -> int | None:
+    """Accept only explicit, non-negative, bounded integral provider counters."""
+    return integer(value, key, MAX_TOKEN_COUNT)
+
+
+def token_sum(*values: int | None) -> int | None:
+    """Sum known counters; unknown when none is known or the total leaves the bound."""
+    present = [value for value in values if value is not None]
+    if not present:
         return None
-    value = mapping.get(key)
-    return value if type(value) is int and value >= 0 else None
+    total = sum(present)
+    return total if total <= MAX_TOKEN_COUNT else None
 
 
 def category_for_code(code: str | None) -> FailureCategory:
@@ -365,61 +392,55 @@ def auth_repair(code: str | None) -> Literal["sign_in", "organization", "account
     return _PROVIDER_SIDE_REPAIRS.get(code or "", "sign_in")
 
 
-def retry_after_seconds(*mappings: Mapping[str, object]) -> float | int | None:
+def retry_after_seconds(*evidence: dict) -> float | int | None:
     """Read only explicit structured relative retry fields."""
-    for mapping in mappings:
+    for item in evidence:
         for key in ("retry_after", "retry-after", "retry_after_seconds"):
-            parsed = _bounded_delay(mapping.get(key))
+            parsed = _bounded_delay(_numeric(item, key))
             if parsed is not None:
                 return parsed
-        milliseconds = _bounded_number(mapping.get("retry_after_ms"))
+        milliseconds = _numeric(item, "retry_after_ms")
         if milliseconds is not None:
-            parsed = milliseconds / 1000
-            if 0 <= parsed <= MAX_RETRY_AFTER_SECONDS:
-                return int(parsed) if parsed.is_integer() else parsed
+            parsed = _bounded_delay(milliseconds / 1000)
+            if parsed is not None:
+                return parsed
     return None
 
 
-def reset_at(*mappings: Mapping[str, object]) -> float | None:
-    """Read only explicit structured absolute reset timestamps."""
-    for mapping in mappings:
+def reset_at(*evidence: dict) -> float | None:
+    """Read only explicit structured absolute reset timestamps.
+
+    Role-run logs and guest LLM CLI logs both reach account holds through this
+    value, so a reset is bounded like a relative delay: none ends later than
+    ``MAX_RETRY_AFTER_SECONDS`` from now, whatever the stream claims.
+    """
+    for item in evidence:
         for key in ("reset_at", "resets_at", "resetAt", "resetsAt"):
-            value = mapping.get(key)
-            number = _bounded_number(value)
-            if number is not None and number > 0:
-                return number
-            if isinstance(value, str) and len(value) <= 64:
+            timestamp = _numeric(item, key)
+            if timestamp is None and (stamp := text(item, key)) and len(stamp) <= 64:
                 try:
-                    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-                except ValueError:
+                    parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                    timestamp = parsed.timestamp() if parsed.tzinfo is not None else None
+                except (ValueError, OSError, OverflowError):
                     continue
-                if parsed.tzinfo is not None:
-                    try:
-                        timestamp = parsed.timestamp()
-                    except (OSError, OverflowError):
-                        continue
-                    if timestamp > 0:
-                        return timestamp
+            if timestamp is not None and timestamp > 0:
+                return min(timestamp, time.time() + MAX_RETRY_AFTER_SECONDS)
     return None
 
 
-def _bounded_number(value: object) -> float | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        number = float(value)
-    elif isinstance(value, str) and 0 < len(value.strip()) <= 30:
+def _numeric(value: dict, key: str) -> float | None:
+    """A JSON number, or a short numeric string, as a finite float."""
+    result = number(value, key)
+    literal = text(value, key)
+    if result is None and literal is not None and 0 < len(literal.strip()) <= 30:
         try:
-            number = float(value)
+            result = float(literal)
         except ValueError:
             return None
-    else:
-        return None
-    return number if math.isfinite(number) else None
+    return result if result is not None and math.isfinite(result) else None
 
 
-def _bounded_delay(value: object) -> float | int | None:
-    number = _bounded_number(value)
-    if number is None or not 0 <= number <= MAX_RETRY_AFTER_SECONDS:
+def _bounded_delay(seconds: float | None) -> float | int | None:
+    if seconds is None or not 0 <= seconds <= MAX_RETRY_AFTER_SECONDS:
         return None
-    return int(number) if number.is_integer() else number
+    return int(seconds) if seconds.is_integer() else seconds

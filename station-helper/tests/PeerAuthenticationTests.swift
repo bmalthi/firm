@@ -1,8 +1,6 @@
 import Darwin
 import Foundation
 
-enum HelperError: Error { case invalid(String), unavailable(String), operation(String) }
-
 @main enum PeerAuthenticationTests {
   static func main() throws {
     let arguments = CommandLine.arguments

@@ -4,18 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 
 import httpx
 import pytest
-from test_agy_credentials import account as agy_account
-from test_agy_provider import encode as agy_encode
-from test_agy_provider import stream as agy_stream
+from runtime_test_support import agy_account, agy_stream, make_runtime
+from runtime_test_support import encode as agy_encode
 
 from firm_runtime import accounts
-from firm_runtime.errors import FirmError
+from firm_runtime import llm_service as llm_service_module
+from firm_runtime.errors import AuthError, FirmError, InvalidLlmTokenError
 from firm_runtime.llm_service import LEASE_TTL_SECONDS, LlmService
 from firm_runtime.mcp_http import build_http_app
-from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store
 
 
@@ -75,8 +75,7 @@ def _setup_runtime(
         config["llm"] = llm_config
 
     store = Store.scratch(tmp_path / "firm.sqlite3", **({"clock": clock} if clock else {}))
-    runtime = Runtime(store)
-    runtime.lifecycle.initialize("test", "Build helpful software.", config)
+    runtime = make_runtime(tmp_path, config, mandate="Build helpful software.", store=store)
     return runtime
 
 
@@ -116,7 +115,7 @@ def test_llm_config_defaults_validation_and_task_rejection(tmp_path):
         },
     )
     with runtime.store.read() as db:
-        cfg = runtime.accounts.config(db)
+        cfg = runtime.store.config(db)
     assert LlmService.enabled_clis(cfg) == ["claude", "codex", "agy"]
     assert LlmService.enabled_clis({**cfg, "llm": {**cfg["llm"], "enabled": False}}) == []
 
@@ -188,7 +187,7 @@ def test_start_refusal_reasons_disabled_unconfigured_hold_stopping_and_effort(tm
 
     # Disabled in config.
     with runtime.store.transaction() as db:
-        cfg = runtime.accounts.config(db)
+        cfg = runtime.store.config(db)
         cfg["llm"]["enabled"] = False
         db.execute("UPDATE firm SET config_json=?", (json.dumps(cfg),))
     assert runtime.llm_service.start(founder.token, "claude") == {
@@ -262,6 +261,25 @@ def test_finish_token_accounting_differs_between_fresh_and_resumed_runs(tmp_path
     # Fresh run fell back from None turn counters to session totals; resumed run did NOT.
     assert fresh_row["input_tokens"] == 500 and fresh_row["output_tokens"] == 80
     assert resumed_row["input_tokens"] is None and resumed_row["output_tokens"] is None
+
+
+def test_finish_stores_the_providers_failure_kind_not_a_credentials_reason(tmp_path):
+    runtime = _setup_runtime(tmp_path, max_active=2)
+    founder = _start_founder(runtime)
+
+    # A CLI that exits before printing any event: the kind is process_exit.
+    grant = runtime.llm_service.start(founder.token, "claude")
+    result = runtime.llm_service.finish(grant["run_token"], exit_code=1, logs="")
+    assert result["status"] == "unavailable" and result["reason"] == "process_exit"
+    assert _run_row(runtime, grant["run_id"])["reason"] == "process_exit"
+
+    # A reason the guest sends itself (its own credential refusal) is stored as sent.
+    grant = runtime.llm_service.start(founder.token, "claude")
+    result = runtime.llm_service.finish(
+        grant["run_token"], exit_code=75, logs="", reason="provider_failure"
+    )
+    assert result["reason"] == "provider_failure"
+    assert _run_row(runtime, grant["run_id"])["reason"] == "provider_failure"
 
 
 def test_lease_expiry_runtime_finish_cleanup_and_controls_notice(tmp_path):
@@ -369,16 +387,8 @@ def test_http_llm_endpoints_and_credentials_lease_gate(tmp_path):
                 assert r_creds.status_code == 200
                 assert r_creds.json()["kind"] == "agy-access"
 
-                # Past lease_until without heartbeat -> /credentials refuses.
-                now[0] += LEASE_TTL_SECONDS + 5.0
-                r_stale = await client.get(
-                    "/credentials",
-                    headers={"Authorization": f"Bearer {run_token}"},
-                )
-                assert r_stale.status_code == 401
-
-                # Heartbeat fails once deadline wasn't exceeded? Wait: lease expired only in
-                # query check above, heartbeat still checks parent live and refreshes lease.
+                # A heartbeat inside the lease extends it.
+                now[0] += LEASE_TTL_SECONDS - 10.0
                 r_hb = await client.post(
                     "/llm/heartbeat",
                     json={"progress": False},
@@ -400,6 +410,33 @@ def test_http_llm_endpoints_and_credentials_lease_gate(tmp_path):
                 assert r_finish.status_code == 200
                 assert r_finish.json()["status"] == "completed"
 
+                # Past lease_until without heartbeat -> /credentials refuses, and a late
+                # heartbeat cannot revive the slot admission already counts as free.
+                r_late = await client.post(
+                    "/llm/start",
+                    json={"provider": "agy", "effort": "high"},
+                    headers={"Authorization": f"Bearer {founder.token}"},
+                )
+                late_token = r_late.json()["run_token"]
+                now[0] += LEASE_TTL_SECONDS + 5.0
+                r_stale = await client.get(
+                    "/credentials",
+                    headers={"Authorization": f"Bearer {late_token}"},
+                )
+                assert r_stale.status_code == 401
+                r_expired = await client.post(
+                    "/llm/heartbeat",
+                    json={"progress": False},
+                    headers={"Authorization": f"Bearer {late_token}"},
+                )
+                assert r_expired.json() == {"status": "stop", "reason": "timeout"}
+                r_settled = await client.post(
+                    "/llm/finish",
+                    json={"exit_code": 0, "logs": logs_bytes, "reason": None, "resumed": False},
+                    headers={"Authorization": f"Bearer {late_token}"},
+                )
+                assert r_settled.json() == {"status": "already_settled"}
+
     asyncio.run(asyncio.wait_for(exercise(), timeout=15))
 
 
@@ -407,7 +444,7 @@ def test_expired_llm_lease_does_not_block_admit(tmp_path):
     now = [1000.0]
     runtime = _setup_runtime(tmp_path, max_active=1, clock=lambda: now[0])
     with runtime.store.read() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
     config["default_profile"] = "codex_profile"
     runtime.owner.configure(OWNER, config)
 
@@ -430,4 +467,203 @@ def test_expired_llm_lease_does_not_block_admit(tmp_path):
             "SELECT state,reason FROM summary_runs WHERE run_id=?", (grant["run_id"],)
         ).fetchone()
     assert tuple(row) == ("unavailable", "timeout")
+
+
+def _run_row(runtime, run_id):
+    with runtime.store.read() as db:
+        row = db.execute(
+            "SELECT state,reason,lease_until,model FROM summary_runs WHERE run_id=?", (run_id,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def test_bad_llm_tokens_raise_the_shared_auth_error(tmp_path):
+    runtime = _setup_runtime(tmp_path)
+    _start_founder(runtime)
+    service = runtime.llm_service
+    for call in (
+        lambda: service.start("wrong", "claude"),
+        lambda: service.heartbeat("wrong"),
+        lambda: service.heartbeat(""),
+        lambda: service.finish("wrong", exit_code=0, logs=""),
+        lambda: service.finish("x" * 257, exit_code=0, logs=""),
+    ):
+        with pytest.raises(InvalidLlmTokenError, match="token") as caught:
+            call()
+        assert isinstance(caught.value, AuthError)
+
+
+def test_heartbeat_never_revives_an_expired_lease(tmp_path):
+    now = [1000.0]
+    runtime = _setup_runtime(tmp_path, max_active=2, clock=lambda: now[0])
+    founder = _start_founder(runtime)
+    grant = runtime.llm_service.start(founder.token, "codex")
+    now[0] += LEASE_TTL_SECONDS - 1.0
+    assert runtime.llm_service.heartbeat(grant["run_token"])["status"] == "ok"
+    assert _run_row(runtime, grant["run_id"])["lease_until"] == now[0] + LEASE_TTL_SECONDS
+    # Past the refreshed lease, admission already counts the slot free.
+    now[0] += LEASE_TTL_SECONDS + 1.0
+    assert runtime.llm_service.heartbeat(grant["run_token"]) == {
+        "status": "stop",
+        "reason": "timeout",
+    }
+    row = _run_row(runtime, grant["run_id"])
+    assert (row["state"], row["reason"], row["lease_until"]) == ("unavailable", "timeout", None)
+
+
+def test_heartbeat_stops_calls_of_a_fired_role(tmp_path):
+    runtime = _setup_runtime(tmp_path, max_active=2)
+    founder = _start_founder(runtime)
+    grant = runtime.llm_service.start(founder.token, "codex")
+    with runtime.store.transaction() as db:
+        db.execute(
+            "UPDATE roles SET employment='retired' WHERE employee_id=?", (founder.employee_id,)
+        )
+    assert runtime.llm_service.heartbeat(grant["run_token"]) == {
+        "status": "stop",
+        "reason": "cancelled",
+    }
+    assert _run_row(runtime, grant["run_id"])["state"] == "unavailable"
+
+
+@pytest.mark.parametrize("failure", [OSError("disk"), KeyboardInterrupt()])
+def test_unexpected_credential_failure_releases_the_reserved_slot(
+    tmp_path, monkeypatch, failure
+):
+    runtime = _setup_runtime(tmp_path, max_active=1)
+    founder = _start_founder(runtime)
+
+    class FailingStore:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def snapshot(self, **_kwargs):
+            raise failure
+
+    monkeypatch.setattr(llm_service_module, "CredentialStore", FailingStore)
+    with pytest.raises(type(failure)):
+        runtime.llm_service.start(founder.token, "codex")
+    with runtime.store.read() as db:
+        row = db.execute(
+            "SELECT state,reason,lease_until FROM summary_runs WHERE kind='llm'"
+        ).fetchone()
+        assert tuple(row) == ("unavailable", "provider_failure", None)
+        assert db.execute("SELECT COUNT(*) FROM execution_incidents").fetchone()[0] == 0
+    with runtime.store.read() as db:
+        assert runtime.accounts._usage(db, "codex_main") == 0
+
+
+@pytest.mark.parametrize("ended", ["caller", "firm", "lease"])
+def test_grant_is_reverified_after_credential_renewal(tmp_path, monkeypatch, ended):
+    now = [1000.0]
+    runtime = _setup_runtime(tmp_path, max_active=2, clock=lambda: now[0])
+    founder = _start_founder(runtime)
+    real_store = llm_service_module.CredentialStore
+
+    class SlowRenewal(real_store):
+        def snapshot(self, **kwargs):
+            # Renewal runs outside the reservation transaction; the world moves on.
+            if ended == "caller":
+                runtime.finish(founder.activation_id)
+            elif ended == "firm":
+                with runtime.store.transaction() as db:
+                    db.execute("UPDATE firm SET state='draining'")
+            else:
+                now[0] += LEASE_TTL_SECONDS + 1.0
+            return super().snapshot(**kwargs)
+
+    monkeypatch.setattr(llm_service_module, "CredentialStore", SlowRenewal)
+    result = runtime.llm_service.start(founder.token, "codex")
+    assert result == {
+        "status": "unavailable",
+        "reason": "firm_stopping" if ended == "firm" else "cancelled",
+    }
+    with runtime.store.read() as db:
+        row = db.execute("SELECT state FROM summary_runs WHERE kind='llm'").fetchone()
+        assert row["state"] == "unavailable"
+        assert runtime.accounts._usage(db, "codex_main") == 0
+
+
+def test_grant_after_renewal_refreshes_its_lease(tmp_path, monkeypatch):
+    now = [1000.0]
+    runtime = _setup_runtime(tmp_path, max_active=2, clock=lambda: now[0])
+    founder = _start_founder(runtime)
+    real_store = llm_service_module.CredentialStore
+
+    class SlowRenewal(real_store):
+        def snapshot(self, **kwargs):
+            now[0] += LEASE_TTL_SECONDS - 5.0
+            return super().snapshot(**kwargs)
+
+    monkeypatch.setattr(llm_service_module, "CredentialStore", SlowRenewal)
+    grant = runtime.llm_service.start(founder.token, "codex")
+    assert grant["status"] == "granted"
+    assert _run_row(runtime, grant["run_id"])["lease_until"] == now[0] + LEASE_TTL_SECONDS
+
+
+def test_agy_xhigh_run_records_the_carbon_model_it_draws_on(tmp_path):
+    agy_file = agy_account(tmp_path, expiry=4102444800)
+    runtime = _setup_runtime(
+        tmp_path,
+        max_active=2,
+        extra_accounts={
+            "agy_main": {"provider": "agy", "auth_file": str(agy_file), "max_active": 2}
+        },
+    )
+    founder = _start_founder(runtime)
+    grant = runtime.llm_service.start(founder.token, "agy", effort="xhigh")
+    assert grant["status"] == "granted"
+    assert grant["model"] == "gemini-4-carbon"
+    assert _run_row(runtime, grant["run_id"])["model"] == "gemini-4-carbon"
+    plain = runtime.llm_service.start(founder.token, "agy", effort="high")
+    assert _run_row(runtime, plain["run_id"])["model"] == "gemini-4-neon"
+
+
+def test_launch_settings_stage_the_guest_helper_beside_the_runner():
+    from firm_runtime.guest import guest_support
+
+    _env, secrets, _secret_env = LlmService.launch_settings("http://firm.local/llm")
+    assert secrets["guest-support"] == Path(guest_support.__file__).read_bytes()
+
+
+
+_HOSTILE_LOGS = [
+    '{"n": ' + "9" * 5000 + "}",
+    "[" * 200000 + "]" * 200000,
+    '{"type": "result", "subtype": "success", "is_error": false, "result": "ok"',
+    json.dumps(
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": "ok",
+            "session_id": "33333333-3333-4333-8333-333333333333",
+            "usage": {"input_tokens": 10**20, "output_tokens": 10**20},
+        }
+    ),
+    json.dumps(
+        {
+            "type": "turn.completed",
+            "usage": {"input_tokens": 10**20, "cached_input_tokens": -1, "output_tokens": "9"},
+        }
+    ),
+]
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+@pytest.mark.parametrize("logs", _HOSTILE_LOGS, ids=range(len(_HOSTILE_LOGS)))
+def test_finish_settles_the_run_whatever_the_guest_logs_contain(tmp_path, provider, logs):
+    runtime = _setup_runtime(tmp_path, max_active=2)
+    founder = _start_founder(runtime)
+    grant = runtime.llm_service.start(founder.token, provider)
+    result = runtime.llm_service.finish(grant["run_token"], exit_code=0, logs=logs)
+    assert result["status"] in {"completed", "unavailable"}
+    with runtime.store.read() as db:
+        row = db.execute(
+            "SELECT state,input_tokens,output_tokens FROM summary_runs WHERE run_id=?",
+            (grant["run_id"],),
+        ).fetchone()
+    assert row["state"] in {"summarized", "unavailable"}
+    assert row["input_tokens"] is None and row["output_tokens"] is None
+
 

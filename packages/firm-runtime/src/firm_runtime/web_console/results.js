@@ -46,9 +46,14 @@ export function createResults(context) {
   let truncated = false;
   let remembered = null;
   let readerKey = null;
+  let preflight = null;
   const cards = new Map();
+  // Sizes seen in folder listings; a delivered file's size is otherwise unknown here.
+  const sizes = new Map();
+  const sizeKey = (path, name) => JSON.stringify([path, name]);
 
   function resetReaderFrame() {
+    preflight?.abort(); preflight = null;
     const previous = $("#reader-frame");
     const frame = previous.cloneNode(false);
     frame.removeAttribute("src");
@@ -81,13 +86,15 @@ export function createResults(context) {
       // A fresh frame avoids adding a second navigation to the page's hash history.
       const frame = resetReaderFrame();
       const previewable = filePreviewable(name);
-      frame.hidden = !previewable;
+      frame.hidden = true;
       frame.setAttribute("sandbox", /\.html$/i.test(name) ? "allow-scripts" : "");
       frame.title = `Preview of ${name}`;
-      const query = new URLSearchParams(file);
-      frame.src = previewable ? `/api/files/preview?${query}` : "about:blank";
       $("#reader-unavailable").hidden = previewable;
       $("#reader-unavailable").textContent = "Preview is not available for this file type. Download the file to open it.";
+      if (previewable) {
+        const current = new AbortController(); preflight = current;
+        void showPreview(frame, file, current);
+      } else frame.src = "about:blank";
       $("#reader-isolation").textContent = /\.html$/i.test(name)
         ? "Written by the firm; shown in an isolated frame with network access off."
         : "Written by the firm; shown in an isolated frame with scripts and network access off.";
@@ -124,6 +131,36 @@ export function createResults(context) {
       about.append(details);
     }
     placeComposer();
+  }
+
+  // Check that the file fits the preview limit before the frame loads it, so an
+  // oversized file explains itself instead of rendering the server's error.
+  async function previewStatus(file, signal) {
+    // A listed size can rule a file out; only the server can say it is still there and fits.
+    const size = sizes.get(sizeKey(file.path, file.name));
+    if (size != null && !filePreviewable(file.name, size)) return 413;
+    const response = await fetch(`/api/files/preview?${new URLSearchParams(file)}`, {
+      method: "HEAD", signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+    });
+    return response.status;
+  }
+  async function showPreview(frame, file, current) {
+    let status = null;
+    try { status = await previewStatus(file, current.signal); } catch { /* reported below */ }
+    if (current.signal.aborted || !frame.isConnected) return;
+    preflight = null;
+    if (status === 200) {
+      frame.hidden = false;
+      const query = new URLSearchParams(file);
+      frame.src = `/api/files/preview?${query}`;
+      return;
+    }
+    $("#reader-unavailable").hidden = false;
+    $("#reader-unavailable").textContent = status === 413
+      ? "This file is larger than the 2 MiB preview limit. Download the file to open it."
+      : status === 404 ? "This file is no longer in the shared files. It may have been moved or deleted."
+        : status === 415 ? "Preview is not available for this file. Download it to open it."
+          : "Preview is unavailable right now. Download the file, or reopen it once the firm's files are reachable.";
   }
 
   async function refresh(signal) {
@@ -209,6 +246,7 @@ export function createResults(context) {
         if (entry.type === "directory") {
           actions.append(button("Open", () => browseFiles(`${path}/${entry.name}`)));
         } else if (entry.type === "file") {
+          sizes.set(sizeKey(path, entry.name), entry.size);
           const params = new URLSearchParams({path, name: entry.name});
           const download = element("a", "button-link", "Download");
           download.href = `/api/files/read?${params}`;

@@ -1,10 +1,11 @@
 import json
+import urllib.request
 from uuid import uuid4
 
 import pytest
-from firm_sandbox import Layout
+from runtime_test_support import sample_invocation as invocation
+from runtime_test_support import stage_stub_credential_mirror
 
-from firm_runtime import claude_launch
 from firm_runtime.claude_provider import (
     ClaudeProvider,
     parse_result,
@@ -12,7 +13,7 @@ from firm_runtime.claude_provider import (
     parse_tool_calls,
     parse_usage,
 )
-from firm_runtime.mcp_server import TOOL_DESCRIPTIONS
+from firm_runtime.guest import claude_launch
 from firm_runtime.prompt_resources import prompt
 from firm_runtime.provider_contract import (
     MAX_RETRY_AFTER_SECONDS,
@@ -22,36 +23,9 @@ from firm_runtime.provider_contract import (
     reset_at,
     retry_after_seconds,
 )
-from firm_runtime.runtime import Invocation
 from firm_runtime.summaries import SummaryLaunch
-
-
-def invocation(*, context=None, token="activation-secret", session_id=None):
-    if context is not None:
-        context = {
-            "mandate": {"body": "Build the firm.", "author_id": "owner", "revision": 0},
-            **context,
-        }
-    return Invocation(
-        activation_id=str(uuid4()),
-        employee_id="founder",
-        token=token,
-        session_id=session_id or str(uuid4()),
-        context=context
-        or {
-            "employee_id": "founder",
-            "address": "founder",
-            "manager_id": "owner",
-            "mandate_revision": 0,
-            "mandate": {"revision": 0, "author_id": "owner", "body": "Build the firm."},
-            "birth": True,
-            "fresh_session": True,
-            "workspace_references": {
-                "private": "/home/agent", "scratch": "/home/agent/scratch", "workspace": "/work"
-            },
-            "inbox": {"messages": [], "count": 0},
-        },
-    )
+from firm_runtime.tool_catalog import TOOL_DESCRIPTIONS
+from firm_sandbox import Layout
 
 
 def provider(tmp_path, *, auth=b"oauth-test-secret"):
@@ -86,6 +60,7 @@ def test_builds_fresh_spec_with_explicit_settings_and_secret_token(tmp_path):
     assert spec.env["FIRM_ACTIVATION_START_URL"] == ("http://firm.local:8421/activation/start")
     assert spec.env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
     assert spec.env["CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS"] == "0"
+    assert spec.env["CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS"] == "1"
 
     command = json.loads(spec.env["FIRM_CLAUDE_ARGV"])
     assert command[:2] == [f"{Layout().tools}/claude", "-p"]
@@ -200,15 +175,16 @@ def test_isolated_claude_turn_always_has_an_empty_tool_set_and_no_mcp(
     assert "--strict-mcp-config" in command
     assert spec.env["FIRM_SUMMARY_RUN"] == "1"
     assert "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS" not in spec.env
+    assert "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS" not in spec.env
     assert "CLAUDE_CODE_MAX_OUTPUT_TOKENS" not in spec.env
 
 
 def test_summary_launcher_refuses_missing_or_denied_gate(monkeypatch):
-    assert claude_launch._begin_summary("", "token") is False
-    assert claude_launch._begin_summary("http://firm/summary/start", "") is False
+    assert claude_launch._begin_activation("", "token") is False
+    assert claude_launch._begin_activation("http://firm/summary/start", "") is False
     monkeypatch.setattr(claude_launch, "_prepare_home", lambda _session: None)
     monkeypatch.setattr(claude_launch, "_prepare_auth", lambda _kind: None)
-    monkeypatch.setattr(claude_launch, "_begin_summary", lambda _url, _token: False)
+    monkeypatch.setattr(claude_launch, "_begin_activation", lambda _url, _token: False)
     launched = []
     monkeypatch.setattr(claude_launch.os, "execvpe", lambda *_args: launched.append(True))
     monkeypatch.setenv("FIRM_CLAUDE_ARGV", json.dumps(["claude", "-p"]))
@@ -220,7 +196,7 @@ def test_summary_launcher_refuses_missing_or_denied_gate(monkeypatch):
 
 
 @pytest.mark.parametrize("summary", [False, True])
-def test_launcher_selects_isolation_after_authenticated_gate(monkeypatch, summary):
+def test_launcher_selects_isolation_after_authenticated_gate(tmp_path, monkeypatch, summary):
     class ExecReached(Exception):
         pass
 
@@ -244,7 +220,10 @@ def test_launcher_selects_isolation_after_authenticated_gate(monkeypatch, summar
     monkeypatch.setattr(claude_launch.os, "execvpe", execute)
     monkeypatch.setenv("FIRM_CLAUDE_ARGV", json.dumps(["claude", "-p"]))
     monkeypatch.setenv("FIRM_STATE_DIR", "/run/firm")
-    monkeypatch.setenv("FIRM_CREDENTIALS_DIR", "/run/firm/credentials")
+    # The staged mirror's run_claude execs the command, which is replaced above.
+    credentials = stage_stub_credential_mirror(tmp_path / "credentials")
+    monkeypatch.setenv("FIRM_CREDENTIALS_DIR", str(credentials))
+    monkeypatch.setenv("FIRM_CREDENTIALS_URL", "http://firm/credentials")
     monkeypatch.setenv("FIRM_PRIVATE_HOME", "/home/agent")
     monkeypatch.setenv("FIRM_CLAUDE_AUTH_KIND", "credentials-json")
     monkeypatch.setenv("FIRM_RUNTIME_SESSION_ID", str(uuid4()))
@@ -396,6 +375,7 @@ def test_exported_credentials_json_is_copied_to_tmpfs_not_put_in_environment(tmp
     assert token_spec.secret_env["CLAUDE_CODE_OAUTH_TOKEN"] == "claude-auth"
 
 
+@pytest.mark.usefixtures("umask")  # Preparation sets the launcher's own umask.
 def test_launcher_keeps_only_projects_tree_in_persistent_home(tmp_path, monkeypatch):
     runtime_session_id = str(uuid4())
     claude_home = tmp_path / "run" / "firm" / "claude"
@@ -445,20 +425,32 @@ def test_launcher_posts_empty_authenticated_gate_request(monkeypatch):
         def __exit__(self, *_):
             return None
 
-    def open_request(request, timeout):
-        seen.update(
-            url=request.full_url,
-            data=request.data,
-            authorization=request.get_header("Authorization"),
-            timeout=timeout,
-        )
-        return Response()
+        def read(self, _limit):
+            return b"{}"
 
-    monkeypatch.setattr(claude_launch.urllib.request, "urlopen", open_request)
+    class Opener:
+        def open(self, request, timeout):
+            seen.update(
+                url=request.full_url,
+                data=request.data,
+                authorization=request.get_header("Authorization"),
+                timeout=timeout,
+            )
+            return Response()
+
+    def build_opener(*handlers):
+        seen["proxies"] = [
+            handler.proxies for handler in handlers
+            if isinstance(handler, urllib.request.ProxyHandler)
+        ]
+        return Opener()
+
+    monkeypatch.setattr(urllib.request, "build_opener", build_opener)
     assert claude_launch._begin_activation(
         "http://firm.local/activation/start", "activation-secret"
     )
     assert seen == {
+        "proxies": [{}],  # The host is reached directly, never through a proxy.
         "url": "http://firm.local/activation/start",
         "data": b"",
         "authorization": "Bearer activation-secret",
@@ -1384,3 +1376,78 @@ def test_allowed_warning_identifies_window_from_provider_status():
         "resets_at": 5000,
         "status": "allowed_warning",
     }
+
+
+def test_summary_spec_resolves_model_aliases_like_role_specs(tmp_path):
+    request = SummaryLaunch(
+        "summary-" + uuid4().hex[:32], "derive this", 30, provider="claude", model="high",
+        effort="medium", start_url="http://firm/summary/start", start_token="secret",
+    )
+    command = json.loads(
+        provider(tmp_path).build_summary_spec(request, layout=Layout()).env["FIRM_CLAUDE_ARGV"]
+    )
+    assert command[command.index("--model") + 1] == "fable"
+
+
+def test_launcher_setup_failure_is_local_and_opens_no_shared_hold():
+    result = parse_result(json.dumps({"type": "firm.launch_failed", "kind": "launcher_setup"}), 71)
+    assert result.error.kind == "launcher_setup"
+    assert result.error.category == "unknown"
+
+
+def test_launch_failure_after_a_changed_session_names_no_session():
+    result = parse_result("\n".join(json.dumps(event) for event in [
+        {"type": "system", "session_id": "11111111-1111-4111-8111-111111111111"},
+        {"type": "system", "session_id": "22222222-2222-4222-8222-222222222222"},
+        {"type": "firm.launch_failed", "kind": "launcher_setup"},
+    ]), 71)
+    assert result.error.kind == "launcher_setup"
+    assert result.provider_session_id is None
+
+
+def test_role_and_summary_specs_stage_the_guest_helper(tmp_path):
+    from pathlib import Path
+
+    from firm_runtime.guest import guest_support
+
+    adapter = provider(tmp_path)
+    role = adapter.build_spec(
+        RoleLaunchRequest(
+            invocation=invocation(), role_id="r", run_id="run", mcp_url="http://firm/mcp",
+            provider_session_id=None, offered_tools=tuple(TOOL_DESCRIPTIONS),
+        ),
+        layout=Layout(),
+    )
+    summary = adapter.build_summary_spec(
+        SummaryLaunch("s-" + uuid4().hex, "x", 30, provider="claude",
+                      start_url="http://firm/summary/start", start_token="t"),
+        layout=Layout(),
+    )
+    for spec in (role, summary):
+        assert spec.secrets["guest-support"] == Path(guest_support.__file__).read_bytes()
+
+
+def test_gate_refuses_redirects_so_the_bearer_token_never_moves(monkeypatch, capsys):
+    import urllib.error
+
+    from firm_runtime.guest import guest_support
+
+    class Redirecting:
+        def __init__(self, handlers):
+            self.handlers = handlers
+
+        def open(self, request, timeout):
+            # The opener asked our handler first: it must refuse to follow.
+            (handler,) = [h for h in self.handlers
+                          if isinstance(h, urllib.request.HTTPRedirectHandler)]
+            assert handler.redirect_request(request, None, 302, "Found", {}, "http://x") is None
+            raise urllib.error.HTTPError(request.full_url, 302, "Found", {}, None)
+
+    monkeypatch.setattr(guest_support.urllib.request, "build_opener",
+                        lambda *handlers: Redirecting(handlers))
+    assert claude_launch._begin_activation("http://firm/start", "secret") is False
+    out = capsys.readouterr().out
+    assert json.loads(out) == {
+        "type": "firm.launch_failed", "kind": "activation_gate", "code": "http_302",
+    }
+    assert "secret" not in out

@@ -18,16 +18,18 @@ Run from the repository root with `uv run` against a running firm.
 import json
 import time
 
-from acceptance_common import (
+from firm_sandbox import Config, Sandbox
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance.mac.acceptance_common import (
+    Verdict,
     acceptance_parser,
     helper_rpc,
     release_if_still_held,
     select_station,
     sleeper_run,
     station_status,
-    write_json,
+    stop_role_runs,
 )
-from firm_sandbox import Config, Sandbox
 
 ROLE = "pointer-probe"
 APP = "/System/Applications/TextEdit.app"
@@ -54,15 +56,20 @@ def window_text_area(tree, title):
 def main():
     parser = acceptance_parser(__doc__)
     args = parser.parse_args()
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-
-    firm = Sandbox(Config.load(args.root / "sandbox.toml"))
+    firm = Sandbox(Config.load(FirmDirectory(args.root)))
     args.station = select_station(firm, args.station)
-    role = f"{ROLE}-{args.station}"
     station_status(firm, args.station)
-    sleeper = sleeper_run(firm, role)
+    with Verdict(args.evidence, role=f"{ROLE}-{args.station}") as findings:
+        run_check(args, firm, findings)
+    print(json.dumps({"evidence": str(args.evidence),
+                      "shift_click_extended_selection":
+                      findings["shift_click_extended_selection"]}))
+
+
+def run_check(args, firm, findings):
+    role = findings["role"]
+    sleeper_run(firm, role)
     lease = client = None
-    findings = {}
     try:
         lease = firm.mac_acquire(role, "pointer-acceptance", station=args.station)
         if lease["station"] != args.station:
@@ -187,15 +194,9 @@ def main():
         findings["release"] = released
     finally:
         if client is not None:
-            client.close()
-        release_if_still_held(firm, lease)
-        if firm.status(sleeper).get("running"):
-            firm.stop(sleeper)
-    findings["passed"] = True
-    write_json(args.evidence / "result.json", findings)
-    print(json.dumps({"passed": True, "evidence": str(args.evidence),
-                      "shift_click_extended_selection":
-                      findings["shift_click_extended_selection"]}))
+            findings.cleanup("helper disconnect", client.close)
+        findings.cleanup("Mac release", release_if_still_held, firm, lease)
+        findings.cleanup("role stop", stop_role_runs, firm, role)
 
 
 if __name__ == "__main__":

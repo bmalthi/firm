@@ -1,46 +1,19 @@
-"""Development state has no release gates; filesystem protections still apply."""
-import tomllib
-from pathlib import Path
-
+"""The store refuses a database or durable directory that is a link."""
 import pytest
-from firm_sandbox.release import release_identifier
 
 from firm_runtime.store import Store
-
-ROOT = Path(__file__).parents[3]
-
-
-def test_package_versions_and_runtime_sandbox_pin_are_one_release():
-    runtime = tomllib.loads((ROOT / "packages/firm-runtime/pyproject.toml").read_text())
-    sandbox = tomllib.loads((ROOT / "packages/firm-sandbox/pyproject.toml").read_text())
-    version = sandbox["project"]["version"]
-    assert runtime["project"]["version"] == version
-    assert f"firm-sandbox=={version}" in runtime["project"]["dependencies"]
-    assert release_identifier() == version
-
-
-@pytest.mark.parametrize("marker", [None, "malformed", '{"compatibility_generation": -1}'])
-def test_store_does_not_require_or_interpret_release_markers(tmp_path, marker):
-    path = tmp_path / "firm-release.json"
-    if marker is not None:
-        path.write_text(marker)
-    database = tmp_path / "durable" / "firm.sqlite3"
-    Store(database)
-    Store(database)
-    if marker is None:
-        assert not path.exists()
-    else:
-        assert path.read_text() == marker
+from firm_sandbox import RequestRefused
+from firm_sandbox.firm_paths import FirmDirectory
 
 
 def test_store_refuses_database_symlink(tmp_path):
     database = tmp_path / "durable" / "firm.sqlite3"
-    database.parent.mkdir()
+    database.parent.mkdir(mode=0o700)
     target = tmp_path / "external.sqlite3"
     target.write_bytes(b"external sentinel")
     database.symlink_to(target)
     with pytest.raises(ValueError, match="regular file"):
-        Store(database)
+        Store(FirmDirectory(tmp_path))
     assert target.read_bytes() == b"external sentinel"
 
 
@@ -48,6 +21,13 @@ def test_store_refuses_durable_symlink(tmp_path):
     external = tmp_path / "external"
     external.mkdir()
     (tmp_path / "durable").symlink_to(external)
-    with pytest.raises(ValueError, match="owner-controlled"):
-        Store(tmp_path / "durable" / "firm.sqlite3")
+    with pytest.raises(RequestRefused, match="owner-only"):
+        Store(FirmDirectory(tmp_path))
     assert not list(external.iterdir())
+
+
+def test_the_store_keeps_the_firm_its_database_belongs_to(tmp_path):
+    store = Store(FirmDirectory(tmp_path / "firm", create=True))
+    assert store.directory.root == (tmp_path / "firm").resolve()
+    assert store.path == store.directory.database
+    assert Store.scratch(tmp_path / "scratch.sqlite3").directory is None

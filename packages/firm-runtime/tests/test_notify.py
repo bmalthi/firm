@@ -1,3 +1,6 @@
+import subprocess
+import sys
+
 import pytest
 
 from firm_runtime.errors import FirmError
@@ -44,6 +47,43 @@ def test_a_failing_runner_never_raises():
 
     sender = OwnerNotifier(runner=broken, platform="darwin")
     assert sender.notify_owner("T", "B", key=("e1", "mail")) is False
+
+
+def test_a_failed_post_does_not_start_the_quiet_period():
+    attempts = []
+
+    def flaky(argv):
+        attempts.append(argv)
+        if len(attempts) == 1:
+            raise OSError("busy")
+
+    sender = OwnerNotifier(runner=flaky, clock=lambda: 0.0, platform="darwin")
+    assert sender.notify_owner("T", "B", key=("e1", "mail")) is False
+    assert sender.notify_owner("T", "B", key=("e1", "mail")) is True
+    assert not sender.notify_owner("T", "B", key=("e1", "mail"))
+    assert len(attempts) == 2
+
+
+def test_finished_notifier_processes_are_reaped_without_waiting():
+    children = []
+
+    def launch(argv):
+        child = subprocess.Popen(
+            [sys.executable, "-c", "pass"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        children.append(child)
+        return child
+
+    sender = OwnerNotifier(runner=launch, platform="darwin")
+    assert sender.notify_owner("T", "B", key=("e1", "mail"))
+    assert sender._children == children
+    children[0].wait(timeout=10)
+    assert sender.notify_owner("T", "B", key=("e2", "mail"))
+    assert children[0] not in sender._children
+    children[1].wait(timeout=10)
+    sender._reap()
+    assert sender._children == []
 
 
 @pytest.mark.parametrize(

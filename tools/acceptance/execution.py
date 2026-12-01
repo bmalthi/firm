@@ -12,7 +12,18 @@ import socket
 import time
 from pathlib import Path
 
-from firm_sandbox import Config, Organization, RunSpec, Sandbox
+from firm_sandbox import (
+    Config,
+    Organization,
+    RequestRefused,
+    RunSpec,
+    Sandbox,
+    SandboxUnavailable,
+)
+from firm_sandbox.errors import DISCARDED_GENERATION
+from firm_sandbox.firm_paths import FirmDirectory
+from firm_sandbox.guest_control import RequestNotSent
+from tools.acceptance.verdict import Verdict, shut_down
 
 
 def main():
@@ -21,13 +32,14 @@ def main():
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--replace", action="store_true", required=True)
     args = parser.parse_args()
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    firm = Sandbox(Config.load(args.root / "sandbox.toml"))
-    results = []
+    firm = Sandbox(Config.load(FirmDirectory(args.root)))
+    with Verdict(args.evidence) as report:
+        run_check(args, firm, report)
 
+
+def run_check(args, firm, report):
     def record(name, result):
-        results.append({"check": name, "result": result})
-        (args.evidence / "results.json").write_text(json.dumps(results, indent=2))
+        report[name] = result
         print(name, json.dumps(result), flush=True)
 
     def run(role, script, *, timeout=180, organization=None, secrets=None):
@@ -82,7 +94,9 @@ def main():
                 "test ! -w /usr/local/libexec/firm-controller.py; test ! -w /usr/local/bin; "
                 "test ! -r /srv/firm/org; ! sudo -n true; "
                 f"if cat {a.drive}/org/role-b/work/work-note; then exit 30; fi; "
-                f"if touch {a.drive}/org/role-b/work/denied; then exit 31; fi; id",
+                f"if touch {a.drive}/org/role-b/work/denied; then exit 31; fi; "
+                # The account holds only its own group: none of root's, group 0 above all.
+                'test "$(id -G)" = "$(id -g)" || exit 32; id',
                 organization=a_org,
             ),
         )
@@ -124,9 +138,12 @@ def main():
         assert firm.linux._running() and not firm.linux.network.ready()
         try:
             firm.start(RunSpec("role-a", ("/usr/bin/true",)))
-        except RuntimeError as exc:
-            assert "network boundary is unavailable" in str(exc)
-            record("filter_loss_blocks_launch", str(exc))
+        except SandboxUnavailable as exc:
+            # The launch retries once; the boundary refused both attempts before either
+            # reached the guest, so nothing was launched, and that refusal is the cause.
+            reasons = [str(exc), str(exc.__cause__)]
+            assert isinstance(exc.__cause__, RequestNotSent), reasons
+            record("filter_loss_blocks_launch", reasons)
         else:
             raise AssertionError("Launch proceeded without its network filter")
         firm.down()
@@ -144,8 +161,8 @@ def main():
         record("replacement", {"seconds": time.monotonic() - started, **replacement})
         try:
             firm.status(first)
-        except ValueError:
-            pass
+        except RequestRefused as exc:
+            assert exc.code == DISCARDED_GENERATION, exc
         else:
             raise AssertionError("Discarded generation accepted an old run")
         firm.file_server.provision("role-b", b_org)
@@ -154,8 +171,7 @@ def main():
             organization=b_org,
         ))
     finally:
-        firm.down()
-        record("stopped", {"linux": firm.linux.status(), "state": firm.state()})
+        shut_down(report, firm)
 
 
 if __name__ == "__main__":

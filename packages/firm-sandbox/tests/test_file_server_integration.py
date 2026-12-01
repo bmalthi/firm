@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from firm_sandbox import Config, Organization, RunSpec, Sandbox
+from firm_sandbox.firm_paths import FirmDirectory
 from firm_sandbox.linux_vm_guest import PYTHON
 
 pytestmark = [
@@ -25,7 +26,8 @@ def firm():
     config_path = os.environ.get("FIRM_SANDBOX_CONFIG")
     if not config_path:
         pytest.fail("FIRM_SANDBOX_CONFIG must select the dedicated test sandbox")
-    box = Sandbox(Config.load(Path(config_path)))
+    config_path = Path(config_path)
+    box = Sandbox(Config.load(FirmDirectory(config_path.parent), config_path))
     box.up()
     if any(box.status(run)["running"] for run in box.runs()):
         pytest.fail("File server validation requires an idle disposable sandbox")

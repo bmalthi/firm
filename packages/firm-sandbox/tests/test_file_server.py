@@ -2,35 +2,46 @@
 
 import json
 import os
+import socket
 import threading
 from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 
-from firm_sandbox import Config, Organization
+from firm_sandbox import Config, Organization, RequestRefused, SandboxUnavailable
+from firm_sandbox import linux_vm_guest as guest
+from firm_sandbox.errors import INVALID_PATH
 from firm_sandbox.file_server import (
     OWNER,
+    PORT_RANGE,
     SHARE,
     SMB_CONF,
     WORK_FILE_LIMIT,
     FileServer,
-    local_runner,
+    _free_port,
 )
+from firm_sandbox.guest_control import GuestRefused
+from firm_sandbox.locking import lifecycle_locked, locked
+from tools.test_support.linux_stand_in import local_runner
 
 
 class Forward:
-    def __init__(self, port, log):
-        self.port, self.log = port, log
+    def __init__(self, port, log, open_ports):
+        self.port, self.log, self.open_ports = port, log, open_ports
 
     def start(self):
         self.log.append(("start", self.port))
+        self.open_ports.add(self.port)
 
     def close(self):
         self.log.append(("close", self.port))
+        self.open_ports.discard(self.port)
 
     def require_ready(self):
         self.log.append(("ready", self.port))
+        if self.port not in self.open_ports:
+            raise SandboxUnavailable("files-owner connection is unavailable; reconnect before use")
 
 
 @pytest.fixture
@@ -41,6 +52,7 @@ def server(tmp_path):
     tree.mkdir()
     runner = local_runner(tree)
     log = []
+    open_ports = set()
 
     def recording(request):
         replies = runner(request)
@@ -48,9 +60,35 @@ def server(tmp_path):
             log.append((step["action"], reply["commands"]))
         return replies
 
-    server = FileServer(config, recording, forwards=lambda port: [Forward(port, log)])
-    server.tree, server.log = tree, log
+    server = FileServer(
+        config, recording, forwards=lambda port: [Forward(port, log, open_ports)]
+    )
+    server.tree, server.log, server.open_ports = tree, log, open_ports
     return server
+
+
+@pytest.mark.parametrize(
+    ("step", "kind", "said"),
+    [
+        (lambda root, item: {"name": 5}, SandboxUnavailable, "files result is not one"),
+        (lambda root, item: {}["name"], SandboxUnavailable, "connection failed: Traceback"),
+        (lambda root, item: (_ for _ in ()).throw(guest.Refused("the name is taken")),
+         GuestRefused, "the name is taken"),
+        (lambda root, item: (_ for _ in ()).throw(guest.Refused("no", code="other")),
+         SandboxUnavailable, "a code it does not define"),
+    ],
+    ids=["another-shape", "controller-fault", "refusal", "undefined-code"],
+)
+def test_the_local_runner_reads_the_guests_answer_as_a_linux_vm_does(
+    tmp_path, monkeypatch, step, kind, said
+):
+    """A file step's reply goes the channel's way: decoded by ``control_request`` and
+    checked against the ``files`` shape, so the file server meets what a guest sends."""
+    runner = local_runner(tmp_path / "tree")
+    monkeypatch.setattr(guest, "file_step", step)
+    with pytest.raises(kind, match=said) as raised:
+        runner({"root": "/srv/firm", "steps": [{"action": "write"}]})
+    assert type(raised.value) is kind
 
 
 def provision(server, role_id):
@@ -83,10 +121,12 @@ def test_start_configures_samba_owner_and_forwards_a_stable_port(server):
     server.log.clear()
     assert server.start()["url"] == access["url"]
     assert dict(server.log)["setup"] and ("start", port) in server.log
-    server.stop()
-    assert ("close", port) in server.log
     server.require_ready()
     assert ("ready", port) in server.log
+    server.stop()
+    assert ("close", port) in server.log
+    with pytest.raises(RuntimeError, match="unavailable"):
+        server.require_ready()
 
 
 def test_roles_get_logins_with_passwords_that_never_reach_argv(server):
@@ -137,6 +177,8 @@ def test_retirement_leaves_its_work_read_only_to_its_reporting_line(server):
     steps = dict(server.log)
     (strip,) = [argv for argv in steps["retire"] if argv[0] == "setfacl"]
     assert strip[:4] == ["setfacl", "-R", "-x", f"u:{api},d:u:{api}"]
+    # Every entry that let anyone write the vacated work goes before the read-only grants.
+    assert steps["grants"][0] == ["setfacl", "-R", "-b", "/srv/firm/org/founder/eng/api/work"]
     assert [path.rsplit("/", 1)[1] for path in strip[4:]] == ["org", "shared"]
     read_only = [
         "setfacl",
@@ -162,7 +204,7 @@ def test_provision_creates_the_trees_and_grants_in_one_round_trip(server):
     assert server.database_identity() is None
     server.bind_identity("a" * 64)
     assert server.database_identity() == "a" * 64
-    with pytest.raises(ValueError, match="different runtime"):
+    with pytest.raises(RequestRefused, match="different runtime"):
         server.bind_identity("b" * 64)
     assert server.database_identity() == "a" * 64
     server.log.clear()
@@ -190,13 +232,13 @@ def test_provision_creates_the_trees_and_grants_in_one_round_trip(server):
         "/srv/firm/org/founder/work",
     ] in grants
     assert server.role_at("founder/api") == "r-api"
-    assert server.members() == {"founder": founder, "founder/api": api}
-    with pytest.raises(ValueError, match="another role"):
+    assert server._members(server._load()) == {"founder": founder, "founder/api": api}
+    with pytest.raises(RequestRefused, match="another role"):
         server.provision("r-other", Organization("founder/api"))
-    with pytest.raises(ValueError, match="change organization identity"):
+    with pytest.raises(RequestRefused, match="change organization identity"):
         server.provision("r-api", Organization("founder/web"))
     server.retire_role("r-founder")
-    assert server.members() == {"founder/api": api}
+    assert server._members(server._load()) == {"founder/api": api}
 
 
 def test_replacement_archives_the_subtree_for_the_reporting_line_only(server):
@@ -209,7 +251,7 @@ def test_replacement_archives_the_subtree_for_the_reporting_line_only(server):
     (server.tree / "org/founder/eng/work/notes.md").write_text("old")
     server.retire_role("r-api")
     server.retire_role("r-eng")
-    with pytest.raises(ValueError, match="another role"):
+    with pytest.raises(RequestRefused, match="another role"):
         server.provision("r-eng2", Organization("founder/eng"))
     server.log.clear()
     assert server.provision("r-eng2", Organization("founder/eng"), replace_role_id="r-eng") == (
@@ -452,7 +494,7 @@ def test_interrupted_archive_finishes_on_the_next_provision(server):
         "source": "org/founder/eng",
     }
     server._save(ledger)
-    with pytest.raises(ValueError, match="must finish"):
+    with pytest.raises(RequestRefused, match="must finish"):
         server.provision("r-other", Organization("founder/web"))
     server.provision("r-eng2", Organization("founder/eng"), replace_role_id="r-eng")
     assert (server.tree / "org/.retired/r-eng/work").is_dir()
@@ -484,20 +526,46 @@ def test_work_files_are_created_in_the_workspace_without_replacing_or_following_
     assert again == "org/one/work/captures/20260916T142305Z-app-2.png"
     assert (server.tree / first).read_bytes() == b"one"
     assert (server.tree / again).read_bytes() == b"two"
-    # A link in the role-writable tree is never followed as root.
+    # A link in the role-writable tree is never followed as root: the guest refuses it.
     elsewhere = server.tree / "elsewhere"
     elsewhere.mkdir()
     (server.tree / "org/one/work/links").symlink_to(elsewhere)
-    with pytest.raises(OSError):
+    with pytest.raises(RequestRefused, match="Not a directory"):
         server.write_work_file("r-one", "links", "a.png", b"x")
     assert list(elsewhere.iterdir()) == []
-    for directory, name in (("../x", "a.png"), ("captures", "../a.png"), ("captures", "a")):
-        with pytest.raises(ValueError):
-            server.write_work_file("r-one", directory, name, b"x")
-    with pytest.raises(ValueError, match="size limit"):
+    # The directory is checked on the host; the name only by the guest, which refuses it.
+    with pytest.raises(ValueError):
+        server.write_work_file("r-one", "../x", "a.png", b"x")
+    for name in ("../a.png", "a"):
+        with pytest.raises(RequestRefused, match="Invalid file server write"):
+            server.write_work_file("r-one", "captures", name, b"x")
+    # The contents are what a role made: too much is refused, not a bug.
+    with pytest.raises(RequestRefused, match="size limit"):
         server.write_work_file("r-one", "captures", "a.png", b"x" * (WORK_FILE_LIMIT + 1))
     with pytest.raises(RuntimeError, match="no current workspace"):
         server.write_work_file("r-two", "captures", "a.png", b"x")
+
+
+def test_a_file_step_that_fails_in_the_controller_is_no_refusal(server, monkeypatch):
+    """What the shared trees hold refuses a step; the controller's own fault (a bug, a
+    command of root's that failed) ends its process, which reaches the server as the
+    guest not answering, never as a refusal it would carry on from."""
+    import subprocess
+
+    from firm_sandbox import linux_vm_guest as guest
+
+    server.start()
+    server.provision("r-one", Organization("one"))
+    for fault in (KeyError("a key a bug reads"), subprocess.CalledProcessError(1, ["setfacl"])):
+        def failing(root, item, fault=fault):
+            raise fault
+
+        monkeypatch.setattr(guest, "file_step", failing)
+        with pytest.raises(SandboxUnavailable) as raised:
+            server.write_work_file("r-one", "captures", "a.png", b"x")
+        assert not isinstance(raised.value, RequestRefused)
+        # Its traceback on the controller's stderr is all the channel has of it.
+        assert type(fault).__name__ in str(raised.value)
 
 
 def test_the_largest_work_file_fits_one_guest_request():
@@ -579,6 +647,7 @@ def test_owner_browse_is_bounded_and_does_not_follow_guest_links(server, tmp_pat
             "pending_archive": None,
         }
     )
+    server.open_ports.add(445)
     provision(server, "r-one")
     root = server.workspace_path("r-one")
     (server.tree / root / "weekly-planner.html").write_bytes(b"<h1>Plan</h1>")
@@ -600,12 +669,14 @@ def test_owner_browse_is_bounded_and_does_not_follow_guest_links(server, tmp_pat
         "size": 13,
     }
     assert server.browse_list("shared")["entries"][0]["name"] == "deliverable.txt"
-    with pytest.raises(ValueError, match="outside"):
-        server.browse_list("org/r-one/home")
-    with pytest.raises(ValueError, match="Invalid"):
-        server.browse_list(f"{root}/../shared")
-    with pytest.raises(ValueError, match="Invalid"):
-        server.browse_read(root, "../outside")
+    for refused in (
+        lambda: server.browse_list("org/r-one/home"),
+        lambda: server.browse_list(f"{root}/../shared"),
+        lambda: server.browse_read(root, "../outside"),
+    ):
+        with pytest.raises(RequestRefused, match="outside|Invalid") as raised:
+            refused()
+        assert raised.value.code == INVALID_PATH
 
 
 def test_owner_browse_rejects_symlinks_fifos_hardlinks_and_traversal(server, tmp_path):
@@ -620,6 +691,7 @@ def test_owner_browse_rejects_symlinks_fifos_hardlinks_and_traversal(server, tmp
             "pending_archive": None,
         }
     )
+    server.open_ports.add(445)
     provision(server, "r-one")
     root = server.workspace_path("r-one")
     workspace = server.tree / root
@@ -637,14 +709,8 @@ def test_owner_browse_rejects_symlinks_fifos_hardlinks_and_traversal(server, tmp
         "symlink": "unsupported",
     }
     for path in ("../shared", "shared/../../outside"):
-        with pytest.raises(ValueError):
-            server.run(
-                {
-                    "operation": "files",
-                    "root": "/srv/firm",
-                    "steps": [{"action": "browse-list", "path": path}],
-                }
-            )
+        with pytest.raises(RequestRefused, match="Invalid browse path"):
+            server.run({"root": "/srv/firm", "steps": [{"action": "browse-list", "path": path}]})
 
 
 def test_archived_reference_permissions_follow_current_reporting_line(server, monkeypatch):
@@ -662,7 +728,7 @@ def test_archived_reference_permissions_follow_current_reporting_line(server, mo
     for role in ("r-founder", "r-new", "r-child"):
         assert server.validate_role_file(role, path, "missing.md") == (path, "missing.md")
     for role in ("r-old", "r-unknown", "r-sibling"):
-        with pytest.raises(ValueError, match="no file access|readable workspaces"):
+        with pytest.raises(RequestRefused, match="no file access|readable workspaces"):
             server.validate_role_file(role, path, "missing.md")
     assert server.validate_browse_file(path, "missing.md") == (path, "missing.md")
 
@@ -679,6 +745,7 @@ def test_owner_browse_reports_large_files_without_returning_contents(server):
             "pending_archive": None,
         }
     )
+    server.open_ports.add(445)
     provision(server, "r-one")
     root = server.workspace_path("r-one")
     (server.tree / root / "large.bin").write_bytes(b"x" * (6 * 1024 * 1024 + 1))
@@ -712,3 +779,198 @@ def test_retired_role_view_reads_local_account_ledger_only(server):
     server.retire_role("never-provisioned")
     assert server.retired_roles() == {"never-provisioned"}
     assert server.log == []
+
+
+def test_new_files_never_get_world_access_and_keep_the_acl_mask_open():
+    # Under a default ACL the group bits become the new file's ACL mask; 0640 would cap
+    # every named user, the reporting line included, at read.
+    assert "create mask = 0770" in SMB_CONF and SMB_CONF.count("create mask") == 1
+
+
+def test_the_forwarded_port_is_chosen_once_outside_ephemeral_ranges(server, monkeypatch):
+    server.start()
+    port = server._load()["port"]
+    assert port in PORT_RANGE
+    assert server.start()["url"].endswith(f":{port}/firm")
+    assert server._load()["port"] == port
+    server.stop()
+    server.start()
+    assert server._load()["port"] == port
+
+    monkeypatch.setattr("firm_sandbox.file_server._port_free", lambda candidate: candidate == 42000)
+    assert _free_port() == 42000
+    monkeypatch.undo()
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        taken = listener.getsockname()[1]
+        monkeypatch.setattr("firm_sandbox.file_server.PORT_RANGE", range(taken, taken + 1))
+        with pytest.raises(SandboxUnavailable, match="No free loopback port"):
+            _free_port()
+
+    ledger = server._load()
+    ledger["port"] = "not-a-port"
+    server._save(ledger)
+    with pytest.raises(SandboxUnavailable, match="Invalid file server port"):
+        server.start()
+
+
+def test_provision_takes_the_lifecycle_lock_before_the_ledger_lock(server):
+    server.start()
+    held, release, done = threading.Event(), threading.Event(), threading.Event()
+    errors, free = [], []
+
+    def hold():
+        with lifecycle_locked(server.config.locks, exclusive=True):
+            held.set()
+            release.wait(5)
+
+    def hire():
+        try:
+            server.provision("r-one", Organization("r-one"))
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            done.set()
+
+    def probe():
+        with locked(server.config.locks, "file-server", timeout=0.2):
+            free.append(True)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert held.wait(2)
+    worker = threading.Thread(target=hire)
+    worker.start()
+    try:
+        assert not done.wait(0.2)
+        # The waiting provision holds no ledger lock, so the exclusive holder's own
+        # ledger work (a stop, a start) can still go ahead.
+        prober = threading.Thread(target=probe)
+        prober.start()
+        prober.join(2)
+        assert free == [True]
+    finally:
+        release.set()
+        holder.join(2)
+        worker.join(2)
+    assert done.is_set() and errors == []
+    assert server.credentials("r-one").user.startswith("firmfile-")
+
+
+def fail_on(server, monkeypatch, action):
+    original = server.run
+
+    def run(request):
+        if any(step["action"] == action for step in request["steps"]):
+            raise RuntimeError("guest lost mid-step")
+        return original(request)
+
+    monkeypatch.setattr(server, "run", run)
+    return original
+
+
+@pytest.mark.parametrize("finish", ["start", "retry"])
+def test_an_interrupted_retirement_is_written_ahead_and_finished_later(
+    server, monkeypatch, finish
+):
+    server.start()
+    creds = provision(server, "r-one")
+    original = fail_on(server, monkeypatch, "retire")
+    with pytest.raises(RuntimeError, match="mid-step"):
+        server.retire_role("r-one")
+    entry = server._load()["accounts"]["r-one"]
+    # The password is gone before the guest step, and the step is still owed.
+    assert entry["retiring"] is True and entry["password"] is None and not entry["retired"]
+    assert creds.password not in server.record.read_text()
+    with pytest.raises(RuntimeError, match="no file server login"):
+        server.credentials("r-one")
+    with pytest.raises(RuntimeError, match="retired"):
+        provision(server, "r-one")
+    assert server.retired_roles() == set()  # The runtime retries until the guest step lands.
+    monkeypatch.setattr(server, "run", original)
+    server.log.clear()
+    if finish == "start":
+        server.start()
+    else:
+        server.retire_role("r-one")
+    retire = dict(server.log)["retire"]
+    assert ["smbpasswd", "-x", creds.user] in retire
+    assert not any(creds.user in " ".join(argv) for argv in dict(server.log)["grants"])
+    entry = server._load()["accounts"]["r-one"]
+    assert entry["retired"] is True and "retiring" not in entry
+    assert server.retired_roles() == {"r-one"}
+    server.log.clear()
+    server.start()
+    assert "retire" not in dict(server.log)
+
+
+def test_replacement_revokes_the_logins_of_the_replaced_role_and_its_reports(
+    server, monkeypatch
+):
+    server.start()
+    server.provision("r-founder", Organization("founder"))
+    eng = provision_at(server, "r-eng", "founder/eng")
+    api = provision_at(server, "r-api", "founder/eng/api")
+    original = fail_on(server, monkeypatch, "archive")
+    with pytest.raises(RuntimeError, match="mid-step"):
+        server.provision("r-eng2", Organization("founder/eng"), replace_role_id="r-eng")
+    ledger = server._load()
+    # Written ahead before any record moved: a retry finds the same roles again.
+    assert ledger["pending_archive"]["role"] == "r-eng"
+    assert not ledger["roles"]["r-api"]["archived"]
+    assert all(ledger["accounts"][role]["password"] is None for role in ("r-eng", "r-api"))
+    assert eng.password not in server.record.read_text()
+    assert api.password not in server.record.read_text()
+    monkeypatch.setattr(server, "run", original)
+    server.log.clear()
+    server.provision("r-eng2", Organization("founder/eng"), replace_role_id="r-eng")
+    actions = [action for action, _ in server.log]
+    assert actions[:3] == ["retire", "retire", "archive"]
+    retired = [argv for action, commands in server.log if action == "retire" for argv in commands]
+    for creds in (eng, api):
+        assert ["smbpasswd", "-x", creds.user] in retired
+    for role in ("r-eng", "r-api"):
+        with pytest.raises(RuntimeError, match="no file server login"):
+            server.credentials(role)
+    # Their Linux retirement is still the runtime's to do; the file server finishes it.
+    assert server.retired_roles() == set()
+    server.retire_role("r-eng")
+    assert server.retired_roles() == {"r-eng"}
+    server.log.clear()
+    server.start()
+    replayed = [argv for _, commands in server.log if isinstance(commands, list)
+                for argv in commands]
+    assert replayed and not any(
+        creds.user in " ".join(argv) for argv in replayed for creds in (eng, api))
+
+
+def provision_at(server, role_id, address):
+    server.provision(role_id, Organization(address))
+    return server.credentials(role_id)
+
+
+@pytest.mark.parametrize("operation", ["stop", "discard"])
+def test_stop_and_discard_wait_for_the_ledger_lock(server, operation):
+    server.start()
+    held, done = threading.Event(), threading.Event()
+    release = threading.Event()
+
+    def hold():
+        with server._lock():
+            held.set()
+            release.wait(5)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert held.wait(2)
+    worker = threading.Thread(target=lambda: (getattr(server, operation)(), done.set()))
+    worker.start()
+    try:
+        assert not done.wait(0.2)
+    finally:
+        release.set()
+        holder.join(2)
+        worker.join(2)
+    assert done.is_set()

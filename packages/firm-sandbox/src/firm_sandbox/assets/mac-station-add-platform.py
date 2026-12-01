@@ -18,12 +18,18 @@ this process's child in its own process group, and this process holds the lock u
 that whole group is gone, at the download's own exit, at DEADLINE, or when a caller,
 whose signals sudo relays, tells it to stop. A caller whose connection is lost
 therefore finds the lock held, not a second download racing the first, and
-``mac-image-seal`` holds the same lock while it inspects the Mac.
+``mac-image-seal`` holds the same lock while it inspects the Mac. The lock also says
+who started the install (``sudo_uid``), this process and the download's group, so a
+station's release can stop an install that station left running detached, and only
+that one: it runs as root, where the release's own process sweep never looks.
 
 A runtime it installs is system-wide and stays in the firm's Mac across leases.
 """
 
+import ctypes
+import errno
 import fcntl
+import json
 import os
 import re
 import signal
@@ -75,12 +81,55 @@ def runtime(arguments):
     return arguments[0], arguments[1] if len(arguments) == 2 else None
 
 
+# <sys/acl.h>: the rights that let someone change a file or what a directory holds.
+ACL_TYPE_EXTENDED = 0x100
+ACL_EXTENDED_ALLOW = 1
+ACL_WRITE_RIGHTS = (1 << 2, 1 << 4, 1 << 5, 1 << 6, 1 << 8, 1 << 10, 1 << 12, 1 << 13)
+
+
+def has_write_acl(path):
+    """Whether ``path``'s own ACL allows anyone to change it; deny entries grant nothing.
+
+    macOS gives /Applications "everyone deny delete", which must not count.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.acl_get_link_np.restype = ctypes.c_void_p
+    libc.acl_get_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    libc.acl_get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+    libc.acl_get_tag_type.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    libc.acl_get_permset.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    libc.acl_get_perm_np.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+    ctypes.set_errno(0)
+    acl = libc.acl_get_link_np(os.fsencode(path), ACL_TYPE_EXTENDED)
+    if not acl:
+        if ctypes.get_errno() != errno.ENOENT:
+            raise SystemExit(f"The selected Xcode's access control list is unreadable: {path}")
+        return False
+    try:
+        entry, which = ctypes.c_void_p(), 0
+        while libc.acl_get_entry(acl, which, ctypes.byref(entry)) == 0:
+            which = -1
+            tag, permset = ctypes.c_int(), ctypes.c_void_p()
+            if (libc.acl_get_tag_type(entry, ctypes.byref(tag))
+                    or libc.acl_get_permset(entry, ctypes.byref(permset))):
+                raise SystemExit(f"The selected Xcode's access control list is unreadable: {path}")
+            if tag.value == ACL_EXTENDED_ALLOW and any(
+                libc.acl_get_perm_np(permset, right) == 1 for right in ACL_WRITE_RIGHTS
+            ):
+                return True
+        return False
+    finally:
+        libc.acl_free(acl)
+
+
 def xcodebuild(selected):
     """xcodebuild inside the selected /Applications Xcode, when nobody else can change it.
 
     Every component from xcodebuild up to the ``/Applications/<name>.app`` bundle must
     itself be no symlink, belong to a trusted owner and be writable by no group or
-    other, so no one but root and the control account can swap any part of the path.
+    other, by its mode or by an ACL, so no one but root and the control account can
+    swap any part of the path.
     """
     developer = selected.strip()
     if not SELECTED_XCODE.fullmatch(developer) or os.path.realpath(developer) != developer:
@@ -98,6 +147,7 @@ def xcodebuild(selected):
             not kind(info.st_mode)
             or info.st_uid not in TRUSTED_OWNERS
             or info.st_mode & 0o022
+            or has_write_acl(path)
         ):
             raise SystemExit(f"The selected Xcode is not trusted: {path}")
         if path == app:
@@ -118,12 +168,27 @@ def install_lock(path=LOCK):
     return descriptor
 
 
-def supervise(command, *, deadline=DEADLINE):
+def record_install(descriptor, pgid=None, *, environ=os.environ):
+    """Write in the held lock who started this install, this process and the download's group.
+
+    sudo sets SUDO_UID itself from the invoking account, whatever environment it keeps.
+    """
+    caller = environ.get("SUDO_UID", "")
+    record = {
+        "pid": os.getpid(), "pgid": pgid,
+        "sudo_uid": int(caller) if caller.isdigit() else None,
+    }
+    os.ftruncate(descriptor, 0)
+    os.pwrite(descriptor, json.dumps(record).encode(), 0)
+
+
+def supervise(command, *, deadline=DEADLINE, started=lambda pgid: None):
     """Run the download bounded, in its own process group, and leave nothing of it behind.
 
     A signal only sets a flag, so nothing interrupts starting the download or clearing
     up after it. The group is killed however the download ended, because a helper it
-    started can outlive it. Returns the download's exit status, or refuses.
+    started can outlive it. ``started`` is told the group once it exists. Returns the
+    download's exit status, or refuses.
     """
     stops = []
     for signum in STOP_SIGNALS:
@@ -131,6 +196,8 @@ def supervise(command, *, deadline=DEADLINE):
     child = subprocess.Popen(command, env=ENVIRONMENT, start_new_session=True)
     expires = time.monotonic() + deadline
     try:
+        # Inside the try: if recording the group fails, the download is still killed.
+        started(child.pid)
         while child.poll() is None and not stops and time.monotonic() < expires:
             time.sleep(0.2)
     finally:
@@ -153,7 +220,8 @@ def install(command):
     """One bounded install under the Mac's install lock, held until its group is gone."""
     lock = install_lock()
     try:
-        return supervise(command)
+        record_install(lock)
+        return supervise(command, started=lambda pgid: record_install(lock, pgid))
     finally:
         os.close(lock)
 

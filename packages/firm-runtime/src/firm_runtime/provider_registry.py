@@ -30,15 +30,15 @@ class ProviderImplementation:
 def provider_implementation(name: str) -> ProviderImplementation:
     """Select one built-in without importing unselected native implementations."""
     if name == "claude":
-        from . import claude_provider as module
+        from . import claude_provider as module  # noqa: PLC0415 - lazy provider selection
 
         constructor = module.ClaudeProvider
     elif name == "codex":
-        from . import codex_provider as module
+        from . import codex_provider as module  # noqa: PLC0415 - lazy provider selection
 
         constructor = module.CodexProvider
     elif name == "agy":
-        from . import agy_provider as module
+        from . import agy_provider as module  # noqa: PLC0415 - lazy provider selection
 
         constructor = module.AgyProvider
     else:

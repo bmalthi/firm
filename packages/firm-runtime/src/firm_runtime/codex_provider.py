@@ -3,48 +3,50 @@
 from __future__ import annotations
 
 import json
-import math
 from collections import Counter
-from dataclasses import replace
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from firm_sandbox import Layout, RunSpec
+from firm_sandbox.strict_json import flag, json_objects, mapping, number, text
 
-from . import codex_auth, codex_launch, credential_mirror
+from . import codex_auth
 from .credential_store import access_credentials
+from .guest import codex_launch, credential_mirror, support_files
+from .guest.guest_support import (
+    codex_image_call_id,
+    codex_image_generation,
+    safe_call_id,
+    safe_limit_id,
+)
+from .prompt_assembly import summary_instructions
 from .provider_contract import (
     ErrorKind,
     ProviderError,
     ProviderResult,
-    ProviderSetupError,
     ProviderUsage,
     RoleLaunchRequest,
     SubscriptionObservation,
     SubscriptionWindow,
-    category_for_code,
-    reset_at,
-    retry_after_seconds,
+    model_name,
     safe_code,
-    summary_error,
     token_count,
     tool_name,
 )
-from .provider_definitions import PROVIDER_DEFINITIONS, resolve_model
 from .provider_support import (
-    activation_url,
+    adapter_settings,
     canonical_uuid,
-    render_invocation,
-    role_mcp_settings,
-    standing,
-    summary_instructions,
-    text_setting,
+    provider_error,
+    role_launch_inputs,
+    summary_output,
+    summary_settings,
+    with_launch_model,
 )
 from .summaries import SummaryLaunch, SummaryOutput, summary_role_id
 
 # Completed items that are work the role asked for, rather than its own prose or reasoning.
-TOOL_ITEMS = frozenset(
-    {"command_execution", "file_change", "image_generation", "mcp_tool_call", "web_search"}
+TOOL_ITEMS = (
+    "command_execution", "file_change", "image_generation", "mcp_tool_call", "web_search"
 )
 
 
@@ -59,45 +61,13 @@ class CodexProvider:
         model: str,
         effort: str,
         auth_file: Path,
-        executable: str | None = None,
     ) -> None:
-        try:
-            self.model = resolve_model("codex", text_setting(model, "model"))
-        except ValueError as exc:
-            raise ProviderSetupError(
-                category="config", code="invalid_model", message=str(exc)
-            ) from None
-        if effort not in PROVIDER_DEFINITIONS["codex"].supported_efforts:
-            raise ProviderSetupError(
-                category="config",
-                code="invalid_effort",
-                message=(
-                    "effort must be one of "
-                    + ", ".join(sorted(PROVIDER_DEFINITIONS["codex"].supported_efforts))
-                ),
-            )
-        self.effort = effort
-        if not isinstance(auth_file, Path):
-            raise TypeError("auth_file must be a Path")
-        self.auth_file = auth_file
-        if executable is None:
-            self.executable = None
-            return
-        try:
-            self.executable = text_setting(executable, "executable")
-        except ValueError as exc:
-            raise ProviderSetupError(
-                category="config", code="invalid_executable", message=str(exc)
-            ) from None
-        if not self.executable.startswith("/"):
-            raise ProviderSetupError(
-                category="config",
-                code="invalid_executable",
-                message="executable must be an absolute sandbox path",
-            )
+        self.model, self.effort, self.auth_file = adapter_settings(
+            "codex", model, effort, auth_file
+        )
 
     def _executable(self, layout: Layout) -> str:
-        return self.executable or f"{layout.tools}/codex"
+        return f"{layout.tools}/codex"
 
     def validate_credentials(self):
         codex_auth.validate_credentials(self.auth_file)
@@ -106,22 +76,17 @@ class CodexProvider:
         invocation = request.invocation
         role_id, run_id = request.role_id, request.run_id
         mcp_url, provider_session_id = request.mcp_url, request.provider_session_id
-        try:
-            offered_tools, mcp_timeout = role_mcp_settings(request)
-            runtime_session_id = canonical_uuid(invocation.session_id, "runtime session ID")
-            if provider_session_id is not None:
-                provider_session_id = canonical_uuid(
-                    provider_session_id, "Codex provider session ID"
-                )
-            if not isinstance(invocation.token, str) or not invocation.token:
-                raise ValueError("invocation token must be a non-empty string")
-            start_url = activation_url(mcp_url)
-            instructions = standing(invocation.context)
-            prompt = render_invocation(invocation, provider_session_id)
-        except ValueError as exc:
-            raise ProviderSetupError(
-                category="config", code="invalid_invocation", message=str(exc)
-            ) from None
+        (
+            offered_tools,
+            mcp_timeout,
+            runtime_session_id,
+            provider_session_id,
+            start_url,
+            instructions,
+            prompt,
+        ) = role_launch_inputs(
+            request, invocation, mcp_url, provider_session_id, "Codex provider session ID"
+        )
 
         config = [
             "-c",
@@ -144,6 +109,18 @@ class CodexProvider:
             "features.multi_agent=false",
             "-c",
             "agents.enabled=false",
+            # Host memories, plugins, skills and hooks would reach the role from outside
+            # its granted context, as they are kept out of summary turns.
+            "-c",
+            "features.memories=false",
+            "-c",
+            "features.plugins=false",
+            "-c",
+            "features.skill_search=false",
+            "-c",
+            "features.skip_host_skill_discovery=true",
+            "-c",
+            "features.hooks=false",
             "-c",
             f"model_reasoning_effort={json.dumps(self.effort)}",
             "-c",
@@ -195,6 +172,7 @@ class CodexProvider:
             },
             secrets={
                 "credential-mirror": Path(credential_mirror.__file__).read_bytes(),
+                **support_files(),
                 "activation-token": invocation.token.encode(),
                 "codex-auth": access_credentials("codex", codex_auth.read_auth(self.auth_file)),
                 "codex-launcher": launcher,
@@ -205,12 +183,7 @@ class CodexProvider:
         )
 
     def parse_result(self, logs: bytes | str, exit_code: int) -> ProviderResult:
-        result = parse_result(logs, exit_code)
-        if result.error is None:
-            return result
-        # Only this instance knows which configured model launched the run; a
-        # rejected-model failure is otherwise indistinguishable from any other.
-        return replace(result, error=replace(result.error, model=self.model))
+        return with_launch_model(parse_result(logs, exit_code), self.model)
 
     def parse_usage(self, logs: bytes | str) -> ProviderUsage | None:
         return parse_usage(logs)
@@ -225,28 +198,7 @@ class CodexProvider:
 
     def build_summary_spec(self, request: SummaryLaunch, layout: Layout) -> RunSpec:
         """Build a foreground summary run with no role authority or tools."""
-        if request.provider not in (None, self.name):
-            raise ProviderSetupError(
-                category="config", code="provider_mismatch", message="summary provider mismatch"
-            )
-        model = request.model or self.model
-        effort = request.effort or self.effort
-        if effort not in PROVIDER_DEFINITIONS["codex"].supported_efforts:
-            raise ProviderSetupError(
-                category="config", code="invalid_effort", message="invalid summary effort"
-            )
-        if not isinstance(request.start_url, str) or not request.start_url:
-            raise ProviderSetupError(
-                category="config",
-                code="summary_gate_missing",
-                message="summary gate URL is required",
-            )
-        if not isinstance(request.start_token, str) or not request.start_token:
-            raise ProviderSetupError(
-                category="config",
-                code="summary_gate_missing",
-                message="summary gate token is required",
-            )
+        model, effort = summary_settings(request, self.name, self.model, self.effort)
         command = [
             self._executable(layout),
             "--model",
@@ -316,6 +268,7 @@ class CodexProvider:
             },
             secrets={
                 "credential-mirror": Path(credential_mirror.__file__).read_bytes(),
+                **support_files(),
                 "codex-auth": access_credentials("codex", codex_auth.read_auth(self.auth_file)),
                 "codex-launcher": Path(codex_launch.__file__).read_bytes(),
                 "summary-token": request.start_token.encode(),
@@ -327,14 +280,7 @@ class CodexProvider:
 
     @staticmethod
     def parse_summary(logs: bytes | str, exit_code: int) -> SummaryOutput:
-        parsed = parse_result(logs, exit_code)
-        usage = parse_usage(logs)
-        return SummaryOutput(
-            parsed.final_text,
-            output_tokens=usage.output_tokens if usage else None,
-            usage=(usage.__dict__ if usage else None),
-            error=summary_error(parsed, exit_code),
-        )
+        return summary_output(parse_result(logs, exit_code), parse_usage(logs), exit_code)
 
 
 def _error(
@@ -350,69 +296,60 @@ def _error(
         "process_exit": "Codex exited before completing the turn",
         "invalid_output": "Codex did not produce a valid completed turn",
     }
-    category = "config" if kind == "launcher_setup" else category_for_code(code)
-    return ProviderError(
-        kind=kind,
-        category=category,
-        message=messages[kind],
-        exit_code=exit_code,
-        code=code,
-        retry_after_seconds=retry_after_seconds(*evidence),
-        reset_at=reset_at(*evidence),
-    )
+    return provider_error(messages, kind, exit_code, code, *evidence)
 
 
 def _event_code(event: dict) -> str | None:
-    candidates = [event.get("code"), event.get("error_code")]
-    detail = event.get("error")
-    if isinstance(detail, dict):
-        candidates.extend((detail.get("code"), detail.get("type")))
-    elif isinstance(detail, str):
-        candidates.append(detail)
+    detail = mapping(event, "error")
+    candidates = (
+        text(event, "code"),
+        text(event, "error_code"),
+        text(detail, "code"),
+        text(detail, "type"),
+        text(event, "error"),
+    )
     for value in candidates:
         if code := safe_code(value):
             return code
     return None
 
 
+_TERMINAL_AUTH_NOTICES = frozenset({"workspace routing discovery unauthorized (401)"})
+
+
+def _terminal_auth_code(event: dict | None) -> str | None:
+    """Recognize the CLI's own terminal login refusal, never ordinary role prose.
+
+    Codex reports a refused login as bare text with no code field, so the whole
+    message must equal a notice recorded from a real refused turn.
+    """
+    if text(event, "type") not in ("turn.failed", "error"):
+        return None
+    notice = text(mapping(event, "error"), "message") or text(event, "message")
+    return "unauthorized" if notice in _TERMINAL_AUTH_NOTICES else None
+
+
+def _telemetry(event: dict) -> bool:
+    return text(event, "type") == "firm.telemetry" and text(event, "provider") == "codex"
+
+
 def _usage_payload(event: dict) -> dict | None:
-    if event.get("type") == "firm.telemetry" and event.get("provider") == "codex":
-        value = event.get("usage")
-        return value if isinstance(value, dict) else None
-    if event.get("type") == "event_msg":
-        payload = event.get("payload")
-        if isinstance(payload, dict) and payload.get("type") == "token_count":
-            value = payload.get("info")
-            return value if isinstance(value, dict) else None
+    if _telemetry(event):
+        return mapping(event, "usage")
+    if text(event, "type") == "event_msg":
+        payload = mapping(event, "payload")
+        if text(payload, "type") == "token_count":
+            return mapping(payload, "info")
     return None
 
 
 def _image_generation_event(event: dict) -> tuple[bool, str | None]:
     """Return (True, call_id) when event records a Codex image generation call."""
-    event_type = event.get("type")
-    if (
-        event_type == "firm.telemetry"
-        and event.get("provider") == "codex"
-        and event.get("tool_call") == "image_generation"
-    ):
-        return True, codex_launch.safe_call_id(event.get("call_id"))
-    payload = event.get("payload")
-    if not isinstance(payload, dict):
-        return False, None
-    payload_type = payload.get("type")
-    is_response_img = event_type == "response_item" and (
-        payload_type == "image_generation_call"
-        or (
-            payload_type == "function_call"
-            and payload.get("name") in {"image_gen", "image_gen.generation"}
-        )
-    )
-    is_end_img = event_type == "event_msg" and payload_type == "image_generation_end"
-    if is_response_img or is_end_img:
-        call_id = codex_launch.safe_call_id(payload.get("call_id")) or codex_launch.safe_call_id(
-            payload.get("id")
-        )
-        return True, call_id
+    if _telemetry(event) and text(event, "tool_call") == "image_generation":
+        return True, safe_call_id(text(event, "call_id"))
+    payload = mapping(event, "payload")
+    if payload is not None and codex_image_generation(text(event, "type"), payload):
+        return True, codex_image_call_id(payload)
     return False, None
 
 
@@ -423,18 +360,9 @@ def parse_tool_calls(logs: bytes | str) -> dict[str, int]:
     ``command_execution``; only MCP calls carry the ``mcp__server__tool`` name a Claude
     period would show. Items are deduplicated by their own identifier where one is given.
     """
-    raw = logs.decode(errors="replace") if isinstance(logs, bytes) else logs
-    if not isinstance(raw, str):
-        raise TypeError("logs must be bytes or str")
     tally: Counter[str] = Counter()
     seen: set[str] = set()
-    for line in raw.splitlines():
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
+    for _, event in json_objects(logs):
         is_image_gen, call_id = _image_generation_event(event)
         if is_image_gen:
             if call_id is not None:
@@ -443,29 +371,27 @@ def parse_tool_calls(logs: bytes | str) -> dict[str, int]:
                 seen.add(call_id)
             tally["image_generation"] += 1
             continue
-        if event.get("type") != "item.completed":
+        if text(event, "type") != "item.completed":
             continue
-        item = event.get("item")
-        if not isinstance(item, dict) or item.get("type") not in TOOL_ITEMS:
+        item = mapping(event, "item")
+        item_type = text(item, "type")
+        if item_type not in TOOL_ITEMS:
             continue
-        identifier = item.get("id")
-        if isinstance(identifier, str):
+        identifier = text(item, "id")
+        if identifier is not None:
             if identifier in seen:
                 continue
             seen.add(identifier)
-        if item.get("type") == "mcp_tool_call":
-            server, tool = tool_name(item.get("server")), tool_name(item.get("tool"))
+        if item_type == "mcp_tool_call":
+            server, tool = tool_name(text(item, "server")), tool_name(text(item, "tool"))
             tally[f"mcp__{server}__{tool}"] += 1
         else:
-            tally[tool_name(item.get("type"))] += 1
+            tally[tool_name(item_type)] += 1
     return dict(tally)
 
 
 def parse_usage(logs: bytes | str) -> ProviderUsage | None:
     """Separate current-context facts from activation and session cumulative usage."""
-    raw = logs.decode(errors="replace") if isinstance(logs, bytes) else logs
-    if not isinstance(raw, str):
-        raise TypeError("logs must be bytes or str")
     current = window = None
     high_water = None
     session = {
@@ -482,68 +408,50 @@ def parse_usage(logs: bytes | str) -> ProviderUsage | None:
     rollout_observed = False
     observed = False
     resolved_model = None
-    for line in raw.splitlines():
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        if event.get("type") == "firm.telemetry" and event.get("provider") == "codex":
+    for _, event in json_objects(logs):
+        event_type = text(event, "type")
+        payload_type = text(mapping(event, "payload"), "type")
+        if _telemetry(event):
             if "model" in event or "native_compaction" in event or "usage" in event:
                 rollout_observed = True
-            model = event.get("model")
-            if isinstance(model, str) and model.strip():
+            if model := model_name(text(event, "model")):
                 resolved_model = model
                 observed = True
-            if event.get("native_compaction") is True:
+            if flag(event, "native_compaction") is True:
                 compactions += 1
                 current = None
                 observed = True
-        elif event.get("type") == "turn_context":
-            payload = event.get("payload")
-            model = payload.get("model") if isinstance(payload, dict) else None
-            if isinstance(model, str) and model.strip():
+        elif event_type == "turn_context":
+            if model := model_name(text(mapping(event, "payload"), "model")):
                 resolved_model = model
                 rollout_observed = observed = True
-        elif event.get("type") == "event_msg":
-            payload = event.get("payload")
-            if isinstance(payload, dict) and payload.get("type") in {
-                "token_count",
-                "context_compacted",
-            }:
-                rollout_observed = True
-                if payload.get("type") == "context_compacted":
-                    compactions += 1
-                    current = None
-                    observed = True
+        elif event_type == "event_msg" and payload_type in ("token_count", "context_compacted"):
+            rollout_observed = True
+            if payload_type == "context_compacted":
+                compactions += 1
+                current = None
+                observed = True
         info = _usage_payload(event)
-        if info is not None:
-            last = info.get("last_token_usage")
-            total = info.get("total_token_usage")
-            if isinstance(last, dict):
-                value = token_count(last, "total_tokens")
+        value = token_count(mapping(info, "last_token_usage"), "total_tokens")
+        if value is not None:
+            current = value
+            high_water = max(high_water or 0, value)
+            observed = True
+        if native_window := token_count(info, "model_context_window"):
+            window = native_window
+        total = mapping(info, "total_token_usage")
+        for key in session:
+            value = token_count(total, key)
+            if value is not None:
+                session[key] = max(session[key] or 0, value)
+                observed = True
+        if event_type == "turn.completed":
+            turn = mapping(event, "usage")
+            for key in activation:
+                value = token_count(turn, key)
                 if value is not None:
-                    current = value
-                    high_water = max(high_water or 0, value)
+                    activation[key] = max(activation[key] or 0, value)
                     observed = True
-            native_window = token_count(info, "model_context_window")
-            if native_window is not None and native_window > 0:
-                window = native_window
-            if isinstance(total, dict):
-                for key in session:
-                    value = token_count(total, key)
-                    if value is not None:
-                        session[key] = max(session[key] or 0, value)
-                        observed = True
-        if event.get("type") == "turn.completed":
-            turn = event.get("usage")
-            if isinstance(turn, dict):
-                for key in activation:
-                    value = token_count(turn, key)
-                    if value is not None:
-                        activation[key] = max(activation[key] or 0, value)
-                        observed = True
     if not observed:
         return None
     return ProviderUsage(
@@ -566,52 +474,30 @@ def parse_usage(logs: bytes | str) -> ProviderUsage | None:
 
 def parse_subscription(logs: bytes | str) -> SubscriptionObservation | None:
     """Read Codex's optional rollout rate_limits attached to token_count events."""
-    raw = logs.decode(errors="replace") if isinstance(logs, bytes) else logs
-    if not isinstance(raw, str):
-        raise TypeError("logs must be bytes or str")
     latest = None
-    for index, line in enumerate(raw.splitlines()):
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
+    for index, event in json_objects(logs):
+        if not _telemetry(event):
             continue
-        if not isinstance(event, dict) or event.get("type") != "firm.telemetry":
-            continue
-        if event.get("provider") != "codex":
-            continue
-        limits = event.get("rate_limits")
-        if not isinstance(limits, dict):
-            if isinstance(event.get("usage"), dict):
+        limits = mapping(event, "rate_limits")
+        if limits is None:
+            if mapping(event, "usage") is not None:
                 latest = SubscriptionObservation(event_id=f"line:{index}", windows=())
             continue
-        limit_id = limits.get("limit_id")
-        if isinstance(limit_id, str) and limit_id:
-            bucket = "".join(
-                char.lower() if char.isascii() and char.isalnum() else "_"
-                for char in limit_id
-            ).strip("_")[:24]
-            if not bucket:
-                bucket = "unknown"
-        else:
-            bucket = "unknown"
+        limit_id = text(limits, "limit_id")
+        bucket = "".join(
+            char.lower() if char.isascii() and char.isalnum() else "_"
+            for char in limit_id or ""
+        ).strip("_")[:24] or "unknown"
         windows: list[SubscriptionWindow] = []
         for slot in ("primary", "secondary"):
-            value = limits.get(slot)
-            if not isinstance(value, dict):
-                continue
-            used, reset = value.get("used_percent"), value.get("resets_at")
-            if type(used) not in (int, float) or type(reset) not in (int, float):
-                continue
-            try:
-                used, reset = float(used), float(reset)
-            except OverflowError:
-                continue
-            if not math.isfinite(used) or used < 0 or not math.isfinite(reset) or reset <= 0:
+            value = mapping(limits, slot)
+            used, reset = number(value, "used_percent"), number(value, "resets_at")
+            if used is None or used < 0 or reset is None or reset <= 0:
                 continue
             windows.append(
                 {
                     "window": f"{bucket}_{slot}",
-                    "limit_id": limit_id if isinstance(limit_id, str) else None,
+                    "limit_id": safe_limit_id(limit_id),
                     "used_percent": used,
                     "resets_at": reset,
                 }
@@ -622,12 +508,6 @@ def parse_subscription(logs: bytes | str) -> SubscriptionObservation | None:
 
 def parse_result(logs: bytes | str, exit_code: int) -> ProviderResult:
     """Extract safe terminal evidence without copying arbitrary provider text."""
-    if isinstance(logs, bytes):
-        raw = logs.decode(errors="replace")
-    elif isinstance(logs, str):
-        raw = logs
-    else:
-        raise TypeError("logs must be bytes or str")
     if isinstance(exit_code, bool) or not isinstance(exit_code, int):
         raise TypeError("exit_code must be an integer")
 
@@ -638,24 +518,19 @@ def parse_result(logs: bytes | str, exit_code: int) -> ProviderResult:
     completed = False
     turn_failed = False
     failed_event = None
+    turn_failed_event = None
     native_failure = None
     launcher_failure = None
-    for line in raw.splitlines():
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        event_type = event.get("type")
+    for _, event in json_objects(logs):
+        event_type = text(event, "type")
         if event_type == "firm.launch_failed":
-            kind = event.get("kind")
-            if kind in {"activation_gate", "launcher_setup"}:
+            kind = text(event, "kind")
+            if kind in ("activation_gate", "launcher_setup"):
                 launcher_failure = (kind, _event_code(event))
         elif event_type == "thread.started":
-            candidate = event.get("thread_id") or event.get("session_id")
+            key = "thread_id" if event.get("thread_id") else "session_id"
             try:
-                candidate = canonical_uuid(candidate, "Codex provider session ID")
+                candidate = canonical_uuid(text(event, key), "Codex provider session ID")
             except ValueError:
                 invalid_session = True
             else:
@@ -663,11 +538,11 @@ def parse_result(logs: bytes | str, exit_code: int) -> ProviderResult:
                     invalid_session = True
                 session_id = candidate
         elif event_type == "item.completed":
-            item = event.get("item")
-            if isinstance(item, dict) and item.get("type") == "agent_message":
-                text = item.get("text")
-                if isinstance(text, str):
-                    final_text = text
+            item = mapping(event, "item")
+            if text(item, "type") == "agent_message":
+                message = text(item, "text")
+                if message is not None:
+                    final_text = message
                 else:
                     invalid_message = True
         elif event_type == "turn.completed":
@@ -675,30 +550,29 @@ def parse_result(logs: bytes | str, exit_code: int) -> ProviderResult:
         elif event_type == "turn.failed":
             turn_failed = True
             failed_event = event
+            turn_failed_event = event
         elif event_type == "error":
             native_failure = event
 
     if launcher_failure is not None:
         kind, code = launcher_failure
-        return ProviderResult(session_id, False, None, _error(kind, exit_code, code))
+        return ProviderResult(
+            None if invalid_session else session_id, False, None, _error(kind, exit_code, code)
+        )
     if turn_failed or (native_failure is not None and not completed):
         if failed_event is None or _event_code(failed_event) is None:
             failed_event = native_failure or failed_event
         assert failed_event is not None
-        detail = failed_event.get("error")
-        evidence = [failed_event]
-        if isinstance(detail, dict):
-            evidence.insert(0, detail)
+        detail = mapping(failed_event, "error")
+        evidence = [failed_event] if detail is None else [detail, failed_event]
+        code = _event_code(failed_event)
+        if code is None:
+            code = _terminal_auth_code(turn_failed_event) or _terminal_auth_code(native_failure)
         return ProviderResult(
             None if invalid_session else session_id,
             False,
             None,
-            _error(
-                "turn_failed",
-                exit_code,
-                _event_code(failed_event),
-                *evidence,
-            ),
+            _error("turn_failed", exit_code, code, *evidence),
         )
     if invalid_session or session_id is None:
         return ProviderResult(
@@ -708,4 +582,4 @@ def parse_result(logs: bytes | str, exit_code: int) -> ProviderResult:
         return ProviderResult(session_id, False, None, _error("process_exit", exit_code))
     if not completed or invalid_message:
         return ProviderResult(session_id, False, None, _error("invalid_output", exit_code))
-    return ProviderResult(session_id, True, final_text, None, parse_usage(raw))
+    return ProviderResult(session_id, True, final_text, None, parse_usage(logs))

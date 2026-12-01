@@ -51,7 +51,7 @@ def test_station_info_refuses_an_unexpected_identity(account, monkeypatch, fault
 
 
 STATION_OPERATIONS = [
-    "station-account", "station-status", "station-baseline", "station-sweep", "station-verify",
+    "station-account", "station-baseline", "station-sweep", "station-verify",
     "station-kill-sessions", "station-key-install", "station-key-remove", "station-mount",
     "station-reclaim", "station-unmount", "station-command-log", "station-keep-awake",
     "station-awake-status", "station-session-ensure", "station-session-reset",
@@ -106,14 +106,14 @@ def test_station_locks_share_the_machine_but_exclude_the_same_station(tmp_path, 
     monkeypatch.setattr(guest, "LOCK_WAIT", 0.2)  # a held lock is waited for, then refused
     with guest.lock(1):
         with guest.lock(2):
-            with pytest.raises(RuntimeError, match="busy with another operation"):
+            with pytest.raises(guest.Busy, match="busy with another operation"):
                 with guest.lock():
                     pytest.fail("machine mutation entered")
-        with pytest.raises(RuntimeError, match="busy with another operation"):
+        with pytest.raises(guest.Busy, match="busy with another operation"):
             with guest.lock(1):
                 pytest.fail("second station operation entered")
     with guest.lock():
-        with pytest.raises(RuntimeError, match="busy with another operation"):
+        with pytest.raises(guest.Busy, match="busy with another operation"):
             with guest.lock(2):
                 pytest.fail("station entered during machine mutation")
     with guest.lock(1):
@@ -132,7 +132,7 @@ def test_dispatch_takes_station_or_machine_lock_and_sample_takes_none(monkeypatc
     monkeypatch.setattr(guest, "station_operation", lambda operation, request: {"station": 2})
     monkeypatch.setattr(guest, "keep_awake", lambda: {"configured": True})
     monkeypatch.setattr(guest, "sample", lambda: {"sampled": True})
-    assert guest.dispatch({"operation": "station-status", "station": 2}) == {"station": 2}
+    assert guest.dispatch({"operation": "station-account", "station": 2}) == {"station": 2}
     assert guest.dispatch({"operation": "keep-awake"}) == {"configured": True}
     assert guest.dispatch({"operation": "sample"}) == {"sampled": True}
     assert entered == [2, None]
@@ -206,7 +206,7 @@ def test_screen_sharing_refuses_unscoped_access_or_an_untrusted_listener(
             gr_gid=700, gr_mem=["firmvm"],
         ))
         monkeypatch.setattr(guest.os, "getgrouplist", lambda user, gid: [20, 700])
-    with pytest.raises(RuntimeError):
+    with pytest.raises(guest.Refused):
         guest.screen_sharing_ready(time.monotonic() + 5)
 
 
@@ -284,7 +284,7 @@ def test_password_verdict_stays_inside_the_login_deadline(account, monkeypatch):
     timeouts = []
     monkeypatch.setattr(guest, "station_password", lambda info: "private-password")
     monkeypatch.setattr(guest, "run_with_passwords",
-                        lambda argv, passwords, enter, timeout: timeouts.append(timeout)
+                        lambda argv, passwords, user=None, *, timeout: timeouts.append(timeout)
                         or (0, ""))
     assert guest.password_verdict(account, time.monotonic() - 1) == "unknown"
     assert timeouts == []
@@ -384,7 +384,7 @@ def test_session_reset_refuses_a_station_with_a_lease_key(account, tmp_path, mon
     monkeypatch.setattr(guest, "LEASE_KEYS", tmp_path)
     (tmp_path / account["user"]).write_text("key")
     monkeypatch.setattr(guest, "station_kill_sessions", lambda *a: pytest.fail("touched lease"))
-    with pytest.raises(RuntimeError, match="Remove the station lease key"):
+    with pytest.raises(guest.Refused, match="Remove the station lease key"):
         guest.station_session_reset(account)
 
 
@@ -436,14 +436,14 @@ def test_session_reset_requires_ssh_sessions_and_mount_to_end(
     monkeypatch.setattr(guest, "unmount_drive", lambda info: None)
     monkeypatch.setattr(guest, "station_drive_mounted", lambda info: mounted)
     monkeypatch.setattr(guest, "deadline_command", lambda *a, **k: pytest.fail("ended GUI anyway"))
-    with pytest.raises(RuntimeError, match="did not end" if remaining else "did not unmount"):
+    with pytest.raises(guest.Refused, match="did not end" if remaining else "did not unmount"):
         guest.station_session_reset(account)
 
 
 def test_screen_sharing_refuses_control_primary_group_membership(sharing, monkeypatch):
     monkeypatch.setattr(guest.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=501, pw_gid=700))
     monkeypatch.setattr(guest.os, "getgrouplist", lambda user, gid: [gid])
-    with pytest.raises(RuntimeError, match="control account must not belong"):
+    with pytest.raises(guest.Refused, match="control account must not belong"):
         guest.screen_sharing_ready(time.monotonic() + 5)
 
 
@@ -454,7 +454,7 @@ def test_session_ready_requires_the_vm_session_contract(account, field, value):
     assert guest.session_ready(account, state) is False
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS access control lists")
+@pytest.mark.darwin  # macOS access control lists
 def test_a_credential_file_with_an_access_control_list_is_refused(tmp_path, monkeypatch):
     # Mode 0600 says nothing about an ACL entry that lets another account read the file.
     path = tmp_path / "password"
@@ -478,7 +478,7 @@ def test_keep_awake_turns_the_lock_off_wherever_the_session_is(account, monkeypa
     prompts = []
     monkeypatch.setattr(guest, "station_password", lambda info: "synthetic-secret")
     monkeypatch.setattr(guest, "run_with_passwords",
-                        lambda argv, secrets, enter, timeout: prompts.append((argv, secrets))
+                        lambda argv, secrets, user=None, *, timeout: prompts.append((argv, secrets))
                         or (0, ""))
     monkeypatch.setattr(guest, "deadline_command", lambda argv, **kw: None)
     monkeypatch.setattr(guest, "station_awake_status", lambda info: {"checked": True})
@@ -505,7 +505,7 @@ def station_password(account, tmp_path, monkeypatch):
     record = SimpleNamespace(info={**account, "password": path}, path=path, kcpassword=kcpassword,
                              actual="a" * 48, change=True, automatic_login="firmvm", prompts=[])
 
-    def prompted(argv, secrets, enter, timeout):
+    def prompted(argv, secrets, user=None, *, timeout):
         record.prompts.append((argv, secrets))
         if "-authonly" in argv:
             return (0 if secrets == [record.actual] else 10), ""

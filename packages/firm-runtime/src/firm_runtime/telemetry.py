@@ -17,54 +17,6 @@ DEFAULT_ADVISORY_FRACTION = 0.60
 DEFAULT_HANDOFF_RESERVE = 10_000
 CONTEXT_POLICY_KEYS = frozenset({"context_window", "context_advisory_fraction", "handoff_reserve"})
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS context_sessions (
-    session_id TEXT PRIMARY KEY,
-    employee_id TEXT NOT NULL REFERENCES roles(employee_id),
-    execution_profile TEXT NOT NULL,
-    provider TEXT,
-    soft_context_window INTEGER,
-    advisory_fraction REAL NOT NULL,
-    handoff_reserve INTEGER NOT NULL,
-    current_context_tokens INTEGER,
-    high_water_context_tokens INTEGER,
-    provider_context_window INTEGER,
-    cumulative_input_tokens INTEGER,
-    cumulative_cached_input_tokens INTEGER,
-    cumulative_output_tokens INTEGER,
-    cumulative_reasoning_output_tokens INTEGER,
-    native_compactions INTEGER,
-    observed_at REAL,
-    source TEXT
-);
-CREATE INDEX IF NOT EXISTS context_sessions_by_employee
-    ON context_sessions(employee_id, observed_at);
-CREATE TABLE IF NOT EXISTS activation_usage (
-    activation_id TEXT PRIMARY KEY REFERENCES activations(activation_id),
-    session_id TEXT NOT NULL,
-    employee_id TEXT NOT NULL,
-    current_context_tokens INTEGER,
-    high_water_context_tokens INTEGER,
-    provider_context_window INTEGER,
-    input_tokens INTEGER,
-    cached_input_tokens INTEGER,
-    output_tokens INTEGER,
-    reasoning_output_tokens INTEGER,
-    native_compactions INTEGER,
-    observed_at REAL NOT NULL,
-    source TEXT NOT NULL,
-    resolved_model TEXT,
-    last_presented_context_tokens INTEGER,
-    last_presented_at REAL
-);
-CREATE TABLE IF NOT EXISTS activation_tool_calls (
-    activation_id TEXT NOT NULL REFERENCES activations(activation_id),
-    tool TEXT NOT NULL,
-    calls INTEGER NOT NULL,
-    PRIMARY KEY(activation_id, tool)
-);
-"""
-
 
 def validate_context_policy(profile: dict, name: str) -> None:
     definition = PROVIDER_DEFINITIONS.get(profile.get("provider"))
@@ -99,6 +51,29 @@ def handoff_checklist() -> str:
     return prompt("context-handoff.md")
 
 
+def classify_context_pressure(tokens: int | None, session) -> tuple[str, int | None, int | None]:
+    """``(level, window, handoff_at)`` for ``tokens`` under one context session's policy.
+
+    The window is the configured soft window, else the provider's reported one; the
+    level is ``unknown`` without a window or a measurement.
+    """
+    if session is None:
+        return "unknown", None, None
+    window = session["soft_context_window"] or session["provider_context_window"]
+    if window is None:
+        return "unknown", None, None
+    gate = max(0, window - session["handoff_reserve"])
+    if tokens is None:
+        return "unknown", window, gate
+    if tokens >= gate:
+        level = "handoff_required"
+    elif tokens >= math.ceil(window * session["advisory_fraction"]):
+        level = "advisory"
+    else:
+        level = "normal"
+    return level, window, gate
+
+
 def _maximum(old: int | None, new: int | None) -> int | None:
     if old is None:
         return new
@@ -113,6 +88,116 @@ def _delta(old: int | None, new: int | None) -> int:
     return max(0, new - (old or 0))
 
 
+# The activation_usage columns a repeated report must match to be a no-op.
+_COMPARABLE_USAGE = (
+    "current_context_tokens",
+    "high_water_context_tokens",
+    "provider_context_window",
+    "input_tokens",
+    "cached_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+    "native_compactions",
+    "source",
+    "resolved_model",
+)
+
+
+def _session_unchanged(session, usage: ProviderUsage) -> bool:
+    """Whether every session total the provider reported is already recorded."""
+    return all(
+        provided is None or session[column] is not None and provided <= session[column]
+        for column, provided in (
+            ("cumulative_input_tokens", usage.session_input_tokens),
+            ("cumulative_cached_input_tokens", usage.session_cached_input_tokens),
+            ("cumulative_output_tokens", usage.session_output_tokens),
+            ("cumulative_reasoning_output_tokens", usage.session_reasoning_output_tokens),
+        )
+    )
+
+
+def _upsert_activation_usage(db, activation_id, activation, usage, now, resolved_model) -> None:
+    """Write the activation's latest usage report over any earlier one."""
+    db.execute(
+        "INSERT INTO activation_usage(activation_id,session_id,employee_id,"
+        "current_context_tokens,high_water_context_tokens,provider_context_window,"
+        "input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,"
+        "native_compactions,observed_at,source,resolved_model) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(activation_id) DO UPDATE SET "
+        "current_context_tokens=excluded.current_context_tokens,"
+        "high_water_context_tokens=excluded.high_water_context_tokens,"
+        "provider_context_window=excluded.provider_context_window,"
+        "input_tokens=excluded.input_tokens,cached_input_tokens=excluded.cached_input_tokens,"
+        "output_tokens=excluded.output_tokens,"
+        "reasoning_output_tokens=excluded.reasoning_output_tokens,"
+        "native_compactions=excluded.native_compactions,observed_at=excluded.observed_at,"
+        "source=excluded.source,resolved_model=excluded.resolved_model",
+        (
+            activation_id,
+            activation["session_id"],
+            activation["employee_id"],
+            usage.current_context_tokens,
+            usage.high_water_context_tokens,
+            usage.provider_context_window,
+            usage.input_tokens,
+            usage.cached_input_tokens,
+            usage.output_tokens,
+            usage.reasoning_output_tokens,
+            usage.native_compactions,
+            now,
+            usage.source,
+            resolved_model,
+        ),
+    )
+
+
+def _session_counters(session, old, usage: ProviderUsage) -> tuple[list, int | None]:
+    """The session's new cumulative token totals and native compaction count.
+
+    A total the provider reports wins if higher; otherwise the activation's growth
+    since its previous report is added.
+    """
+    explicit = (
+        usage.session_input_tokens,
+        usage.session_cached_input_tokens,
+        usage.session_output_tokens,
+        usage.session_reasoning_output_tokens,
+    )
+    activation_fields = (
+        usage.input_tokens,
+        usage.cached_input_tokens,
+        usage.output_tokens,
+        usage.reasoning_output_tokens,
+    )
+    cumulative = []
+    for column, provided, activation_value in zip(
+        (
+            "cumulative_input_tokens",
+            "cumulative_cached_input_tokens",
+            "cumulative_output_tokens",
+            "cumulative_reasoning_output_tokens",
+        ),
+        explicit,
+        activation_fields,
+        strict=True,
+    ):
+        if provided is not None:
+            cumulative.append(_maximum(session[column], provided))
+        elif activation_value is None:
+            cumulative.append(session[column])
+        else:
+            old_value = old[column.removeprefix("cumulative_")] if old else None
+            cumulative.append((session[column] or 0) + _delta(old_value, activation_value))
+    compactions = session["native_compactions"]
+    if usage.native_compactions is not None:
+        compactions = (compactions or 0) + _delta(
+            old["native_compactions"] if old else None,
+            usage.native_compactions,
+        )
+    return cumulative, compactions
+
+
 class ContextTelemetry:
     def __init__(self, runtime):
         self.runtime, self.store = runtime, runtime.store
@@ -125,7 +210,7 @@ class ContextTelemetry:
             provider = binding["provider"]
         else:
             profile_name = role["execution_profile"]
-            profile = self.runtime.accounts.config(db)["profiles"][profile_name]
+            profile = self.runtime.store.config(db)["profiles"][profile_name]
             provider = profile.get("provider")
         window, fraction, reserve = context_policy(profile)
         db.execute(
@@ -135,9 +220,22 @@ class ContextTelemetry:
         )
 
     def refresh_policies(self, db, config: dict) -> int:
-        """Apply policy-only corrections to matching retained profile bindings."""
+        """Apply policy-only corrections to retained sessions of an unchanged identity.
+
+        An account-routed session keeps its captured settings in ``execution_bindings``;
+        a direct-mode session has none and follows its role's profile in the config.
+        """
         changed = 0
         rows = list(db.execute("SELECT * FROM execution_bindings"))
+        direct = list(db.execute(
+            "SELECT c.session_id,c.execution_profile,c.provider FROM context_sessions c "
+            "JOIN roles r ON r.session_id=c.session_id WHERE NOT EXISTS("
+            "SELECT 1 FROM execution_bindings b WHERE b.session_id=c.session_id)"
+        ))
+        for row in direct:
+            current = config["profiles"].get(row["execution_profile"])
+            if current is not None and current.get("provider") == row["provider"]:
+                changed += self._refresh_session(db, row["session_id"], current)
         for row in rows:
             current = config["profiles"].get(row["profile"])
             if current is None:
@@ -157,19 +255,20 @@ class ContextTelemetry:
                     "UPDATE execution_bindings SET settings_json=? WHERE session_id=?",
                     (encoded(revised), row["session_id"]),
                 )
-            window, fraction, reserve = context_policy(revised)
-            result = db.execute(
-                "UPDATE context_sessions SET soft_context_window=?,advisory_fraction=?,"
-                "handoff_reserve=? WHERE session_id=? AND (soft_context_window IS NOT ? "
-                "OR advisory_fraction!=? OR handoff_reserve!=?)",
-                (window, fraction, reserve, row["session_id"], window, fraction, reserve),
-            )
-            changed += result.rowcount
-            if result.rowcount:
-                analysis_history.context_observed(
-                    db, self.store.clock(), row["session_id"], "policy"
-                )
+            changed += self._refresh_session(db, row["session_id"], revised)
         return changed
+
+    def _refresh_session(self, db, session_id: str, profile: dict) -> int:
+        window, fraction, reserve = context_policy(profile)
+        result = db.execute(
+            "UPDATE context_sessions SET soft_context_window=?,advisory_fraction=?,"
+            "handoff_reserve=? WHERE session_id=? AND (soft_context_window IS NOT ? "
+            "OR advisory_fraction!=? OR handoff_reserve!=?)",
+            (window, fraction, reserve, session_id, window, fraction, reserve),
+        )
+        if result.rowcount:
+            analysis_history.context_observed(db, self.store.clock(), session_id, "policy")
+        return result.rowcount
 
     def record(
         self, activation_id: str, usage: ProviderUsage | None, *, historical: bool = False,
@@ -178,7 +277,7 @@ class ContextTelemetry:
         if usage is not None and not isinstance(usage, ProviderUsage):
             raise TypeError("usage must be ProviderUsage")
         with self.store.transaction() as db:
-            activation = self.runtime._activation(db, activation_id)
+            activation = self.runtime.activation(db, activation_id)
             if not historical and activation["state"] not in {"admitted", "running"}:
                 return False
             if usage is None:
@@ -196,105 +295,20 @@ class ContextTelemetry:
             values = asdict(usage)
             if values["resolved_model"] is None and old is not None:
                 values["resolved_model"] = old["resolved_model"]
-            comparable = (
-                "current_context_tokens",
-                "high_water_context_tokens",
-                "provider_context_window",
-                "input_tokens",
-                "cached_input_tokens",
-                "output_tokens",
-                "reasoning_output_tokens",
-                "native_compactions",
-                "source",
-                "resolved_model",
-            )
-            session_unchanged = historical or all(
-                provided is None or session[column] is not None and provided <= session[column]
-                for column, provided in (
-                    ("cumulative_input_tokens", usage.session_input_tokens),
-                    ("cumulative_cached_input_tokens", usage.session_cached_input_tokens),
-                    ("cumulative_output_tokens", usage.session_output_tokens),
-                    ("cumulative_reasoning_output_tokens", usage.session_reasoning_output_tokens),
-                )
-            )
+            session_unchanged = historical or _session_unchanged(session, usage)
             if (
                 old is not None
-                and all(old[key] == values[key] for key in comparable)
+                and all(old[key] == values[key] for key in _COMPARABLE_USAGE)
                 and session_unchanged
             ):
                 return False
             now = (activation["finished_at"] if historical else None) or self.store.clock()
-            db.execute(
-                "INSERT INTO activation_usage(activation_id,session_id,employee_id,"
-                "current_context_tokens,high_water_context_tokens,provider_context_window,"
-                "input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,"
-                "native_compactions,observed_at,source,resolved_model) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(activation_id) DO UPDATE SET "
-                "current_context_tokens=excluded.current_context_tokens,"
-                "high_water_context_tokens=excluded.high_water_context_tokens,"
-                "provider_context_window=excluded.provider_context_window,"
-                "input_tokens=excluded.input_tokens,cached_input_tokens=excluded.cached_input_tokens,"
-                "output_tokens=excluded.output_tokens,"
-                "reasoning_output_tokens=excluded.reasoning_output_tokens,"
-                "native_compactions=excluded.native_compactions,observed_at=excluded.observed_at,"
-                "source=excluded.source,resolved_model=excluded.resolved_model",
-                (
-                    activation_id,
-                    activation["session_id"],
-                    activation["employee_id"],
-                    usage.current_context_tokens,
-                    usage.high_water_context_tokens,
-                    usage.provider_context_window,
-                    usage.input_tokens,
-                    usage.cached_input_tokens,
-                    usage.output_tokens,
-                    usage.reasoning_output_tokens,
-                    usage.native_compactions,
-                    now,
-                    usage.source,
-                    values["resolved_model"],
-                ),
+            _upsert_activation_usage(
+                db, activation_id, activation, usage, now, values["resolved_model"]
             )
             if historical:
                 return True
-            explicit = (
-                usage.session_input_tokens,
-                usage.session_cached_input_tokens,
-                usage.session_output_tokens,
-                usage.session_reasoning_output_tokens,
-            )
-            activation_fields = (
-                usage.input_tokens,
-                usage.cached_input_tokens,
-                usage.output_tokens,
-                usage.reasoning_output_tokens,
-            )
-            cumulative = []
-            for column, provided, activation_value in zip(
-                (
-                    "cumulative_input_tokens",
-                    "cumulative_cached_input_tokens",
-                    "cumulative_output_tokens",
-                    "cumulative_reasoning_output_tokens",
-                ),
-                explicit,
-                activation_fields,
-                strict=True,
-            ):
-                if provided is not None:
-                    cumulative.append(_maximum(session[column], provided))
-                elif activation_value is None:
-                    cumulative.append(session[column])
-                else:
-                    old_value = old[column.removeprefix("cumulative_")] if old else None
-                    cumulative.append((session[column] or 0) + _delta(old_value, activation_value))
-            compactions = session["native_compactions"]
-            if usage.native_compactions is not None:
-                compactions = (compactions or 0) + _delta(
-                    old["native_compactions"] if old else None,
-                    usage.native_compactions,
-                )
+            cumulative, compactions = _session_counters(session, old, usage)
             db.execute(
                 "UPDATE context_sessions SET current_context_tokens=?,"
                 "high_water_context_tokens=?,provider_context_window=COALESCE(?,provider_context_window),"
@@ -336,7 +350,7 @@ class ContextTelemetry:
 
     def gate_read(self, activation_id: str) -> bool:
         with self.store.read() as db:
-            activation = self.runtime._activation(db, activation_id)
+            activation = self.runtime.activation(db, activation_id)
             pressure = self._pressure(db, activation)
             return pressure is not None and pressure["level"] == "handoff_required"
 
@@ -377,19 +391,10 @@ class ContextTelemetry:
         ).fetchone()
         if usage is None or session is None or usage["current_context_tokens"] is None:
             return None
-        window = session["soft_context_window"] or session["provider_context_window"]
+        current = usage["current_context_tokens"]
+        level, window, gate = classify_context_pressure(current, session)
         if window is None:
             return None
-        current = usage["current_context_tokens"]
-        gate = max(0, window - session["handoff_reserve"])
-        advisory = math.ceil(window * session["advisory_fraction"])
-        level = (
-            "handoff_required"
-            if current >= gate
-            else "advisory"
-            if current >= advisory
-            else "normal"
-        )
         waiting = db.execute(
             "SELECT COUNT(*) FROM message_deliveries WHERE employee_id=? AND disposition='pending'",
             (activation["employee_id"],),

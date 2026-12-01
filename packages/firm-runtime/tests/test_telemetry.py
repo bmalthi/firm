@@ -304,6 +304,27 @@ def test_retained_session_policy_correction_keeps_execution_identity(tmp_path):
     )
 
 
+def test_direct_mode_session_policy_follows_its_profile_correction(tmp_path):
+    runtime = make_runtime(tmp_path)
+    invocation = start(runtime)
+    with runtime.store.read() as db:
+        assert runtime.accounts.binding(db, invocation.session_id) is None
+        config = json.loads(runtime.store.firm(db)["config_json"])
+    config["profiles"]["default"].update(
+        context_window=20_000, context_advisory_fraction=0.7, handoff_reserve=2_000
+    )
+    result = runtime.owner.configure(OWNER, config)
+    assert result["retained_context_policies_updated"] == 1
+    with runtime.store.read() as db:
+        policy = db.execute(
+            "SELECT soft_context_window,advisory_fraction,handoff_reserve FROM context_sessions "
+            "WHERE session_id=?", (invocation.session_id,)
+        ).fetchone()
+    assert tuple(policy) == (20_000, 0.7, 2_000)
+    runtime.record_usage(invocation.activation_id, usage(13_000))
+    assert runtime.tools(invocation.token).peek()["context_pressure"]["level"] == "normal"
+
+
 @pytest.mark.parametrize("projected", [False, True])
 def test_codex_compaction_invalidates_persisted_occupancy_until_remeasured(tmp_path, projected):
     from firm_runtime.codex_provider import parse_usage

@@ -2,30 +2,24 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from runtime_test_support import FakeProvider, FakeSandbox, make_runtime, use_chooser
+from simulation_support import ControlledExecutor, SimulationDispatcher
 
-from firm_runtime.errors import FirmError
+from firm_runtime.errors import AuthError, FirmError
+from firm_runtime.lifecycle import FOUNDER_ID
 from firm_runtime.role_output import person, render_tool_result
 from firm_runtime.runtime import Runtime
-from firm_runtime.simulation import ControlledExecutor, SimulationDispatcher
+from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import OWNER, Store, encoded
+from firm_sandbox.firm_paths import FirmDirectory
 
 
 @pytest.fixture
 def system(tmp_path):
+    """A firm in ``tmp_path`` on a settable clock: a firm's store, so a host can serve it."""
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    result = runtime.lifecycle.initialize(
-        "test",
-        "Build useful things.",
-        {
-            "max_active": 2,
-            "staffing": False,
-            "founder_profile": "default",
-            "profiles": {"default": {}},
-        },
-    )
-    founder = result["founder"]["employee_id"]
-    return runtime, founder, now
+    runtime = make_runtime(tmp_path, store=Store(FirmDirectory(tmp_path), clock=lambda: now[0]))
+    return runtime, FOUNDER_ID, now
 
 
 def run(runtime):
@@ -99,7 +93,7 @@ def test_full_hire_mail_handoff_drain_restart(system):
         tools = runtime.tools(first.token)
         child = tools.hire("finance", "Own invoices and receivables.", "hire")
         employee = child["employee_id"]
-        sent = tools.send([employee], [], "Please prepare the invoice.")
+        sent = tools.send([child["address"]], [], "Please prepare the invoice.")
         (analyst,) = dispatcher.tick()
         analyst_tools = runtime.tools(analyst.token)
         analyst_tools.read(sent["message_id"])
@@ -215,10 +209,8 @@ def test_retry_delay_and_budget_survive_restart_and_mail(system):
 
 def test_retry_delays_are_configurable_and_persisted(tmp_path):
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize(
-        "test",
-        "Build",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 1,
             "staffing": False,
@@ -226,6 +218,7 @@ def test_retry_delays_are_configurable_and_persisted(tmp_path):
             "profiles": {"default": {}},
             "retry_delays": [2, 4, 6],
         },
+        mandate="Build", clock=lambda: now[0],
     )
     runtime.start()
     invocation = run(runtime)
@@ -281,10 +274,29 @@ def test_completed_execution_rejects_failure_classification_without_side_effects
         runtime.finish(invocation.activation_id, "completed", category="auth")
 
     with runtime.store.read() as db:
-        activation = runtime._activation(db, invocation.activation_id)
+        activation = runtime.activation(db, invocation.activation_id)
         assert activation["state"] == "running"
         assert db.execute("SELECT COUNT(*) FROM execution_incidents").fetchone()[0] == 0
         assert runtime.store.role(db, founder)["hold_reason"] is None
+
+
+def test_unstarted_completion_is_refused_unless_a_missing_catalog_downgrades_it(system):
+    runtime, founder, _ = system
+    runtime.start()
+    invocation = runtime.admit()
+    runtime.mark_launch_attempted(invocation.activation_id)
+
+    with pytest.raises(FirmError, match="unstarted execution cannot complete"):
+        runtime.finish(invocation.activation_id, "completed")
+    with runtime.store.read() as db:
+        assert runtime.activation(db, invocation.activation_id)["state"] == "admitted"
+
+    runtime.finish(invocation.activation_id, "completed", require_mcp_catalog=True)
+    with runtime.store.read() as db:
+        activation = runtime.activation(db, invocation.activation_id)
+    assert activation["state"] == "failed"
+    assert activation["failure_category"] == "transient"
+    assert activation["failure"] == "provider: mcp_connection_unavailable"
 
 
 def test_context_revisions_and_no_stale_handoff_after_crash(system):
@@ -361,16 +373,6 @@ def test_auth_and_mutation_rollback_share_transaction(system):
     assert count(runtime, "requests") == 0
 
 
-def test_only_one_dispatcher(system):
-    runtime, _, _ = system
-    with (
-        SimulationDispatcher(runtime, ControlledExecutor()),
-        pytest.raises(FirmError, match="another"),
-    ):
-        with SimulationDispatcher(runtime, ControlledExecutor()):
-            pass
-
-
 def test_recovery_reads_latest_five_across_activations_without_bodies(system):
     runtime, founder, _ = system
     runtime.start()
@@ -397,7 +399,7 @@ def test_host_restart_reconciles_reservation_and_preserves_delay(system):
     runtime, founder, now = system
     runtime.start()
     first = run(runtime)
-    reopened = Runtime(Store.scratch(runtime.store.path, clock=lambda: now[0]))
+    reopened = Runtime(Store(runtime.store.directory, clock=lambda: now[0]))
     with SimulationDispatcher(reopened, ControlledExecutor()) as dispatcher:
         assert reopened.status()["active"] == []
         assert dispatcher.tick() == []
@@ -497,7 +499,7 @@ def test_longer_provider_delay_wins_and_interrupted_retiree_has_no_wake(system):
     resumed = run(runtime)
     analyst = runtime.tools(resumed.token).hire("analyst", "Do work", "hire")
     child = run(runtime)
-    runtime.tools(resumed.token).fire(analyst["employee_id"], "No longer needed", "fire")
+    runtime.tools(resumed.token).fire(analyst["address"], "No longer needed", "fire")
     runtime.finish(child.activation_id, "interrupted", category="owner_stop")
     with runtime.store.read() as db:
         assert not db.execute(
@@ -511,7 +513,7 @@ def test_restart_before_launch_does_not_spend_attempt_budget(system):
     reserved = runtime.admit()
     with runtime.store.read() as db:
         assert runtime.store.role(db, founder)["attempt_count"] == 0
-    reopened = Runtime(Store.scratch(runtime.store.path, clock=lambda: now[0]))
+    reopened = Runtime(Store(runtime.store.directory, clock=lambda: now[0]))
     with SimulationDispatcher(reopened, ControlledExecutor()) as dispatcher:
         (launched,) = dispatcher.tick()
         assert launched.activation_id != reserved.activation_id
@@ -551,7 +553,7 @@ def test_host_crash_during_drain_is_not_an_owner_hard_stop(system):
     runtime.start()
     run(runtime)
     runtime.stop()
-    reopened = Runtime(Store.scratch(runtime.store.path, clock=lambda: now[0]))
+    reopened = Runtime(Store(runtime.store.directory, clock=lambda: now[0]))
     with SimulationDispatcher(reopened, ControlledExecutor()) as dispatcher:
         assert reopened.status()["state"] == "stopped"
         with reopened.store.read() as db:
@@ -745,7 +747,7 @@ def test_mail_notice_orders_owner_operations_manager_then_oldest(system):
     runtime.owner.send_mail(OWNER, [child], "Owner note", request_id="owner")
     runtime.owner.send_mail(OWNER, [child], "Owner again", request_id="owner-again")
     before = pending(runtime, child)
-    shown = runtime.tools(activation.token).get_role(role=child)
+    shown = runtime.tools(activation.token).get_role(role="founder/analyst")
     # The kickoff mail came with the wake update, so it is not a new arrival.
     assert labelled(shown) == [
         ("Owner", 2),
@@ -777,7 +779,7 @@ def test_handoff_cleanup_intent_replays_only_the_applied_request(system):
         assert len(rows) == 1 and rows[0]["activation_id"] == actor.activation_id
         assert json.loads(rows[0]["payload_json"]) == {
             "notes": "Done", "next": "continue", "clean_up": True}
-        activation = runtime._activation(db, actor.activation_id)
+        activation = runtime.activation(db, actor.activation_id)
         assert activation["handoff_notes"] == "Done" and activation["next_intent"] == "continue"
     # Non-sandbox completion ignores the flag and performs normal handoff.
     runtime.finish(actor.activation_id)
@@ -881,12 +883,13 @@ def test_guidance_initial_wait_is_only_for_unborn_roles_with_staffing_and_select
     runtime, founder, _ = system
     if staffing:
         with runtime.store.transaction() as db:
-            config = runtime.accounts.config(db)
+            config = runtime.store.config(db)
             config["staffing"] = {"classes": {"medium": "default"}}
             db.execute("UPDATE firm SET config_json=?", (json.dumps(config),))
             guidance.register(db, founder)
             db.execute("UPDATE roles SET birth_delivered=?", (born,))
-    runtime.levels.chooser = (lambda _: {}) if selector else None
+    if selector:
+        use_chooser(runtime, lambda _: {})
     runtime.start()
     admitted = runtime.admit()
     waits = staffing and selector and not born
@@ -903,15 +906,15 @@ def test_guidance_initial_wait_is_only_for_unborn_roles_with_staffing_and_select
 def test_ordinary_events_reuse_guidance_without_an_assessment(tmp_path, event):
     from firm_runtime import guidance
 
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", "Build", {
-        "max_active": 4, "profiles": {"main": {"provider": "codex", "model": "test"}},
-    })
+    runtime = make_runtime(
+        tmp_path, {"max_active": 4, "profiles": {"main": {"provider": "codex", "model": "test"}}},
+        mandate="Build",
+    )
     calls = []
-    runtime.levels.chooser = lambda p: calls.append(p) or {
+    use_chooser(runtime, lambda p: calls.append(p) or {
         "model_class": "low", "effort": "low", "scope_guidance": None,
         "functional_guidance": ["legal"],
-    }
+    })
     runtime.start()
     runtime.levels.tick(background=False)
     founder = run(runtime)
@@ -971,13 +974,13 @@ def test_mandate_revision_with_unchanged_guidance_has_no_guidance_notice(system)
 
 
 def test_hire_birth_waits_for_guidance_after_its_level_succeeds(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", "Build", {
-        "max_active": 4, "profiles": {"main": {"provider": "codex", "model": "test"}},
-    })
+    runtime = make_runtime(
+        tmp_path, {"max_active": 4, "profiles": {"main": {"provider": "codex", "model": "test"}}},
+        mandate="Build",
+    )
     runtime.owner.set_guidance(OWNER, "founder", "firm-leader", [], "founder")
     employee = runtime.lifecycle.hire("founder", "worker", "Work", request_id="hire")["employee_id"]
-    runtime.levels.chooser = lambda _: {"model_class": "low", "effort": "low"}
+    use_chooser(runtime, lambda _: {"model_class": "low", "effort": "low"})
     runtime.start()
     runtime.levels.tick(background=False)
     first = run(runtime)
@@ -1267,7 +1270,7 @@ def test_chained_account_notices_take_normal_priority_before_idle_commit(system,
 def test_role_mail_retry_key_is_exact_and_scoped_to_work_period(system, operation, monkeypatch):
     runtime, founder, _ = system
     peer = runtime.lifecycle.hire(founder, "peer", "Help", "default",
-                                  request_id="peer")["employee_id"]
+                                  request_id="peer")["address"]
     source = runtime.owner.send_mail(OWNER, [founder], "Source", subject="Topic",
                                      request_id="source")
     runtime.start()
@@ -1313,6 +1316,200 @@ def test_role_mail_retry_key_is_exact_and_scoped_to_work_period(system, operatio
         assert len(summaries) == 3
 
 
+def test_concurrent_identical_introduce_reports_its_replay_authoritatively(system, monkeypatch):
+    runtime, founder, _ = system
+    peer = runtime.lifecycle.hire(founder, "peer", "Help", "default",
+                                  request_id="peer")["address"]
+    source = runtime.owner.send_mail(OWNER, [founder], "Source", subject="Topic",
+                                     request_id="source")
+    runtime.start()
+    first = run(runtime)
+    if first.employee_id != founder:
+        runtime.finish(first.activation_id)
+        first = run(runtime)
+    tools = runtime.tools(first.token)
+    inner = []
+
+    def summarize(snapshot, session_id):
+        # A retry of the same call lands while this one waits for its summary.
+        if not inner:
+            inner.append(None)
+            inner[0] = tools.introduce(source["message_id"], [peer], [], "Meet", summarize=True)
+        return {"status": "summarized", "summary": "Derived context."}
+
+    monkeypatch.setattr(runtime.messaging, "_summarize", summarize)
+    outer = tools.introduce(source["message_id"], [peer], [], "Meet", summarize=True)
+    assert "replayed" not in inner[0]
+    assert outer["replayed"] is True and outer["message_id"] == inner[0]["message_id"]
+
+
+def test_failed_start_opens_no_background_services(system, monkeypatch):
+    runtime, _, _ = system
+    opened = []
+    monkeypatch.setattr(runtime.summary_service, "open", lambda: opened.append("summaries"))
+    monkeypatch.setattr(runtime.levels, "open", lambda: opened.append("levels"))
+    with runtime.store.transaction() as db:
+        db.execute("UPDATE firm SET state='draining'")
+    with pytest.raises(FirmError, match="finish stopping"):
+        runtime.start()
+    assert opened == []
+    with runtime.store.transaction() as db:
+        db.execute("UPDATE firm SET state='stopped'")
+    assert runtime.start()["state"] == "running"
+    assert opened == ["summaries", "levels"]
+
+
+def test_token_and_activation_checks_raise_auth_errors(system):
+    runtime, founder, _ = system
+    runtime.start()
+    for token in ("", "unknown"):
+        with pytest.raises(AuthError):
+            runtime.authenticate(token)
+    with pytest.raises(AuthError):
+        runtime.begin_execution("unknown")
+    admitted = runtime.admit()
+    with pytest.raises(AuthError, match="not authorized"):
+        runtime.begin_execution(admitted.token)
+    with runtime.store.read() as db:
+        with pytest.raises(AuthError):
+            runtime.require_live_activation(db, admitted.activation_id, founder)
+    # Only admission's own first peek may read an inbox for an unstarted activation.
+    with pytest.raises(AuthError):
+        runtime.messaging.peek(founder, activation_id=admitted.activation_id)
+    runtime.mark_started(admitted.activation_id)
+    with runtime.store.read() as db:
+        live = runtime.require_live_activation(db, admitted.activation_id, founder)
+        assert live["state"] == "running"
+        with pytest.raises(AuthError):
+            runtime.require_live_activation(db, admitted.activation_id, "e99")
+    runtime.stop(force=True)
+    with runtime.store.read() as db:
+        with pytest.raises(AuthError):
+            runtime.require_live_activation(db, admitted.activation_id, founder)
+    with pytest.raises(AuthError):
+        runtime.messaging.peek(founder, activation_id=admitted.activation_id)
+
+
+def test_controls_are_not_presented_for_an_ended_work_period(system):
+    runtime, founder, _ = system
+    runtime.start()
+    first = run(runtime)
+    runtime.owner.send_mail(OWNER, [founder], "Waiting", request_id="waiting")
+    runtime.stop()
+    runtime.finish(first.activation_id)
+
+    def presented():
+        with runtime.store.read() as db:
+            return db.execute(
+                "SELECT mail_presented_sequence,drain_presented_at FROM activations "
+                "WHERE activation_id=?", (first.activation_id,),
+            ).fetchone()
+
+    before = tuple(presented())
+    assert runtime.present_controls(first.activation_id, {"status": "done"}) == {
+        "status": "done"
+    }
+    assert tuple(presented()) == before
+
+
+def accounts_configuration():
+    return {
+        "max_active": 2,
+        "staffing": False,
+        "founder_profile": "primary",
+        "accounts": {"a": {"provider": "codex", "auth_file": "/missing/a", "max_active": 1}},
+        "profiles": {
+            "primary": {"provider": "codex", "model": "test", "effort": "low", "accounts": ["a"]},
+        },
+    }
+
+
+def test_retry_reports_a_blocked_dependency_without_routing_the_role(tmp_path):
+    runtime = make_runtime(tmp_path, accounts_configuration(), clock=lambda: 1000.0)
+    runtime.start()
+    invocation = run(runtime)
+    runtime.finish(invocation.activation_id, "failed", category="refusal")
+    runtime.accounts.pause(OWNER, "account", "a", "auth")
+
+    def routing_state():
+        with runtime.store.read() as db:
+            return [
+                [tuple(row) for row in db.execute(f"SELECT * FROM {table} ORDER BY 1")]
+                for table in ("messages", "execution_bindings", "execution_incidents")
+            ] + [tuple(runtime.store.role(db, invocation.employee_id).values())]
+
+    with runtime.store.read() as db:
+        episode = runtime.store.role(db, invocation.employee_id)["recovery_episode"]
+    selected = []
+    original = runtime.accounts.select
+    runtime.accounts.select = lambda *args, **kwargs: selected.append(args) or original(
+        *args, **kwargs
+    )
+    result = runtime.retry(OWNER, invocation.employee_id, episode, "retry")
+    assert result["execution_dependency_blocked"] is True
+    assert selected == []
+    before = routing_state()
+    assert runtime.retry(OWNER, invocation.employee_id, episode, "retry") == result
+    assert routing_state() == before
+
+
+def test_reconfiguration_keeps_accounts_held_by_active_work(tmp_path):
+    now = [1000.0]
+    config = accounts_configuration()
+    config["accounts"]["b"] = {"provider": "codex", "auth_file": "/missing/b", "max_active": 1}
+    runtime = make_runtime(tmp_path, config, clock=lambda: now[0])
+    runtime.start()
+    invocation = runtime.admit()
+    with runtime.store.read() as db:
+        account = runtime.accounts.binding(db, invocation.session_id)["account_id"]
+    other = "b" if account == "a" else "a"
+    without = json.loads(json.dumps(config))
+    del without["accounts"][account]
+    without["profiles"]["primary"]["accounts"] = [other]
+    for _state in ("admitted", "running"):
+        with pytest.raises(FirmError, match="active work periods"):
+            runtime.owner.configure(OWNER, without)
+        if _state == "admitted":
+            runtime.mark_started(invocation.activation_id)
+    # A run a crashed host left behind stops holding its account at its deadline.
+    with runtime.store.transaction() as db:
+        db.execute(
+            "INSERT INTO sandbox_runs(activation_id,role_id,run_id,execution_profile,deadline,"
+            "idle_timeout) VALUES(?,'r','run','primary',?,60)",
+            (invocation.activation_id, now[0] + 30),
+        )
+    with pytest.raises(FirmError, match="active work periods"):
+        runtime.owner.configure(OWNER, without)
+    now[0] += 31
+    assert runtime.owner.configure(OWNER, without)["status"] == "applied"
+    runtime.finish(invocation.activation_id)
+    with runtime.store.transaction() as db:
+        db.execute(
+            "INSERT INTO summary_runs(run_id,started_at,state,input_bytes,account_id,provider,"
+            "deadline,kind) VALUES('s1',?,'running',1,?,'codex',?,'staffing')",
+            (now[0], account, now[0] + 60),
+        )
+    with pytest.raises(FirmError, match="running summary and staffing calls"):
+        runtime.owner.configure(OWNER, without)
+    now[0] += 61
+    assert runtime.owner.configure(OWNER, without)["status"] == "applied"
+
+
+def test_owner_stop_keeps_an_earlier_stop_cause(system):
+    runtime, founder, _ = system
+    runtime.start()
+    invocation = run(runtime)
+    with runtime.store.transaction() as db:
+        db.execute(
+            "INSERT INTO sandbox_runs(activation_id,role_id,run_id,execution_profile,deadline,"
+            "idle_timeout,stop_cause) VALUES(?,?,?,?,?,?,?)",
+            (invocation.activation_id, "r", "run", "default", 2000, 60, "timeout"),
+        )
+    runtime.owner.stop_role(OWNER, founder, "stop")
+    with runtime.store.read() as db:
+        assert db.execute("SELECT stop_cause FROM sandbox_runs").fetchone()[0] == "timeout"
+
+
 def test_peek_offered_frontier_stops_at_an_omitted_older_thread(system, monkeypatch):
     from firm_runtime import messaging
 
@@ -1344,7 +1541,7 @@ def test_summary_cannot_write_after_its_work_period_ends(system, monkeypatch, op
     runtime.start()
     first = run(runtime)
     peer = runtime.lifecycle.hire(founder, "peer", "Help", "default",
-                                  request_id="peer")["employee_id"]
+                                  request_id="peer")["address"]
     before = count(runtime, "messages")
 
     def summarize(snapshot, session_id):
@@ -1421,7 +1618,7 @@ def test_interrupted_or_failed_activation_preserves_wake_priority(system):
 def test_prestart_interrupted_idle_review_does_not_escalate_when_firm_busy(system):
     runtime, founder, _ = system
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["max_active"] = 2
         db.execute("UPDATE firm SET config_json=?", (encoded(config),))
     peer = runtime.lifecycle.hire(
@@ -1444,3 +1641,129 @@ def test_prestart_interrupted_idle_review_does_not_escalate_when_firm_busy(syste
     assert reopened is not None
     assert reopened.employee_id == founder
     assert reopened.context.get("idle_inbox_review") is True
+
+
+def test_acknowledging_opportunities_takes_exactly_this_roles_due_ones_once(system):
+    from firm_runtime.scheduling import acknowledge_opportunities
+
+    runtime, founder, now = system
+    analyst = runtime.lifecycle.hire(
+        founder, "analyst", "Analyze.", "default", request_id="hire-analyst"
+    )["employee_id"]
+    quiet = runtime.lifecycle.hire(
+        founder, "quiet", "Wait.", "default", request_id="hire-quiet"
+    )["employee_id"]
+    for index in range(4):
+        runtime.owner.send_mail(OWNER, [founder], f"Note {index}", request_id=f"note-{index}")
+    runtime.owner.send_mail(OWNER, [analyst], "Other", request_id="other")
+    with runtime.store.transaction() as db:
+        db.execute("DELETE FROM execution_requests")
+        mine = [
+            row[0]
+            for row in db.execute(
+                "SELECT d.message_id FROM message_deliveries d JOIN messages m USING(message_id) "
+                "WHERE d.employee_id=? ORDER BY m.sequence",
+                (founder,),
+            )
+        ]
+        # Due before, due exactly now, due just after, and already read.
+        for message_id, ready in zip(mine, (999.0, 1000.0, 1000.001, 999.0), strict=True):
+            db.execute(
+                "UPDATE message_deliveries SET scheduling_ready_at=? WHERE message_id=?",
+                (ready, message_id),
+            )
+        db.execute(
+            "UPDATE message_deliveries SET disposition='read' WHERE message_id=?", (mine[3],)
+        )
+        db.execute(
+            "UPDATE message_deliveries SET scheduling_ready_at=999 WHERE employee_id=?",
+            (analyst,),
+        )
+        db.executemany(
+            "INSERT INTO execution_requests(employee_id,reason,priority,ready_at,created_at) "
+            "VALUES(?,'recovery',0,?,900)",
+            [(founder, 1000.0), (founder, 1000.5), (analyst, 900.0)],
+        )
+
+    def queue():
+        with runtime.store.read() as db:
+            deliveries = db.execute(
+                "SELECT message_id,employee_id,disposition,scheduling_ready_at "
+                "FROM message_deliveries ORDER BY message_id,employee_id"
+            ).fetchall()
+            requests = db.execute(
+                "SELECT employee_id,ready_at FROM execution_requests ORDER BY request_id"
+            ).fetchall()
+        return [tuple(row) for row in deliveries], [tuple(row) for row in requests]
+
+    with runtime.store.transaction() as db:
+        acknowledge_opportunities(db, founder, now[0])
+    deliveries, requests = queue()
+    ready = {
+        message_id: at for message_id, employee, _, at in deliveries if employee == founder
+    }
+    assert [ready[message_id] for message_id in mine] == [None, None, 1000.001, 999.0]
+    assert [at for _, employee, _, at in deliveries if employee == analyst] == [999.0]
+    assert requests == [(founder, 1000.5), (analyst, 900.0)]
+
+    # Acknowledging again, or for a role with nothing queued, changes nothing.
+    settled = (deliveries, requests)
+    with runtime.store.transaction() as db:
+        acknowledge_opportunities(db, founder, now[0])
+        acknowledge_opportunities(db, quiet, now[0])
+    assert queue() == settled
+
+
+def test_firing_a_running_report_stops_its_run_frees_the_slot_and_allows_a_rehire(tmp_path):
+    runtime = make_runtime(
+        tmp_path,
+        {"max_active": 2, "staffing": False, "founder_profile": "codex", "profiles": {"codex": {}}},
+        store=Store.scratch(tmp_path / "runtime" / "firm.sqlite3"),
+    )
+    box = FakeSandbox(tmp_path / "sandbox")
+
+    def launch(dispatcher):
+        (invocation,) = dispatcher.tick()
+        for future in dispatcher._launches.values():
+            future.result(timeout=2)
+        runtime.begin_execution(invocation.token)
+        dispatcher.tick()
+        return invocation
+
+    mcp_url = "http://127.0.0.1:9000/mcp"
+    with SandboxDispatcher(runtime, box, {"codex": FakeProvider()}, mcp_url=mcp_url) as dispatcher:
+        dispatcher.start()
+        founder = launch(dispatcher)
+        tools = runtime.tools(founder.token)
+        hired = tools.hire("analyst", "Do work", "hire")
+        report = launch(dispatcher)
+        assert report.employee_id == hired["employee_id"]
+
+        tools.fire(hired["address"], "No longer needed", "fire")
+        with runtime.store.read() as db:
+            assert runtime.activation(db, report.activation_id)["token_hash"] is None
+        with pytest.raises(AuthError):
+            runtime.tools(report.token).peek()
+        assert dispatcher.tick() == []
+
+        with runtime.store.read() as db:
+            activation = runtime.activation(db, report.activation_id)
+            assert db.execute(
+                "SELECT stop_cause FROM sandbox_runs WHERE activation_id=?",
+                (report.activation_id,),
+            ).fetchone()[0] == "owner_stop"
+            assert not db.execute(
+                "SELECT 1 FROM scheduling_opportunities WHERE employee_id=?",
+                (report.employee_id,),
+            ).fetchone()
+        assert (activation["state"], activation["failure_category"]) == (
+            "interrupted",
+            "owner_stop",
+        )
+        assert [row["employee_id"] for row in runtime.status()["active"]] == [FOUNDER_ID]
+
+        rehired = tools.hire("analyst", "Do the work again", "rehire")
+        assert rehired["address"] == hired["address"]
+        assert rehired["employee_id"] != report.employee_id
+        dispatcher.stop(force=True)
+        dispatcher.tick()

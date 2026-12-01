@@ -1,253 +1,68 @@
 """The Mac leases: one per station, released under verification, recorded as events."""
 
 import json
+import sqlite3
 import threading
 
 import pytest
-from firm_sandbox.mac_station import (
-    HelperNotReady,
-    StationBusy,
-    StationDiskFull,
-    StationNeedsRecovery,
-    StationNotEnrolled,
-    StationSessionNotReady,
+from runtime_test_support import (
+    ACQUIRE_DISK,
+    ACQUIRE_RECLAIMED,
+    CLEAN,
+    GIB,
+    LEASE,
+    RELEASE_DISK,
+    RELEASE_RECLAIMED,
+    FakeMacs,
+    endpoint,
+    mail_to,
+    make_runtime,
+    rows,
 )
-from runtime_test_support import mail_to, rows
 
 from firm_runtime.errors import FirmError
 from firm_runtime.mac_lease import ROLE_MESSAGES, MacLease
 from firm_runtime.prompt_resources import prompt, render
 from firm_runtime.role_output import render_tool_result
-from firm_runtime.runtime import Runtime
-from firm_runtime.store import OWNER, Store
-
-LEASE = {
-    "ssh_host": "127.0.0.1",
-    "user": "firmstation1",
-    "drive": "/Users/firmstation1/drive",
-    "project_dir": "/Users/firmstation1/drive/org/founder/work",
-    "scratch": "/Users/firmstation1/scratch",
-}
-CLEAN = {name: {"ok": True} for name in
-         ("access_revoked", "work_stopped", "drive_detached", "desktop_usable")}
-GIB = 1 << 30
-# Distinct so a test can tell the acquire and release readings apart.
-ACQUIRE_DISK = {"free_bytes": 60 * GIB, "total_bytes": 100 * GIB}
-RELEASE_DISK = {"free_bytes": 30 * GIB, "total_bytes": 100 * GIB}
-ACQUIRE_RECLAIMED = 2 * GIB
-RELEASE_RECLAIMED = 5 * GIB
+from firm_runtime.store import OWNER
+from firm_sandbox import RequestRefused, SandboxUnavailable
+from firm_sandbox.errors import (
+    LEASE_NOT_HELD,
+    NEEDS_RECOVERY,
+    NOT_ENROLLED,
+    SESSION_NOT_READY,
+    STATION_BUSY,
+)
+from firm_sandbox.mac_station import HelperNotReady, RelayNotConnected, StationDiskFull
 
 
-def endpoint(lease_id, station):
-    """What a granted lease returns: the station's own SSH port, key and disk evidence."""
-    user = f"firmstation{station}"
-    paths = {
-        "user": user,
-        "drive": f"/Users/{user}/drive",
-        "project_dir": f"/Users/{user}/drive/org/founder/work",
-        "scratch": f"/Users/{user}/scratch",
-    }
-    return {**LEASE, **paths, "lease_id": lease_id, "station": station, "ssh_port": 2221 + station,
-            "key_path": f"/state/credentials/mac-{lease_id}",
-            "disk": ACQUIRE_DISK, "disk_reclaimed": ACQUIRE_RECLAIMED}
+# The station's refusals as the sandbox raises them: one kind, told apart by code.
+def StationBusy(message):  # noqa: N802 - reads as the refusal it builds
+    return RequestRefused(message, code=STATION_BUSY)
 
 
-class Helper:
-    def __init__(self, lease_id, apps=None, adopted=False):
-        self.lease_id = lease_id
-        # The lease's applications: the helper keeps them across connections,
-        # so a relay opened after this one's deadline adopts the same open applications.
-        self.apps = [] if apps is None else apps
-        self.adopted = adopted
-        self.calls = []
-        self.closed = False
-        self.fail = False
-        self.expired = False
-        self.answers = {}
-        self.entered = threading.Event()
-        self.hold = None  # an event the next request waits on, for the concurrency test
-
-    def usable(self):
-        return not self.closed and not self.expired
-
-    def request(self, op, **arguments):
-        self.calls.append((op, arguments))
-        self.entered.set()
-        if self.hold is not None:
-            self.hold.wait(timeout=5)
-        if self.fail:
-            raise OSError("Station helper disconnected")
-        if op in self.answers:
-            return self.answers[op]
-        if op == "launch_app":
-            self.apps.append(arguments["path"])
-        if op == "release":
-            self.apps.clear()
-        if op == "status":
-            return {
-                "status": "ok",
-                "ready": True,
-                "lease_bound": True,
-                "clean": True,
-                "configured_control_uid": 501,
-                "configured_station_uid": 502,
-                "session": {
-                    "uid": 502,
-                    "gui_uid": 502,
-                    "console_uid": 501,
-                    "login_done": True,
-                    "screen_locked": False,
-                },
-            }
-        if op == "release":
-            return {"status": "ok", "clean": True}
-        return {"status": "ok", "pid": 123}
-
-    def bind_lease(self):
-        self.calls.append(("bind_lease", {}))
-        return {"lease_bound": True, "status": "ok"}
-
-    def close(self):
-        self.closed = True
+def StationNeedsRecovery(message):  # noqa: N802
+    return RequestRefused(message, code=NEEDS_RECOVERY)
 
 
-class Station:
-    """One station: its lease record and its dirty marker."""
-
-    def __init__(self, number):
-        self.station = number
-        self.record = None
-        self.held = False
-        self.dirty = False
-
-    def status(self):
-        record = self.record or {}
-        return {
-            "station": self.station,
-            "configured": True,
-            "enrolled": True,
-            "held": self.held,
-            "lease_id": record.get("lease_id"),
-            "holder": record.get("role_id"),
-            "since": record.get("since"),
-            "dirty": not self.held and (self.dirty or self.record is not None),
-        }
+def StationNotEnrolled(message):  # noqa: N802
+    return RequestRefused(message, code=NOT_ENROLLED)
 
 
-class Macs:
-    """The sandbox facade: it picks the station, and routes release and connect itself."""
+def StationSessionNotReady(message):  # noqa: N802
+    return RequestRefused(message, code=SESSION_NOT_READY)
 
-    def __init__(self, count):
-        self.stations = [Station(number) for number in range(1, count + 1)]
-        self.calls = []
-        self.next_id = 0
-        self.release_result = {
-            "clean": True, "checks": CLEAN, "disk": RELEASE_DISK,
-            "disk_reclaimed": RELEASE_RECLAIMED,
-        }
-        self.acquire_disk = ACQUIRE_DISK
-        self.acquire_reclaimed = ACQUIRE_RECLAIMED
-        self.disk_refusals = []  # full stations the sandbox passed over before granting
-        self.helpers = []
-        self.lease_apps = {}  # lease_id -> its open applications
-        self.acquire_error = None
-        self.connect_error = None
-        self.written = []
-        self.write_error = None
-        self.acquire_hold = None  # an event acquire waits on, for the concurrency tests
-        self.acquire_entered = threading.Event()
 
-    # -- the station the caller means
-
-    def station(self, number):
-        return self.stations[number - 1]
-
-    def of(self, lease_id):
-        return next(
-            (s for s in self.stations
-             if s.record is not None and s.record["lease_id"] == lease_id),
-            None,
-        )
-
-    def helper(self, lease_id):
-        return next(h for h in self.helpers if h.lease_id == lease_id and not h.closed)
-
-    def recover(self, number):
-        station = self.station(number)
-        station.record, station.dirty = None, False
-
-    # -- the calls the runtime is given
-
-    def write_work_file(self, employee_id, directory, name, data):
-        if self.write_error:
-            raise self.write_error
-        self.written.append((employee_id, directory, name, data))
-        return f"org/founder/work/{directory}/{name}"
-
-    def acquire(self, employee_id, activation_id):
-        self.calls.append(("acquire", employee_id, activation_id))
-        self.acquire_entered.set()
-        if self.acquire_hold is not None:
-            self.acquire_hold.wait(timeout=5)
-        if self.acquire_error:
-            raise self.acquire_error
-        free = [s for s in self.stations if s.record is None and not s.dirty]
-        if not free:
-            if any(s.held for s in self.stations):
-                raise StationBusy("Every Mac station is leased")
-            raise StationNeedsRecovery(
-                "The Mac station needs a verified release or owner recovery"
-            )
-        station = free[0]
-        self.next_id += 1
-        lease_id = f"{self.next_id:032x}"
-        station.record = {"lease_id": lease_id, "role_id": "r-" + employee_id, "since": 100.0}
-        station.held = station.dirty = True
-        return {**endpoint(lease_id, station.station), "disk": self.acquire_disk,
-                "disk_reclaimed": self.acquire_reclaimed,
-                "disk_refusals": list(self.disk_refusals)}
-
-    def release(self, lease_id):
-        self.calls.append(("release", lease_id))
-        # The station's release reaches the helper, which releases the lease binding.
-        self.lease_apps.pop(lease_id, None)
-        station = self.of(lease_id)
-        if station is None:
-            return {"status": "ok", "lease_id": lease_id, "gone": True}
-        result = {"status": "ok", "lease_id": lease_id, **self.release_result}
-        # The lock is dropped either way; an unclean release keeps record and marker.
-        station.held = False
-        if result["clean"]:
-            station.record, station.dirty = None, False
-        return result
-
-    def status(self):
-        return {
-            "configured": True,
-            "enrolled": True,
-            "stations": [station.status() for station in self.stations],
-        }
-
-    def connect(self, lease_id):
-        station = self.of(lease_id)
-        if station is None or not station.held:
-            raise OSError("The Mac lease is not held")
-        if self.connect_error:
-            raise self.connect_error
-        # The binding names the lease, so a reopened connection adopts its tracked applications.
-        adopted = lease_id in self.lease_apps
-        helper = Helper(lease_id, self.lease_apps.setdefault(lease_id, []), adopted=adopted)
-        self.helpers.append(helper)
-        return helper
-
+def LeaseNotHeld(message):  # noqa: N802
+    return RequestRefused(message, code=LEASE_NOT_HELD)
 
 def build(tmp_path, stations):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test", "Build",
+    runtime = make_runtime(
+        tmp_path,
         {"max_active": 4, "staffing": False, "founder_profile": "d", "profiles": {"d": {}}},
+        mandate="Build",
     )
-    macs = Macs(stations)
+    macs = FakeMacs(stations)
     runtime.mac = runtime.requests.kinds["mac_station"] = MacLease(runtime)
     runtime.mac.open(
         acquire=macs.acquire, release=macs.release, status=macs.status,
@@ -432,8 +247,8 @@ def test_unclean_release_blocks_only_its_own_station(environment):
 
 @pytest.mark.parametrize("error,reason", [
     (StationBusy("The Mac station is already leased"), "mac_busy"),
-    (RuntimeError("Start the isolated VM before recovering its Mac station"),
-     "mac_unavailable"),
+    (SandboxUnavailable("Guest controller reply deadline exceeded"), "mac_unavailable"),
+    (RequestRefused("The Mac station mount was refused"), "mac_unavailable"),
 ])
 def test_station_refusal_is_reported_in_runtime_words(environment, error, reason):
     runtime, founder, macs = environment
@@ -446,10 +261,40 @@ def test_station_refusal_is_reported_in_runtime_words(environment, error, reason
     assert leases(runtime) == [] and events(runtime) == []
 
 
+@pytest.mark.parametrize("error", [
+    RuntimeError("an unexpected host fault"), ValueError("a malformed argument"),
+    OSError("a host file that could not be written"),
+])
+def test_a_failure_the_sandbox_did_not_name_is_raised_not_reported_as_the_mac(
+    environment, error
+):
+    runtime, founder, macs = environment
+    macs.acquire_error = error
+    with pytest.raises(type(error), match=str(error)):
+        runtime.tools(founder.token).mac_acquire()
+    assert leases(runtime) == [] and events(runtime) == []
+
+
+def test_a_release_the_sandbox_could_not_finish_is_recorded_unclean(environment):
+    runtime, founder, macs = environment
+    granted = runtime.tools(founder.token).mac_acquire()
+    macs.release_error = SandboxUnavailable("Guest controller reply deadline exceeded")
+    released = runtime.tools(founder.token).mac_release()
+    assert released["clean"] is False and released["reason"] == "mac_release_unverified"
+    assert leases(runtime)[0]["outcome"] == "release_failed"
+    assert events(runtime)[-1][0] == "release_failed"
+    # A fault the sandbox did not name is raised, and the lease stays the holder's.
+    macs.release_error = ValueError("Unsafe VM record")
+    with pytest.raises(ValueError, match="Unsafe VM record"):
+        runtime.tools(founder.token).mac_release()
+    assert leases(runtime)[0]["lease_id"] == granted["lease_id"]
+    assert leases(runtime)[0]["released_at"] is None
+
+
 OWNER_BLOCKS = [
     (StationNeedsRecovery("The Mac station needs a verified release"), "mac_needs_recovery"),
     (StationNotEnrolled("The Mac has no station account; run mac-prepare"), "mac_not_enrolled"),
-    (StationSessionNotReady({"station": 1, "failure": "session_not_ready"}),
+    (StationSessionNotReady("Mac station 1 session is not ready: session_not_ready"),
      "mac_session_not_ready"),
 ]
 
@@ -524,7 +369,9 @@ def test_an_open_request_takes_the_cause_the_role_hits_now(environment):
 def test_a_denial_answers_one_request_and_does_not_stand(environment):
     runtime, founder, macs = environment
     other = hire_and_start(runtime, "other")
-    macs.acquire_error = StationSessionNotReady({"station": 1, "failure": "session_not_ready"})
+    macs.acquire_error = StationSessionNotReady(
+        "Mac station 1 session is not ready: session_not_ready"
+    )
     first = runtime.tools(founder.token).mac_acquire()
     waiting = runtime.tools(other.token).mac_acquire()
     result = runtime.requests.deny(OWNER, first["request_id"], "Not today.")
@@ -543,35 +390,36 @@ def test_a_denial_answers_one_request_and_does_not_stand(environment):
     assert runtime.tools(other.token).mac_acquire() == waiting
 
 
-def test_a_grant_is_released_if_its_durable_record_cannot_be_written(one_mac, monkeypatch):
+def test_a_grant_is_unwound_if_its_durable_record_cannot_be_written(one_mac, monkeypatch):
     runtime, founder, macs = one_mac
 
     def fail_record(*_args):
-        raise RuntimeError("database unavailable")
+        raise sqlite3.OperationalError("database unavailable")
 
     monkeypatch.setattr(runtime.mac, "_event", fail_record)
-    with pytest.raises(RuntimeError, match="database unavailable"):
+    with pytest.raises(sqlite3.OperationalError, match="database unavailable"):
         runtime.tools(founder.token).mac_acquire()
 
-    assert [call[0] for call in macs.calls] == ["acquire", "release"]
+    # The record is the lease's last step: the station unwinds it under its own lock.
+    assert [call[0] for call in macs.calls] == ["acquire", "unwound"]
     assert macs.station(1).record is None
-    assert leases(runtime) == []
+    assert leases(runtime) == [] and events(runtime) == []
 
 
-def test_a_grant_is_released_if_prior_station_refusals_cannot_be_written(
+def test_a_grant_is_unwound_if_prior_station_refusals_cannot_be_written(
     one_mac, monkeypatch
 ):
     runtime, founder, macs = one_mac
     macs.disk_refusals = [{"station": 2, "disk": ACQUIRE_DISK}]
 
     def fail_record(*_args):
-        raise RuntimeError("refusal evidence unavailable")
+        raise sqlite3.OperationalError("refusal evidence unavailable")
 
     monkeypatch.setattr(runtime.mac, "_record_refusals", fail_record)
-    with pytest.raises(RuntimeError, match="refusal evidence unavailable"):
+    with pytest.raises(sqlite3.OperationalError, match="refusal evidence unavailable"):
         runtime.tools(founder.token).mac_acquire()
 
-    assert [call[0] for call in macs.calls] == ["acquire", "release"]
+    assert [call[0] for call in macs.calls] == ["acquire", "unwound"]
     assert macs.station(1).record is None
     assert leases(runtime) == []
 
@@ -660,6 +508,33 @@ def test_refresh_releases_only_the_lease_whose_activation_ended(environment):
     assert runtime.tools(founder.token).desktop_status()["ready"] is True
 
 
+@pytest.mark.parametrize("failure", [
+    RequestRefused("Unsafe Mac dirty marker: /firm/durable/mac/stations/1/mac-station-dirty"),
+    SandboxUnavailable("The Mac station 1 release did not finish: No space left on device"),
+])
+def test_a_station_that_cannot_release_never_fails_the_pass(one_mac, failure):
+    """Every station failure is a sandbox kind: housekeeping records it and goes on."""
+    runtime, founder, macs = one_mac
+    analyst = hire_and_start(runtime, "analyst")
+    runtime.tools(analyst.token).mac_acquire()
+    runtime.finish(analyst.activation_id, "completed")
+    macs.release_error = failure
+    runtime.mac.refresh()
+    row = leases(runtime)[0]
+    assert row["outcome"] == "release_failed" and row["released_at"] is not None
+    # Nor does a station status the host cannot read while a failed release waits.
+    asked = []
+
+    def unreadable():
+        asked.append("status")
+        raise SandboxUnavailable("unreadable record")
+
+    runtime.mac._status = unreadable
+    runtime.mac.refresh()
+    assert asked == ["status"]
+    assert leases(runtime)[0]["outcome"] == "release_failed"
+
+
 def test_failed_release_of_an_ended_activation_awaits_owner_recovery(one_mac):
     runtime, founder, macs = one_mac
     analyst = hire_and_start(runtime, "analyst")
@@ -690,6 +565,22 @@ def test_failed_release_of_an_ended_activation_awaits_owner_recovery(one_mac):
                                    row["lease_id"], 1)
     runtime.mac.drain()
     assert runtime.tools(founder.token).mac_acquire()["status"] == "granted"
+
+
+def test_recovering_a_live_holders_failed_release_frees_the_mac_for_it(one_mac):
+    runtime, founder, macs = one_mac
+    tools = runtime.tools(founder.token)
+    assert tools.mac_acquire()["status"] == "granted"
+    macs.release_result = {"clean": False, "checks": {**CLEAN, "drive_detached": {"ok": False}}}
+    tools.mac_release()
+    row = leases(runtime)[0]
+    assert row["outcome"] == "release_failed" and row["released_at"] is None
+    macs.recover(1)
+    runtime.mac.refresh()
+    row = leases(runtime)[0]
+    assert row["outcome"] == "recovered" and row["released_at"] is not None
+    macs.release_result = {"clean": True, "checks": CLEAN}
+    assert tools.mac_acquire()["status"] == "granted"
 
 
 def test_recovering_one_station_leaves_the_others_failed_release_alone(environment):
@@ -903,10 +794,11 @@ def test_a_slow_acquire_is_released_if_its_work_period_ends_before_the_grant(one
     assert not acquiring.is_alive()
     assert len(outcome) == 1
     assert isinstance(outcome[0], FirmError)
-    assert "expired activation token" in str(outcome[0])
-    assert [call[0] for call in macs.calls] == ["acquire", "release"]
+    assert "does not authorize" in str(outcome[0])
+    # Checked where the grant is recorded, so it is never recorded: the station unwinds it.
+    assert [call[0] for call in macs.calls] == ["acquire", "unwound"]
     assert macs.station(1).record is None
-    assert leases(runtime)[0]["outcome"] == "released"
+    assert leases(runtime) == []
 
 
 def test_releasing_with_a_request_in_flight_does_not_block_the_other_station(environment):
@@ -945,6 +837,90 @@ def test_releasing_with_a_request_in_flight_does_not_block_the_other_station(env
     assert macs.calls.count(("release", first["lease_id"])) == 1
 
 
+def test_a_desktop_call_during_its_leases_release_never_reconnects(one_mac, monkeypatch):
+    runtime, founder, macs = one_mac
+    tools = runtime.tools(founder.token)
+    tools.mac_acquire()
+    tools.desktop_status()
+    entered, hold = threading.Event(), threading.Event()
+    release = macs.release
+
+    def slow_release(lease_id):
+        entered.set()
+        hold.wait(timeout=5)
+        return release(lease_id)
+
+    monkeypatch.setattr(runtime.mac, "_release_station", slow_release)
+    releasing = threading.Thread(target=tools.mac_release)
+    releasing.start()
+    try:
+        assert entered.wait(timeout=5), "the station's release is in flight"
+        # Its relay is already closed; a call now must not open one under the release.
+        with pytest.raises(FirmError, match="Mac lease ended"):
+            tools.desktop_status()
+    finally:
+        hold.set()
+        releasing.join(timeout=5)
+    assert not releasing.is_alive()
+    assert len(macs.helpers) == 1 and macs.helpers[0].closed
+    assert runtime.mac.connections == {}
+
+
+def test_a_relay_connected_as_the_mac_detaches_is_closed_not_kept(environment, monkeypatch):
+    runtime, founder, macs = environment
+    tools = runtime.tools(founder.token)
+    tools.mac_acquire()
+    connect = macs.connect
+
+    def detached_meanwhile(lease_id):
+        helper = connect(lease_id)
+        runtime.mac.close()  # the firm stops while the relay is being connected
+        return helper
+
+    monkeypatch.setattr(runtime.mac, "_connect", detached_meanwhile)
+    with pytest.raises(FirmError, match="Mac lease ended"):
+        tools.desktop_status()
+    assert macs.helpers[0].closed and runtime.mac.connections == {}
+
+
+def test_an_owner_request_is_not_opened_for_a_work_period_that_ended(one_mac):
+    runtime, founder, macs = one_mac
+    macs.acquire_error = StationNotEnrolled("The Mac has no station account")
+    macs.acquire_hold = threading.Event()
+    outcome = []
+
+    def acquire():
+        try:
+            runtime.tools(founder.token).mac_acquire()
+        except BaseException as exc:
+            outcome.append(exc)
+
+    acquiring = threading.Thread(target=acquire)
+    acquiring.start()
+    try:
+        assert macs.acquire_entered.wait(timeout=5)
+        runtime.finish(founder.activation_id)
+    finally:
+        macs.acquire_hold.set()
+        acquiring.join(timeout=5)
+    assert len(outcome) == 1 and isinstance(outcome[0], FirmError)
+    assert "does not authorize" in str(outcome[0])
+    assert mac_requests(runtime) == []
+
+
+def test_recovery_and_drain_ask_nothing_of_a_detached_mac(one_mac, monkeypatch):
+    runtime, founder, macs = one_mac
+    macs.release_result = {"clean": False, "checks": {}, "errors": ["sweep failed"]}
+    runtime.tools(founder.token).mac_acquire()
+    runtime.tools(founder.token).mac_release()
+    assert leases(runtime)[0]["outcome"] == "release_failed"
+    runtime.mac.close()
+    monkeypatch.setattr(macs, "status", lambda: pytest.fail("asked a detached Mac"))
+    runtime.mac._notice_recovery()
+    runtime.mac.drain()
+    assert leases(runtime)[0]["outcome"] == "release_failed"
+
+
 def test_capture_is_saved_to_the_holders_workspace_and_a_failed_save_keeps_the_image(
     environment,
 ):
@@ -976,7 +952,7 @@ def test_capture_is_saved_to_the_holders_workspace_and_a_failed_save_keeps_the_i
     tools.desktop_capture(123, 42)
     assert macs.written[-1][2] == "20260916T142305Z-window-42.png"
 
-    macs.write_error = RuntimeError("Guest controller reply deadline exceeded")
+    macs.write_error = SandboxUnavailable("Guest controller reply deadline exceeded")
     failed = tools.desktop_capture(123, 42)
     assert failed["png_base64"] == "iVBORw0K" and "drive_path" not in failed
     assert failed["save_reason"] == "capture_not_saved"
@@ -1007,6 +983,77 @@ def test_expired_relay_is_reopened_without_touching_the_lease(environment):
     assert runtime.tools(founder.token).desktop_status()["ready"] is True
     assert len(macs.helpers) == 3
     assert [event[0] for event in events(runtime)] == ["granted"]
+
+
+def test_a_relay_the_macs_runtime_refuses_reports_the_desktop_not_ready(environment):
+    runtime, founder, macs = environment
+    tools = runtime.tools(founder.token)
+    tools.mac_acquire()
+    tools.desktop_status()
+    macs.helpers[0].expired = True
+    # The Mac's short runtime projection belongs elsewhere while the lease is held: no
+    # relay was opened, so nothing was asked of the helper and nothing is unknown.
+    macs.connect_error = HelperNotReady(
+        "Short VM runtime is owned by another firm: /private/tmp/firm-501/lima"
+    )
+    result = tools.desktop_status()
+    assert result["reason"] == "desktop_not_ready"
+    assert "/private/tmp" not in json.dumps(result)
+    assert operations(runtime)[-1]["outcome"] == "desktop_not_ready"
+    macs.connect_error = None
+    assert tools.desktop_status()["ready"] is True
+
+
+def test_a_relay_that_never_connected_asked_the_helper_nothing(environment):
+    runtime, founder, macs = environment
+    tools = runtime.tools(founder.token)
+    tools.mac_acquire()
+    tools.desktop_status()
+    macs.helpers[0].expired = True
+    macs.connect_error = RelayNotConnected("Station helper unreachable: relay ended")
+    # Nothing was sent, so the role is not told the outcome is unknown.
+    assert tools.desktop_status()["reason"] == "desktop_not_ready"
+
+
+def test_a_role_request_the_sandbox_refuses_before_sending_is_the_roles_to_fix(environment):
+    runtime, founder, macs = environment
+    tools = runtime.tools(founder.token)
+    tools.mac_acquire()
+    tools.desktop_status()
+    macs.helpers[0].answers["status"] = None
+
+    def refuse(op, **arguments):
+        raise RequestRefused("Helper request exceeds 64 KiB")
+
+    macs.helpers[0].request = refuse
+    assert tools.desktop_status()["reason"] == "invalid_request"
+    assert not macs.helpers[0].closed
+
+
+def test_a_reconnect_that_finds_the_sandbox_holds_no_lease_ends_the_call(environment):
+    runtime, founder, macs = environment
+    tools = runtime.tools(founder.token)
+    tools.mac_acquire()
+    macs.connect_error = LeaseNotHeld("The Mac lease is not held")
+    with pytest.raises(FirmError, match="Mac lease ended"):
+        tools.desktop_status()
+    assert runtime.mac.connections == {}
+
+
+@pytest.mark.parametrize("fault", [
+    RuntimeError("an unexpected host fault"), OSError("an unexpected host fault"),
+    ValueError("an unexpected host fault"),
+])
+def test_only_the_named_relay_failures_are_reported_to_the_role(environment, fault):
+    """Any other failure is a fault of the runtime or host, not a desktop the role can retry."""
+    runtime, founder, macs = environment
+    tools = runtime.tools(founder.token)
+    tools.mac_acquire()
+    macs.connect_error = fault
+    with pytest.raises(type(fault), match="unexpected host fault"):
+        tools.desktop_status()
+    macs.connect_error = None
+    assert tools.desktop_status()["ready"] is True
 
 
 def test_reopened_relay_adopts_the_lease_apps_it_left_open(environment):
@@ -1181,17 +1228,26 @@ def test_a_full_station_passed_over_is_recorded_whatever_the_acquire_comes_to(en
     refused = [payload for _, _, payload in disk_events(runtime) if payload["phase"] == "refused"]
     assert [payload["station"] for payload in refused] == [1, 1]
 
-    # Station 2 granted, then its lease tunnel timed out: not one of the three refusals,
-    # and not even a RuntimeError, but station 1's evidence is kept all the same.
+    # Station 2's guest stopped answering: not one of the station's refusals, but
+    # station 1's evidence is kept all the same.
+    lost = SandboxUnavailable("Guest controller reply deadline exceeded")
+    lost.disk_refusals = [passed_over]
+    macs.acquire_error = lost
+    result = runtime.tools(founder.token).mac_acquire()
+    assert result["status"] == "unavailable" and result["reason"] == "mac_unavailable"
+    refused = [payload for _, _, payload in disk_events(runtime) if payload["phase"] == "refused"]
+    assert [payload["station"] for payload in refused] == [1, 1, 1]
+
+    # A fault the sandbox did not name is raised, and still keeps the evidence.
     import subprocess
 
     timed_out = subprocess.TimeoutExpired(["/usr/bin/ssh"], 30)
     timed_out.disk_refusals = [passed_over]
     macs.acquire_error = timed_out
-    result = runtime.tools(founder.token).mac_acquire()
-    assert result["status"] == "unavailable" and result["reason"] == "mac_unavailable"
+    with pytest.raises(subprocess.TimeoutExpired):
+        runtime.tools(founder.token).mac_acquire()
     refused = [payload for _, _, payload in disk_events(runtime) if payload["phase"] == "refused"]
-    assert [payload["station"] for payload in refused] == [1, 1, 1]
+    assert [payload["station"] for payload in refused] == [1, 1, 1, 1]
 
 
 def test_lease_calls_require_a_live_token(environment):
@@ -1208,10 +1264,10 @@ def test_lease_calls_require_a_live_token(environment):
 
 
 def test_unconfigured_lease_is_unavailable(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test", "Build",
+    runtime = make_runtime(
+        tmp_path,
         {"max_active": 4, "staffing": False, "founder_profile": "d", "profiles": {"d": {}}},
+        mandate="Build",
     )
     runtime.start()
     founder = runtime.admit()
@@ -1228,7 +1284,9 @@ def test_a_firm_without_a_mac_answers_no_mac_and_records_nothing(environment):
     runtime, founder, macs = environment
     absent = {"configured": False, "enrolled": False, "stations": []}
     runtime.mac.open(
-        acquire=lambda employee_id, activation_id: {"status": "unavailable", "reason": "no_mac"},
+        acquire=lambda employee_id, activation_id, *, commit: {
+            "status": "unavailable", "reason": "no_mac",
+        },
         release=macs.release, status=lambda: absent, connect=macs.connect,
         write_work_file=macs.write_work_file,
     )
@@ -1361,10 +1419,12 @@ def test_unverified_release_leaves_diagnostics_to_the_owner(environment, caplog,
         "ok": False, "verified": False, "error": "private read error",
     }}}
     macs.release_result = {"clean": False, "checks": checks,
-                           "errors": [f"sweep.{part}: private read error"]}
+                           "errors": [f"sweep.{part}: private read error"],
+                           "verify": {"status_errors": {"sessions": "private status error"}}}
     released = tools.mac_release()
     assert released["reason"] == "mac_release_unverified"
     assert "waiting for the owner" in released["message"]
     assert "private read error" not in str(released)
+    assert "private status error" not in str(released)
     assert "private read error" in caplog.text
     assert tools.mac_acquire()["reason"] == "mac_release_unverified"

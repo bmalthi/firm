@@ -1,8 +1,6 @@
 import CoreGraphics
 import Foundation
 
-enum HelperError: Error { case invalid(String) }
-
 func expectThrows(_ work: () throws -> Void, _ message: String) {
   do {
     try work()
@@ -22,12 +20,54 @@ func expectThrows(_ work: () throws -> Void, _ message: String) {
       { _ = try integer(["value": Double(Int.max)], "value") },
       "rounded Int.max double cannot convert")
     expectThrows({ _ = try integer(["value": pow(2, 63)], "value") }, "2^63 cannot convert")
+    expectThrows({ _ = try integer(["value": 4.0], "value") }, "a JSON fraction is not an integer")
+    expectThrows({ _ = try integer(["value": NSNull()], "value") }, "null is not a value")
+    expectThrows({ _ = try integer([:], "value") }, "a required integer is present")
+    expectThrows({ _ = try integer(["value": "4"], "value") }, "a string is not an integer")
+    // JSON text as the relay sends it parses to integer-typed numbers.
+    let parsed = try JSONSerialization.jsonObject(with: Data(#"{"a": 7, "b": 7.0}"#.utf8))
+      as! [String: Any]
+    let parsedInteger = try integer(parsed, "a")
+    precondition(parsedInteger == 7)
+    expectThrows({ _ = try integer(parsed, "b") }, "7.0 is a fraction-typed number")
+    // A 64-bit JSON integer is read exactly or refused, never rounded through a Double.
+    let wideJSON =
+      #"{"above": 9007199254740993, "max": 9223372036854775807, "min": -9223372036854775808, "#
+      + #""over": 9223372036854775808, "huge": 100000000000000000000000}"#
+    let wide = try JSONSerialization.jsonObject(with: Data(wideJSON.utf8)) as! [String: Any]
+    let above = try integer(wide, "above")
+    let maximum = try integer(wide, "max")
+    let minimum = try integer(wide, "min")
+    precondition(above == 9_007_199_254_740_993, "2^53 + 1 is read exactly, not rounded")
+    precondition(maximum == Int.max && minimum == Int.min)
+    expectThrows({ _ = try integer(wide, "over") }, "2^63 does not fit")
+    expectThrows({ _ = try integer(wide, "huge") }, "10^23 does not fit")
 
-    precondition(bounded(Double.greatestFiniteMagnitude, 3, 0...8) == 8)
-    precondition(bounded(-Double.greatestFiniteMagnitude, 3, 0...8) == 0)
-    precondition(bounded(4.0, 3, 0...8) == 4)
-    precondition(bounded(4.5, 3, 0...8) == 3)
-    precondition(bounded(true, 3, 0...8) == 3)
+    // Optional bounded integers default only when absent or null, and never clamp.
+    let defaultedDepth = try optionalBoundedInteger([:], "depth", default: 3, 0...8)
+    let nullDepth = try optionalBoundedInteger(["depth": NSNull()], "depth", default: 3, 0...8)
+    let lowest = try optionalBoundedInteger(["depth": 0], "depth", default: 3, 0...8)
+    let highest = try optionalBoundedInteger(["depth": 8], "depth", default: 3, 0...8)
+    precondition(defaultedDepth == 3 && nullDepth == 3 && lowest == 0 && highest == 8)
+    for wrong in [9, -1, 4.5, true, "4", Double.greatestFiniteMagnitude] as [Any] {
+      expectThrows(
+        { _ = try optionalBoundedInteger(["depth": wrong], "depth", default: 3, 0...8) },
+        "\(wrong) is refused, not clamped or defaulted")
+    }
+
+    // Strings: required ones are nonempty and bounded; optional ones may be absent or null.
+    let required = try string(["handle": "abc"], "handle")
+    precondition(required == "abc")
+    expectThrows({ _ = try string(["handle": ""], "handle") }, "an empty string")
+    expectThrows(
+      { _ = try string(["text": String(repeating: "a", count: 4097)], "text") }, "too long")
+    expectThrows({ _ = try string(["handle": NSNull()], "handle") }, "null is not a string")
+    let noHandle = try optionalString([:], "handle")
+    let nullHandle = try optionalString(["handle": NSNull()], "handle")
+    let givenHandle = try optionalString(["handle": "abc"], "handle")
+    precondition(noHandle == nil && nullHandle == nil && givenHandle == "abc")
+    expectThrows({ _ = try optionalString(["handle": 7], "handle") }, "a number is not a string")
+    expectThrows({ _ = try optionalString(["button": ""], "button") }, "an empty string")
 
     // Modifiers are held in the table's order, whatever order they were asked for in.
     let absent = try modifierNames([:])
@@ -69,6 +109,7 @@ func expectThrows(_ work: () throws -> Void, _ message: String) {
     let givenDelta = try optionalInteger(["delta_x": -12], "delta_x")
     precondition(noDelta == nil && nullDelta == nil && givenDelta == -12)
     expectThrows({ _ = try optionalInteger(["delta_x": 1.5], "delta_x") }, "not an integer")
+    expectThrows({ _ = try optionalInteger(["delta_x": "1"], "delta_x") }, "a string is refused")
 
     // Tap sequences.
     let burst = try taps(["taps": [["x": 1, "y": 2], ["x": 3, "y": 4, "after_ms": 120]]])

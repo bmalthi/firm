@@ -15,19 +15,7 @@ import json
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from urllib.parse import urljoin
-
-from acceptance_common import (
-    acceptance_parser,
-    capture_logs,
-    lease_tables,
-    rows,
-    select_station,
-    station_status,
-    write_json,
-)
-from firm_sandbox import Config, RunSpec, Sandbox
 
 from firm_runtime.console import build_console_app, console_key
 from firm_runtime.hosting import LocalServer
@@ -36,6 +24,20 @@ from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import Store
 from firm_runtime.workspaces import sandbox_role_id
+from firm_sandbox import Config, RunSpec, Sandbox
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance.mac.acceptance_common import (
+    Verdict,
+    acceptance_parser,
+    capture_logs,
+    failure_evidence,
+    lease_tables,
+    rows,
+    select_station,
+    shut_down,
+    station_status,
+)
+from tools.acceptance.probe import probe_result
 
 PROGRAM = r"""
 import json, os, re, subprocess, time, urllib.error, urllib.request
@@ -200,13 +202,7 @@ class ProbeProvider:
 
     def parse_result(self, logs, exit_code):
         complete = b'"event": "complete"' in logs
-        return SimpleNamespace(
-            provider_session_id=None,
-            success=exit_code == 0 and complete,
-            error=(
-                None if complete else SimpleNamespace(kind="mac_lease_probe", category="unknown")
-            ),
-        )
+        return probe_result(complete, exit_code, name="Mac lease probe")
 
 
 @contextmanager
@@ -235,8 +231,7 @@ def main():
     parser = acceptance_parser(__doc__, station_help="Mac station the holder leases")
     parser.add_argument("--browser", type=Path, help="Chromium executable for live console checks")
     args = parser.parse_args()
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
     args.station = select_station(box, args.station)
     # This check builds its own runtime database under --evidence, and a file
     # server may only ever serve one. A firm that has already run rejects it.
@@ -246,6 +241,11 @@ def main():
             "directory whose file server is unbound (a fresh disposable firm, or a new "
             "--evidence run against a firm created for it)"
         )
+    with Verdict(args.evidence) as result:
+        run_check(args, box, result)
+
+
+def run_check(args, box, result):
     runtime = Runtime(Store.scratch(args.evidence / "firm.sqlite3"))
     founder = runtime.lifecycle.initialize(
         "vm-mac-lease",
@@ -282,7 +282,6 @@ def main():
             allowed_origins=[f"http://127.0.0.1:{port}"],
         )
     )
-    result = None
     try:
         with server, console_probe(runtime, args.browser) as page:
             box.configure_runtime(server.port)
@@ -405,8 +404,7 @@ def main():
                         json.dumps(analysis, indent=2)
                     )
                     page.screenshot(path=str(args.evidence / "console-free.png"), full_page=True)
-                result = {
-                    "passed": False,
+                result.update({
                     "scope": "real dispatcher, ordinary roles, SSH and drive through the lease, "
                     "busy then granted, verified release",
                     "roles": {"holder": holder["employee_id"],
@@ -415,7 +413,7 @@ def main():
                     "lease_tables": tables,
                     "station_after": station_status(box, args.station),
                     "runs": logs,
-                }
+                })
                 dispatcher.stop()
                 stop_deadline = time.monotonic() + 60
                 while runtime.status()["state"] != "stopped":
@@ -423,28 +421,11 @@ def main():
                     if time.monotonic() >= stop_deadline:
                         raise TimeoutError("Runtime drain did not settle")
                     time.sleep(0.2)
-    except BaseException as exc:
-        failure = {
-            "passed": False,
-            "error": type(exc).__name__,
-            "message": str(exc),
-            "activations": rows(runtime),
-            "lease_tables": lease_tables(runtime),
-        }
-        try:
-            failure["runs"] = capture_logs(box, args.evidence)
-        except Exception as capture_error:
-            failure["log_capture_error"] = str(capture_error)
-        write_json(args.evidence / "failure.json", failure)
+    except BaseException:
+        result.cleanup("failure evidence", failure_evidence, box, runtime, args.evidence, result)
         raise
     finally:
-        box.down(force=True)
-    if box.state() != "stopped":
-        raise RuntimeError("Mac lease acceptance cleanup left a VM running")
-    result["vms_stopped"] = True
-    result["passed"] = True
-    write_json(args.evidence / "result.json", result)
-    print(json.dumps(result))
+        shut_down(result, box, force=True)
 
 
 if __name__ == "__main__":

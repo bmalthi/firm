@@ -12,19 +12,29 @@ uv build --all-packages
 Run the same local checks with one command:
 
 ```sh
-uv run tools/check.py
+uv run --locked tools/check.py
 ```
 
 This runs Ruff, the package and developer-tools Python tests without integration
-tests, Node's console tests, all package builds, and a
-full ad-hoc signed station-helper build. Local checks skip unavailable Node/Swift
-tools; `uv run tools/check.py --required` makes missing tools fail and is required
-for local release validation. Missing repository test files always fail. There is
-no GitHub CI; run this batch locally before preparing a release.
-The Swift portion runs the ten scripts in `station-helper/tests/` and the helper
-build when `xcrun --find swiftc` succeeds. The build uses a temporary directory and
-does not use a configured signing identity or keychain. Live acceptance checks are
-excluded.
+tests, Node's console tests, all package builds, and the station-helper tests.
+Package builds go to a temporary directory that is removed afterwards, so the check
+never writes the repository's `dist/`; `tools/release_check.py` builds its own
+candidate archives. Local checks skip unavailable Node/Swift tools;
+`uv run --locked tools/check.py --required` makes missing tools fail and is required
+for local release validation. Missing repository test files
+always fail. There is no GitHub CI; run this batch locally before preparing a release.
+The Swift portion runs every `test-*.sh` script in `station-helper/tests/` when
+`xcrun --find swiftc` succeeds; the check fails if it finds no such scripts. Among
+them, `test-build.sh` makes a full ad-hoc signed helper build in a temporary directory
+without a configured signing identity or keychain. Any `test_*.py` or `test-*.py`
+files there run under pytest.
+Live acceptance checks are excluded.
+
+`uv run --locked tools/check.py --browser` adds the console browser acceptance, the same as
+running `uv run --locked --offline --with playwright python -m tools.acceptance.console_browser
+--evidence DIR` with a new temporary evidence directory.
+It is skipped (or fails with `--required`) when Playwright or its Chromium is not
+already cached, because the check runs offline.
 
 The Python suite needs no provider login, enrolled image or running VM. Some tests
 bind loopback sockets or use macOS process/filesystem facilities: a restricted
@@ -39,12 +49,19 @@ The independent developer-tools suite is not included by the root pytest paths:
 uv run pytest -q tools/tests
 ```
 
-Console formatting and role-tree tests use Node's built-in runner (verified with Node 26), with
-no npm dependencies. They execute the shared browser modules without a DOM:
+Console JS tests use Node's built-in runner (verified with Node 26), with no npm
+dependencies. One test module per console module lives in
+`packages/firm-runtime/tests/web_console/`; they run the real modules against the real
+`index.html` through a small fake DOM (`web_console_fake_dom.mjs`) with recorded
+`fetch`, a manual clock, and `location`/`history` fakes. The entrypoint runs them all:
 
 ```sh
 node --test packages/firm-runtime/tests/web_console.test.mjs
 ```
+
+`app.js` and `analysis.js` export `createApp(env)` and `createAnalysis(env)`. In a browser
+they boot themselves; tests set `__FIRM_WEB_CONSOLE_MANUAL_BOOT__` (the fake DOM does this
+on import) and build them over a fake window instead.
 
 For a targeted edit, run its test module and related boundary tests first. Run the
 full suite before handing over changes spanning components. The
@@ -67,7 +84,7 @@ existing `.venv` out of the repository for safekeeping, then run:
 ```sh
 UV_PROJECT_ENVIRONMENT=venv.nosync uv sync --locked --all-packages
 ln -s venv.nosync .venv
-uv run tools/check.py --required
+uv run --locked tools/check.py --required
 ```
 
 After this one-time setup, use the normal `uv sync` and `uv run` commands above.
@@ -89,6 +106,26 @@ Both environment paths are ignored by Git. The `.nosync` suffix is an
   keeping scenario-specific state visible in the test.
 - Use temporary directories and synthetic credentials. Tests must not inspect the
   operator's real firms or contact a live provider by default.
+- Test support lives in `tools/test_support/`, outside both packages, so no installed
+  package carries test code; the root pytest configuration puts the repository on every
+  suite's path.
+- Every suite's `conftest.py` imports the process isolation in
+  `tools.test_support.isolation`. Each test starts from an allowlisted environment (`PATH`, `TMPDIR`, the locale and a
+  fresh `HOME`) at umask 022, so proxy, provider and Firm variables in the developer's
+  shell never reach it. A test that leaves the umask, working directory or environment
+  changed fails by name: change them through `monkeypatch` or the `umask` fixture.
+  Integration tests keep the developer's environment.
+- One stand-in per real component. Every suite reaches the Linux VM through
+  `tools.test_support.linux_stand_in`: the real guest controller over a simulated guest, the
+  real `LinuxVM` driver with only Lima, the packet filter and the host's SSH forwards
+  simulated, and a real `Sandbox` over them, its file server included. Lima's power and
+  the filter are kept per firm outside any driver, so a sandbox a later command opens
+  finds the VM as the last one left it. The Mac VM's is `tools.test_support.mac_stand_in`: the
+  real Mac guest controller over a simulated Mac (its station accounts, their processes
+  and desktops, each station's helper), the real `MacVM` and `MacStation` with only
+  Lima, the packet filter and the host's SSH forwards simulated, and `simulated_firm`, a
+  real `Sandbox` over both VMs. `test_sandbox_conformance.py` holds the runtime's `FakeSandbox` and
+  `FakeMacs` to the same contract as those real `Sandbox`es.
 
 ## Repository map
 
@@ -103,6 +140,7 @@ Both environment paths are ignored by Git. The `.nosync` suffix is an
 | `images/` | Tracked Mac VM image recipes |
 | `images/.images/` | Built VM images (ignored by Git) |
 | `tools/acceptance/` | Live checks requiring disposable infrastructure |
+| `tools/test_support/` | Process isolation and VM stand-ins shared by every test suite |
 | `docs/` | Installation and operator instructions |
 | `design/` | Implemented contracts and explicit deferred proposals |
 

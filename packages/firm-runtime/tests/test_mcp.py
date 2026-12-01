@@ -1,43 +1,21 @@
 import asyncio
 import json
-import os
-import sys
 
-from firm_sandbox.file_server import FileServer
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
+import pytest
+from mcp.server.fastmcp.exceptions import ToolError
+from runtime_test_support import MCP_ALLOWED, mcp_session
 
-from firm_runtime import mcp_server
+from firm_runtime.mcp_http import build_http_app
 from firm_runtime.mcp_server import build_server
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store
+from firm_sandbox import Config
+from firm_sandbox.file_server import FileServer
+from firm_sandbox.firm_paths import FirmDirectory
 
 
-def test_stdio_server_checks_directory_ownership_before_opening_store(
-    tmp_path, monkeypatch, capsys
-):
-    database = tmp_path / "firm" / "durable" / "firm.sqlite3"
-    database.parent.parent.mkdir(mode=0o700)
-    database.parent.symlink_to(tmp_path / "external")
-    monkeypatch.setattr(sys, "argv", ["firm-role-tools", str(database)])
-    monkeypatch.setenv("FIRM_ACTIVATION_TOKEN", "synthetic-token")
-    monkeypatch.setattr(
-        mcp_server,
-        "Store",
-        lambda _path: (_ for _ in ()).throw(AssertionError("Store opened before guard")),
-    )
-    try:
-        mcp_server.main()
-    except SystemExit as exc:
-        assert exc.code == 2
-    else:
-        raise AssertionError("unsafe durable directory was accepted")
-    assert "owner-controlled" in capsys.readouterr().err
-    assert not database.exists()
-
-
-def test_mcp_stdio_authentication_and_real_tool_call(tmp_path, monkeypatch):
-    runtime = Runtime(Store(tmp_path / "durable" / "firm.sqlite3"))
+def test_mcp_authentication_and_real_tool_call(tmp_path):
+    runtime = Runtime(Store(FirmDirectory(tmp_path)))
     founder = runtime.lifecycle.initialize(
         "test",
         "Build",
@@ -48,9 +26,11 @@ def test_mcp_stdio_authentication_and_real_tool_call(tmp_path, monkeypatch):
             "profiles": {"default": {}},
         },
     )["founder"]["employee_id"]
-    files = FileServer.__new__(FileServer)
-    monkeypatch.setattr(files, "browse_roots", lambda: [{"path": "shared"}])
-    runtime.messaging.files = files
+    # A file server with no roles yet browses only the shared deliverables, and checking an
+    # owner attachment never reaches the guest.
+    runtime.messaging.files = FileServer(
+        Config(tmp_path / "sandbox"), lambda request: pytest.fail(f"guest call: {request}")
+    )
     mail = runtime.owner.send_mail(
         OWNER, [founder], "Real MCP envelope", request_id="mail",
         attachments=[{"path": "shared/reports", "name": "findings.md"}],
@@ -85,7 +65,7 @@ def test_mcp_stdio_authentication_and_real_tool_call(tmp_path, monkeypatch):
         mail_names = {"send", "reply", "introduce", "peek", "read", "dismiss", "clear"}
         assert not {"claim", "messages", "context"} & by_name.keys()
         expected = {
-            "send": {"to_action", "to_fyi", "body", "subject", "attachments"},
+            "send": {"action", "fyi", "body", "subject", "attachments"},
             "reply": {"message_id", "action", "body", "attachments"},
             "introduce": {"message_id", "add", "action", "summarize", "body"},
             "peek": set(),
@@ -122,17 +102,8 @@ def test_mcp_stdio_authentication_and_real_tool_call(tmp_path, monkeypatch):
         assert any(variant.get("maxLength") == 80 for variant in variants)
         assert by_name["find_roles"].annotations.readOnlyHint is True
         assert by_name["org_tree"].annotations.readOnlyHint is True
-        params = StdioServerParameters(
-            command=sys.executable,
-            args=[
-                "-c",
-                "from firm_runtime.mcp_server import main; main()",
-                str(runtime.store.path),
-            ],
-            env={**os.environ, "FIRM_ACTIVATION_TOKEN": invocation.token},
-        )
-        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
-            await session.initialize()
+        app = build_http_app(runtime, **MCP_ALLOWED)
+        async with app.router.lifespan_context(app), mcp_session(app, invocation.token) as session:
             rejected = await session.call_tool(
                 "hire",
                 {
@@ -175,9 +146,67 @@ def test_mcp_stdio_authentication_and_real_tool_call(tmp_path, monkeypatch):
             directory = await session.call_tool("org_tree", {"depth": 0})
             assert not directory.isError
             assert founder in directory.content[0].text
-            runtime.finish(invocation.activation_id)
-            expired = await session.call_tool("peek", {})
-            assert expired.isError
-            assert "expired" in json.dumps(expired.model_dump())
+        # HTTP refuses a finished activation's bearer before any tool runs
+        # (test_mcp_http.py); the tool itself also refuses it.
+        runtime.finish(invocation.activation_id)
+        with pytest.raises(ToolError, match="expired"):
+            await server.call_tool("peek", {})
 
     asyncio.run(asyncio.wait_for(check(), timeout=20))
+
+
+def test_role_and_recipient_tools_pin_unified_schema_and_descriptions(tmp_path, marked_prompts):
+    from firm_runtime.tool_catalog import TOOL_DESCRIPTIONS
+
+    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
+    runtime.lifecycle.initialize(
+        "test",
+        "Build",
+        {
+            "max_active": 1,
+            "staffing": False,
+            "founder_profile": "default",
+            "profiles": {"default": {}},
+        },
+    )
+    runtime.start()
+    invocation = runtime.admit()
+    runtime.mark_started(invocation.activation_id)
+
+    async def inspect():
+        server = build_server(runtime, invocation.token)
+        return await server.list_tools()
+
+    definitions = asyncio.run(asyncio.wait_for(inspect(), timeout=20))
+    by_name = {tool.name: tool for tool in definitions}
+
+    for tool in definitions:
+        props = set(tool.inputSchema.get("properties", {}))
+        assert not {"employee", "employee_id", "to_action", "to_fyi"} & props
+
+    single_role_tools = (
+        "get_role", "renew_temporary", "promote", "revise_mandate", "fire", "retry",
+    )
+    for name in single_role_tools:
+        schema = by_name[name].inputSchema
+        assert "role" in schema["properties"]
+        assert "role" in schema["required"]
+        assert schema["additionalProperties"] is False
+
+    assert {"action", "fyi"} <= set(by_name["send"].inputSchema["required"])
+    assert "action" in by_name["reply"].inputSchema["required"]
+    assert {"add", "action"} <= set(by_name["introduce"].inputSchema["required"])
+    assert "root" in by_name["org_tree"].inputSchema["properties"]
+    assert "slug" in by_name["hire"].inputSchema["properties"]
+
+    all_descriptions = "\n".join(TOOL_DESCRIPTIONS.values())
+    for legacy in ("to_action", "to_fyi", "employee ID", "employee identity"):
+        assert legacy not in all_descriptions
+
+    for name in ("renew_temporary", "promote", "revise_mandate", "fire", "retry"):
+        assert "role" in marked_prompts.identifiers(TOOL_DESCRIPTIONS[name])
+    assert {"action", "fyi"} <= marked_prompts.identifiers(TOOL_DESCRIPTIONS["send"])
+    assert "action" in marked_prompts.identifiers(TOOL_DESCRIPTIONS["reply"])
+    assert {"add", "action"} <= marked_prompts.identifiers(TOOL_DESCRIPTIONS["introduce"])
+    assert "root" in marked_prompts.identifiers(TOOL_DESCRIPTIONS["org_tree"])
+    assert "slug" in marked_prompts.identifiers(TOOL_DESCRIPTIONS["hire"])

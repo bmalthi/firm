@@ -9,27 +9,30 @@ execution profiles and can override any choice by routing the role.
 from __future__ import annotations
 
 import copy
-import json
-import re
+import logging
 import threading
-from collections.abc import Callable
-from typing import Any
+
+from firm_sandbox.strict_json import json_prefix
 
 from . import analysis_history, guidance
 from .errors import FirmError
+from .guidance import MAX_ATTEMPTS, MAX_CHOICE_REASON_CHARS, RETRY_DELAY_SECONDS, clip_text
+from .prompt_assembly import level_instructions
 from .prompt_resources import render
 from .provider_definitions import PROVIDER_DEFINITIONS
+from .schema import MAX_SUMMARY_CONCURRENCY
 from .store import OWNER, encoded
 from .summaries import SummaryInputTooLarge, check_prompt_size
+
+LOGGER = logging.getLogger(__name__)
 
 CLASSES = ("low", "medium", "high")
 EFFORTS = ("low", "medium", "high", "xhigh")
 FOUNDER_LEVEL = ("high", "high")
 FALLBACK_LEVEL = ("medium", "high")
-MAX_ATTEMPTS = 3
-MAX_CHOICE_REASON_CHARS = 1000
-RETRY_DELAY_SECONDS = 60.0
 CHOOSER_TIMEOUT_SECONDS = 120.0
+# Keys a chooser reply carries, used to pick its answer out of surrounding prose.
+_REPLY_KEYS = frozenset({"model_class", "effort", "scope_guidance", "functional_guidance"})
 MAX_STAFFING_PROMPT_BYTES = 256 * 1024
 # The hire's mandate is authoritative input and is passed through unchanged.
 # Only surrounding mandates are excerpts, so a verbose manager cannot crowd out
@@ -37,20 +40,6 @@ MAX_STAFFING_PROMPT_BYTES = 256 * 1024
 MAX_CONTEXT_CHARS = 8000
 MAX_EXCERPT_CHARS = 400
 MAX_REPORTS = 20
-TRUNCATION_MARKER = " [truncated]"
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS hire_levels (
-    employee_id TEXT PRIMARY KEY REFERENCES roles(employee_id),
-    state TEXT NOT NULL CHECK(state IN ('pending','chosen','defaulted','routed')),
-    attempts INTEGER NOT NULL DEFAULT 0,
-    retry_at REAL,
-    model_class TEXT,
-    effort TEXT,
-    reason TEXT,
-    updated_at REAL NOT NULL
-);
-"""
 
 
 def with_staffing_defaults(config: dict) -> dict:
@@ -183,12 +172,6 @@ def level_of(role: dict, config: dict) -> dict:
     }
 
 
-def _clip(text: str, limit: int) -> str:
-    if len(text) <= limit:
-        return text
-    return text[: max(0, limit - len(TRUNCATION_MARKER))] + TRUNCATION_MARKER
-
-
 def _mandate_body(db, employee_id: str) -> str:
     row = db.execute(
         "SELECT body FROM mandates WHERE employee_id=? ORDER BY revision DESC LIMIT 1",
@@ -197,9 +180,7 @@ def _mandate_body(db, employee_id: str) -> str:
     return row["body"] if row else ""
 
 
-def build_prompt(
-    db, store, role: dict, config: dict, *, level=True, guides=True
-) -> tuple[str, int]:
+def build_prompt(db, store, role: dict, config: dict, *, level=True, guides=True) -> str:
     """Render the complete hire mandate with bounded surrounding context as JSON."""
     # A promoted appointment keeps its row with kind 'durable'.
     terms = db.execute(
@@ -212,10 +193,10 @@ def build_prompt(
         body = _mandate_body(db, person["employee_id"])
         item = {"address": person["address"], "level": level_of(person, config)}
         if excerpt:
-            item["mandate_excerpt"] = _clip(body, MAX_EXCERPT_CHARS)
+            item["mandate_excerpt"] = clip_text(body, MAX_EXCERPT_CHARS)
             item["mandate_excerpt_truncated"] = len(body) > MAX_EXCERPT_CHARS
         else:
-            item["mandate"] = _clip(body, MAX_CONTEXT_CHARS)
+            item["mandate"] = clip_text(body, MAX_CONTEXT_CHARS)
             item["mandate_truncated"] = len(body) > MAX_CONTEXT_CHARS
         return item
 
@@ -266,27 +247,32 @@ def build_prompt(
         value["levels_available"] = {"model_class": list(CLASSES), "effort": list(EFFORTS)}
     if guides:
         value["guidance_catalog"] = guidance.chooser_entries()
-    revision = db.execute(
-        "SELECT MAX(revision) FROM mandates WHERE employee_id=?", (role["employee_id"],)
-    ).fetchone()[0]
-    return encoded(value), revision
+    return encoded(value)
 
 
-_OBJECT = re.compile(r"\{.*\}", re.DOTALL)
+def _extract_json_object(text: str) -> dict:
+    """The chooser's answer: the first JSON object naming a reply key, else the first object.
 
-
-def parse_choice(text: str) -> tuple[str, str, str]:
-    """Extract (model_class, effort, reason) from the chooser's reply."""
-    match = _OBJECT.search(text if isinstance(text, str) else "")
-    if match is None:
+    Models wrap the object in prose or a code fence and sometimes quote an example
+    first, so each ``{`` is decoded on its own rather than spanning first to last brace.
+    The reply is untrusted model output, decoded only by ``json_prefix``.
+    """
+    first = None
+    index = text.find("{")
+    while index != -1:
+        try:
+            value, end = json_prefix(text, index)
+        except ValueError:
+            index = text.find("{", index + 1)
+            continue
+        if _REPLY_KEYS & value.keys():
+            return value
+        if first is None:
+            first = value
+        index = text.find("{", end)
+    if first is None:
         raise ValueError("chooser reply contains no JSON object")
-    try:
-        value = json.loads(match.group(0))
-    except json.JSONDecodeError as exc:
-        raise ValueError("chooser reply is not valid JSON") from exc
-    if not isinstance(value, dict):
-        raise ValueError("chooser reply must be a JSON object")
-    return parse_level(value)
+    return first
 
 
 def parse_level(value: dict) -> tuple[str, str, str]:
@@ -298,7 +284,7 @@ def parse_level(value: dict) -> tuple[str, str, str]:
     reason = value.get("reason", "")
     if not isinstance(reason, str):
         raise ValueError("chooser reason must be a string")
-    return model_class, effort, _clip(reason.strip(), MAX_CHOICE_REASON_CHARS)
+    return model_class, effort, clip_text(reason.strip(), MAX_CHOICE_REASON_CHARS)
 
 
 def register(db, employee_id: str, now: float) -> None:
@@ -314,16 +300,17 @@ class Levels:
 
     def __init__(self, runtime):
         self.runtime, self.store = runtime, runtime.store
-        # A provider-free chooser for controlled execution and tests.
-        self.chooser: Callable[[str], dict[str, Any]] | None = None
         self._inflight: set[str] = set()
         self._threads: set[threading.Thread] = set()
+        # Backoff after an unexpected background failure in _assess.
+        self._busy_until: dict[str, float] = {}
         self._closed = False
         self._lock = threading.Lock()
 
     def open(self) -> None:
         with self._lock:
             self._closed = False
+            self._busy_until.clear()
 
     def close(self, *, wait: bool = False) -> None:
         with self._lock:
@@ -346,7 +333,7 @@ class Levels:
         )
 
     def can_select(self) -> bool:
-        return self.chooser is not None or self.runtime.summary_service.provider is not None
+        return self.runtime.summary_service.provider is not None
 
     @staticmethod
     def _due(record, now):
@@ -356,86 +343,127 @@ class Levels:
             and (record["retry_at"] is None or record["retry_at"] <= now)
         )
 
+    def _has_pending(self) -> bool:
+        with self.store.read() as db:
+            return self.store.firm(db)["state"] == "running" and db.execute(
+                "SELECT 1 FROM roles r WHERE r.employment='active' AND ("
+                "EXISTS(SELECT 1 FROM hire_levels h "
+                "WHERE h.employee_id=r.employee_id AND h.state='pending') OR "
+                "EXISTS(SELECT 1 FROM role_guidance g "
+                "WHERE g.employee_id=r.employee_id AND g.state='pending')) LIMIT 1"
+            ).fetchone() is not None
+
     def tick(self, *, background: bool = True) -> list[str]:
         """Start each employee's due decisions together, preserving independent retries."""
+        # Almost every tick has nothing pending; only real work takes the write lock.
+        if not self._has_pending():
+            return []
         with self.store.transaction() as db:
             if self.store.firm(db)["state"] != "running":
                 return []
-            staffing = self.runtime.accounts.config(db).get("staffing") is not False
-            if not staffing:
-                now = self.store.clock()
-                model_class, effort = FALLBACK_LEVEL
-                pending_levels = db.execute(
-                    "SELECT h.employee_id,h.attempts,r.execution_profile FROM hire_levels h "
-                    "JOIN roles r USING(employee_id) "
-                    "WHERE h.state='pending' AND r.employment='active'"
-                ).fetchall()
-                db.execute(
-                    "UPDATE hire_levels SET state='defaulted',retry_at=NULL,model_class=?,"
-                    "effort=?,reason='staffing disabled',updated_at=? "
-                    "WHERE state='pending' AND employee_id IN ("
-                    "SELECT employee_id FROM roles WHERE employment='active')",
-                    (model_class, effort, now),
-                )
-                for row in pending_levels:
-                    analysis_history.record(
-                        db,
-                        now,
-                        "level.defaulted",
-                        row["employee_id"],
-                        model_class=model_class,
-                        effort=effort,
-                        profile=row["execution_profile"],
-                        reason="staffing disabled",
-                        attempts=row["attempts"],
-                    )
-            if not staffing or not self.can_select():
-                reason = "staffing disabled" if not staffing else "no isolated runner"
-                pending = db.execute(
-                    "SELECT g.employee_id,g.attempts FROM role_guidance g "
-                    "JOIN roles r USING(employee_id) "
-                    "WHERE g.state='pending' AND r.employment='active'"
-                ).fetchall()
-                db.execute(
-                    "UPDATE role_guidance SET state='defaulted',retry_at=NULL,reason=? "
-                    "WHERE state='pending' AND employee_id IN ("
-                    "SELECT employee_id FROM roles WHERE employment='active')",
-                    (reason,),
-                )
-                for row in pending:
-                    analysis_history.record(
-                        db,
-                        self.store.clock(),
-                        "guidance.defaulted",
-                        row["employee_id"],
-                        reason=reason,
-                        attempts=row["attempts"],
-                    )
+            staffing = self.runtime.store.config(db).get("staffing") is not False
+            self._default_undecidable(db, staffing)
+            now, due = self._due_employees(db, staffing)
+        return self._start_due(due, now, background)
+
+    def _default_undecidable(self, db, staffing: bool) -> None:
+        """Default the pending decisions no chooser will make, in the tick's transaction.
+
+        Staffing off defaults pending levels; staffing off or no isolated runner
+        defaults pending guidance.
+        """
+        if not staffing:
             now = self.store.clock()
-            due = [
-                r["employee_id"]
-                for r in db.execute(
-                    "SELECT r.employee_id FROM roles r "
-                    "LEFT JOIN hire_levels h USING(employee_id) "
-                    "LEFT JOIN role_guidance g USING(employee_id) "
-                    "WHERE r.employment='active' AND ((h.state='pending' AND "
-                    "(h.retry_at IS NULL OR h.retry_at<=?)) OR (? AND g.state='pending' AND "
-                    "(g.retry_at IS NULL OR g.retry_at<=?))) "
-                    "ORDER BY COALESCE(h.updated_at,r.created_at),r.address",
-                    (now, staffing, now),
+            model_class, effort = FALLBACK_LEVEL
+            pending_levels = db.execute(
+                "SELECT h.employee_id,h.attempts,r.execution_profile FROM hire_levels h "
+                "JOIN roles r USING(employee_id) "
+                "WHERE h.state='pending' AND r.employment='active'"
+            ).fetchall()
+            db.execute(
+                "UPDATE hire_levels SET state='defaulted',retry_at=NULL,model_class=?,"
+                "effort=?,reason='staffing disabled',updated_at=? "
+                "WHERE state='pending' AND employee_id IN ("
+                "SELECT employee_id FROM roles WHERE employment='active')",
+                (model_class, effort, now),
+            )
+            for row in pending_levels:
+                analysis_history.record(
+                    db,
+                    now,
+                    "level.defaulted",
+                    row["employee_id"],
+                    model_class=model_class,
+                    effort=effort,
+                    profile=row["execution_profile"],
+                    reason="staffing disabled",
+                    attempts=row["attempts"],
                 )
-            ]
+        if not staffing or not self.can_select():
+            reason = "staffing disabled" if not staffing else "no isolated runner"
+            pending = db.execute(
+                "SELECT g.employee_id,g.attempts FROM role_guidance g "
+                "JOIN roles r USING(employee_id) "
+                "WHERE g.state='pending' AND r.employment='active'"
+            ).fetchall()
+            db.execute(
+                "UPDATE role_guidance SET state='defaulted',retry_at=NULL,reason=? "
+                "WHERE state='pending' AND employee_id IN ("
+                "SELECT employee_id FROM roles WHERE employment='active')",
+                (reason,),
+            )
+            for row in pending:
+                analysis_history.record(
+                    db,
+                    self.store.clock(),
+                    "guidance.defaulted",
+                    row["employee_id"],
+                    reason=reason,
+                    attempts=row["attempts"],
+                )
+
+    def _due_employees(self, db, staffing: bool) -> tuple[float, list[str]]:
+        """The active roles with a level or guidance decision due now, oldest first."""
+        now = self.store.clock()
+        due = [
+            r["employee_id"]
+            for r in db.execute(
+                "SELECT r.employee_id FROM roles r "
+                "LEFT JOIN hire_levels h USING(employee_id) "
+                "LEFT JOIN role_guidance g USING(employee_id) "
+                "WHERE r.employment='active' AND ((h.state='pending' AND "
+                "(h.retry_at IS NULL OR h.retry_at<=?)) OR (? AND g.state='pending' AND "
+                "(g.retry_at IS NULL OR g.retry_at<=?))) "
+                "ORDER BY COALESCE(h.updated_at,r.created_at),r.address",
+                (now, staffing, now),
+            )
+        ]
+        return now, due
+
+    def _start_due(self, due: list[str], now: float, background: bool) -> list[str]:
+        """Cap concurrent assessments to the isolated slot limit and run them."""
         with self._lock:
             if self._closed:
                 return []
-            due = [e for e in due if e not in self._inflight]
-            self._inflight.update(due)
+            # Forget waits for decisions that settled some other way.
+            for employee_id in set(self._busy_until) - set(due) - self._inflight:
+                del self._busy_until[employee_id]
+            limit = max(0, MAX_SUMMARY_CONCURRENCY - len(self._inflight))
+            due = [
+                e
+                for e in due
+                if e not in self._inflight and self._busy_until.get(e, now) <= now
+            ][:limit]
             if background:
                 started = []
                 for employee_id in due:
                     thread = threading.Thread(
-                        target=self._assess, args=(employee_id,), daemon=True, name="firm-level"
+                        target=self._assess_in_background,
+                        args=(employee_id,),
+                        daemon=True,
+                        name="firm-level",
                     )
+                    self._inflight.add(employee_id)
                     self._threads.add(thread)
                     try:
                         thread.start()
@@ -445,9 +473,36 @@ class Levels:
                         raise
                     started.append(employee_id)
                 return started
-        for employee_id in due:
-            self._assess(employee_id)
+            self._inflight.update(due)
+        try:
+            for employee_id in due:
+                self._assess(employee_id)
+        finally:
+            with self._lock:
+                self._inflight.difference_update(due)
         return due
+
+    def _assess_in_background(self, employee_id: str) -> None:
+        """Back off an unexpected failure instead of calling the chooser again next tick.
+
+        ``_assess`` handles the failures it expects. Anything else (a SQLite error in the
+        settling transaction) rolls back with nothing charged, so without this wait every
+        tick would start a fresh, account-reserving chooser turn. The decision stays in
+        flight, and this thread stays one ``close(wait=True)`` joins, until the wait is set.
+        """
+        failed = False
+        try:
+            self._assess(employee_id)
+        except Exception:
+            LOGGER.exception("hiring level assessment failed for %s", employee_id)
+            failed = True
+        finally:
+            with self._lock:
+                if failed:
+                    # Set after _assess returns: its own cleanup clears the wait.
+                    self._busy_until[employee_id] = self.store.clock() + RETRY_DELAY_SECONDS
+                self._inflight.discard(employee_id)
+                self._threads.discard(threading.current_thread())
 
     def _assess(self, employee_id: str) -> None:
         level_request = guide_request = None
@@ -457,14 +512,15 @@ class Levels:
                     if self.store.firm(db)["state"] != "running":
                         return
                     role = self.store.role(db, employee_id)
-                    config = self.runtime.accounts.config(db)
+                    config = self.runtime.store.config(db)
                     if role["employment"] != "active":
                         return
                     now = self.store.clock()
                     record = self.record(db, employee_id)
                     level_request = record if self._due(record, now) else None
-                    # Staffing off stops guidance selection only; a pending level still fails
-                    # and defaults through the usual bounded retries rather than staying pending.
+                    # tick() defaults pending levels while staffing is off. Here, staffing
+                    # turned off since that tick only withholds guidance selection: a level
+                    # already due is still assessed and settles as usual.
                     staffing = config.get("staffing") is not False
                     guide_record = guidance.record(db, employee_id)
                     guide_request = (
@@ -472,7 +528,7 @@ class Levels:
                     )
                     if level_request is None and guide_request is None:
                         return
-                    prompt, _revision = build_prompt(
+                    prompt = build_prompt(
                         db,
                         self.store,
                         role,
@@ -490,60 +546,90 @@ class Levels:
                     retry=not isinstance(exc, SummaryInputTooLarge),
                 )
                 return
-            parsed_level = parsed_guide = None
-            level_error = guide_error = None
-            if level_request is not None:
+            parsed_level, parsed_guide, level_error, guide_error = self._parse_reply(
+                value, level_request, guide_request
+            )
+            self._settle(
+                employee_id,
+                level_request,
+                guide_request,
+                parsed_level,
+                parsed_guide,
+                level_error,
+                guide_error,
+            )
+        finally:
+            with self._lock:
+                self._busy_until.pop(employee_id, None)
+
+    @staticmethod
+    def _parse_reply(value, level_request, guide_request):
+        """Parse the chooser's reply for each requested decision independently.
+
+        Returns the parsed level and guide selection and each one's error, or None.
+        """
+        parsed_level = parsed_guide = None
+        level_error = guide_error = None
+        if level_request is not None:
+            try:
+                parsed_level = parse_level(value)
+            except (FirmError, ValueError) as exc:
+                level_error = str(exc)
+        if guide_request is not None:
+            try:
+                selection = guidance.parse_selection(value, guidance.chooser_entries())
+                reason = value.get("reason", "")
+                if not isinstance(reason, str):
+                    raise ValueError("chooser reason must be a string")
+                parsed_guide = (selection, clip_text(reason.strip(), MAX_CHOICE_REASON_CHARS))
+            except (FirmError, ValueError) as exc:
+                guide_error = str(exc)
+        return parsed_level, parsed_guide, level_error, guide_error
+
+    def _settle(
+        self,
+        employee_id,
+        level_request,
+        guide_request,
+        parsed_level,
+        parsed_guide,
+        level_error,
+        guide_error,
+    ) -> None:
+        """Apply or fail each decision in one write transaction, if the firm still runs."""
+        with self.store.transaction() as db:
+            if self.store.firm(db)["state"] != "running":
+                return
+            staffing = self.runtime.store.config(db).get("staffing") is not False
+            if level_request is not None and level_error is None:
                 try:
-                    parsed_level = parse_level(value)
+                    self._apply(employee_id, *parsed_level, request=level_request, db=db)
                 except (FirmError, ValueError) as exc:
                     level_error = str(exc)
             if guide_request is not None:
-                try:
-                    selection = guidance.parse_selection(value, guidance.chooser_entries())
-                    reason = value.get("reason", "")
-                    if not isinstance(reason, str):
-                        raise ValueError("chooser reason must be a string")
-                    parsed_guide = (selection, _clip(reason.strip(), MAX_CHOICE_REASON_CHARS))
-                except (FirmError, ValueError) as exc:
-                    guide_error = str(exc)
-            with self.store.transaction() as db:
-                if self.store.firm(db)["state"] != "running":
-                    return
-                staffing = self.runtime.accounts.config(db).get("staffing") is not False
-                if level_request is not None and level_error is None:
-                    try:
-                        self._apply(employee_id, *parsed_level, request=level_request, db=db)
-                    except (FirmError, ValueError) as exc:
-                        level_error = str(exc)
-                if guide_request is not None:
-                    if not staffing:
-                        guidance.failed(
-                            self.runtime,
-                            employee_id,
-                            guide_request,
-                            "staffing disabled",
-                            retry=False,
-                            notice=False,
-                            db=db,
-                        )
-                        guide_error = None
-                    elif guide_error is None:
-                        guidance.apply(
-                            self.runtime, employee_id, guide_request, *parsed_guide, db=db
-                        )
-                if level_error or guide_error:
-                    self._fail_decisions(
+                if not staffing:
+                    guidance.failed(
+                        self.runtime,
                         employee_id,
-                        level_request if level_error else None,
-                        guide_request if guide_error else None,
-                        level_error or guide_error or "",
-                        guide_reason=guide_error,
+                        guide_request,
+                        "staffing disabled",
+                        retry=False,
                         db=db,
                     )
-        finally:
-            with self._lock:
-                self._inflight.discard(employee_id)
-                self._threads.discard(threading.current_thread())
+                    guide_error = None
+                elif guide_error is None:
+                    guidance.apply(
+                        self.runtime, employee_id, guide_request, *parsed_guide, db=db
+                    )
+            if level_error or guide_error:
+                self._fail_decisions(
+                    employee_id,
+                    level_request if level_error else None,
+                    guide_request if guide_error else None,
+                    level_error or guide_error or "",
+                    guide_reason=guide_error,
+                    db=db,
+                )
 
     def _fail_decisions(
         self,
@@ -571,9 +657,7 @@ class Levels:
         if self.store.firm(db)["state"] != "running":
             return
         level = (
-            self._failed(
-                employee_id, reason, retry=retry, request=level_request, notice=False, db=db
-            )
+            self._failed(employee_id, reason, retry=retry, request=level_request, db=db)
             if level_request is not None
             else None
         )
@@ -584,7 +668,6 @@ class Levels:
                 guide_request,
                 guide_reason or reason,
                 retry=retry,
-                notice=False,
                 db=db,
             )
             if guide_request is not None
@@ -603,39 +686,23 @@ class Levels:
 
     def _choose(self, prompt: str) -> dict:
         check_prompt_size(prompt, MAX_STAFFING_PROMPT_BYTES)
-        if self.chooser is not None:
-            value = self.chooser(prompt)
-            text = encoded(value)
-        else:
-            from .provider_support import level_instructions
+        outcome = self.runtime.summary_service.run_isolated(
+            prompt,
+            kind="staffing",
+            instructions=level_instructions(),
+            reserve=self.runtime.accounts.reserve_staffing,
+            max_input_bytes=MAX_STAFFING_PROMPT_BYTES,
+            timeout=CHOOSER_TIMEOUT_SECONDS,
+        )
+        if outcome.get("reason") == "input_limit":
+            raise SummaryInputTooLarge("staffing prompt exceeds the isolated runner's input limit")
+        if outcome["status"] != "completed":
+            # Includes busy: a refused slot or account reservation is charged, so a
+            # persistently held account or slot defaults through the bounded retries.
+            raise FirmError(outcome["reason"])
+        return _extract_json_object(outcome["text"])
 
-            outcome = self.runtime.summary_service.run_isolated(
-                prompt,
-                kind="staffing",
-                instructions=level_instructions(),
-                reserve=self.runtime.accounts.reserve_staffing,
-                max_input_bytes=MAX_STAFFING_PROMPT_BYTES,
-                timeout=CHOOSER_TIMEOUT_SECONDS,
-            )
-            if outcome.get("reason") == "input_limit":
-                raise SummaryInputTooLarge(
-                    "staffing prompt exceeds the isolated runner's input limit"
-                )
-            if outcome["status"] != "completed":
-                raise FirmError(outcome["reason"])
-            text = outcome["text"]
-        match = _OBJECT.search(text)
-        if match is None:
-            raise ValueError("chooser reply contains no JSON object")
-        value = json.loads(match.group(0))
-        if not isinstance(value, dict):
-            raise ValueError("chooser reply must be a JSON object")
-        return value
-
-    def _apply(self, employee_id, model_class, effort, reason, *, request, db=None) -> None:
-        if db is None:
-            with self.store.transaction() as tx:
-                return self._apply(employee_id, model_class, effort, reason, request=request, db=tx)
+    def _apply(self, employee_id, model_class, effort, reason, *, request, db) -> None:
         now = self.store.clock()
         record = self.record(db, employee_id)
         if (
@@ -646,7 +713,7 @@ class Levels:
         ):
             return
         # The owner may have edited the configuration while the chooser ran.
-        config = self.runtime.accounts.config(db)
+        config = self.runtime.store.config(db)
         profile = (config.get("staffing") or {}).get("classes", {}).get(model_class)
         if profile is None or profile not in config.get("profiles", {}):
             raise FirmError(
@@ -669,18 +736,11 @@ class Levels:
             model_class=model_class,
             effort=effort,
             profile=profile,
-            reason=_clip(reason, 500),
+            reason=clip_text(reason, 500),
             attempts=record["attempts"] + 1,
         )
 
-    def _failed(
-        self, employee_id: str, reason: str, *, request, retry=True, notice=True, db=None
-    ) -> dict | None:
-        if db is None:
-            with self.store.transaction() as tx:
-                return self._failed(
-                    employee_id, reason, request=request, retry=retry, notice=notice, db=tx
-                )
+    def _failed(self, employee_id: str, reason: str, *, request, retry=True, db) -> dict | None:
         now = self.store.clock()
         record = self.record(db, employee_id)
         if (
@@ -713,20 +773,12 @@ class Levels:
             model_class=model_class,
             effort=effort,
             profile=role["execution_profile"],
-            reason=_clip(reason, 500),
+            reason=clip_text(reason, 500),
             attempts=attempts,
         )
-        result = {
+        return {
             "model_class": model_class,
             "effort": effort,
             "reason": reason,
             "attempts": attempts,
         }
-        if notice:
-            self.runtime.messaging.notice(
-                db,
-                [OWNER],
-                render("notices", "level_default", address=role["address"], **result),
-                subject=render("notices", "level_default_subject"),
-            )
-        return result

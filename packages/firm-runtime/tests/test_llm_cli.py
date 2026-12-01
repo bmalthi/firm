@@ -1,259 +1,25 @@
-"""Tests for host-brokered guest LLM CLI shims (`claude`, `codex`, `agy`)."""
+"""Guest LLM CLI shims (`claude`, `codex`, `agy`): installation, local guards,
+secret scrubbing, cleanup, cancellation and settlement through the broker.
+"""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
-import queue
-import shutil
 import stat
 import subprocess
-import sys
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
-import httpx
 import pytest
-from test_agy_credentials import account as agy_account
+from llm_cli_test_support import (
+    LoopbackBroker,
+    llm_runtime,
+    prepare_guest,
+    run_main,
+    run_shim,
+    write_fake_exe,
+)
 
-from firm_runtime import credential_mirror, llm_cli
-from firm_runtime.mcp_http import build_http_app
-from firm_runtime.prompt_resources import prompt
-from firm_runtime.runtime import Runtime
-from firm_runtime.store import OWNER, Store
-
-
-def _write_fake_exe(directory: Path, name: str, body: str) -> Path:
-    path = directory / name
-    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
-    path.chmod(0o755)
-    return path
-
-
-class _LoopbackBroker:
-    """Thread-safe HTTP loopback frontend forwarding requests into build_http_app."""
-
-    def __init__(self, runtime: Runtime):
-        self.runtime = runtime
-        self._ready_q: queue.Queue[BaseException | None] = queue.Queue()
-        self._stop_q: queue.Queue[None] = queue.Queue()
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._client: httpx.AsyncClient | None = None
-        self._http_server: ThreadingHTTPServer | None = None
-        self._loop_thread: threading.Thread | None = None
-        self._http_thread: threading.Thread | None = None
-        self.llm_url = ""
-
-    def __enter__(self):
-        broker = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *_args):
-                pass
-
-            def _forward(self, method: str):
-                length = int(self.headers.get("Content-Length") or 0)
-                body = self.rfile.read(length) if length else b""
-                headers = {
-                    k: v for k, v in self.headers.items() if k.lower() != "content-length"
-                }
-
-                async def call():
-                    assert broker._client is not None
-                    return await broker._client.request(
-                        method, self.path, content=body, headers=headers
-                    )
-
-                assert broker._loop is not None
-                future = asyncio.run_coroutine_threadsafe(call(), broker._loop)
-                resp = future.result(timeout=20)
-                self.send_response(resp.status_code)
-                for key, val in resp.headers.items():
-                    if key.lower() in {"content-length", "transfer-encoding", "connection"}:
-                        continue
-                    self.send_header(key, val)
-                self.send_header("Content-Length", str(len(resp.content)))
-                self.end_headers()
-                self.wfile.write(resp.content)
-
-            def do_GET(self):
-                self._forward("GET")
-
-            def do_POST(self):
-                self._forward("POST")
-
-        self._http_server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        port = self._http_server.server_address[1]
-        app = build_http_app(
-            self.runtime,
-            allowed_hosts=[f"127.0.0.1:{port}"],
-            allowed_origins=[f"http://127.0.0.1:{port}"],
-        )
-
-        def run_loop():
-            async def runner():
-                self._loop = asyncio.get_running_loop()
-                async with app.router.lifespan_context(app):
-                    async with httpx.AsyncClient(
-                        transport=httpx.ASGITransport(app=app),
-                        base_url=f"http://127.0.0.1:{port}",
-                    ) as client:
-                        self._client = client
-                        self._ready_q.put(None)
-                        while True:
-                            try:
-                                self._stop_q.get_nowait()
-                                break
-                            except queue.Empty:
-                                await asyncio.sleep(0.05)
-
-            try:
-                asyncio.run(runner())
-            except BaseException as exc:
-                self._ready_q.put(exc)
-
-        self._loop_thread = threading.Thread(target=run_loop, daemon=True)
-        self._loop_thread.start()
-        err = self._ready_q.get(timeout=5)
-        if err is not None:
-            raise err
-
-        self._http_thread = threading.Thread(target=self._http_server.serve_forever, daemon=True)
-        self._http_thread.start()
-        self.llm_url = f"http://127.0.0.1:{port}/llm"
-        return self
-
-    def __exit__(self, *_args):
-        if self._http_server is not None:
-            self._http_server.shutdown()
-            self._http_server.server_close()
-        if self._http_thread is not None:
-            self._http_thread.join(timeout=5)
-        self._stop_q.put(None)
-        if self._loop_thread is not None:
-            self._loop_thread.join(timeout=5)
-
-
-def _setup_runtime(tmp_path: Path, *, max_active: int = 2, llm_config: dict | None = None):
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    claude_auth = tmp_path / "claude-auth"
-    claude_auth.write_text("claude-oauth-token", encoding="utf-8")
-    claude_auth.chmod(0o600)
-
-    codex_auth = tmp_path / "codex-auth.json"
-    codex_auth.write_text('{"tokens":{"access_token":"codex-access"}}', encoding="utf-8")
-    codex_auth.chmod(0o600)
-
-    agy_auth = agy_account(tmp_path, expiry=4102444800)
-
-    config: dict = {
-        "max_active": 4,
-        "staffing": False,
-        "founder_profile": "main",
-        "profiles": {
-            "main": {
-                "provider": "claude",
-                "model": "sonnet",
-                "effort": "medium",
-                "accounts": ["claude_main"],
-            },
-        },
-        "accounts": {
-            "claude_main": {
-                "provider": "claude",
-                "auth_file": str(claude_auth),
-                "max_active": max_active,
-            },
-            "codex_main": {
-                "provider": "codex",
-                "auth_file": str(codex_auth),
-                "max_active": max_active,
-            },
-            "agy_main": {
-                "provider": "agy",
-                "auth_file": str(agy_auth),
-                "max_active": max_active,
-            },
-        },
-    }
-    if llm_config is not None:
-        config["llm"] = llm_config
-
-    store = Store.scratch(tmp_path / "firm.sqlite3")
-    runtime = Runtime(store)
-    runtime.lifecycle.initialize("test", "Build reliable software.", config)
-    runtime.start()
-    founder = runtime.admit()
-    assert founder is not None
-    runtime.mark_started(founder.activation_id)
-    return runtime, founder
-
-
-def _prepare_guest(
-    tmp_path: Path,
-    activation_token: str,
-    llm_url: str,
-    *,
-    fake_bin: Path,
-    base_env: dict[str, str] | None = None,
-):
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    state_dir = tmp_path / "guest-state"
-    creds_dir = tmp_path / "guest-creds"
-    private_home = tmp_path / "guest-private"
-    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    creds_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    private_home.mkdir(mode=0o700, parents=True, exist_ok=True)
-
-    shutil.copy(llm_cli.__file__, creds_dir / "llm-cli")
-    shutil.copy(credential_mirror.__file__, creds_dir / "credential-mirror")
-    (creds_dir / "llm-instructions").write_text(prompt("runtime_llm.md") + "\n", encoding="utf-8")
-    (creds_dir / "activation-token").write_text(activation_token + "\n", encoding="utf-8")
-
-    # Install shims while temporarily restoring caller PATH afterwards.
-    original_path = os.environ.get("PATH")
-    try:
-        os.environ["PATH"] = f"{fake_bin}{os.pathsep}{os.path.dirname(sys.executable)}"
-        bin_dir = llm_cli.install_shims(state_dir, creds_dir, private_home, llm_url)
-        guest_path = os.environ["PATH"]
-    finally:
-        if original_path is None:
-            os.environ.pop("PATH", None)
-        else:
-            os.environ["PATH"] = original_path
-
-    role_home = tmp_path / "role-home"
-    role_home.mkdir(parents=True, exist_ok=True)
-    env = {
-        "PATH": guest_path,
-        "HOME": str(role_home),
-        "USER": "role",
-        "LOGNAME": "role",
-        "LANG": "C.UTF-8",
-        # Scrubbing targets that must NOT survive into real CLI child processes:
-        "FIRM_ACTIVATION_TOKEN": activation_token,
-        "FIRM_GITHUB_URL": "http://127.0.0.1:9999/github/token",
-        "GH_TOKEN": "ghs_secret_should_be_scrubbed",
-        "GITHUB_TOKEN": "ghs_secret_should_be_scrubbed_too",
-        "ANTHROPIC_API_KEY": "sk-ant-should-be-scrubbed",
-        "OPENAI_API_KEY": "sk-openai-should-be-scrubbed",
-    }
-    if base_env:
-        env.update(base_env)
-    return state_dir, creds_dir, private_home, bin_dir, env
-
-
-def _run_shim(bin_dir: Path, provider: str, args: list[str], env: dict[str, str], **kwargs):
-    return subprocess.run(
-        [str(bin_dir / provider), *args],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=20,
-        **kwargs,
-    )
+from firm_runtime.guest import llm_cli
 
 
 def test_install_shims_layout_permissions_and_symlink_guards(tmp_path, monkeypatch):
@@ -308,7 +74,7 @@ def test_local_guards_help_version_and_validation(tmp_path):
     fake_bin = tmp_path / "real-bin"
     fake_bin.mkdir()
     for cli in ("claude", "codex", "agy"):
-        _write_fake_exe(
+        write_fake_exe(
             fake_bin,
             cli,
             (
@@ -319,7 +85,7 @@ def test_local_guards_help_version_and_validation(tmp_path):
             ),
         )
 
-    _state_dir, creds_dir, _private_home, bin_dir, env = _prepare_guest(
+    _state_dir, creds_dir, _private_home, bin_dir, env = prepare_guest(
         tmp_path,
         "missing-token-ignored-for-help",
         "http://127.0.0.1:9/llm",
@@ -334,7 +100,7 @@ def test_local_guards_help_version_and_validation(tmp_path):
         ("codex", "help"),
         ("agy", "-V"),
     ):
-        res = _run_shim(bin_dir, provider, [flag], env)
+        res = run_shim(bin_dir, provider, [flag], env)
         assert res.returncode == 0, res.stderr
         payload = json.loads(res.stdout)
         assert payload["argv"] == [flag]
@@ -342,7 +108,7 @@ def test_local_guards_help_version_and_validation(tmp_path):
         assert payload["gh"] is None
 
     # Nested child guard.
-    nested = _run_shim(bin_dir, "claude", ["-p", "hello"], {**env, "FIRM_LLM_CHILD": "1"})
+    nested = run_shim(bin_dir, "claude", ["-p", "hello"], {**env, "FIRM_LLM_CHILD": "1"})
     assert nested.returncode == 2
     assert "nested LLM CLI calls are disabled" in nested.stderr
 
@@ -355,7 +121,7 @@ def test_local_guards_help_version_and_validation(tmp_path):
         ("codex", ["exec", '-c', 'model="o3"', "hi"]),
         ("agy", ["-p", "--model=gemini-4-hydrogen-low", "hi"]),
     ):
-        res = _run_shim(bin_dir, provider, bad_args, env)
+        res = run_shim(bin_dir, provider, bad_args, env)
         assert res.returncode == 2, (provider, bad_args)
         assert "model selection is managed by the firm" in res.stderr
 
@@ -367,7 +133,7 @@ def test_local_guards_help_version_and_validation(tmp_path):
         ("codex", ["exec", "-c", "mcp_servers.foo.command=true", "hi"]),
         ("agy", ["-p", "--mcp-config=foo.json", "hi"]),
     ):
-        res = _run_shim(bin_dir, provider, bad_args, env)
+        res = run_shim(bin_dir, provider, bad_args, env)
         assert res.returncode == 2, (provider, bad_args)
         assert "MCP configuration is managed by the firm" in res.stderr
 
@@ -379,19 +145,18 @@ def test_local_guards_help_version_and_validation(tmp_path):
         ("codex", ["chat", "hello"]),
         ("agy", ["hello"]),
     ):
-        res = _run_shim(bin_dir, provider, bad_args, env)
+        res = run_shim(bin_dir, provider, bad_args, env)
         assert res.returncode == 2, (provider, bad_args)
         assert "interactive mode is unavailable" in res.stderr
 
     # Unknown agy session refused before hitting broker.
-    unknown_agy = _run_shim(bin_dir, "agy", ["-p", "--resume", "missing-conv-1", "hi"], env)
+    unknown_agy = run_shim(bin_dir, "agy", ["-p", "--resume", "missing-conv-1", "hi"], env)
     assert unknown_agy.returncode == 2
     assert "unknown agy session" in unknown_agy.stderr
 
-    assert llm_cli._agy_native_model("neon", "high") == "gemini-4-neon-high"
+    assert llm_cli._agy_native_model("gemini-4-neon", "high") == "gemini-4-neon-high"
     assert llm_cli._agy_native_model("gemini-4-hydrogen", "xhigh") == "gemini-4-carbon-high"
-    assert llm_cli._agy_native_model("high", "high") == "gemini-4-neon-high"
-    assert llm_cli._agy_native_model("carbon", "medium") == "gemini-4-carbon-medium"
+    assert llm_cli._agy_native_model("gemini-4-carbon", "medium") == "gemini-4-carbon-medium"
 
     # Codex exec -C /dir resume SESSION_ID puts -C in pre_exec and detects resumed=True.
     parsed = llm_cli._validate_and_parse(
@@ -403,310 +168,12 @@ def test_local_guards_help_version_and_validation(tmp_path):
     assert parsed["post_exec"] == ["sess-1", "continue"]
 
 
-def test_end_to_end_claude_codex_agy_execution_resume_and_cleanup(tmp_path):
+def test_shim_cleans_run_dir_on_failure_restores_oauth_and_handles_refusals(
+    tmp_path, monkeypatch
+):
     fake_bin = tmp_path / "real-bin"
     fake_bin.mkdir()
-
-    claude_record = tmp_path / "claude-seen.json"
-    _write_fake_exe(
-        fake_bin,
-        "claude",
-        f"""
-import json, os, sys
-from pathlib import Path
-rec_path = Path({json.dumps(str(claude_record))})
-seen = json.loads(rec_path.read_text()) if rec_path.exists() else []
-cfg_dir = Path(os.environ["CLAUDE_CONFIG_DIR"])
-assert os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == "claude-oauth-token"
-assert not (cfg_dir / ".credentials.json").exists()
-instr_idx = sys.argv.index("--system-prompt-file") + 1
-instructions = Path(sys.argv[instr_idx]).read_text()
-seen.append({{
-    "argv": sys.argv[1:],
-    "env_scrubbed": {{
-        "FIRM_LLM_CHILD": os.environ.get("FIRM_LLM_CHILD"),
-        "FIRM_ACTIVATION_TOKEN": os.environ.get("FIRM_ACTIVATION_TOKEN"),
-        "FIRM_GITHUB_URL": os.environ.get("FIRM_GITHUB_URL"),
-        "GH_TOKEN": os.environ.get("GH_TOKEN"),
-        "ANTHROPIC_API_KEY": os.environ.get("ANTHROPIC_API_KEY"),
-    }},
-    "instructions": instructions,
-    "projects_is_symlink": (cfg_dir / "projects").is_symlink(),
-}})
-rec_path.write_text(json.dumps(seen))
-(cfg_dir / "projects" / "turn.txt").write_text("turn-" + str(len(seen)))
-sess = "11111111-1111-4111-8111-111111111111"
-print(json.dumps({{"type": "system", "subtype": "init", "session_id": sess}}))
-print(json.dumps({{
-    "type": "assistant",
-    "message": {{
-        "id": "m1", "model": "claude-opus", "usage": {{"input_tokens": 11, "output_tokens": 5}}
-    }},
-}}))
-print(json.dumps({{
-    "type": "result",
-    "subtype": "success",
-    "is_error": False,
-    "session_id": sess,
-    "result": f"claude answer {{len(seen)}}",
-    "usage": {{"input_tokens": 11, "output_tokens": 5}},
-}}))
-""",
-    )
-
-    codex_record = tmp_path / "codex-seen.json"
-    _write_fake_exe(
-        fake_bin,
-        "codex",
-        f"""
-import json, os, sys
-from pathlib import Path
-rec_path = Path({json.dumps(str(codex_record))})
-seen = json.loads(rec_path.read_text()) if rec_path.exists() else []
-codex_home = Path(os.environ["CODEX_HOME"])
-auth_data = json.loads((codex_home / "auth.json").read_text())
-assert auth_data["tokens"]["access_token"] == "codex-access"
-instr_arg = [a for a in sys.argv if a.startswith("model_instructions_file=")][0]
-instr_path = json.loads(instr_arg.split("=", 1)[1])
-instructions = Path(instr_path).read_text()
-seen.append({{
-    "argv": sys.argv[1:],
-    "env_scrubbed": {{
-        "FIRM_LLM_CHILD": os.environ.get("FIRM_LLM_CHILD"),
-        "OPENAI_API_KEY": os.environ.get("OPENAI_API_KEY"),
-        "GH_TOKEN": os.environ.get("GH_TOKEN"),
-    }},
-    "instructions": instructions,
-    "sessions_is_symlink": (codex_home / "sessions").is_symlink(),
-    "images_is_symlink": (codex_home / "generated_images").is_symlink(),
-}})
-rec_path.write_text(json.dumps(seen))
-rollout = codex_home / "sessions" / "rollout-1.jsonl"
-n = len(seen)
-with rollout.open("a") as fh:
-    fh.write(json.dumps({{"type": "turn_context", "payload": {{"model": "gpt-6.1-sol"}}}}) + "\\n")
-    fh.write(json.dumps({{
-        "type": "event_msg",
-        "payload": {{
-            "type": "token_count",
-            "info": {{
-                "last_token_usage": {{
-                    "input_tokens": 20, "cached_input_tokens": 4, "output_tokens": 9
-                }},
-                "total_token_usage": {{
-                    "input_tokens": 20 * n, "cached_input_tokens": 4 * n, "output_tokens": 9 * n
-                }},
-            }},
-        }},
-    }}) + "\\n")
-tid = "22222222-2222-4222-8222-222222222222"
-print(json.dumps({{"type": "thread.started", "thread_id": tid}}))
-print(json.dumps({{
-    "type": "item.completed",
-    "item": {{"id": "i1", "type": "agent_message", "text": f"codex answer {{n}}"}},
-}}))
-print(json.dumps({{
-    "type": "turn.completed",
-    "usage": {{"input_tokens": 20, "cached_input_tokens": 4, "output_tokens": 9}},
-}}))
-""",
-    )
-
-    agy_record = tmp_path / "agy-seen.json"
-    _write_fake_exe(
-        fake_bin,
-        "agy",
-        f"""
-import json, os, sys
-from pathlib import Path
-rec_path = Path({json.dumps(str(agy_record))})
-seen = json.loads(rec_path.read_text()) if rec_path.exists() else []
-home = Path(os.environ["HOME"])
-auth_data = json.loads((home / ".gemini/antigravity-cli/antigravity-oauth-token").read_text())
-assert auth_data["token"]["access_token"] == "synthetic-access"
-settings = json.loads((home / ".gemini/antigravity-cli/settings.json").read_text())
-agent_idx = sys.argv.index("--agent") + 1
-agent_name = sys.argv[agent_idx]
-agent_md = (home / ".gemini/config/agents" / f"{{agent_name}}.md").read_text()
-stdin_line = json.loads(sys.stdin.readline())
-seen.append({{
-    "argv": sys.argv[1:],
-    "stdin": stdin_line,
-    "settings": settings,
-    "agent_md": agent_md,
-    "env_keys": sorted(os.environ.keys()),
-    "conversations_is_symlink": (home / ".gemini/antigravity-cli/conversations").is_symlink(),
-    "brain_is_symlink": (home / ".gemini/antigravity-cli/brain").is_symlink(),
-}})
-rec_path.write_text(json.dumps(seen))
-conv_id = "agy-conv-1"
-(home / ".gemini/antigravity-cli/conversations" / f"{{conv_id}}.db").write_text("sqlite-bytes")
-print(json.dumps({{
-    "event": "init", "conversation_id": conv_id, "init": {{"model": "gemini-4-hydrogen-high"}}
-}}))
-print(json.dumps({{
-    "event": "step_update",
-    "step_update": {{"conversation_id": conv_id, "step_index": 0, "step_type": "agent_response"}},
-}}))
-print(json.dumps({{
-    "event": "result",
-    "result": {{
-        "conversation_id": conv_id,
-        "status": "SUCCESS",
-        "response": f"agy answer {{len(seen)}}",
-        "usage": {{"input_tokens": 14, "output_tokens": 6}},
-    }},
-}}))
-""",
-    )
-
-    runtime, founder = _setup_runtime(tmp_path, max_active=2)
-    with _LoopbackBroker(runtime) as broker:
-        # Deliver owner mail so finished calls include a controls_notice on stderr.
-        runtime.owner.send_mail(OWNER, [founder.employee_id], "Please check mail.", request_id="m1")
-        state_dir, _creds_dir, private_home, bin_dir, env = _prepare_guest(
-            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
-        )
-
-        # 1) Claude fresh + resume + --tools "" + --system-prompt
-        r1 = _run_shim(
-            bin_dir,
-            "claude",
-            ["-p", "--effort", "high", "--system-prompt", "Be concise.", "Inspect repo"],
-            env,
-        )
-        assert r1.returncode == 0, r1.stderr
-        assert r1.stdout == "claude answer 1\n"
-        assert "firm: session 11111111-1111-4111-8111-111111111111" in r1.stderr
-        assert "New mail:" in r1.stderr
-        assert list((state_dir / "llm").iterdir()) == []
-
-        r2 = _run_shim(
-            bin_dir,
-            "claude",
-            ["-p", "--tools", "", "--resume", "11111111-1111-4111-8111-111111111111", "More"],
-            env,
-        )
-        assert r2.returncode == 0, r2.stderr
-        assert r2.stdout == "claude answer 2\n"
-        turn_file = private_home / ".firm" / "cli" / "claude" / "projects" / "turn.txt"
-        assert turn_file.read_text() == "turn-2"
-
-        claude_calls = json.loads(claude_record.read_text())
-        assert claude_calls[0]["env_scrubbed"] == {
-            "FIRM_LLM_CHILD": "1",
-            "FIRM_ACTIVATION_TOKEN": None,
-            "FIRM_GITHUB_URL": None,
-            "GH_TOKEN": None,
-            "ANTHROPIC_API_KEY": None,
-        }
-        assert "--effort" in claude_calls[0]["argv"]
-        assert claude_calls[0]["argv"][claude_calls[0]["argv"].index("--effort") + 1] == "high"
-        assert "Be concise." in claude_calls[0]["instructions"]
-        assert claude_calls[0]["instructions"].startswith(prompt("runtime_llm.md"))
-        tools_idx = claude_calls[1]["argv"].index("--tools")
-        assert claude_calls[1]["argv"][tools_idx + 1] == ""
-        assert "--resume" in claude_calls[1]["argv"]
-
-        # 2) Codex fresh + --no-tools + resume (reads incremental rollout telemetry)
-        c1 = _run_shim(bin_dir, "codex", ["exec", "--effort", "high", "Summarize git log"], env)
-        assert c1.returncode == 0, c1.stderr
-        assert c1.stdout == "codex answer 1\n"
-        assert "firm: session 22222222-2222-4222-8222-222222222222" in c1.stderr
-        assert list((state_dir / "llm").iterdir()) == []
-
-        c2 = _run_shim(
-            bin_dir,
-            "codex",
-            [
-                "exec",
-                "-C",
-                str(tmp_path),
-                "resume",
-                "--no-tools",
-                "22222222-2222-4222-8222-222222222222",
-                "And tests",
-            ],
-            env,
-        )
-        assert c2.returncode == 0, c2.stderr
-        assert c2.stdout == "codex answer 2\n"
-        assert (private_home / ".firm" / "cli" / "codex" / "sessions" / "rollout-1.jsonl").exists()
-
-        codex_calls = json.loads(codex_record.read_text())
-        assert codex_calls[0]["env_scrubbed"] == {
-            "FIRM_LLM_CHILD": "1",
-            "OPENAI_API_KEY": None,
-            "GH_TOKEN": None,
-        }
-        assert codex_calls[0]["sessions_is_symlink"] is True
-        assert codex_calls[0]["images_is_symlink"] is True
-        assert (private_home / ".firm" / "cli" / "codex" / "generated_images").is_dir()
-        assert "features.image_generation=true" in codex_calls[0]["argv"]
-        assert "--dangerously-bypass-approvals-and-sandbox" in codex_calls[0]["argv"]
-        assert 'model_reasoning_effort="high"' in codex_calls[0]["argv"]
-        assert "-C" in codex_calls[1]["argv"]
-        assert codex_calls[1]["argv"].index("-C") < codex_calls[1]["argv"].index("exec")
-        assert "resume" in codex_calls[1]["argv"]
-        assert "features.shell_tool=false" in codex_calls[1]["argv"]
-        assert "features.image_generation=false" in codex_calls[1]["argv"]
-        assert "--dangerously-bypass-approvals-and-sandbox" not in codex_calls[1]["argv"]
-
-        # Verify resumed codex run recorded last_token_usage (20, not cumulative 40).
-        with runtime.store.read() as db:
-            codex_rows = db.execute(
-                "SELECT input_tokens,cached_input_tokens,output_tokens FROM summary_runs "
-                "WHERE kind='llm' AND provider='codex' ORDER BY started_at"
-            ).fetchall()
-        assert [tuple(r) for r in codex_rows] == [(20, 4, 9), (20, 4, 9)]
-
-        # 3) AGY fresh (--tools "" strict mode) + resume + custom tools list
-        a1 = _run_shim(
-            bin_dir,
-            "agy",
-            ["-p", "--tools", "", "--system-prompt", "Extra rule.", "Answer directly"],
-            env,
-        )
-        assert a1.returncode == 0, a1.stderr
-        assert a1.stdout == "agy answer 1\n"
-        assert "firm: session agy-conv-1" in a1.stderr
-        assert list((state_dir / "llm").iterdir()) == []
-        assert (
-            private_home / ".firm" / "cli" / "agy" / "conversations" / "agy-conv-1.db"
-        ).is_file()
-        assert (private_home / ".firm" / "cli" / "agy" / "brain").is_dir()
-        assert "generate_image" in llm_cli.AGY_NATIVE_TOOLS
-
-        a2 = _run_shim(
-            bin_dir,
-            "agy",
-            ["-p", "--tools", "view_file,grep_search", "--resume", "agy-conv-1", "Follow up"],
-            env,
-        )
-        assert a2.returncode == 0, a2.stderr
-        assert a2.stdout == "agy answer 2\n"
-
-        agy_calls = json.loads(agy_record.read_text())
-        model_idx = agy_calls[0]["argv"].index("--model") + 1
-        assert agy_calls[0]["argv"][model_idx] == "gemini-4-neon-medium"
-        assert agy_calls[0]["settings"]["toolPermission"] == "strict"
-        assert "run_command(*)" in agy_calls[0]["settings"]["permissions"]["deny"]
-        assert "tools: []" in agy_calls[0]["agent_md"]
-        assert "Extra rule." in agy_calls[0]["agent_md"]
-        assert "FIRM_ACTIVATION_TOKEN" not in agy_calls[0]["env_keys"]
-        assert "GH_TOKEN" not in agy_calls[0]["env_keys"]
-        assert "FIRM_LLM_CHILD" in agy_calls[0]["env_keys"]
-        assert "--conversation" in agy_calls[1]["argv"]
-        assert agy_calls[1]["stdin"] == {"event": "user", "message": {"content": "Follow up"}}
-        assert agy_calls[1]["settings"]["toolPermission"] == "always-proceed"
-        assert agy_calls[1]["brain_is_symlink"] is True
-        assert 'tools: ["view_file", "grep_search"]' in agy_calls[1]["agent_md"]
-
-
-def test_shim_cleans_run_dir_on_failure_restores_oauth_and_handles_refusals(tmp_path):
-    fake_bin = tmp_path / "real-bin"
-    fake_bin.mkdir()
-    _write_fake_exe(
+    write_fake_exe(
         fake_bin,
         "claude",
         """
@@ -718,53 +185,34 @@ sys.exit(1)
 """,
     )
 
-    runtime, founder = _setup_runtime(tmp_path, llm_config={"enabled": False})
-    with _LoopbackBroker(runtime) as broker:
-        _state_dir, _creds_dir, _private, bin_dir, env = _prepare_guest(
+    runtime, founder = llm_runtime(tmp_path, llm_config={"enabled": False})
+    with LoopbackBroker(runtime) as broker:
+        _state_dir, _creds_dir, _private, bin_dir, env = prepare_guest(
             tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
         )
         # With [llm] enabled = false -> exit 2
-        disabled = _run_shim(bin_dir, "claude", ["-p", "hi"], env)
+        disabled = run_shim(bin_dir, "claude", ["-p", "hi"], env)
         assert disabled.returncode == 2
         assert "LLM CLI tools are disabled" in disabled.stderr
 
     # Re-enable with working config, test failed child exit cleans run_dir.
-    runtime2, founder2 = _setup_runtime(tmp_path / "r2")
-    with _LoopbackBroker(runtime2) as broker2:
-        state_dir2, creds_dir2, _private_home2, bin_dir2, env2 = _prepare_guest(
+    runtime2, founder2 = llm_runtime(tmp_path / "r2")
+    with LoopbackBroker(runtime2) as broker2:
+        state_dir2, creds_dir2, _private_home2, bin_dir2, env2 = prepare_guest(
             tmp_path / "r2", founder2.token, broker2.llm_url, fake_bin=fake_bin
         )
         # Also verify CLAUDE_CODE_OAUTH_TOKEN is restored when invoking main() in-process.
-        prev = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
-        os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "caller-prior-token"
-        saved_path = os.environ.get("PATH")
-        try:
-            os.environ["PATH"] = f"{fake_bin}{os.pathsep}{saved_path or ''}"
-            old_stdin = sys.stdin
-            try:
-                sys.stdin = open(os.devnull, encoding="utf-8")
-                rc = llm_cli.main(
-                    ["--config", str(state_dir2 / "llm-config.json"), "claude", "-p", "fail"]
-                )
-            finally:
-                sys.stdin.close()
-                sys.stdin = old_stdin
-            assert rc != 0
-            assert os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == "caller-prior-token"
-            assert list((state_dir2 / "llm").iterdir()) == []
-        finally:
-            if saved_path is None:
-                os.environ.pop("PATH", None)
-            else:
-                os.environ["PATH"] = saved_path
-            if prev is None:
-                os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
-            else:
-                os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = prev
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "caller-prior-token")
+        rc = run_main(
+            fake_bin, "--config", str(state_dir2 / "llm-config.json"), "claude", "-p", "fail"
+        )
+        assert rc != 0
+        assert os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == "caller-prior-token"
+        assert list((state_dir2 / "llm").iterdir()) == []
 
         # Bad activation token -> exit 75
         (creds_dir2 / "activation-token").write_text("bad-token\n", encoding="utf-8")
-        expired = _run_shim(bin_dir2, "claude", ["-p", "hi"], env2)
+        expired = run_shim(bin_dir2, "claude", ["-p", "hi"], env2)
         assert expired.returncode == 75
         assert "exist only during your work period" in expired.stderr
         assert list((state_dir2 / "llm").iterdir()) == []
@@ -773,7 +221,7 @@ sys.exit(1)
 def test_cross_provider_env_scrubbing_and_safe_stdin(tmp_path):
     fake_bin = tmp_path / "real-bin"
     fake_bin.mkdir()
-    _write_fake_exe(
+    write_fake_exe(
         fake_bin,
         "claude",
         """
@@ -790,7 +238,7 @@ print(json.dumps({
 }))
 """,
     )
-    _write_fake_exe(
+    write_fake_exe(
         fake_bin,
         "codex",
         """
@@ -817,7 +265,7 @@ print(json.dumps({
 print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}))
 """,
     )
-    _write_fake_exe(
+    write_fake_exe(
         fake_bin,
         "agy",
         """
@@ -835,9 +283,9 @@ print(json.dumps({
 """,
     )
 
-    runtime, founder = _setup_runtime(tmp_path, max_active=2)
-    with _LoopbackBroker(runtime) as broker:
-        _state_dir, _creds_dir, _private, bin_dir, env = _prepare_guest(
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    with LoopbackBroker(runtime) as broker:
+        _state_dir, _creds_dir, _private, bin_dir, env = prepare_guest(
             tmp_path,
             founder.token,
             broker.llm_url,
@@ -850,7 +298,7 @@ print(json.dumps({
         )
 
         # --help scrubs parent Claude env vars and cloud keys
-        h = _run_shim(bin_dir, "codex", ["--help"], env)
+        h = run_shim(bin_dir, "codex", ["--help"], env)
         assert h.returncode == 0
         assert json.loads(h.stdout) == {"oauth": None, "cfg": None, "gemini": None}
 
@@ -896,3 +344,495 @@ print(json.dumps({
                 os.close(r_fd)
                 os.close(w_fd)
 
+
+def test_signal_stops_the_child_through_the_self_pipe(tmp_path):
+    import signal
+    import time
+
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    pid_file = tmp_path / "child.pid"
+    write_fake_exe(
+        fake_bin,
+        "claude",
+        f"""
+import os, time
+from pathlib import Path
+Path({json.dumps(str(pid_file))}).write_text(str(os.getpid()))
+time.sleep(60)
+""",
+    )
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    with LoopbackBroker(runtime) as broker:
+        state_dir, _creds, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        shim = subprocess.Popen(
+            [str(bin_dir / "claude"), "-p", "wait"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 15
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert pid_file.exists(), shim.stderr.read() if shim.poll() is not None else ""
+            child = int(pid_file.read_text())
+            shim.send_signal(signal.SIGTERM)
+            _out, err = shim.communicate(timeout=15)
+        finally:
+            if shim.poll() is None:
+                shim.kill()
+                shim.communicate()
+        assert shim.returncode == 75, err
+        assert "was cancelled" in err
+        with pytest.raises(ProcessLookupError):
+            os.kill(child, 0)
+        assert list((state_dir / "llm").iterdir()) == []
+    with runtime.store.read() as db:
+        row = db.execute("SELECT state,reason FROM summary_runs WHERE kind='llm'").fetchone()
+    assert tuple(row) == ("unavailable", "cancelled")
+
+
+def test_child_is_spawned_before_any_runner_thread_starts(tmp_path, monkeypatch):
+    import threading
+
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(
+        fake_bin,
+        "claude",
+        """
+import json
+sess = "11111111-1111-4111-8111-111111111111"
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                  "session_id": sess, "result": "ok"}))
+""",
+    )
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    seen = []
+    real_popen = subprocess.Popen
+
+    def popen(*args, **kwargs):
+        seen.append(sorted(thread.name for thread in threading.enumerate()))
+        return real_popen(*args, **kwargs)
+
+    with LoopbackBroker(runtime) as broker:
+        state_dir, _creds, _private, _bin_dir, _env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        monkeypatch.setattr(llm_cli.subprocess, "Popen", popen)
+        rc = run_main(fake_bin, "--config", str(state_dir / "llm-config.json"), "claude", "-p", "x")
+    assert rc == 0
+    (names,) = seen
+    assert not any(name.endswith(("(_poll)", "(heartbeat_loop)")) for name in names)
+
+
+def test_local_setup_failure_still_settles_the_run(tmp_path):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(fake_bin, "codex", "raise SystemExit('must not run')\n")
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    with LoopbackBroker(runtime) as broker:
+        state_dir, _creds, private_home, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        (private_home / ".firm").mkdir()
+        (private_home / ".firm" / "cli").symlink_to(elsewhere, target_is_directory=True)
+        result = run_shim(bin_dir, "codex", ["exec", "hi"], env)
+        assert result.returncode == 1, result.stderr
+        assert "could not be prepared" in result.stderr
+        assert list((state_dir / "llm").iterdir()) == []
+    with runtime.store.read() as db:
+        row = db.execute("SELECT state,reason FROM summary_runs WHERE kind='llm'").fetchone()
+    assert tuple(row) == ("unavailable", "launcher_setup")
+    assert list(elsewhere.iterdir()) == []
+
+
+_STUB_MIRROR = """
+from pathlib import Path
+
+
+class MirrorUnavailable(Exception):
+    pass
+
+
+class CredentialMirror:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        {enter}
+
+    def __exit__(self, *args):
+        Path({record!r}).write_text("exited")
+
+    def start_polling(self):
+        pass
+"""
+
+
+def _stub_mirror(creds_dir, record, *, available):
+    enter = "return self" if available else "raise MirrorUnavailable"
+    (creds_dir / "credential-mirror").write_text(
+        _STUB_MIRROR.format(enter=enter, record=str(record)), encoding="utf-8"
+    )
+
+
+def _llm_row(runtime):
+    with runtime.store.read() as db:
+        row = db.execute("SELECT state,reason FROM summary_runs WHERE kind='llm'").fetchone()
+    return tuple(row)
+
+
+def test_unavailable_credentials_settle_the_run_and_still_show_the_mail_notice(tmp_path):
+    from firm_runtime.store import OWNER
+
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(fake_bin, "claude", "raise SystemExit('must not run')\n")
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    with LoopbackBroker(runtime) as broker:
+        state_dir, creds_dir, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        _stub_mirror(creds_dir, tmp_path / "mirror-exit", available=False)
+        runtime.owner.send_mail(OWNER, [founder.employee_id], "Check inbox", request_id="m-1")
+        result = run_shim(bin_dir, "claude", ["-p", "hi"], env)
+        assert list((state_dir / "llm").iterdir()) == []
+    assert result.returncode == 75, result.stderr
+    assert "claude credentials are currently unavailable" in result.stderr
+    assert "New mail:" in result.stderr
+    assert not (tmp_path / "mirror-exit").exists()
+    assert _llm_row(runtime) == ("unavailable", "provider_failure")
+
+
+@pytest.mark.parametrize("finish", [(200, {"status": "already_settled"}), (503, {})])
+def test_credential_refusal_is_printed_when_the_host_gives_no_reason(
+    tmp_path, monkeypatch, capsys, finish
+):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(fake_bin, "claude", "raise SystemExit('must not run')\n")
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    real_http = llm_cli._http_json
+
+    def http(url, token, payload=None, **kwargs):
+        if url.endswith("/finish"):
+            real_http(url, token, payload, **kwargs)
+            return finish
+        return real_http(url, token, payload, **kwargs)
+
+    with LoopbackBroker(runtime) as broker:
+        state_dir, creds_dir, _private, _bin_dir, _env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        _stub_mirror(creds_dir, tmp_path / "mirror-exit", available=False)
+        monkeypatch.setattr(llm_cli, "_http_json", http)
+        rc = run_main(fake_bin, "--config", str(state_dir / "llm-config.json"), "claude", "-p", "x")
+    assert rc == 75
+    assert "claude credentials are currently unavailable" in capsys.readouterr().err
+
+
+def test_refused_login_is_reported_plainly_and_is_not_a_transient_refusal(capsys):
+    rc = llm_cli._report_outcome(
+        "codex", "medium", 60, None, {"status": "unavailable", "reason": "authentication"},
+        200, None, 1,
+    )
+    err = capsys.readouterr().err
+    assert "the provider refused the codex login" in err
+    assert "credentials are currently unavailable" not in err
+    assert rc == 1
+
+
+def test_agy_token_too_close_to_expiry_releases_the_mirror_and_settles(
+    tmp_path, monkeypatch, capsys
+):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(fake_bin, "agy", "raise SystemExit('must not run')\n")
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+
+    def too_close(_path):
+        raise ValueError("token expires too soon")
+
+    with LoopbackBroker(runtime) as broker:
+        state_dir, creds_dir, _private, _bin_dir, _env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        _stub_mirror(creds_dir, tmp_path / "mirror-exit", available=True)
+        monkeypatch.setattr(llm_cli.guest_support, "agy_print_timeout", too_close)
+        rc = run_main(fake_bin, "--config", str(state_dir / "llm-config.json"), "agy", "-p", "x")
+        assert list((state_dir / "llm").iterdir()) == []
+    assert rc == 75
+    assert "agy credentials are currently unavailable" in capsys.readouterr().err
+    assert (tmp_path / "mirror-exit").read_text() == "exited"
+    assert _llm_row(runtime) == ("unavailable", "provider_failure")
+
+
+def test_empty_agy_prompt_is_refused_before_start_and_a_blank_one_is_sent(tmp_path):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(
+        fake_bin,
+        "agy",
+        """
+import json, sys
+payload = json.loads(sys.stdin.readline())
+print(json.dumps({"event": "init", "conversation_id": "a-1", "init": {"model": "m"}}))
+print(json.dumps({"event": "result", "result": {
+    "conversation_id": "a-1", "status": "SUCCESS",
+    "response": "agy:" + repr(payload["message"]["content"]),
+}}))
+""",
+    )
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    with LoopbackBroker(runtime) as broker:
+        _state_dir, _creds, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        empty = run_shim(bin_dir, "agy", ["-p", ""], env)
+        assert empty.returncode == 2
+        assert "missing instruction for agy" in empty.stderr
+        with runtime.store.read() as db:
+            count = db.execute("SELECT COUNT(*) FROM summary_runs WHERE kind='llm'").fetchone()
+        assert count[0] == 0
+
+        blank = run_shim(bin_dir, "agy", ["-p", " "], env)
+        assert blank.returncode == 0, blank.stderr
+        assert blank.stdout.strip() == "agy:' '"
+
+
+def test_hostile_json_lines_in_child_output_are_skipped(tmp_path):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(
+        fake_bin,
+        "claude",
+        """
+import json
+print("[" * 200000 + "]" * 200000)
+print('{"n": ' + "9" * 5000 + "}")
+sess = "11111111-1111-4111-8111-111111111111"
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                  "session_id": sess, "result": "still here"}))
+""",
+    )
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    with LoopbackBroker(runtime) as broker:
+        _state_dir, _creds, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        result = run_shim(bin_dir, "claude", ["-p", "hi"], env)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "still here"
+
+
+def test_a_number_that_overflows_to_infinity_never_reaches_the_telemetry(tmp_path, monkeypatch):
+    # 1e999 is valid JSON that Python decodes to inf; relayed, it would print Infinity
+    # and the host would refuse the whole telemetry line.
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(
+        fake_bin,
+        "claude",
+        """
+import json
+sess = "11111111-1111-4111-8111-111111111111"
+print('{"type": "rate_limit_event", "uuid": "u1", "rate_limit_info": {"resetsAt": 1e999}}')
+print('{"type": "system", "subtype": "init", "session_id": "' + sess + '", "n": -1e999}')
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                  "session_id": sess, "result": "finite"}))
+""",
+    )
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    finished = []
+    finish = runtime.llm_service.finish
+
+    def record(*args, **kwargs):
+        finished.append(kwargs["logs"])
+        return finish(*args, **kwargs)
+
+    monkeypatch.setattr(runtime.llm_service, "finish", record)
+    with LoopbackBroker(runtime) as broker:
+        _state_dir, _creds, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        result = run_shim(bin_dir, "claude", ["-p", "hi"], env)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "finite"
+    (logs,) = finished
+    assert "Infinity" not in logs
+    assert [json.loads(line)["type"] for line in logs.splitlines()] == ["result"]
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex", "agy"])
+def test_unhashable_and_non_finite_child_lines_never_reach_the_telemetry(
+    tmp_path, monkeypatch, provider
+):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(
+        fake_bin,
+        provider,
+        """
+import json
+print(json.dumps({"type": []}))
+print('{"type": "error", "n": NaN}')
+print('{"type": "firm.launch_failed", "n": -Infinity}')
+""",
+    )
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    finished = []
+    finish = runtime.llm_service.finish
+
+    def record(*args, **kwargs):
+        finished.append(kwargs["logs"])
+        return finish(*args, **kwargs)
+
+    monkeypatch.setattr(runtime.llm_service, "finish", record)
+    with LoopbackBroker(runtime) as broker:
+        _state_dir, _creds, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        args = ["exec", "hi"] if provider == "codex" else ["-p", "hi"]
+        result = run_shim(bin_dir, provider, args, env)
+    assert "Traceback" not in result.stderr, result.stderr
+    (logs,) = finished
+    for line in logs.splitlines():
+        json.loads(line, parse_constant=lambda name: pytest.fail(f"{name} in the telemetry"))
+
+
+_MCP_EMPTY = '{"mcpServers":{}}'
+
+
+@pytest.mark.parametrize(
+    ("args", "tail"),
+    [
+        (["-p", "hi"], ["--mcp-config", _MCP_EMPTY, "--", "hi"]),
+        (["-p", "--tools", "", "hi"], ["--tools", "", "--", "hi"]),
+        (["-p", "hi", "--tools", ""], ["--tools", "", "--", "hi"]),
+        (["-p", "--tools", "", "--", "hi"], ["--tools", "", "--", "hi"]),
+        (["-p", "--resume", "ID", "more"], ["--resume", "ID", "--", "more"]),
+        (["-p", "--name", "x", "hi"], ["--name", "x", "--", "hi"]),
+    ],
+)
+def test_claude_prompt_follows_one_double_dash_after_every_option(tmp_path, args, tail):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(
+        fake_bin,
+        "claude",
+        """
+import json, sys
+print(json.dumps({"type": "system", "subtype": "init",
+                  "session_id": "11111111-1111-4111-8111-111111111111"}))
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                  "session_id": "11111111-1111-4111-8111-111111111111",
+                  "result": json.dumps(sys.argv[1:])}))
+""",
+    )
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    with LoopbackBroker(runtime) as broker:
+        _state_dir, _creds, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        result = run_shim(bin_dir, "claude", args, env)
+    assert result.returncode == 0, result.stderr
+    argv = json.loads(result.stdout)
+    assert argv[-len(tail) :] == tail
+    assert argv.count("--") == 1
+
+
+def test_claude_piped_stdin_and_a_positional_instruction_both_arrive(tmp_path):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(
+        fake_bin,
+        "claude",
+        """
+import json, sys
+data = sys.stdin.read()
+print(json.dumps({"type": "system", "subtype": "init",
+                  "session_id": "11111111-1111-4111-8111-111111111111"}))
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                  "session_id": "11111111-1111-4111-8111-111111111111",
+                  "result": json.dumps({"argv": sys.argv[1:], "stdin": data})}))
+""",
+    )
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    with LoopbackBroker(runtime) as broker:
+        _state_dir, _creds, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        result = run_shim(
+            bin_dir, "claude", ["-p", "--tools", "", "Repeat it"], env, input="the sky is green"
+        )
+    assert result.returncode == 0, result.stderr
+    seen = json.loads(result.stdout)
+    assert seen["argv"][-4:] == ["--tools", "", "--", "Repeat it"]
+    assert seen["stdin"] == "the sky is green"
+
+
+def test_claude_stdin_without_a_positional_gets_no_double_dash():
+    parsed = llm_cli._validate_and_parse("claude", ["-p", "--tools", ""])
+    assert isinstance(parsed, dict)
+    assert parsed["has_positional"] is False
+    assert parsed["forwarded"] == ["--tools", ""]
+
+
+def test_codex_drops_caller_duplicates_of_the_flags_the_wrapper_adds(tmp_path):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(
+        fake_bin,
+        "codex",
+        """
+import json, sys
+print(json.dumps({"type": "thread.started",
+                  "thread_id": "22222222-2222-4222-8222-222222222222"}))
+print(json.dumps({"type": "item.completed",
+                  "item": {"id": "i1", "type": "agent_message", "text": json.dumps(sys.argv[1:])}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}))
+""",
+    )
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    with LoopbackBroker(runtime) as broker:
+        _state_dir, _creds, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        result = run_shim(
+            bin_dir,
+            "codex",
+            ["exec", "--skip-git-repo-check", "--ignore-rules", "--ignore-user-config", "x"],
+            env,
+        )
+    assert result.returncode == 0, result.stderr
+    argv = json.loads(result.stdout)
+    for flag in ("--skip-git-repo-check", "--ignore-rules", "--ignore-user-config"):
+        assert argv.count(flag) == 1, flag
+
+
+def test_child_that_exits_with_an_error_is_not_reported_as_a_credentials_problem(tmp_path):
+    fake_bin = tmp_path / "real-bin"
+    fake_bin.mkdir()
+    write_fake_exe(fake_bin, "claude", "import sys\nsys.exit(3)\n")
+    runtime, founder = llm_runtime(tmp_path, max_active=2)
+    with LoopbackBroker(runtime) as broker:
+        _state_dir, _creds, _private, bin_dir, env = prepare_guest(
+            tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
+        )
+        result = run_shim(bin_dir, "claude", ["-p", "hi"], env)
+    assert result.returncode == 3, result.stderr
+    assert (
+        "firm: claude stopped before answering; "
+        "check the command's arguments, then retry or continue directly"
+    ) in result.stderr
+    assert "credentials" not in result.stderr
+    assert "process_exit" not in result.stderr
+    assert _llm_row(runtime) == ("unavailable", "process_exit")

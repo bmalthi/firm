@@ -11,16 +11,13 @@ and never credentials.
 
 import argparse
 import json
-import sys
 import time
 from http.client import HTTPConnection
 from pathlib import Path
-from types import SimpleNamespace
 
-# `python -I` leaves this directory off sys.path; the shared helpers live beside this file.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from egress.acceptance_common import Report, code, fields, firm, proxy_records  # noqa: E402
+from tools.acceptance import probe
+from tools.acceptance.egress.acceptance_common import code, fields, firm, proxy_records
+from tools.acceptance.verdict import Verdict, shut_down
 
 HOST = "example.com"
 WILDCARD = "*.example.org"
@@ -153,17 +150,7 @@ CHECKS = (
 
 def program_reports(logs):
     """Each work period's report, by phase, from the program's `complete` lines."""
-    reports = {}
-    for line in logs.splitlines():
-        if not line.startswith(b"{"):
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(row, dict) and row.get("probe") == "complete":
-            reports[row["phase"]] = row["report"]
-    return reports
+    return {row["phase"]: row["report"] for row in probe.probe_rows(logs, "complete")}
 
 
 def curl_result(value):
@@ -183,30 +170,10 @@ def refused_with_note(answer):
         and answer.get("owner_note") == REASON
 
 
-class ProbeProvider:
-    name = "probe"
-    model = "probe"
-
-    def validate_credentials(self):
-        return None
-
-    def build_summary_spec(self, request, layout):
-        raise NotImplementedError("probe only executes roles")
-
-    def parse_summary(self, logs, exit_code):
-        raise NotImplementedError("probe only executes roles")
-
-    def parse_usage(self, logs):
-        return None
-
-    def parse_tool_calls(self, logs):
-        return {}
-
-    def parse_subscription(self, logs):
-        return None
+class ProbeProvider(probe.ProbeProvider):
+    failure_category = "config"
 
     def build_spec(self, request, *, layout):
-        self.request = request
         invocation = request.invocation
         role_id, run_id, mcp_url = request.role_id, request.run_id, request.mcp_url
         from firm_sandbox import RunSpec
@@ -221,14 +188,6 @@ class ProbeProvider:
                 "probe-program": PROGRAM.encode(),
             },
             secret_env={"FIRM_ACTIVATION_TOKEN": "activation-token"},
-        )
-
-    def parse_result(self, logs, exit_code):
-        complete = bool(program_reports(logs))
-        return SimpleNamespace(
-            provider_session_id=None,
-            success=exit_code == 0 and complete,
-            error=None if complete else SimpleNamespace(kind="requests_probe", category="config"),
         )
 
 
@@ -448,21 +407,8 @@ class RequestsCheck:
         return render("notices", name, resource=host)
 
     def drain(self):
-        self.dispatcher.stop()
-        deadline = time.monotonic() + 60
-        while (state := self.runtime.status()["state"]) != "stopped":
-            if time.monotonic() > deadline:
-                return False, {"state": state}
-            self.dispatcher.tick()
-            time.sleep(0.2)
-        return True, {"state": state}
-
-    def cleanup(self):
-        try:
-            self.box.down(force=True)
-        except Exception as error:
-            return [f"stop: {error}"]
-        return []
+        probe.drain(self.runtime, self.dispatcher)
+        return True, {"state": "stopped"}
 
 
 def main():
@@ -470,40 +416,30 @@ def main():
     parser.add_argument("--root", type=Path, required=True, help="Firm containing sandbox.toml")
     parser.add_argument("--evidence", type=Path, required=True)
     args = parser.parse_args()
-    database = args.root / "durable" / "firm.sqlite3"
-    if database.exists():
-        parser.error(f"{database} exists; this check creates the runtime database itself and "
-                     "needs a fresh disposable firm")
-    from firm_sandbox import Config, Sandbox
-    from firm_sandbox.firm_paths import validate_firm_directories
-
     from firm_runtime.runtime import Runtime
     from firm_runtime.store import Store
+    from firm_sandbox import Config, Sandbox
+    from firm_sandbox.firm_paths import FirmDirectory
 
-    validate_firm_directories(args.root)
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
+    firm = FirmDirectory(args.root)
+    if firm.database.exists():
+        parser.error(f"{firm.database} exists; this check creates the runtime database itself "
+                     "and needs a fresh disposable firm")
+    box = Sandbox(Config.load(firm))
     if box.file_server.database_identity() is not None:
         parser.error(f"{args.root} has already served a runtime database; use a fresh firm")
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    report = Report(args.evidence, CHECKS, root=str(args.root))
-    runtime = Runtime(Store(database))
-    founder = runtime.lifecycle.initialize(
-        "vm-requests",
-        "Validate owner requests through the dispatcher.",
-        {"max_active": 1, "staffing": False, "founder_profile": "probe",
-         "profiles": {"probe": {}}},
-    )["founder"]["employee_id"]
-    check = RequestsCheck(args, box, runtime, founder, report)
-    failure = None
-    try:
-        check.run()
-    except Exception as error:
-        failure = error
-    finally:
-        errors = check.cleanup()
-    passed = report.finish(failure, errors)
-    print(f"{'PASS' if passed else 'FAIL'} requests acceptance; see {report.path}", flush=True)
-    raise SystemExit(0 if passed else 1)
+    with Verdict(args.evidence, CHECKS, root=str(args.root)) as report:
+        try:
+            runtime = Runtime(Store(firm))
+            founder = runtime.lifecycle.initialize(
+                "vm-requests",
+                "Validate owner requests through the dispatcher.",
+                {"max_active": 1, "staffing": False, "founder_profile": "probe",
+                 "profiles": {"probe": {}}},
+            )["founder"]["employee_id"]
+            RequestsCheck(args, box, runtime, founder, report).run()
+        finally:
+            shut_down(report, box, force=True)
 
 
 if __name__ == "__main__":

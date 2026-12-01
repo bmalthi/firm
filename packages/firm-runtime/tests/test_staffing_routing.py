@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from runtime_test_support import make_runtime, use_chooser
 
 from firm_runtime.levels import CLASSES
 from firm_runtime.runtime import Runtime
@@ -39,9 +40,7 @@ def system(tmp_path):
             },
         },
     }
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize("test", "Build.", config)
-    runtime.start()
+    runtime = make_runtime(tmp_path, config, mandate="Build.", clock=lambda: now[0], start=True)
     return runtime, now
 
 
@@ -54,7 +53,7 @@ def reserve(runtime):
 def test_defaults_keep_provider_class_and_context_on_each_route(system):
     runtime, _ = system
     with runtime.store.read() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
     staffing = config["staffing"]
     for index, level in enumerate((*CLASSES, "chooser")):
         primary = staffing["profile"] if level == "chooser" else staffing["classes"][level]
@@ -81,8 +80,8 @@ def test_fresh_hires_use_both_providers_up_to_firm_capacity(system):
     runtime, _ = system
     for index in range(4):
         runtime.lifecycle.hire("founder", f"analyst{index}", "Work.", request_id=f"hire{index}")
-    runtime.levels.chooser = lambda _: {"model_class": "medium", "effort": "high", "reason": "Work",
-                                       "scope_guidance": None, "functional_guidance": []}
+    use_chooser(runtime, lambda _: {"model_class": "medium", "effort": "high", "reason": "Work",
+                                    "scope_guidance": None, "functional_guidance": []})
     runtime.levels.tick(background=False)
     with ThreadPoolExecutor(5) as pool:
         admitted = [r for r in pool.map(lambda _: runtime.admit(), range(5)) if r]
@@ -98,8 +97,8 @@ def test_staffing_reserves_with_every_account_slot_taken(system):
     runtime, _ = system
     for index in range(4):
         runtime.lifecycle.hire("founder", f"analyst{index}", "Work.", request_id=f"hire{index}")
-    runtime.levels.chooser = lambda _: {"model_class": "medium", "effort": "high", "reason": "Work",
-                                       "scope_guidance": None, "functional_guidance": []}
+    use_chooser(runtime, lambda _: {"model_class": "medium", "effort": "high", "reason": "Work",
+                                    "scope_guidance": None, "functional_guidance": []})
     runtime.levels.tick(background=False)
     with ThreadPoolExecutor(5) as pool:
         assert len([r for r in pool.map(lambda _: runtime.admit(), range(5)) if r]) == 4
@@ -173,9 +172,10 @@ def test_staffing_waits_when_all_accounts_are_held_and_after_stop(system):
     with runtime.store.transaction() as db:
         for account in ("c1", "c2", "a1", "a2"):
             runtime.accounts.hold(db, "account", account, "quota")
-    assert reserve(runtime) is None
+    # Held accounts refuse the reservation itself, not a stateless slot.
+    assert reserve(runtime) == "busy"
     runtime.stop()
-    assert reserve(runtime) is None
+    assert reserve(runtime) == "busy"
 
 
 def test_running_staffing_spreads_by_load_and_finished_runs_leave_no_trace(system):

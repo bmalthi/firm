@@ -9,10 +9,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from firm_sandbox.linux_base import RECIPE
 
-from firm_runtime import github_credential
-from firm_runtime.github_credential import repository
+from firm_runtime.guest import github_credential, support_files
+from firm_runtime.guest.github_credential import repository
+from firm_sandbox.linux_base import RECIPE
 
 ACTIVATION_TOKEN = "activation-secret"
 GRANTS = {"firmery/app": "write", "firmery/docs": "read"}
@@ -50,6 +50,7 @@ def route():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_address[1]}/github/token", calls
     server.shutdown()
+    server.server_close()
 
 
 @pytest.fixture
@@ -58,6 +59,9 @@ def run(tmp_path, route):
     credentials = tmp_path / "credentials"
     credentials.mkdir()
     shutil.copy(github_credential.__file__, credentials / "github-credential")
+    # Every provider's launch stages the shared helpers beside it.
+    for name, data in support_files().items():
+        (credentials / name).write_bytes(data)
     (credentials / "activation-token").write_text(ACTIVATION_TOKEN)
     template = RECIPE.read_text()
     start = template.index("cat > /etc/gitconfig <<'GITCONFIG'\n")
@@ -96,6 +100,31 @@ def test_git_gets_a_repository_token_through_the_system_gitconfig(run, route):
     assert "password=ghs_firmery/app\n" in result.stdout
     assert "password_expiry_utc=1900000000\n" in result.stdout
     assert route[1] == ["firmery/app"]
+
+
+def test_the_host_is_reached_directly_whatever_proxy_the_guest_names(run, route):
+    # A role's shell names the egress proxy; the gateway is not behind it, and no
+    # no_proxy entry is needed to keep the activation token off the proxy.
+    dead = "http://127.0.0.1:9"
+    env = {**run, "http_proxy": dead, "HTTP_PROXY": dead, "all_proxy": dead, "no_proxy": ""}
+    result = fill(env, "firmery/app.git")
+    assert result.returncode == 0, result.stderr
+    assert "password=ghs_firmery/app\n" in result.stdout
+    assert route[1] == ["firmery/app"]
+
+
+@pytest.mark.parametrize("body", [
+    {"token": "ghs_x"}, {"token": "", "expires_at": 1.9e9}, {"token": ["x"], "expires_at": 1},
+    {"token": "ghs_x", "expires_at": "soon"}, {"token": "ghs_x", "expires_at": True},
+])
+def test_an_unusable_token_reply_is_unavailable(monkeypatch, body, tmp_path):
+    (tmp_path / "activation-token").write_text(ACTIVATION_TOKEN)
+    monkeypatch.setenv("FIRM_GITHUB_URL", "http://gateway.test/github/token")
+    monkeypatch.setenv("FIRM_CREDENTIALS_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        github_credential.guest_support, "call_host", lambda *_a, **_k: (200, body)
+    )
+    assert github_credential.fetch("firmery/app") == (503, {})
 
 
 def test_git_lfs_paths_ask_for_their_repository(run, route):
@@ -197,7 +226,8 @@ def test_gh_refuses_an_explicit_ungranted_repository(run, monkeypatch, capsys):
 
 def test_the_helper_fetches_credentials_without_site_packages(run, route):
     result = subprocess.run(
-        [sys.executable, "-I", "-S", github_credential.__file__, "git", "get"],
+        [sys.executable, "-I", "-S", f"{run['FIRM_CREDENTIALS_DIR']}/github-credential",
+         "git", "get"],
         input="protocol=https\nhost=github.com\npath=firmery/app.git\n\n",
         capture_output=True,
         text=True,

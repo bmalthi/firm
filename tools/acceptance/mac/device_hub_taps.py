@@ -6,7 +6,11 @@ streams end to end:
 
 - an ordinary Linux role publishes the LeaseProbeApp fixture, as `xcode_build.py` does,
   and the leased Mac builds it, boots an iPhone simulator, installs it and relaunches it
-  in tap-timing mode, recording wall-clock and monotonic times for every touch-down;
+  in tap-timing mode, recording wall-clock and monotonic times for every touch-down,
+  and the touch's own timestamp beside the time its handler ran. The shared boot has
+  by then waited for the Mac to go quiet, because a simulated device's first boot
+  leaves it no idle CPU for a minute or more and input posted then arrives late and
+  bunched;
 - through the lease-bound relay the host launches Device Hub out of this Xcode, waits for
   the window showing the device, captures it, and posts a `tap_sequence` at its centre;
 - the station reads the app's own wall-clock and monotonic timestamps back out of its
@@ -23,10 +27,13 @@ import json
 import time
 from uuid import uuid4
 
-from acceptance_common import (
+from firm_sandbox import Config, Sandbox
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance.mac.acceptance_common import (
     AWAIT_LEASE,
     BUILD_PROGRAM,
     STATION_COMMAND,
+    Verdict,
     acceptance_parser,
     acquire_station,
     await_output,
@@ -34,13 +41,11 @@ from acceptance_common import (
     fixture_preamble,
     helper_rpc,
     lease_probe_fixture,
-    raise_failures,
     require_free_station,
     select_station,
     start_worker,
     station_after_release,
 )
-from firm_sandbox import Config, Sandbox
 
 ROLE = "device-hub-tapper"
 READY = "TAP_ROLE_READY"
@@ -79,8 +84,12 @@ recording = container / "Documents" / "firm-taps.json"
 recording.unlink(missing_ok=True)
 timing_launch = run("/usr/bin/xcrun", "simctl", "launch", udid, bundle_id,
                     "FIRM_TAP_TIMING", timeout=120)
+# The shared boot waited for the Mac to go quiet after the device's first boot. The
+# cadence depends on that: taps posted into that boot arrived late and bunched, and the
+# helper posting them was held up too, in about half the runs.
 ready = {"udid": udid, "bundle_id": bundle_id, "device_name": device.get("name", name),
          "container": str(container), "recording": str(recording), "launch": timing_launch,
+         "settle": settle,
          "device_hub": hubs[0] if hubs else None, "xcode_applications": applications,
          "expected_taps": expected, "cadence_ms": cadence}
 print("STATION_APP_READY " + json.dumps(ready), flush=True)
@@ -90,7 +99,7 @@ def recorded():
     try:
         result = json.loads(recording.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
-        return {"count": 0, "epoch_ms": [], "uptime_ms": []}
+        return {"count": 0, "epoch_ms": [], "uptime_ms": [], "touch_uptime_ms": []}
     if not isinstance(result, dict) or "uptime_ms" not in result:
         raise RuntimeError("tap fixture returned no monotonic uptime_ms evidence")
     return result
@@ -210,6 +219,9 @@ def compare(cadence, taps, offsets, received):
         raise ValueError("tap evidence must include uptime_ms")
     if not isinstance(epochs, list) or len(epochs) != len(uptimes):
         raise ValueError("tap evidence epoch_ms and uptime_ms must have equal lengths")
+    touched = received.get("touch_uptime_ms")
+    if not isinstance(touched, list) or len(touched) != len(uptimes):
+        raise ValueError("tap evidence must include one touch_uptime_ms for each uptime_ms")
     app_spacing = [later - earlier for earlier, later in zip(uptimes, uptimes[1:], strict=False)]
     helper_spacing = [
         later - earlier for earlier, later in zip(offsets, offsets[1:], strict=False)
@@ -227,6 +239,11 @@ def compare(cadence, taps, offsets, received):
         "tolerance_ms": SPACING_TOLERANCE_MS,
         "cadence_evaluable": cadence_evaluable,
     }
+    finding["touch_uptime_ms"] = touched
+    finding["touch_spacing_ms"] = [
+        later - earlier for earlier, later in zip(touched, touched[1:], strict=False)]
+    finding["handler_delay_ms"] = [
+        handled - touch for handled, touch in zip(uptimes, touched, strict=True)]
     finding["every_tap_arrived"] = every_tap_arrived
     finding["cadence_held"] = (
         not cadence_evaluable
@@ -248,16 +265,18 @@ def main():
             f"--taps and --cadence-ms plan {burst_ms} ms of input; the helper accepts at most "
             f"{MAXIMUM_BURST_MS} ms in one request"
         )
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
     args.station = select_station(box, args.station)
     role = f"{ROLE}-{args.station}"
+    with Verdict(args.evidence, role=role, probe="taps-" + uuid4().hex[:12],
+                 cadence_ms=args.cadence_ms, taps=args.taps) as report:
+        run_check(args, box, role, burst_ms, report)
+    print(json.dumps({"evidence": str(args.evidence), **report["timing"]}, indent=2))
+
+
+def run_check(args, box, role, burst_ms, report):
     run = lease = client = None
     acquire_started = False
-    report = {"passed": False, "role": role, "probe": "taps-" + uuid4().hex[:12],
-              "cadence_ms": args.cadence_ms, "taps": args.taps}
-    failure = None
     try:
         require_free_station(box, args.station)
         # The station waits for the taps with the app up; leave the host room to launch
@@ -417,16 +436,9 @@ def main():
             f"{timing['received']} of {timing['posted']} taps reached the app: {timing}")
         if args.taps > 1:
             assert timing["cadence_held"], f"tap cadence was not held: {timing}"
-        report["passed"] = True
-    except BaseException as exc:
-        failure = exc
-        report["error"] = {"type": type(exc).__name__, "message": str(exc)}
     finally:
         close_out(box, args.evidence, report, station=args.station, role=role, run=run,
                   lease=lease, acquire_started=acquire_started, client=client)
-    raise_failures(failure, report, args.evidence)
-    print(json.dumps({"passed": True, "evidence": str(args.evidence), **report["timing"]},
-                     indent=2))
 
 
 if __name__ == "__main__":

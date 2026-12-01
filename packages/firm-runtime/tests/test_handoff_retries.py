@@ -3,27 +3,25 @@
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime.errors import FirmError
 from firm_runtime.prompt_resources import render
 from firm_runtime.provider_contract import ProviderUsage
 from firm_runtime.role_output import render_tool_result
-from firm_runtime.runtime import Runtime
-from firm_runtime.store import Store
 
 
 @pytest.fixture
 def runtime(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "handoff-test",
-        "Build",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 2,
             "staffing": False,
             "founder_profile": "test",
             "profiles": {"test": {"context_window": 10000, "handoff_reserve": 1000}},
         },
+        name="handoff-test", mandate="Build",
     )
     runtime.start()
     return runtime
@@ -55,7 +53,7 @@ def test_retained_recovery_retry_saves_current_period_and_restores_notes(runtime
     result = runtime.tools(recovered.token).handoff(notes, "continue", "save")
 
     with runtime.store.read() as db:
-        activation = runtime._activation(db, recovered.activation_id)
+        activation = runtime.activation(db, recovered.activation_id)
         assert activation["next_intent"] == "continue"
         assert activation["handoff_notes"] == notes
     assert render("controls", "saved") in render_tool_result("handoff", result)
@@ -80,7 +78,7 @@ def test_same_label_can_save_new_notes_in_a_new_period_but_not_overwrite(runtime
     with pytest.raises(FirmError, match="already has a handoff"):
         tools.handoff("Changed notes", "wait", "another-save")
     with runtime.store.read() as db:
-        assert runtime._activation(db, second.activation_id)["handoff_notes"] == "Second notes"
+        assert runtime.activation(db, second.activation_id)["handoff_notes"] == "Second notes"
         assert (
             db.execute("SELECT COUNT(*) FROM requests WHERE operation='handoff'").fetchone()[0] == 2
         )

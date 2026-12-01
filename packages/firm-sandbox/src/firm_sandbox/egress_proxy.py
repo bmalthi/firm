@@ -18,34 +18,39 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-import hashlib
-import hmac
+import errno
 import ipaddress
 import json
 import logging
 import os
 import re
+import resource
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .errors import SandboxUnavailable, failing_as_unavailable
 from .models import EGRESS_MODES, host_entries, hostname, identifier
 from .packet_policy import host_ipv4
 
 LOGGER = logging.getLogger(__name__)
 
-# Shipped with the sandbox and always allowed; a firm adds names under [network]
-# allow_hosts and the owner grants more at run time. Sorted within each purpose.
-BASELINE_HOSTS = tuple(sorted({
+# Shipped with the sandbox and allowed in enforce mode; a firm adds names under
+# [network] allow_hosts and the owner grants more at run time. Two tranches: the model
+# providers every role needs to run at all, and the developer tooling a firm may drop.
+PROVIDER_BASELINE_HOSTS = tuple(sorted({
     # Model providers: Claude Code and Codex, whose web search runs provider-side.
     "*.anthropic.com", "*.claude.com", "*.openai.com", "chatgpt.com", "*.chatgpt.com",
     # AGY subscription: access-token identity, inference and client/model services.
     # OAuth renewal stays on the host; avatar and telemetry hosts are unnecessary.
     "www.googleapis.com", "daily-cloudcode-pa.googleapis.com",
+}))
+TOOLING_BASELINE_HOSTS = tuple(sorted({
     # GitHub: git over HTTPS, the API, release downloads and raw content.
     "github.com", "*.github.com", "*.githubusercontent.com",
     # Language registries and uv's installer bootstrap plus its redirect download host.
@@ -59,6 +64,7 @@ BASELINE_HOSTS = tuple(sorted({
     # downloads that mac-image-apply's simulator runtimes need.
     "*.apple.com", "*.cdn-apple.com", "formulae.brew.sh",
 }))
+BASELINE_HOSTS = tuple(sorted(set(PROVIDER_BASELINE_HOSTS) | set(TOOLING_BASELINE_HOSTS)))
 
 UNKNOWN = "unknown"
 PORTS = {"https": 443, "http": 80}
@@ -71,22 +77,57 @@ CONNECT_PARALLEL = 4
 IDLE_TIMEOUT = 300
 # How often the proxy re-checks hosts.json without a request to prompt it.
 HOSTS_CHECK = 1.0
-MAX_CONNECTIONS = 512
+# Name lookups run on threads of their own, at most this many at once, so resolver
+# file descriptors stay bounded within PROXY_DESCRIPTORS.
+RESOLVERS = 8
+# A client connection's descriptors at their most: its own and its parallel dials.
+DESCRIPTORS_PER_CONNECTION = 1 + CONNECT_PARALLEL
+# The proxy's descriptors outside its connections, at their most: its listener (1); the
+# event loop's selector and wake-up pair (3); a client turned away at the cap (1); the
+# request log or hosts.json open (1); and each lookup thread's resolver socket and
+# configuration file (2 each).
+PROXY_DESCRIPTORS = 1 + 3 + 1 + 1 + 2 * RESOLVERS
 LOG_LIMIT = 10 * 1024 * 1024
 SUMMARY_KEYS = 512
-# Connection-scoped headers a proxy consumes; the origin gets its own Host and Connection.
-CONSUMED = {"proxy-authorization", "proxy-connection", "connection", "keep-alive", "host"}
+# Connection-scoped headers a proxy consumes (RFC 9110 section 7.6.1), as is every
+# Proxy-* header and any the client's Connection names; the origin gets its own Host and
+# Connection. Expect stays: 100-continue goes end to end through a forwarding proxy.
+HOP_BY_HOP = {"connection", "keep-alive", "host", "te", "trailer", "upgrade"}
+
+
+def connection_cap(reserve: int) -> int:
+    """The client connections this process's descriptor limit holds, each at its most,
+    beside the proxy's own descriptors and the ``reserve`` the rest of the process needs.
+
+    Past the cap a client is turned away, so the reserve is never what runs out.
+    """
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    cap = (soft - reserve - PROXY_DESCRIPTORS) // DESCRIPTORS_PER_CONNECTION
+    if cap < 1:
+        raise SandboxUnavailable(
+            f"A descriptor limit of {soft} leaves the egress proxy no connection"
+        )
+    return cap
 
 
 def read_hosts(path: Path) -> tuple[str, ...]:
-    """The owner's granted hosts in ``hosts.json``; none until the first grant."""
+    """The owner's granted hosts in ``hosts.json``; none until the first grant.
+
+    The sandbox writes the file and nothing a role can reach does, so one that is not a
+    list of allowlist entries is ``SandboxUnavailable``: the VM's network policy cannot be
+    read until a grant or revocation writes the file again.
+    """
+    rewrite = "grant or revoke a host with `firm network` to write it again"
     try:
         value = json.loads(Path(path).read_text())["hosts"]
     except FileNotFoundError:
         return ()
     except (ValueError, KeyError, TypeError) as exc:
-        raise ValueError(f"Invalid granted hosts: {path}") from exc
-    return host_entries(value)
+        raise SandboxUnavailable(f"Invalid granted hosts file {path}; {rewrite}") from exc
+    try:
+        return host_entries(value)
+    except ValueError as exc:
+        raise SandboxUnavailable(f"Invalid granted hosts file {path}: {exc}; {rewrite}") from exc
 
 
 def matches(host: str, entry: str) -> bool:
@@ -98,18 +139,19 @@ def permitted(host: str, entries) -> bool:
     return any(matches(host, entry) for entry in entries)
 
 
-def token(key: bytes, identity: str) -> str:
-    """The proxy password of ``identity``: HMAC-SHA256 under the VM's proxy key."""
-    return hmac.new(key, identity.encode(), hashlib.sha256).hexdigest()
-
-
 def public_address(address: str, local_addresses=host_ipv4) -> bool:
-    """A global IPv4 unicast address that is none of this host's own."""
+    """A global IPv4 unicast address that is none of this host's own.
+
+    Egress is IPv4 only, so no IPv6 spelling of an address (mapped, NAT64, 6to4, Teredo)
+    can stand in for a private one.
+    """
     try:
         target = ipaddress.IPv4Address(address)
     except ValueError:
         return False
-    return target.is_global and not target.is_multicast and target.packed not in local_addresses()
+    special = (target.is_multicast or target.is_private or target.is_reserved
+               or target.is_loopback or target.is_link_local or target.is_unspecified)
+    return target.is_global and not special and target.packed not in local_addresses()
 
 
 async def resolve(host: str, port: int) -> list[str]:
@@ -192,26 +234,41 @@ async def connect_public(addresses, port, opener):
 
 
 def literal(host: str) -> bool:
-    """Any spelling of an address rather than a name, including ``127.1``."""
+    """Any spelling of an address rather than a name: ``127.1``, ``0x7f.1``, ``1.1.1.0x1``.
+
+    The resolver would read every form ``inet_aton`` accepts as that address.
+    """
     try:
         ipaddress.ip_address(host)
         return True
     except ValueError:
+        pass
+    try:
+        socket.inet_aton(host)
+        return True
+    except (OSError, ValueError):
         return host.rsplit(".", 1)[-1].isdigit()
 
 
 TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+TARGET = re.compile(r"[\x21-\x7e]+")  # visible ASCII: urlsplit would drop a tab silently
+CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")  # in a field value; HTAB is allowed
+VERSIONS = ("HTTP/1.0", "HTTP/1.1")
 TLS_RECORD = 16384 + 256  # the largest TLS record a peer may send, with its expansion
 HELLO_LIMIT = 64 * 1024
+MAX_HELLO_RECORDS = 16
+HELLO_RAW_LIMIT = HELLO_LIMIT + MAX_HELLO_RECORDS * 5  # the hello and its record headers
 
 
 def parse_head(head: bytes):
-    """Request line and headers; a bare CR or LF anywhere is refused, never reinterpreted."""
+    """Request line and headers, read strictly: a bare CR or LF, a control character, or
+    anything else the origin could read differently, is refused, never reinterpreted."""
     lines = head.decode("latin-1").split("\r\n")
     if any("\r" in line or "\n" in line for line in lines):
         raise ValueError("Bare CR or LF in the request head")
     parts = lines[0].split(" ")
-    if len(parts) != 3 or not parts[2].startswith("HTTP/1."):
+    if (len(parts) != 3 or not TOKEN.fullmatch(parts[0]) or not TARGET.fullmatch(parts[1])
+            or parts[2] not in VERSIONS):
         raise ValueError("Malformed request line")
     headers = []
     for line in lines[1:]:
@@ -220,8 +277,27 @@ def parse_head(head: bytes):
         name, separator, value = line.partition(":")
         if not separator or not TOKEN.fullmatch(name):
             raise ValueError("Malformed header")
-        headers.append((name, value.strip()))
+        value = value.strip(" \t")  # Only optional whitespace, never other characters.
+        if CONTROL.search(value):
+            raise ValueError("Control character in a header value")
+        headers.append((name, value))
     return parts[0], parts[1], parts[2], headers
+
+
+def end_to_end(headers):
+    """The headers an origin gets: hop-by-hop ones, every ``Proxy-*`` header and any the
+    client's ``Connection`` names are removed. ``Content-Length`` stays whatever names it,
+    since it frames the one body forwarded."""
+    nominated = {
+        option.strip(" \t").lower()
+        for name, value in headers if name.lower() == "connection"
+        for option in value.split(",")
+    } - {"content-length"}
+    return [
+        (name, value) for name, value in headers
+        if not ((lower := name.lower()) in HOP_BY_HOP or lower in nominated
+                or lower.startswith("proxy-"))
+    ]
 
 
 def body_length(headers) -> int:
@@ -247,16 +323,21 @@ class NotTLS(ValueError):
 async def client_hello(reader) -> tuple[bytes, str | None]:
     """The records that carry the client's ClientHello, and the host name it asks for.
 
-    A ClientHello may span records; at most ``HELLO_LIMIT`` bytes of it are read.
+    A ClientHello may span records: at most ``MAX_HELLO_RECORDS`` of them, holding at
+    most ``HELLO_LIMIT`` bytes of it, each read once.
     """
-    raw, handshake = b"", b""
-    while True:
+    raw, handshake = bytearray(), bytearray()
+    for _ in range(MAX_HELLO_RECORDS):
         header = await reader.readexactly(5)
         length = int.from_bytes(header[3:5], "big")
-        if header[0] != 22 or header[1] != 3 or not 0 < length <= TLS_RECORD:
+        if header[0] != 22 or not tls_version(header[1:3]) or not 0 < length <= TLS_RECORD:
             raise NotTLS("Not a TLS handshake record")
+        if len(raw) + len(header) + length > HELLO_RAW_LIMIT:
+            raise NotTLS("ClientHello too large")
         body = await reader.readexactly(length)
-        raw, handshake = raw + header + body, handshake + body
+        raw += header
+        raw += body
+        handshake += body
         if len(handshake) >= 4:
             if handshake[0] != 1:
                 raise NotTLS("The first handshake message is not a ClientHello")
@@ -264,7 +345,13 @@ async def client_hello(reader) -> tuple[bytes, str | None]:
             if needed > HELLO_LIMIT:
                 raise NotTLS("ClientHello too large")
             if len(handshake) >= needed:
-                return raw, server_name(handshake[4:needed])
+                return bytes(raw), server_name(bytes(handshake[4:needed]))
+    raise NotTLS("ClientHello spread over too many records")
+
+
+def tls_version(version: bytes) -> bool:
+    """SSL 3.0 to TLS 1.3's (3, 4), as record layers and ClientHellos may name them."""
+    return version[0] == 3 and version[1] <= 4
 
 
 class _Fields:
@@ -302,7 +389,9 @@ def server_name(hello: bytes) -> str | None:
     raises ``NotTLS``: the proxy and the origin must never parse different names.
     """
     fields = _Fields(hello)
-    fields.take(2 + 32)  # client_version, random
+    if not tls_version(fields.take(2)):  # client_version
+        raise NotTLS("Not a TLS ClientHello version")
+    fields.take(32)  # random
     fields.vector(1)  # session_id
     fields.vector(2)  # cipher_suites
     fields.vector(1)  # compression_methods
@@ -326,7 +415,7 @@ def server_name(hello: bytes) -> str | None:
             if name_type != 0 or found is not None:
                 raise NotTLS("server_name holds something other than one host name")
             try:
-                found = name.take(len(name.data)).decode("ascii").lower().rstrip(".")
+                found = name.take(len(name.data)).decode("ascii").lower().removesuffix(".")
             except UnicodeDecodeError as exc:
                 raise NotTLS("A server name that is not ASCII") from exc
             if not found:
@@ -357,23 +446,29 @@ def parse_target(method: str, target: str):
         if method == "CONNECT":
             raise ValueError("CONNECT takes host:port")
         port = PORTS["http"]
-    host = (parts.hostname or "").rstrip(".")
+    host = (parts.hostname or "").removesuffix(".")  # One root dot, never more.
     if not host:
         raise ValueError("Missing host")
     return scheme, host, port, path
 
 
-async def respond(writer, status: int, message: str, headers=()):
+def response(status: int, message: str) -> bytes:
     body = (message + "\n").encode()
     lines = [
         f"HTTP/1.1 {status} {HTTPStatus(status).phrase}",
         "Content-Type: text/plain; charset=utf-8",
         f"Content-Length: {len(body)}",
         "Connection: close",
-        *(f"{name}: {value}" for name, value in headers),
     ]
-    writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body)
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body
+
+
+async def respond(writer, status: int, message: str):
+    writer.write(response(status, message))
     await writer.drain()
+
+
+AT_CAPACITY = response(503, "The egress proxy is at its connection limit")
 
 
 async def pipe(reader, writer, counts, key, activity) -> bool:
@@ -423,6 +518,16 @@ class RequestLog:
             pass  # Observation failure must not break or refuse a request.
 
 
+def _bounded_host(host: str) -> str:
+    """``host`` as records keep it: a valid name whole, anything else cut to the longest a
+    name can be (253) with every character outside visible ASCII masked.
+
+    A request names whatever host it likes; kept whole, a few long ones would outgrow every
+    reader of the summary.
+    """
+    return re.sub(r"[^\x21-\x7e]", "?", host[:253])
+
+
 class Summary:
     """Requests, denials and bytes by (role, host), bounded like the filter's traffic table."""
 
@@ -436,14 +541,15 @@ class Summary:
     def request(self, role: str, host: str, allowed: bool, listed: bool) -> None:
         """One request; ``listed`` says whether enforce mode would admit its host, which
         observe mode's ``allowed`` does not."""
+        key = (role, _bounded_host(host))
         with self.lock:
-            row = self.rows.get((role, host))
+            row = self.rows.get(key)
             if row is None:
                 if len(self.rows) >= self.capacity:
                     self.overflow += 1
                     return
-                row = self.rows[(role, host)] = {
-                    "role": role, "host": host, "listed": listed, "requests": 0,
+                row = self.rows[key] = {
+                    "role": role, "host": key[1], "listed": listed, "requests": 0,
                     "denied": 0, "unlisted": 0, "bytes_up": 0, "bytes_down": 0,
                     "last_seen": 0.0,
                 }
@@ -454,8 +560,9 @@ class Summary:
             row["last_seen"] = time.time()
 
     def transfer(self, role: str, host: str, up: int, down: int) -> None:
+        key = (role, _bounded_host(host))
         with self.lock:
-            row = self.rows.get((role, host))
+            row = self.rows.get(key)
             if row is not None:
                 row["bytes_up"] += up
                 row["bytes_down"] += down
@@ -473,30 +580,36 @@ class Summary:
 
 
 class EgressProxy:
-    """The proxy of one VM. With ``key`` every request names its role with credentials
-    (the Linux VM); with ``role`` every request is that role's (the Mac).
+    """The proxy of one VM. With ``role`` every request is attributed to that role (the
+    Mac); without it each request's Basic ``Proxy-Authorization`` username labels its role
+    when it is a valid identifier, else ``unknown`` (the Linux VM).
 
-    ``mode`` ``observe`` allows every host and still logs and summarizes; port, address
-    and credential checks hold in both modes. ``resolver``, ``acceptable`` and ``opener``
-    are the network seams tests replace.
+    ``mode`` ``observe`` allows every host and still logs and summarizes; port and address
+    checks hold in both modes. ``baseline`` is the shipped list enforce mode starts from:
+    ``PROVIDER_BASELINE_HOSTS`` alone for a firm without the tooling tranche.
+    ``resolver``, ``acceptable`` and ``opener`` are the network seams tests replace.
+    ``reserve`` is the descriptors the rest of the process needs; the connection cap is
+    what the descriptor limit holds beside them, fixed at ``start``.
     """
 
     def __init__(
-        self, *, port, log: RequestLog, mode="observe", allow_hosts=(), key=None, role=None,
+        self, *, port, log: RequestLog, mode="observe", allow_hosts=(), role=None,
         hosts_path=None, address="127.0.0.1", resolver=resolve,
         acceptable=public_address, opener=asyncio.open_connection, idle=IDLE_TIMEOUT,
+        baseline=BASELINE_HOSTS, reserve=0,
     ):
         if mode not in EGRESS_MODES:
             raise ValueError(f"Unknown egress mode: {mode}")
-        if (key is None) == (role is None):
-            raise ValueError("The proxy needs a key for role credentials, or one fixed role")
         self.address, self.port, self.mode = address, port, mode
-        self.key, self.role, self.log = key, role, log
-        self.configured = BASELINE_HOSTS + tuple(allow_hosts)
+        self.role = None if role is None else identifier(role)
+        self.log = log
+        self.configured = tuple(baseline) + tuple(allow_hosts)
         self.granted = ()
         self.resolver, self.acceptable, self.opener = resolver, acceptable, opener
         self.idle = idle
         self.summary = Summary()
+        self.reserve = reserve
+        self.capacity = None  # Set by start(), from the limit then in force.
         self.connections = 0
         self.error = None
         self._loop = self._thread = None
@@ -530,7 +643,7 @@ class EgressProxy:
                 return
             try:
                 hosts = read_hosts(self.hosts_path)
-            except (OSError, ValueError) as exc:
+            except (OSError, SandboxUnavailable) as exc:
                 if str(exc) != self.hosts_error:
                     LOGGER.warning("Keeping the previous granted hosts: %s", exc)
                 self.hosts_error = str(exc)
@@ -575,22 +688,30 @@ class EgressProxy:
         return bool(self._thread and self._thread.is_alive() and self.error is None)
 
     def start(self) -> None:
+        self.capacity = connection_cap(self.reserve)
         bound = threading.Event()
 
         def run():
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
+            loop.set_default_executor(
+                ThreadPoolExecutor(max_workers=RESOLVERS, thread_name_prefix="egress-resolve")
+            )
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
-                server = loop.run_until_complete(asyncio.start_server(
-                    self._serve, self.address, self.port, limit=HEAD_LIMIT,
-                ))
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind((self.address, self.port))
+                listener.listen(socket.SOMAXCONN)
+                listener.setblocking(False)
             except BaseException as exc:
                 self.error = exc
+                listener.close()
                 loop.close()
                 bound.set()
                 return
-            self.port = server.sockets[0].getsockname()[1]
+            self.port = listener.getsockname()[1]
             self._loop = loop
+            loop.create_task(self._accept(listener))
             # Idle tunnels make no requests: a timer keeps the grants they hold current.
             loop.create_task(self._watch_hosts())
             bound.set()
@@ -599,20 +720,24 @@ class EgressProxy:
             except BaseException as exc:
                 self.error = exc
             finally:
-                server.close()
-                tasks = asyncio.all_tasks(loop)
+                tasks = asyncio.all_tasks(loop)  # The accept loop's among them.
                 for task in tasks:
                     task.cancel()
                 loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+                listener.close()
+                # Transports the cancelled tasks closed finish closing on the next pass.
+                loop.run_until_complete(asyncio.sleep(0))
                 loop.close()
 
         self._thread = threading.Thread(target=run, name="egress-proxy", daemon=True)
         self._thread.start()
         bound.wait()
         if self.error is not None:
-            raise RuntimeError(
-                f"Egress proxy cannot listen on {self.address}:{self.port}: {self.error}"
-            ) from self.error
+            # A host failure (the port is taken) is this start's SandboxUnavailable; a
+            # bug in binding passes as itself.
+            where = f"{self.address}:{self.port}"
+            with failing_as_unavailable(f"Egress proxy cannot listen on {where}"):
+                raise self.error
 
     async def _watch_hosts(self) -> None:
         """Re-check ``hosts.json`` every ``HOSTS_CHECK`` seconds, as each request does."""
@@ -635,44 +760,103 @@ class EgressProxy:
 
     # ---- one connection --------------------------------------------------------------
 
-    async def _serve(self, reader, writer):
-        try:
-            if self.connections >= MAX_CONNECTIONS:
-                await respond(writer, 503, "The egress proxy is at its connection limit")
-                return
-            self.connections += 1
+    async def _accept(self, listener: socket.socket) -> None:
+        """Admit each client the listener queues, for as long as the proxy runs."""
+        loop = asyncio.get_running_loop()
+        while True:
             try:
-                await self._exchange(reader, writer)
-            finally:
-                self.connections -= 1
+                client, _ = await loop.sock_accept(listener)
+            except OSError as exc:
+                if exc.errno in (errno.EMFILE, errno.ENFILE):
+                    # Pause rather than spin if the system table runs out outside the
+                    # proxy's cap.
+                    LOGGER.warning("Out of descriptors outside the proxy's cap: %s", exc)
+                    await asyncio.sleep(HOSTS_CHECK)
+                continue  # Otherwise the client went away before its turn came.
+            self._admit(client)
+
+    def _admit(self, client: socket.socket) -> asyncio.Task | None:
+        """Serve ``client`` within the cap, or answer 503 and close it at once.
+
+        A client is counted from its accept to its socket's close, so the proxy never holds
+        more connections than its cap; one turned away is never read or waited on, so it
+        holds its descriptor only for this call.
+        """
+        if self.connections >= self.capacity:
+            client.setblocking(False)
+            try:
+                client.send(AT_CAPACITY)  # A fresh socket's buffer holds it whole.
+            except OSError:
+                pass
+            client.close()
+            return None
+        self.connections += 1
+        return asyncio.get_running_loop().create_task(self._serve(client))
+
+    async def _serve(self, client: socket.socket):
+        """One admitted client, until its socket has closed; then its slot is free."""
+        try:
+            try:
+                reader, writer = await asyncio.open_connection(sock=client, limit=HEAD_LIMIT)
+            except OSError:
+                client.close()
+                return
+            except BaseException:
+                client.close()
+                raise
+            await self._converse(reader, writer)
+        finally:
+            self.connections -= 1
+
+    async def _converse(self, reader, writer):
+        cancelled = False
+        try:
+            await self._exchange(reader, writer)
         except OSError:
             pass  # The client went away; its record, if any, was already written.
+        except asyncio.CancelledError:
+            cancelled = True  # A revocation, a cutoff or the proxy's stop.
+            raise
         finally:
+            # The connection stays counted until its socket has closed: asyncio closes it
+            # only once the client has read what is still buffered, so a client that stops
+            # reading would otherwise hold a descriptor the cap no longer sees. A slow
+            # reader gets ``idle`` to take the tail of its answer, then the socket goes.
             writer.close()
+            if cancelled:
+                writer.transport.abort()  # The stop must not wait on any client.
+            else:
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), self.idle)
+                except (TimeoutError, OSError):
+                    writer.transport.abort()
+                except asyncio.CancelledError:
+                    writer.transport.abort()
+                    raise
 
-    def _identity(self, headers):
-        """The role named by valid credentials, or ``None``."""
+    def _identity(self, headers) -> str:
+        """The role this request is logged under: the fixed role, a valid Basic
+        username, or ``UNKNOWN``."""
         if self.role is not None:
             return self.role
         values = [value for name, value in headers if name.lower() == "proxy-authorization"]
         if len(values) != 1:
-            return None
+            return UNKNOWN
         scheme, _, encoded = values[0].partition(" ")
         if scheme.lower() != "basic":
-            return None
+            return UNKNOWN
         try:
-            user, separator, secret = (
+            user, separator, _ = (
                 base64.b64decode(encoded.strip(), validate=True).decode().partition(":")
             )
         except (binascii.Error, UnicodeDecodeError):
-            return None
+            return UNKNOWN
         if not separator:
-            return None
+            return UNKNOWN
         try:
-            identifier(user)
+            return identifier(user)
         except ValueError:
-            return None
-        return user if hmac.compare_digest(secret, token(self.key, user)) else None
+            return UNKNOWN
 
     def _finish(self, record):
         self.summary.transfer(record["role"], record["host"], record["bytes_up"],
@@ -684,9 +868,9 @@ class EgressProxy:
         self.summary.request(record["role"], record["host"], record["allowed"], record["listed"])
         self.log.write(record)
 
-    async def _deny(self, writer, record, status, reason, message, headers=()):
+    async def _deny(self, writer, record, status, reason, message):
         self._refuse(record, reason)
-        await respond(writer, status, message, headers)
+        await respond(writer, status, message)
 
     async def _exchange(self, reader, writer):
         try:
@@ -701,19 +885,12 @@ class EgressProxy:
             await respond(writer, 400, str(exc))
             return
         self.refresh()
+        role = self._identity(headers)
         record = {
-            "time": datetime.now(UTC).isoformat(), "role": UNKNOWN, "host": host,
+            "time": datetime.now(UTC).isoformat(), "role": role, "host": _bounded_host(host),
             "port": port, "allowed": False, "listed": self.listed(host), "bytes_up": 0,
             "bytes_down": 0, "reason": None,
         }
-        role = self._identity(headers)
-        if role is None:
-            return await self._deny(
-                writer, record, 407, "credentials", "Proxy credentials are missing or wrong",
-                [("Proxy-Authenticate", 'Basic realm="firm"')],
-            )
-        record["role"] = role
-        record["listed"] = self.listed(host)
         if port != PORTS[scheme]:
             return await self._deny(
                 writer, record, 403, "port", f"Only {scheme} on port {PORTS[scheme]} is allowed"
@@ -725,7 +902,9 @@ class EgressProxy:
         try:
             hostname(host)
         except ValueError:
-            return await self._deny(writer, record, 400, "bad_host", f"Invalid host: {host}")
+            return await self._deny(
+                writer, record, 400, "bad_host", f"Invalid host: {record['host']}"
+            )
         if not self.allowed(host):
             return await self._deny(
                 writer, record, 403, "not_allowed", f"Host not allowed by the firm: {host}"
@@ -762,8 +941,10 @@ class EgressProxy:
             if method == "CONNECT":
                 writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 await writer.drain()
-                # The tunnel carries TLS to the name it was opened for and to no other
-                # name served from the same address: the ClientHello's SNI must be it.
+                # The first ClientHello's cleartext SNI must be the CONNECT host. The proxy
+                # does not see inside TLS: an Encrypted Client Hello's inner name goes
+                # unchecked. It is not refused, since browsers send a GREASE one in every
+                # hello; the address dialled is still the one resolved for the host.
                 try:
                     first, name = await asyncio.wait_for(client_hello(reader), CONNECT_TIMEOUT)
                 except (NotTLS, asyncio.IncompleteReadError, TimeoutError):
@@ -805,7 +986,13 @@ class EgressProxy:
         finally:
             self._relays.pop(task, None)
             if upstream_writer is not None:
-                upstream_writer.close()
+                # The exchange is over, so bytes the origin never took are dropped: a
+                # graceful close would hold the socket open until an origin that stopped
+                # reading reads again, which it may never do.
+                if upstream_writer.transport.get_write_buffer_size():
+                    upstream_writer.transport.abort()
+                else:
+                    upstream_writer.close()
             if not logged:
                 if not counted:
                     self.summary.request(role, host, record["allowed"], record["listed"])
@@ -824,7 +1011,7 @@ class EgressProxy:
         authority = host if port == PORTS["http"] else f"{host}:{port}"
         lines = [
             request_line, f"Host: {authority}",
-            *(f"{name}: {value}" for name, value in headers if name.lower() not in CONSUMED),
+            *(f"{name}: {value}" for name, value in end_to_end(headers)),
             "Connection: close",
         ]
         head = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
@@ -859,7 +1046,8 @@ class EgressProxy:
                 activity[0] = loop.time()
             return True
         except TimeoutError:
-            record["reason"] = "idle"
+            if record["reason"] is None:  # A revocation or cutoff keeps its own reason.
+                record["reason"] = "idle"
             return False
         except OSError:
             if record["reason"] is None:
@@ -883,7 +1071,7 @@ class EgressProxy:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             if up is not None and up.done() and not down.done() and up.result():
                 await asyncio.wait({down, watch}, return_when=asyncio.FIRST_COMPLETED)
-            if watch.done() and not down.done():
+            if watch.done() and not down.done() and record["reason"] is None:
                 record["reason"] = "idle"
         finally:
             for task in tasks:

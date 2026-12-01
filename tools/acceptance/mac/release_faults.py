@@ -14,15 +14,15 @@ releasing the same lease again does the cleanup. The guest finishes or abandons 
 by itself; nothing here reaches into it. Not covered: the helper's relay, which is a
 different connection, and the closing disk sample, which like the log is evidence.
 
-An additional phase makes the station's LaunchAgents directory unreadable after
-acquisition. Its failed read must leave the station dirty while process cleanup still
-stops a background sleeper; restoring the directory permits owner recovery.
+An additional phase has the station take away its own access to its LaunchAgents
+directory after acquisition. The directory is the station's own, so release gives its
+owner access back, verifies it and releases clean, and process cleanup still stops a
+background sleeper.
 
 Requires an already running disposable firm with an enrolled, unlocked Mac, free and
 clean. Leaves the VMs running. Run from the repository root with `uv run`.
 """
 
-import json
 import os
 import shlex
 import signal
@@ -30,18 +30,20 @@ import subprocess
 import threading
 import time
 
-from acceptance_common import (
+from firm_sandbox import Config, RequestRefused, Sandbox, guest_control
+from firm_sandbox.commands import mac_sudo_command
+from firm_sandbox.errors import NEEDS_RECOVERY, STATION_BUSY
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance.mac.acceptance_common import (
     Probe,
+    Verdict,
     acceptance_parser,
     cleanup_probe,
     control_probe,
     select_station,
     station_status,
-    write_json,
 )
-from firm_sandbox import Config, Sandbox, guest_control
-from firm_sandbox.commands import mac_sudo_command
-from lease_cleanup import CONTENDER, ROLE
+from tools.acceptance.mac.lease_cleanup import CONTENDER, ROLE, final_release
 
 # Forty thousand files in the station's caches, so that reclaim runs for seconds and its
 # connection dies while the guest is still deleting, not before the request arrived.
@@ -154,16 +156,15 @@ def lose(firm, probe, fault, station, contender, operation, step, dirties, prepa
     assert station_status(firm, station)["dirty"] is True
     try:
         unexpected = firm.mac_acquire(contender, f"refused-after-{step}")
-    except (RuntimeError, OSError) as exc:
-        item["refused"] = str(exc)
-        # With another station leased the refusal is busy and names a leased station,
-        # never the dirty one; otherwise it asks for recovery.
+    except RequestRefused as exc:
+        item["refused"] = {"code": exc.code, "message": str(exc)}
+        # With another station leased the refusal is busy, from a leased station: the
+        # dirty one holds no lease to be busy with. Otherwise it asks for recovery.
         another_busy = (
-            len(firm.mac.stations) > 1
-            and "already leased" in str(exc)
-            and f"Mac station {station} " not in str(exc)
+            exc.code == STATION_BUSY and len(firm.mac.stations) > 1
+            and not station_status(firm, station)["held"]
         )
-        assert "verified release or owner recovery" in str(exc) or another_busy, item["refused"]
+        assert exc.code == NEEDS_RECOVERY or another_busy, item["refused"]
     else:
         # A firm with another free station serves the contender there; the dirty station
         # itself must never grant a lease.
@@ -188,7 +189,11 @@ def lose(firm, probe, fault, station, contender, operation, step, dirties, prepa
 
 
 def unreadable_agents(firm, probe, station):
-    """Inject a real account permission failure; no controller replacement or test hook."""
+    """A station that takes away its own access to LaunchAgents is still verified.
+
+    The directory is the station's own, so release gives its owner access back and reads
+    it: locking it is no way to hide an agent, and no reason to leave the station dirty.
+    """
     acquired = probe.acquire("unreadable-agents")
     lease = acquired["lease"]
     directory = f"/Users/{lease['user']}/Library/LaunchAgents"
@@ -218,9 +223,9 @@ print(json.dumps(subprocess.check_output(['/bin/ps', '-axo', 'uid=,pid=,lstart=,
         probe.lease = None
         item["release"] = released
         work = released["checks"]["work_stopped"]
-        assert released["clean"] is False, released
-        assert work["launch_agents"]["verified"] is False, work
-        assert work["launch_agents"]["error"], work
+        assert released["clean"] is True, released
+        assert work["launch_agents"]["verified"] is True, work
+        assert work["launch_agents"]["ok"] is True, work
         assert work["processes"]["ok"] is True, work
         after = control_probe(firm, """import json, subprocess
 print(json.dumps(subprocess.check_output(['/bin/ps', '-axo', 'uid=,pid=,lstart=,comm='],
@@ -228,50 +233,62 @@ print(json.dumps(subprocess.check_output(['/bin/ps', '-axo', 'uid=,pid=,lstart=,
 """)
         live = {tuple(line.split(None, 7)[:7]) for line in after}
         assert all(tuple(row[:7]) not in live for row in sleepers), after
-        assert station_status(firm, station)["dirty"] is True
-        item["failed_recovery"] = firm.mac_station(station).recover(confirm_cleanup=True)
-        assert item["failed_recovery"]["clean"] is False, item
-        assert item["failed_recovery"]["checks"]["work_stopped"]["launch_agents"]["error"]
+        assert station_status(firm, station)["dirty"] is False
     finally:
         command = mac_sudo_command("/usr/bin/sudo", "-H", "-u", lease["user"],
                                    "/bin/chmod", format(before["mode"], "o"), directory)
         firm.mac._shell("/bin/zsh", "-c", command)
-    item["recovery"] = firm.mac_station(station).recover(confirm_cleanup=True)
-    assert item["recovery"]["clean"] is True, item
-    assert station_status(firm, station)["dirty"] is False
     return item
 
 
 def leftover(firm, station, roles):
-    """Release a lease this check's roles still hold, then say what state the station is in.
+    """Release a lease this check's roles still hold; one that is not released clean fails.
 
     `mac_acquire` can grant and then raise before its caller has the lease, so the station
     is asked, not the caller's own variables.
     """
-    errors = []
     status = station_status(firm, station)
     if status["held"] and status["holder"] in roles and status["lease_id"]:
-        try:
-            if not firm.mac_release(status["lease_id"]).get("clean"):
-                errors.append("A lease this check left held did not release clean")
-        except Exception as exc:
-            errors.append(f"Releasing a lease this check left held: {exc}")
-    return errors
+        if not firm.mac_release(status["lease_id"]).get("clean"):
+            raise RuntimeError("A lease this check left held did not release clean")
+
+
+def recover(firm, station, probe, result):
+    """Owner recovery of a station a lost call left dirty."""
+    if station_status(firm, station)["dirty"]:
+        result["final_recovery"] = firm.mac_station(station).recover(confirm_cleanup=True)
+        if not result["final_recovery"]["clean"] and probe.records:
+            # Recovery terminates nothing; the cleanup a lost call never did is
+            # the release's, so the last lease is released once more.
+            result["final_second_release"] = firm.mac_release(probe.records[-1]["lease_id"])
+
+
+def left_clean(firm, station, roles, dirty_before):
+    """The station neither held by this check's roles nor dirtied by this check."""
+    final = station_status(firm, station)
+    ours = final["held"] and final["holder"] in roles
+    if ours or (final["dirty"] and not dirty_before):
+        raise RuntimeError(f"Mac station {station} is left held={final['held']} "
+                           f"dirty={final['dirty']}")
 
 
 def main():
     parser = acceptance_parser(__doc__)
     args = parser.parse_args()
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    firm = Sandbox(Config.load(args.root / "sandbox.toml"))
+    firm = Sandbox(Config.load(FirmDirectory(args.root)))
     args.station = select_station(firm, args.station)
-    role = f"{ROLE}-{args.station}"
-    contender_role = f"{CONTENDER}-{args.station}"
     if not firm.linux._running() or not firm.mac._running():
         raise SystemExit("Start a disposable firm with an enrolled Mac before this check")
     before = station_status(firm, args.station)
     if before["held"] or before["dirty"]:
         raise SystemExit("The station must be free and clean before this check")
+    with Verdict(args.evidence, phases=[]) as result:
+        run_check(args, firm, result)
+
+
+def run_check(args, firm, result):
+    role = f"{ROLE}-{args.station}"
+    contender_role = f"{CONTENDER}-{args.station}"
     # The contender may be served on any other station, so every station is watched.
     dirty_before = {number: station_status(firm, number)["dirty"] for number in firm.mac.stations}
     vm = firm.mac
@@ -281,8 +298,6 @@ def main():
     watch(vm, fault)
     probe = Probe(firm, args.evidence, args.station, role=role)
     contender = None
-    result = {"passed": False, "phases": []}
-    failure = None
     try:
         probe.start()
         # A role with its own run: with another station free the contender is served
@@ -297,52 +312,19 @@ def main():
         probe.acquire("after-faults")
         probe.command("printf lease-probe-after-faults")
         probe.release()
-        result["passed"] = True
-    except BaseException as exc:
-        failure = exc
-        result["error"] = {"type": type(exc).__name__, "message": str(exc)}
     finally:
         fault.operation = None
-        cleanup_errors = []
+        roles = (role, contender_role)
         if probe.lease is not None:
-            try:
-                result["final_release"] = firm.mac_release(probe.lease["lease_id"])
-            except Exception as exc:
-                cleanup_errors.append(str(exc))
+            result.cleanup("final release", final_release, firm, probe, result)
         for number in sorted(firm.mac.stations):
-            cleanup_errors += leftover(firm, number, (role, contender_role))
-        if station_status(firm, args.station)["dirty"]:
-            try:
-                result["final_recovery"] = firm.mac_station(args.station).recover(
-                    confirm_cleanup=True
-                )
-                if not result["final_recovery"]["clean"] and probe.records:
-                    # Recovery terminates nothing; the cleanup a lost call never did is
-                    # the release's, so the last lease is released once more.
-                    result["final_second_release"] = firm.mac_release(
-                        probe.records[-1]["lease_id"]
-                    )
-            except Exception as exc:
-                cleanup_errors.append(str(exc))
+            result.cleanup(f"Mac station {number} leftover", leftover, firm, number, roles)
+        result.cleanup("final recovery", recover, firm, args.station, probe, result)
         for number in sorted(firm.mac.stations):
-            final = station_status(firm, number)
-            ours = final["held"] and final["holder"] in (role, contender_role)
-            if ours or (final["dirty"] and not dirty_before[number]):
-                cleanup_errors.append(
-                    f"Mac station {number} is left held={final['held']} "
-                    f"dirty={final['dirty']}"
-                )
-        cleanup_errors += cleanup_probe(firm, probe, "holder.log")
-        cleanup_errors += cleanup_probe(firm, contender)
-        if cleanup_errors:
-            result["passed"] = False
-            result["cleanup_errors"] = cleanup_errors
-        write_json(args.evidence / "result.json", result)
-    print(json.dumps({"passed": result["passed"], "evidence": str(args.evidence)}))
-    if failure is not None:
-        raise failure
-    if not result["passed"]:
-        raise SystemExit(1)
+            result.cleanup(f"Mac station {number} final state", left_clean,
+                           firm, number, roles, dirty_before[number])
+        cleanup_probe(result, firm, probe, "holder.log")
+        cleanup_probe(result, firm, contender)
 
 
 if __name__ == "__main__":

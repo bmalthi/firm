@@ -3,26 +3,28 @@
 from __future__ import annotations
 
 import argparse
-import json
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from firm_sandbox import Config, Sandbox
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance.verdict import Verdict, shut_down
 
 
-def boot(root: Path, index: int) -> dict:
+def boot(root: Path, index: int, report: Verdict) -> dict:
+    """Boot one firm and read its identities; its cleanup steps are the verdict's."""
     firm = root / f"firm-{index}"
     firm.mkdir(mode=0o700)
-    definition = firm / "sandbox.toml"
-    definition.write_text(
+    directory = FirmDirectory(firm)
+    directory.config.write_text(
         f'[firm]\nid = "base-test-{index}"\ncpus = 2\nmemory_gib = 4\ndisk_gib = 60\n'
         '[network]\negress = "enforce"\nallow_hosts = []\n'
     )
-    box = Sandbox(Config.load(definition))
+    box = Sandbox(Config.load(directory))
     started = time.monotonic()
-    result = {"firm": str(firm), "passed": False}
+    result = {"firm": str(firm), "booted": False}
     try:
         state = box.up()
         result.update(seconds=time.monotonic() - started, state=state)
@@ -40,16 +42,13 @@ def boot(root: Path, index: int) -> dict:
             "openssl", "x509", "-in", "/etc/ssl/certs/ssl-cert-snakeoil.pem",
             "-noout", "-fingerprint", "-sha256",
         ).stdout.decode().strip()
-        result["passed"] = True
+        result["booted"] = True
     except Exception as exc:
         result.update(seconds=time.monotonic() - started, error=str(exc))
     finally:
-        try:
-            box.down()
-            box.discard()
-            shutil.rmtree(firm)
-        except Exception as exc:
-            result.update(passed=False, cleanup_error=str(exc))
+        shut_down(report, box, name=f"stop firm-{index}")
+        report.cleanup(f"discard firm-{index}", box.discard)
+        report.cleanup(f"remove firm-{index}", shutil.rmtree, firm)
     return result
 
 
@@ -64,22 +63,23 @@ def main():
         parser.error("count and parallel must be positive")
     args.root = args.root.resolve()
     args.evidence = args.evidence.resolve()
-    args.root.mkdir(mode=0o700, parents=True, exist_ok=False)
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    with ThreadPoolExecutor(max_workers=args.parallel) as pool:
-        results = list(pool.map(lambda index: boot(args.root, index), range(args.count)))
-    good = [result for result in results if result["passed"]]
-    unique = {
-        key: all(result[key] for result in good)
-        and len({result[key] for result in good}) == len(good)
-        for key in ("machine_id", "ssh_host_fingerprint", "samba_sid", "certificate")
-    }
-    report = {"passed": len(good) == args.count and all(unique.values()),
-              "unique": unique, "results": results}
-    (args.evidence / "result.json").write_text(json.dumps(report, indent=2) + "\n")
-    print(json.dumps(report, indent=2))
-    if not report["passed"]:
-        raise SystemExit(1)
+    if args.root.exists():
+        parser.error(f"{args.root} exists; give a new test-firm parent")
+    with Verdict(args.evidence, ("every_firm_booted", "identities_unique")) as report:
+        args.root.mkdir(mode=0o700, parents=True)
+        with ThreadPoolExecutor(max_workers=args.parallel) as pool:
+            results = list(pool.map(
+                lambda index: boot(args.root, index, report), range(args.count)))
+        report["results"] = results
+        good = [result for result in results if result["booted"]]
+        unique = {
+            key: all(result[key] for result in good)
+            and len({result[key] for result in good}) == len(good)
+            for key in ("machine_id", "ssh_host_fingerprint", "samba_sid", "certificate")
+        }
+        report.check("every_firm_booted", len(good) == args.count,
+                     {"booted": len(good), "count": args.count})
+        report.check("identities_unique", all(unique.values()), unique)
 
 
 if __name__ == "__main__":

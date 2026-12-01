@@ -1,12 +1,22 @@
 # Acceptance tools
 
 These manual checks exercise the packaged Linux VM, the Mac lease, the file
-server and the runtime. Run them from the repository root as
-`uv run tools/acceptance/...`, using the shared workspace environment and its
+server and the runtime. Each is a module of the `tools.acceptance` package: run it
+from the repository root as `uv run python -m tools.acceptance.NAME` (a Mac check
+as `tools.acceptance.mac.NAME`), using the shared workspace environment and its
 Firm packages. Use dedicated test firms and new evidence directories; these tools
-create roles, interrupt processes and stop VMs. The dispatcher, cleanup, provider and
-summary checks require a firm never bound to another runtime database; provider
-`--resume` reuses its original firm and evidence.
+create roles, interrupt processes and stop VMs. The dispatcher, cleanup, LLM CLI,
+requests and summary checks refuse a firm already bound to another runtime database;
+the provider, summary and LLM CLI checks also refuse a run the runtime's own provider
+preflight fails, such as an expired login. A refused run creates no evidence, so the
+same command can be retried. Provider `--resume` reuses its original firm and evidence.
+
+Every check writes its verdict to `result.json` in its evidence directory through
+[`verdict.py`](verdict.py), which is not itself a check. `passed` is `false` from the
+moment the directory is created and becomes `true` only as the last step, once the check
+and its cleanup (VM shutdown, lease release, server close) have all succeeded. A failed
+or interrupted run leaves it `false`, with the `error` or `cleanup_errors` that made it
+so, and exits nonzero.
 
 These scripts describe checks to run, not evidence that a release has passed them.
 
@@ -26,13 +36,16 @@ the Firm menu, attachments and reader follow-up, downloads, Markdown rendering a
 HTML preview boundary in Chromium. Run it from the repository root:
 
 ```sh
-uv run --with playwright tools/acceptance/console_browser.py
+uv run --with playwright python -m tools.acceptance.console_browser --evidence /PRIVATE/NEW-EVIDENCE
 ```
 
 If Chromium is not installed in Playwright's cache, install its official browser
 once with `uv run --with playwright playwright install chromium`. To use an
 already-installed Chromium binary, set `FIRM_ACCEPTANCE_CHROMIUM` to its path.
-The script prints a JSON summary and exits nonzero on an acceptance failure.
+Like the VM checks it writes its verdict, each check and what the browser observed to
+`result.json` in a new `--evidence` directory, and exits nonzero on an acceptance failure.
+`--screenshot-dir DIR` also saves every destination at desktop and narrow widths; without
+it those checks are reported as skipped.
 
 Set up a firm using the [Linux VM guide](../../docs/linux-vm.md). None of the
 checks below needs `[mac]`; when the firm configures Mac stations, `network.py`
@@ -56,7 +69,7 @@ directory and require a sandbox that has not been bound to a different database.
 | `execution.py` | Concurrent Linux roles, isolation, stop, retention and replacement | `--root FIRM_DIR --evidence DIR --replace` |
 | `dispatcher.py` | Guest MCP, hiring, shared files and workspace permissions | `--root FIRM_DIR --evidence DIR [--keep-running]` |
 | `cleanup.py` | Role disposal, scratch cleanup and identity retirement | `--root FIRM_DIR --evidence DIR [--keep-running]` |
-| `provider.py` | Configured provider execution, credentials, tools and resume | `--root FIRM_DIR --evidence DIR --provider-config PROVIDERS_TOML --profile PROFILE [--provider codex\|claude\|agy] [--resume]` |
+| `provider.py` | Configured provider execution, credentials, tools and resume | `--root FIRM_DIR --evidence DIR --provider-config PROVIDERS_TOML --profile PROFILE [--provider codex\|claude\|agy] [--resume] [--catalog-only]` |
 | `summary.py` | Isolated summarization and hiring assessment | `--root FIRM_DIR --evidence DIR --provider-config PROVIDERS_TOML --profile PROFILE [--provider codex\|claude\|agy]` |
 | `stateless.py` | Reusable tool-free account isolation, cleanup, cancellation and restart without inference | `--root FIRM_DIR --evidence DIR` |
 | `llm_cli.py` | Host-brokered guest LLM CLI execution, resume, concurrency and cleanup | `--root FIRM_DIR --evidence DIR --provider codex\|claude\|agy --provider-config PROVIDERS_TOML --profile PROFILE [--timeout 120]` |
@@ -92,7 +105,7 @@ For example, the execution check requires a new disposable firm. It deliberately
 replaces the firm and verifies that the previous generation's files are gone:
 
 ```sh
-uv run tools/acceptance/execution.py \
+uv run python -m tools.acceptance.execution \
   --root /PRIVATE/NEW-TEST-FIRM --evidence /PRIVATE/NEW-EVIDENCE --replace
 ```
 

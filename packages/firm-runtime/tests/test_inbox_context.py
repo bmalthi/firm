@@ -74,7 +74,7 @@ def test_temporary_admitted_running_final_and_finished_are_distinct(tmp_path):
     runtime.finish(analyst.activation_id)
     assert facts()["activity"] == "idle"
     assert facts()["temporary_periods"]["final_work_period_running"] is False
-    tools.renew_temporary(analyst.employee_id, 5, "renew")
+    tools.renew_temporary(child["address"], 5, "renew")
     assert tools.peek()["context"]["direct_reports"] == []
     assert tools.peek()["context"]["other_direct_reports"] == 1
 
@@ -149,11 +149,12 @@ def test_fresh_session_does_not_relabel_previous_pressure_or_window(tmp_path):
     fresh = start(runtime)
     assert fresh.session_id != actor.session_id
     context = runtime.tools(fresh.token).peek()["context"]["self"]["context"]
-    assert context["state"] == "stale"
-    assert context["stale_reason"] == "no_current_work_period_measurement"
-    assert context["observed_tokens"] == 11_000
-    assert context["window_tokens"] == 12_000
-    assert context["window_source"] == "provider_window"
+    # The previous session's pressure says nothing about the fresh one.
+    assert context["state"] == "unknown" and context["level"] == "unknown"
+    assert "stale_reason" not in context
+    assert context["observed_tokens"] is None
+    assert context["window_tokens"] is None
+    assert context["window_source"] == "unknown"
     runtime.record_usage(fresh.activation_id, usage(500, native_window=24_000))
     context = runtime.tools(fresh.token).peek()["context"]["self"]["context"]
     assert context["state"] == "measured"
@@ -182,10 +183,10 @@ def hold_mac_lease(runtime, actor, station):
 
 def sample_mac_disk(runtime, free_bytes, total_bytes, *, age=0):
     """The Mac's own resource sample, as the once-a-minute observer records it."""
-    from firm_runtime import analysis_history
+    from firm_runtime import analysis_observer
 
     with runtime.store.transaction() as db:
-        analysis_history.record_resources(
+        analysis_observer.record_resources(
             db, runtime.store.clock() - age, "mac",
             {"disk_used_bytes": total_bytes - free_bytes, "disk_total_bytes": total_bytes},
         )
@@ -248,7 +249,7 @@ def test_unicode_identity_keeps_self_and_reports_within_context_budget(tmp_path)
 
 
 def test_linux_disk_notice_reaches_every_role_and_ignores_stale_unknown_samples(tmp_path):
-    from firm_runtime import analysis_history
+    from firm_runtime import analysis_observer
 
     runtime = make_runtime(tmp_path)
     founder = start(runtime)
@@ -265,7 +266,7 @@ def test_linux_disk_notice_reaches_every_role_and_ignores_stale_unknown_samples(
         (None, 100 * GIB, 0, []),
     ):
         with runtime.store.transaction() as db:
-            analysis_history.record_resources(db, runtime.store.clock() - age, "linux", {
+            analysis_observer.record_resources(db, runtime.store.clock() - age, "linux", {
                 "disk_used_bytes": total - free if free is not None else None,
                 "disk_total_bytes": total,
             })

@@ -37,8 +37,8 @@ def script(title, body):
 
 
 def _launch(argv):
-    # Never waited on: a slow notification centre must not hold a firm transaction.
-    subprocess.Popen(
+    # Never waited on here: a slow notification centre must not stall the caller.
+    return subprocess.Popen(
         argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
 
@@ -51,6 +51,11 @@ class OwnerNotifier:
         self.available = platform == "darwin"
         self.sent = {}
         self.lock = threading.Lock()
+        self._children: list[subprocess.Popen] = []
+
+    def _reap(self):
+        """Collect finished notifier processes without waiting on running ones."""
+        self._children = [child for child in self._children if child.poll() is None]
 
     def notify_owner(self, title, body, *, key, enabled=True):
         """Best effort: never raises; returns whether a notification was posted."""
@@ -58,13 +63,17 @@ class OwnerNotifier:
             return False
         now = self.clock()
         with self.lock:
+            self._reap()
             last = self.sent.get(key)
             if last is not None and now - last < THROTTLE_SECONDS:
                 return False
+            try:
+                child = self.runner(["osascript", "-e", script(title, body)])
+            except Exception:
+                LOGGER.warning("Could not post an owner notification", exc_info=True)
+                return False
+            # Only a posted notification starts the quiet period for its key.
             self.sent[key] = now
-        try:
-            self.runner(["osascript", "-e", script(title, body)])
-        except Exception:
-            LOGGER.warning("Could not post an owner notification", exc_info=True)
-            return False
+            if isinstance(child, subprocess.Popen):
+                self._children.append(child)
         return True

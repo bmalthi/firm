@@ -87,6 +87,34 @@ def test_publication_refuses_changed_or_incomplete_candidate(candidate, fault):
         verify_release.verify(root, dist, tag)
 
 
+def test_evidence_recorded_for_the_same_tag_verifies(candidate):
+    root, dist = candidate
+    receipt_path = dist / "release-evidence.json"
+    receipt = json.loads(receipt_path.read_text())
+    receipt["tag"] = "v0.1.0"
+    receipt["checks"]["tag_matches_release"] = "passed"
+    receipt_path.write_text(json.dumps(receipt))
+    verify_release.verify(root, dist, "v0.1.0")
+
+
+@pytest.mark.parametrize(
+    "evidence_tag, tag_check",
+    [("v0.0.9", False), ("v0.0.9", True), (None, True), ("", True), ("0.1.0", False)],
+)
+def test_evidence_for_a_different_or_missing_tag_is_refused(
+    candidate, evidence_tag, tag_check
+):
+    root, dist = candidate
+    receipt_path = dist / "release-evidence.json"
+    receipt = json.loads(receipt_path.read_text())
+    receipt["tag"] = evidence_tag
+    if tag_check:
+        receipt["checks"]["tag_matches_release"] = "passed"
+    receipt_path.write_text(json.dumps(receipt))
+    with pytest.raises(ValueError, match="different tag"):
+        verify_release.verify(root, dist, "v0.1.0")
+
+
 @pytest.mark.parametrize("fault", ["tag-target", "missing-tag", "dirty-checkout"])
 def test_actual_git_tag_and_worktree_are_verified(candidate, monkeypatch, fault):
     root, dist = candidate

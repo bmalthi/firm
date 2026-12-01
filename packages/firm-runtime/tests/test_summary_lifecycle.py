@@ -4,19 +4,20 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from firm_sandbox import Run, RunSpec, Sandbox
-from runtime_test_support import FakeProvider, FakeSandbox, summary_snapshot
+from runtime_test_support import FakeProvider, FakeSandbox, make_runtime, summary_snapshot
 from starlette.testclient import TestClient
 
-from firm_runtime import summaries
+from firm_runtime import summaries, summary_runner
 from firm_runtime.claude_provider import ClaudeProvider
 from firm_runtime.codex_provider import CodexProvider
 from firm_runtime.errors import FirmError
 from firm_runtime.mcp_http import build_http_app
-from firm_runtime.runtime import Runtime
-from firm_runtime.sandbox_dispatcher import SandboxDispatcher
+from firm_runtime.sandbox_dispatcher import MappingProviderPool, SandboxDispatcher
 from firm_runtime.store import Store
-from firm_runtime.summaries import SandboxSummaryRunner, SummaryLaunch, SummaryOutput
+from firm_runtime.summaries import SummaryLaunch, SummaryOutput
+from firm_runtime.summary_runner import SandboxSummaryRunner
+from firm_sandbox import Config, Run, RunSpec, RunUnsettled, Sandbox
+from firm_sandbox.sandbox import STOP_TIMEOUT
 
 
 class SummarySandbox(FakeSandbox):
@@ -50,9 +51,9 @@ class SummarySandbox(FakeSandbox):
             self.invocations[run.run_id][1] = False
             self.invocations[run.run_id][3] = 0
 
-    def stop(self, run, timeout=0):
+    def stop(self, run, timeout=STOP_TIMEOUT):
         if run.run_id not in self.invocations:
-            raise RuntimeError("invocation was already removed")
+            raise RunUnsettled("The guest did not settle the run: invocation was removed")
         result = super().stop(run, timeout)
         self.release_output.set()
         return result
@@ -67,16 +68,15 @@ class SummarySandbox(FakeSandbox):
 
 @pytest.fixture
 def setup(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "runtime" / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test",
-        "Test work",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 2,
             "staffing": False,
             "founder_profile": "codex",
             "profiles": {"codex": {}},
         },
+        mandate="Test work", store=Store.scratch(tmp_path / "runtime" / "firm.sqlite3"),
     )
     box = SummarySandbox(tmp_path / "sandbox")
     box.gate = runtime.summary_service.begin_execution
@@ -97,13 +97,10 @@ def setup(tmp_path):
         start_allowed=lambda: runtime.status()["state"] == "running",
     )
 
-    class Providers(dict):
-        def summary_runner(self, sandbox, *, mcp_url):
-            return runner
-
+    providers = MappingProviderPool(runtime, {"codex": FakeProvider()}, summary_runner=runner)
     runtime.summary_service.capacity = None
     with SandboxDispatcher(
-        runtime, box, Providers(codex=FakeProvider()), mcp_url="http://127.0.0.1:8000/mcp"
+        runtime, box, providers, mcp_url="http://127.0.0.1:8000/mcp"
     ) as host:
         host.start()
         try:
@@ -114,16 +111,19 @@ def setup(tmp_path):
             runner.close()
 
 
+def reserve(service):
+    """Durably reserve one summary run as ``summarize`` does, or None when refused."""
+    reserved = service._reserve_run(
+        summary_snapshot().input_bytes, service._summary_reservation(None), "summary", None
+    )
+    return None if isinstance(reserved, str) else reserved
+
+
 def test_real_sandbox_facade_supports_summary_stream_and_cleanup(tmp_path):
-    box = object.__new__(Sandbox)
-    box.config = SimpleNamespace(locks=tmp_path / "locks", egress_mode="enforce", allow_hosts=())
-    # Keep the facade's launch bookkeeping identical to Sandbox.__init__;
-    # summary start/stop uses this condition while reconciling VM launches.
-    box._launch_condition = threading.Condition()
-    box._pending_launches = 0
-    box._force_stopped = threading.Event()
-    box._host = SimpleNamespace(
-        ready=lambda: True, host_network=SimpleNamespace(ready=lambda: True)
+    # A real facade, with its own launch bookkeeping, over a Linux VM that never boots.
+    box = Sandbox(
+        Config(tmp_path / "firm"),
+        linux_vm_factory=lambda settings: SimpleNamespace(root=settings.root, commands=None),
     )
     retired = threading.Event()
     run = Run("s-123", "summary-123", "a" * 64)
@@ -173,7 +173,7 @@ def test_summary_inventory_is_recognized_and_slot_account_remains_reusable(setup
     host.start()
     with runtime.store.read() as db:
         assert db.execute("SELECT state FROM summary_runs").fetchone()[0] == "summarized"
-    assert runtime.summary_service._reserve(summary_snapshot(), None)[1]["stateless_slot"] == 0
+    assert reserve(runtime.summary_service)[1]["stateless_slot"] == 0
 
 
 def test_unregistered_summary_prefix_does_not_bypass_inventory_ownership(setup):
@@ -189,8 +189,8 @@ def test_unregistered_summary_prefix_does_not_bypass_inventory_ownership(setup):
 
 def test_failed_launch_handle_requires_inventory_after_launch_settles(setup):
     runtime, box, runner, host = setup
-    run_id, _ = runtime.summary_service._reserve(summary_snapshot(), None)
-    handle = summaries._SummaryHandle(SummaryLaunch(run_id, "fixture", 30))
+    run_id, _ = reserve(runtime.summary_service)
+    handle = summary_runner._SummaryHandle(SummaryLaunch(run_id, "fixture", 30))
     runner._handles[run_id] = handle
     handle.launch_pending = False
     handle.result.set_exception(RuntimeError("sandbox call failed before creation"))
@@ -209,8 +209,8 @@ def test_new_failed_launch_cannot_use_inventory_from_before_its_reservation(setu
 
     def create_after_inventory():
         inventory = original_inventory()
-        run_id, reservation = runtime.summary_service._reserve(summary_snapshot(), None)
-        handle = summaries._SummaryHandle(SummaryLaunch(run_id, "fixture", 30))
+        run_id, reservation = reserve(runtime.summary_service)
+        handle = summary_runner._SummaryHandle(SummaryLaunch(run_id, "fixture", 30))
         handle.launch_pending = False
         handle.result.set_exception(RuntimeError("sandbox call failed after creation"))
         runner._handles[run_id] = handle
@@ -237,8 +237,8 @@ def test_one_late_summary_is_powered_off_while_another_launch_remains_pending(se
     runtime, box, runner, host = setup
     handles = []
     for _ in range(2):
-        run_id, reservation = runtime.summary_service._reserve(summary_snapshot(), None)
-        handle = summaries._SummaryHandle(SummaryLaunch(
+        run_id, reservation = reserve(runtime.summary_service)
+        handle = summary_runner._SummaryHandle(SummaryLaunch(
             run_id, "fixture", 30, stateless_slot=reservation["stateless_slot"],
         ))
         runner._handles[run_id] = handle
@@ -311,7 +311,7 @@ def test_pending_start_timeout_and_dead_network_hard_stop_retain_ownership(setup
 
 def test_failed_slot_cleanup_survives_poweroff_without_preventing_firm_stop(setup, monkeypatch):
     runtime, box, runner, host = setup
-    run_id, reservation = runtime.summary_service._reserve(summary_snapshot(), None)
+    run_id, reservation = reserve(runtime.summary_service)
     runtime.summary_service._inflight.discard(run_id)  # The unavailable caller already returned.
     run = Run(summaries.summary_role_id(run_id, reservation["stateless_slot"]), run_id, "f" * 64)
     box.invocations[run_id] = [run, False, b"", 125]
@@ -327,10 +327,10 @@ def test_failed_slot_cleanup_survives_poweroff_without_preventing_firm_stop(setu
     with runtime.store.read() as db:
         row = db.execute("SELECT state FROM summary_runs WHERE run_id=?", (run_id,)).fetchone()
         assert row[0] == "running"
-    assert runtime.summary_service._reserve(summary_snapshot(), None)[1]["stateless_slot"] == 1
+    assert reserve(runtime.summary_service)[1]["stateless_slot"] == 1
     dirty = False
     host.reconcile()
-    assert runtime.summary_service._reserve(summary_snapshot(), None)[1]["stateless_slot"] == 0
+    assert reserve(runtime.summary_service)[1]["stateless_slot"] == 0
 
 
 def test_stream_limit_stops_collection_before_unbounded_allocation(setup):
@@ -338,7 +338,7 @@ def test_stream_limit_stops_collection_before_unbounded_allocation(setup):
     box.output_chunks = [b"x" * 8192] * 100
     result = runtime.summary_service.summarize(summary_snapshot())
     assert result["status"] == "unavailable"
-    assert box.read_chunks <= summaries.MAX_SUMMARY_LOG_BYTES // 8192 + 1
+    assert box.read_chunks <= summary_runner.MAX_SUMMARY_LOG_BYTES // 8192 + 1
     assert not box.retired.is_set()
     host.reconcile()
     with runtime.store.read() as db:
@@ -348,7 +348,7 @@ def test_stream_limit_stops_collection_before_unbounded_allocation(setup):
 @pytest.mark.parametrize("closure", ["drain", "hard", "expired", "replay"])
 def test_summary_gate_is_one_use_and_refuses_closed_or_expired_launches(setup, closure):
     runtime, box, runner, host = setup
-    run_id, reservation = runtime.summary_service._reserve(summary_snapshot(), None)
+    run_id, reservation = reserve(runtime.summary_service)
     token = reservation["start_token"]
     with pytest.raises(FirmError):
         runtime.authenticate(token)
@@ -365,7 +365,7 @@ def test_summary_gate_is_one_use_and_refuses_closed_or_expired_launches(setup, c
 
 def test_http_summary_gate_accepts_only_the_separate_one_use_token(setup):
     runtime, box, runner, host = setup
-    run_id, reservation = runtime.summary_service._reserve(summary_snapshot(), None)
+    run_id, reservation = reserve(runtime.summary_service)
     app = build_http_app(
         runtime, allowed_hosts=["testserver"], allowed_origins=["http://testserver"]
     )
@@ -469,8 +469,8 @@ def test_unexpected_off_observation_does_not_release_a_launch_that_settles_after
     setup, monkeypatch
 ):
     runtime, box, runner, host = setup
-    run_id, _ = runtime.summary_service._reserve(summary_snapshot(), None)
-    handle = summaries._SummaryHandle(SummaryLaunch(run_id, "fixture", 30))
+    run_id, _ = reserve(runtime.summary_service)
+    handle = summary_runner._SummaryHandle(SummaryLaunch(run_id, "fixture", 30))
     runner._handles[run_id] = handle
     host.stop()
     original_status = box.infrastructure_status

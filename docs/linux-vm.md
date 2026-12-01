@@ -19,10 +19,11 @@ why, and what it does not.
 - [Development limits](#development-limits)
 
 The base image trusts the pinned Ubuntu cloud image, Ubuntu package repositories,
-Docker's installation script, Astral's uv installer, nodejs.org's newest Node 24,
-PyPI's newest Playwright and the Chromium it downloads, and the pinned provider CLI
-downloads in `assets/linux-base.yaml`. The Docker, uv and Playwright installers execute
-as guest root and are not pinned by content digest.
+Docker's apt repository, checked against Docker's published signing-key fingerprint,
+nodejs.org's newest Node 24, and the Chromium that the pinned Playwright release
+downloads. Every other download `assets/linux-base.yaml` installs as guest root is
+pinned by content digest: uv's release tarball by SHA-256, and the Claude Code and
+Codex npm tarballs with their arm64 platform packages, and the AGY CLI, by SHA-512.
 
 ## Create and start a firm
 
@@ -57,7 +58,7 @@ without sudo: poppler's PDF tools, ImageMagick, `rsvg-convert`, ffmpeg, pandoc, 
 ripgrep, zip, and LibreOffice without a display (with metric-compatible Calibri and
 Cambria fonts).
 
-The build also installs the newest Playwright release's Chromium, with the OS libraries
+The build also installs the pinned Playwright release's Chromium, with the OS libraries
 that version needs, into `/opt/firm/ms-playwright`, owned by root and read-only to roles,
 and records its minor version as `X.Y.0` in `/opt/firm/playwright-version`. Each new
 role's own Playwright cache, `~/.cache/ms-playwright`, links to those browsers.
@@ -98,8 +99,9 @@ server is reachable), so each run's launch sets the guest clock to the host's wh
 they differ by more than 2 seconds, for example after the host slept.
 `[network]` defaults to `egress = "observe"`, allowing all public HTTP/HTTPS hosts
 and logging per-role traffic while blocking private/loopback/LAN ranges. The stricter
-opt-in `egress = "enforce"` restricts hosts to the baseline, `allow_hosts` and owner grants; see
-[network access](#network-access-and-cutoff). An optional `[mac]` table names an enrolled
+opt-in `egress = "enforce"` restricts hosts to the baseline, `allow_hosts` and owner grants,
+and `tooling_hosts = false` (default `true`) narrows that baseline to the model
+providers; see [network access](#network-access-and-cutoff). An optional `[mac]` table names an enrolled
 Mac image; that image records its one to eight station accounts (see
 [the Mac station guide](mac-station.md)); without it the firm has one VM.
 
@@ -134,7 +136,9 @@ and settled is in the [sandbox design](../design/sandbox.md#roles-on-the-linux-v
 
 A run starts inside the slice: the guest controller starts the user manager and the
 rootless daemon, then launches the command with
-`systemd-run --scope --slice=user-<uid>.slice --uid=<uid> --gid=<gid>`. The
+`setpriv --clear-groups -- systemd-run --scope --slice=user-<uid>.slice --uid=<uid> --gid=<gid>`.
+In scope mode systemd-run changes only the user and primary group, so `setpriv` first
+drops root's supplementary groups: the run holds only its account's own group. The
 environment carries `HOME`, `DOCKER_HOST=unix:///run/user/<uid>/docker.sock`,
 `XDG_RUNTIME_DIR`, `FIRM_CREDENTIALS_DIR`, `FIRM_RUN_ID` and `FIRM_STATE_DIR`.
 State and credentials live under `/run/firm/<role>/`, a tmpfs that vanishes on
@@ -170,9 +174,12 @@ inspect machine-wide disk state with `firm analyze PATH --section overview` or
 retired roles. ROLE is the sandbox role ID, `r-` followed by the employee ID (`r-e3`);
 `storage` lists them as keys. Its JSON `roles` map reports `retired`, plus `du -s -x
 -B1` allocated-byte estimates under `scratch` and `docker` (the rootless Docker data
-root, `~/.local/share/docker`). `du` does not follow symlinks inside the measured trees or
-cross filesystem boundaries; the role-controlled path to the Docker data root can
-redirect the estimate. Both forms share one 60-second deadline across sorted roles and
+root, `~/.local/share/docker`). Each root is opened descriptor-by-descriptor
+(`_open_relative_dir(..., same_device=True)` with `O_NOFOLLOW`) without following symlinks
+or crossing filesystem boundaries before running `du -s -x -B1 /proc/self/fd/{fd}/.`;
+`du` does not follow symlinks inside the measured trees or cross filesystem boundaries,
+and `storage` reports `unknown` if a component along `~/.local/share/docker` is a symlink
+or mount. Both forms share one 60-second deadline across sorted roles and
 categories, without execution locks. Timeouts or missing totals report unknown, with
 `completed`, `timed_out` and `skipped` reasons; a nonzero `du` exit with a total marks
 it incomplete. Retry unknown roles individually. Measurements are returned on demand,
@@ -222,7 +229,10 @@ At launch, a symlinked or file scratch is replaced without following it, and a
 foreign-owned scratch directory is re-owned to the role.
 
 `stop(run, timeout)` terminates the slice and bounds the guest acknowledgement and exit
-wait (default 30 seconds). `run` follows output live; `logs` pages through retained
+wait (default 30 seconds). It returns only a settled run: one still running at the
+deadline, or whose cleanup the guest could not finish, fails as unsettled and is held
+while other runs carry on; a VM or control channel that does not answer fails as
+unavailable, which says nothing about the run. `run` follows output live; `logs` pages through retained
 output (up to 64 MiB per run). Finished guest journals are retained for **7 days** and
 swept hourly once the host has committed tool-call tallies, provider usage, and slice
 usage to SQLite (after pruning, `firm analyze` keeps the recorded history while raw
@@ -242,7 +252,9 @@ renewed or promoted; a renewed role starts its next period with an empty scratch
 
 ### Lifecycle and diagnostics
 
-Status reports `recovery_required` when Lima cannot establish a normal VM state. An
+While a start, a stop or a replacement holds the firm's VMs, `firm status` and
+`firm list` report the sandbox state `changing` rather than read a VM part-way through
+it. Status reports `recovery_required` when Lima cannot establish a normal VM state. An
 unknown `running` value is not evidence of shutdown. Force stop can act on a broken
 instance and verifies shutdown before releasing execution ownership; it preserves
 every guest disk.
@@ -261,9 +273,11 @@ A runtime restart interrupts its owned active runs: the new runtime process
 stops them before admitting fresh work. Existing owner-stop and timeout causes
 stay intact.
 
-The guest controller is installed root-owned at `/usr/local/libexec/firm-controller.py`
-and reached through `sudo -n` from the Lima user; a changed guest controller is
-reinstalled on the next `up`, which refuses while a role is running.
+The guest controller is installed root-owned at `/usr/local/libexec/firm-controller.py`,
+with the sandbox's strict JSON decoder beside it as `strict_json.py`, which the
+controller loads by path to read anything a role can shape. It is reached through
+`sudo -n` from the Lima user; a change to either file is reinstalled on the next `up`,
+which refuses while a role is running.
 
 Every host call is one such sudo, so the install also writes an rsyslog rule,
 `/etc/rsyslog.d/10-firm.conf`, that keeps two things out of `/var/log/auth.log`: the
@@ -381,18 +395,26 @@ the package registries, Ubuntu and Debian package mirrors, `astral.sh` and its i
 redirect host `releases.astral.sh`, and, for a Mac, Apple's download hosts),
 `[network] allow_hosts` in `sandbox.toml`, and the hosts the owner granted while the
 firm ran. An entry is an exact lower-case name or `*.example.com` for every subdomain.
+The baseline is the model providers' hosts plus a developer tooling tranche (GitHub,
+the registries, the mirrors and Apple's hosts), both listed in the
+[sandbox design](../design/sandbox.md#network-filter--egress-proxy-egress_proxypy).
+`[network] tooling_hosts = false` drops the tooling tranche from the proxies of both the
+Linux VM and the Mac VM, leaving the providers, `allow_hosts` and grants; like the mode,
+it changes on the next VM start.
 Anything else is refused with `403`, which a role reads as a host the firm has not
 allowed yet and asks for with `request_access`; see
 [owner requests](runtime.md#owner-requests).
 
-Every role's run carries the proxy in its environment with a credential that names
-the role, so `curl`, `git`, `uv`, `npm`, `apt`, Claude Code and Codex go through it
-unchanged and each request is attributed. The role's rootless Docker daemon pulls
+Every role's run carries `http://<role>@<gateway>:<port>` in its proxy environment
+variables, so `curl`, `git`, `uv`, `npm`, `apt`, Claude Code, Codex and AGY go through
+it unchanged and label their requests with the role; clients that omit userinfo, such
+as Chromium, go through the proxy under the same firm-wide rules and are logged as
+`unknown`. The role's rootless Docker daemon pulls
 through it, and its Docker client configuration passes the same settings into every
 container and build. A tool that resolves names itself fails fast, because the guest's
-resolver points nowhere. Web search needs none of this: Claude Code's WebSearch and
-Codex's web search run on the provider's side, so only the provider API has to be
-reachable. WebFetch and `curl` reach public hosts, subject to the allowlist in enforce mode.
+resolver points nowhere. Web search needs none of this: Claude Code's WebSearch,
+Codex's web search and AGY's `search_web` run on the provider's side, so only the
+provider API has to be reachable. WebFetch and `curl` reach public hosts, subject to the allowlist in enforce mode.
 
 When opting into enforce, read the hosts a workload uses from
 `firm analyze --section network` and put the ones it needs in `allow_hosts`.

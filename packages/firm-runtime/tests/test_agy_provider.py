@@ -1,48 +1,33 @@
+import io
 import json
+import threading
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from firm_sandbox import Layout
-from test_agy_credentials import account
-from test_codex_provider import invocation
+from runtime_test_support import AGY_FIXTURES as FIXTURES
+from runtime_test_support import AGY_QUOTA_SENTENCE as QUOTA_SENTENCE
+from runtime_test_support import agy_account as account
+from runtime_test_support import agy_quota_stream as quota_stream
+from runtime_test_support import agy_stream as stream
+from runtime_test_support import encode, fake_agy, stage_stub_credential_mirror
+from runtime_test_support import sample_invocation as invocation
 
-from firm_runtime import agy_launch
 from firm_runtime.agy_provider import (
     AgyProvider,
     native_model_id,
-    parse_failed_tool_calls,
     parse_result,
     parse_summary,
     parse_tool_calls,
     parse_usage,
 )
-from firm_runtime.mcp_server import TOOL_DESCRIPTIONS
+from firm_runtime.guest import agy_launch, guest_support
+from firm_runtime.prompt_assembly import render_invocation, standing, summary_instructions
 from firm_runtime.prompt_records import record_inputs
 from firm_runtime.provider_contract import ProviderSetupError, RoleLaunchRequest
-from firm_runtime.provider_support import render_invocation, standing, summary_instructions
 from firm_runtime.summaries import SummaryLaunch
-
-FIXTURES = Path(__file__).resolve().parents[3] / "tools/tests/fixtures/agy"
-
-
-def stream(*, status="SUCCESS", usage=None):
-    return [
-        {"event": "init", "conversation_id": "synthetic-id", "init": {}},
-        {
-            "event": "result",
-            "result": {
-                "conversation_id": "synthetic-id",
-                "status": status,
-                "response": "FIRM_OK",
-                "usage": usage,
-            },
-        },
-    ]
-
-
-def encode(events):
-    return "\n".join(json.dumps(event) for event in events) + "\n"
+from firm_runtime.tool_catalog import TOOL_DESCRIPTIONS
+from firm_sandbox import Layout
 
 
 @pytest.mark.parametrize("fixture", sorted(FIXTURES.glob("*.json")), ids=lambda p: p.stem)
@@ -96,28 +81,6 @@ def test_native_error_prose_is_not_classified_or_leaked():
     assert result.error.category == "unknown"
     assert result.error.code is None
     assert "synthetic-private" not in str(result)
-
-
-QUOTA_SENTENCE = (
-    "Individual quota reached. Please upgrade your subscription to increase your limits. "
-    "Resets in {wait}."
-)
-
-
-def quota_stream(error=None, *, status="ERROR", response=""):
-    error = QUOTA_SENTENCE.format(wait="106h1m57s") if error is None else error
-    events = stream(status=status)
-    events.insert(
-        1,
-        {
-            "event": "step_update",
-            "step_update": {"conversation_id": "synthetic-id", "step_type": "error_message"},
-        },
-    )
-    events[-1]["result"].update(
-        error=error, response=response, finished_reason="error", num_turns=1
-    )
-    return events
 
 
 def test_model_quota_refusal_is_a_quota_failure_with_the_stated_wait():
@@ -238,6 +201,34 @@ def test_tool_catalog_and_response_prose_are_not_execution_evidence():
     events[0]["init"]["tools"] = ["manage_task", "browser_subagent"]
     events[-1]["result"]["response"] = "I used manage_task and browser_subagent"
     assert parse_summary(encode(events), 0).error is None
+
+
+@pytest.mark.parametrize("marker", [
+    {"type": "firm.launch_failed"},
+    {"type": "error"},
+    {"type": "firm.agy_expected_session", "conversation_id": "synthetic-id"},
+])
+@pytest.mark.parametrize("kind,payload", [
+    ("init", None), ("init", 123), ("step_update", None), ("step_update", 123),
+])
+def test_firm_and_error_lines_never_reach_the_native_event_readers(marker, kind, payload):
+    # The role can print any line; one shaped like a native event must not be read as one.
+    line = {**marker, "event": kind, **({kind: payload} if payload is not None else {})}
+    logs = encode([line, *stream(usage={"output_tokens": 8})])
+    result = parse_result(logs, 0, tool_free=True)
+    assert result.success is (marker["type"] != "error")
+    assert parse_usage(logs).session_output_tokens == 8
+    assert parse_tool_calls(logs) == {}
+    assert parse_summary(logs, 0).text == ("FIRM_OK" if result.success else None)
+
+
+def test_resume_relay_forwards_a_deeply_nested_line_and_keeps_reading(capsys):
+    nested = b"[" * 20000 + b"]" * 20000 + b"\n"
+    init = json.dumps({"event": "init", "conversation_id": "native-id", "init": {}}).encode()
+    failed = threading.Event()
+    agy_launch._relay(io.BytesIO(nested + init + b"\n"), "native-id", failed)
+    assert not failed.is_set()
+    assert capsys.readouterr().out.encode() == nested + init + b"\n"
 
 
 @pytest.mark.parametrize("mode", ["role", "tool_free"])
@@ -409,10 +400,9 @@ def test_guest_environment_keeps_the_roles_playwright_cache(monkeypatch, tmp_pat
     assert env["PLAYWRIGHT_SKIP_BROWSER_GC"] == "1"
 
 
+@pytest.mark.usefixtures("umask")  # Preparation sets the launcher's own umask.
 @pytest.mark.parametrize("mode", ["role", "tool_free"])
 def test_preparation_writes_private_native_home_and_named_agent(tmp_path, monkeypatch, mode):
-    import os
-
     state, credentials = tmp_path / "state", tmp_path / "credentials"
     state.mkdir()
     credentials.mkdir()
@@ -430,11 +420,7 @@ def test_preparation_writes_private_native_home_and_named_agent(tmp_path, monkey
         monkeypatch.setenv("FIRM_AGY_MCP_TIMEOUT", "600")
         monkeypatch.setenv("FIRM_AGY_MCP_URL", "http://firm.local:8421/mcp")
         monkeypatch.setenv("FIRM_ACTIVATION_TOKEN", "synthetic-activation")
-    previous = os.umask(0o077)
-    try:
-        home, auth = agy_launch._prepare_home(mode)
-    finally:
-        os.umask(previous)
+    home, auth = agy_launch._prepare_home(mode)
     assert auth == home / ".gemini/antigravity-cli/antigravity-oauth-token"
     assert auth.stat().st_mode & 0o777 == 0o600
     assert home.stat().st_mode & 0o777 == 0o700
@@ -447,11 +433,7 @@ def test_preparation_writes_private_native_home_and_named_agent(tmp_path, monkey
     settings = json.loads((home / ".gemini/antigravity-cli/settings.json").read_text())
     assert settings["useG1Credits"] is False
     assert ("manage_task(*)" in settings["permissions"]["deny"]) is (mode == "tool_free")
-    previous = os.umask(0o077)
-    try:
-        assert agy_launch._prepare_home(mode)[0] == home
-    finally:
-        os.umask(previous)
+    assert agy_launch._prepare_home(mode)[0] == home
 
 
 def test_supervision_forwards_signal_kills_stubborn_child_and_reaps(monkeypatch, tmp_path):
@@ -616,7 +598,6 @@ def test_tool_errors_do_not_fail_activation(firm):
     logs = encode(events)
     expected_name = "mcp__firm__peek" if firm else name
     assert parse_tool_calls(logs) == {expected_name: 1}
-    assert parse_failed_tool_calls(logs) == {expected_name: 1}
     result = parse_result(logs, 0)
     assert result.success
 
@@ -630,7 +611,7 @@ def test_mode_permissions_include_explicit_native_denials(mode):
         assert settings["toolPermission"] == "strict"
         assert agy_launch._mode_tools(mode) == []
         for namespace in (
-            *agy_launch.NATIVE_INVENTORY, "command", "read_file", "write_file", "mcp",
+            *guest_support.AGY_NATIVE_INVENTORY, "command", "read_file", "write_file", "mcp",
         ):
             assert f"{namespace}(*)" in denied
     else:
@@ -681,8 +662,6 @@ def test_fake_native_launch_persists_session_and_removes_secrets(tmp_path, mode)
     import subprocess
     import sys
 
-    from test_agy_credentials import fake_agy
-
     native = fake_agy(
         tmp_path,
         """import json, os, sys
@@ -725,7 +704,7 @@ print(json.dumps({'event': 'result', 'result': {'conversation_id': identifier,
     )
     credential = account(tmp_path, expiry=4102444800)
     adapter = AgyProvider(
-        model="gemini-4-hydrogen", effort="xhigh", auth_file=credential, executable=str(native)
+        model="gemini-4-hydrogen", effort="xhigh", auth_file=credential
     )
     private, state, staged = tmp_path / "private", tmp_path / "state", tmp_path / "staged"
     for path in (private, state, staged):
@@ -736,7 +715,7 @@ print(json.dumps({'event': 'result', 'result': {'conversation_id': identifier,
         run_id="run-example",
         session_id=str(uuid4()),
         mode=mode,
-        layout=Layout(),
+        layout=Layout(tools=str(native.parent)),
         model=adapter.model,
         effort=adapter.effort,
         instructions="Synthetic policy",
@@ -758,13 +737,13 @@ print(json.dumps({'event': 'result', 'result': {'conversation_id': identifier,
         "FIRM_STATE_DIR": str(state),
         "FIRM_CREDENTIALS_DIR": str(staged),
     }
-    env.pop("FIRM_CREDENTIALS_URL")
+    stage_stub_credential_mirror(staged)
     for key, name in spec.secret_env.items():
         env[key] = spec.secrets[name].decode()
     launcher = [
         sys.executable,
         "-c",
-        "from firm_runtime import agy_launch; "
+        "from firm_runtime.guest import agy_launch; "
         "agy_launch._begin_activation = lambda *_: True; "
         "raise SystemExit(agy_launch.main())",
     ]
@@ -880,6 +859,7 @@ def test_launcher_keeps_shared_mirror_error_without_setup_override(
     assert parse_result(logs, 72).error.code == code
 
 
+@pytest.mark.usefixtures("umask")  # Preparation sets the launcher's own umask.
 def test_stale_auth_link_is_removed_before_settings_preparation(tmp_path, monkeypatch):
     home = tmp_path / "home"
     (home / ".gemini/antigravity-cli").mkdir(parents=True)
@@ -938,3 +918,132 @@ def test_role_mcp_timeout_is_a_json_integer(monkeypatch, configured, written):
     assert server["timeoutSeconds"] == written
     assert type(server["timeoutSeconds"]) is int
     assert f'"timeoutSeconds": {written}' in json.dumps(server)
+
+
+GUEST_ENVIRONMENT = {
+    "PATH": "/usr/bin",
+    "SHELL": "/bin/bash",
+    "HTTPS_PROXY": "http://proxy",
+    "XDG_RUNTIME_DIR": "/run/user/1",
+    "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1/bus",
+    "DOCKER_HOST": "unix:///run/user/1/docker.sock",
+    "DOCKER_CONFIG": "/home/role/.docker",
+    "FIRM_CREDENTIALS_DIR": "/run/firm/credentials",
+    "FIRM_GITHUB_URL": "http://firm/github/token",
+    "GIT_AUTHOR_NAME": "role",
+    "GIT_COMMITTER_EMAIL": "role@example.invalid",
+    "GIT_CONFIG_COUNT": "1",
+    "FIRM_ACTIVATION_TOKEN": "admission-secret",
+    "FIRM_SUMMARY_TOKEN": "summary-secret",
+    "GEMINI_API_KEY": "cloud-secret",
+}
+
+
+@pytest.mark.parametrize("mode", ["role", "tool_free"])
+def test_guest_environment_keeps_role_tooling_only_for_roles(monkeypatch, tmp_path, mode):
+    for key, value in GUEST_ENVIRONMENT.items():
+        monkeypatch.setenv(key, value)
+    env = agy_launch._environment(tmp_path, mode)
+    for key in ("PATH", "SHELL", "HTTPS_PROXY", "XDG_RUNTIME_DIR"):
+        assert env[key] == GUEST_ENVIRONMENT[key]
+    role_only = (
+        "DBUS_SESSION_BUS_ADDRESS", "DOCKER_HOST", "DOCKER_CONFIG", "FIRM_CREDENTIALS_DIR",
+        "FIRM_GITHUB_URL", "GIT_AUTHOR_NAME", "GIT_COMMITTER_EMAIL", "GIT_CONFIG_COUNT",
+    )
+    for key in role_only:
+        # The summary's credentials directory holds its summary token, never role tools.
+        assert (env.get(key) == GUEST_ENVIRONMENT[key]) is (mode == "role"), key
+    assert not {"FIRM_ACTIVATION_TOKEN", "FIRM_SUMMARY_TOKEN", "GEMINI_API_KEY"} & env.keys()
+
+
+def test_launcher_runs_the_native_child_with_its_mode_environment(monkeypatch, tmp_path):
+    import io
+
+    seen = {}
+
+    class Process:
+        pid = 1
+        stdout = io.BytesIO(b"")
+
+        def wait(self, timeout=None):
+            return 0
+
+    def popen(command, *, env, **_kwargs):
+        seen.update(env)
+        return Process()
+
+    monkeypatch.setenv("FIRM_GITHUB_URL", "http://firm/github/token")
+    monkeypatch.setattr(agy_launch.subprocess, "Popen", popen)
+    monkeypatch.setattr(agy_launch.os, "killpg", lambda *_: None)
+    assert agy_launch._run(["/synthetic/agy", "--print="], tmp_path, "tool_free") == 0
+    assert "FIRM_GITHUB_URL" not in seen
+
+
+def test_invalid_launch_inputs_are_setup_errors_never_raw_value_errors(tmp_path):
+    credential = account(tmp_path, expiry=4102444800)
+    adapter = AgyProvider(model="gemini-4-neon", effort="high", auth_file=credential)
+    with pytest.raises(ProviderSetupError) as session:
+        adapter._spec(
+            role_id="r", run_id="run", session_id="not-a-uuid", mode="tool_free",
+            layout=Layout(), model=adapter.model, effort=adapter.effort, instructions="x",
+            prompt="x", start_url="http://firm/summary/start", token="t",
+        )
+    assert (session.value.category, session.value.code) == ("config", "invalid_invocation")
+    for call, url in (
+        (invocation(context={"employee_id": "no-address"}), "http://firm/mcp"),
+        (invocation(), "ftp://firm/mcp"),
+    ):
+        with pytest.raises(ProviderSetupError) as caught:
+            adapter.build_spec(
+                RoleLaunchRequest(
+                    invocation=call, role_id="r", run_id="run", mcp_url=url,
+                    provider_session_id=None, offered_tools=("peek",),
+                ),
+                layout=Layout(),
+            )
+        assert (caught.value.category, caught.value.code) == ("config", "invalid_invocation")
+
+
+def test_parser_api_matches_the_other_providers():
+    from firm_runtime import claude_provider, codex_provider
+
+    api = {"parse_result", "parse_usage", "parse_tool_calls", "parse_summary",
+           "parse_subscription"}
+    for adapter in (AgyProvider, claude_provider.ClaudeProvider, codex_provider.CodexProvider):
+        assert {name for name in dir(adapter) if name.startswith("parse_")} == api
+
+
+def test_specs_stage_the_guest_helper(tmp_path):
+    from firm_runtime.guest import guest_support
+
+    credential = account(tmp_path, expiry=4102444800)
+    adapter = AgyProvider(model="gemini-4-neon", effort="high", auth_file=credential)
+    spec = adapter._spec(
+        role_id="r", run_id="run", session_id=str(uuid4()), mode="tool_free",
+        layout=Layout(), model=adapter.model, effort=adapter.effort, instructions="x",
+        prompt="x", start_url="http://firm/summary/start", token="t",
+    )
+    assert spec.secrets["guest-support"] == Path(guest_support.__file__).read_bytes()
+
+
+def test_print_timeout_reports_unreadable_expiry_as_value_error(tmp_path):
+    path = tmp_path / "auth"
+    for document in ({"token": {"expiry": 7}}, {"token": []}, [], {"other": 1}):
+        path.write_text(json.dumps(document))
+        with pytest.raises(ValueError):
+            agy_launch._print_timeout(path)
+
+
+def test_print_timeout_reads_the_role_shaped_auth_file_as_untrusted_json(tmp_path):
+    """The AGY auth file is the role's: a document the standard decoder would read one
+    way, and a role another, is refused, as is an expiry outside the datetime range."""
+    path = tmp_path / "auth"
+    far = '{"expiry": "2999-01-01T00:00:00Z"}'
+    for text in (
+        '{"token": {"expiry": "2000-01-01T00:00:00Z"}, "token": ' + far + "}",
+        '{"token": {"expiry": "2999-01-01T00:00:00Z", "expiry": NaN}}',
+        '{"token": {"expiry": "0001-01-01T00:00:00+14:00"}}',
+    ):
+        path.write_text(text)
+        with pytest.raises(ValueError):
+            agy_launch._print_timeout(path)

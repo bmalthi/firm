@@ -1,7 +1,7 @@
 import {age, time, authLabel, authRecovery, incidentTitle, vmState, runtimeState, needsYou, readinessPhrase, statusHeadline, statusSentence, mailTitle, mailText} from "./format.js";
 import {resultCard} from "./results.js";
 
-export const founderTemplate = "Continue the research programme from your saved notes.";
+export const founderTemplate = "Continue the work from your saved notes.";
 
 export function createOverview({$, api, post, element, button, mutationButton, refresh, reply, instruct, sourceText, connected, notice, syncChildren, technicalDetails, rememberResult}) {
   let snapshot = null;
@@ -180,7 +180,7 @@ export function createOverview({$, api, post, element, button, mutationButton, r
       const controls = element("div", "owner-controls");
       if (!runtime) controls.append(mutationButton("Reply", () => reply(message)));
       controls.append(mutationButton("Mark done", async () => {
-        await post("/api/messages/dismiss", {message_ids: [message.message_id]}, `firm-message:dismiss:${message.message_id}`); await refresh(true);
+        await post("/api/messages/dismiss", {message_ids: [message.message_id]}, `firm-dismiss:${message.message_id}`); await refresh(true);
       }));
       row.append(controls); mailRows.set(message.message_id, row);
     }
@@ -204,7 +204,7 @@ export function createOverview({$, api, post, element, button, mutationButton, r
       ["Firm runtime", runtimeState(snapshot.firm.state), "/api/snapshot"],
       ["Linux VM", vmState(snapshot.infrastructure_state), "/api/snapshot"],
     ];
-    if (snapshot.mac?.configured) facts.push(["Mac VM", snapshot.mac.state ? vmState(snapshot.mac.state) : `${snapshot.mac.stations?.length || 0} stations configured`, "/api/snapshot"]);
+    if (snapshot.mac?.configured) facts.push(["Mac VM", `${snapshot.mac.stations?.length || 0} stations configured`, "/api/snapshot"]);
     if (!snapshot.accounts.accounts.length) facts.push(["Accounts", "No named accounts configured", "/api/snapshot"]);
     for (const account of snapshot.accounts.accounts) {
       const hold = snapshot.accounts.incidents.find((i) => i.scope === "account" && i.dependency === account.account_id);

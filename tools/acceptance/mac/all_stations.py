@@ -11,19 +11,6 @@ evidence, then releases all accounts and stops both VMs. No model account needed
 import base64
 import json
 import time
-from types import SimpleNamespace
-
-from acceptance_common import (
-    acceptance_parser,
-    capture_logs,
-    lease_tables,
-    rows,
-    select_station,
-    write_json,
-)
-from firm_sandbox import Config, RunSpec, Sandbox
-from firm_sandbox.commands import parse_lima_list
-from firm_sandbox.mac_station import lease_ssh_port
 
 from firm_runtime.hosting import LocalServer
 from firm_runtime.mcp_http import build_http_app
@@ -31,6 +18,21 @@ from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import Store
 from firm_runtime.workspaces import sandbox_role_id
+from firm_sandbox import Config, RunSpec, Sandbox
+from firm_sandbox.commands import parse_lima_list
+from firm_sandbox.firm_paths import FirmDirectory
+from firm_sandbox.mac_station import lease_ssh_port
+from tools.acceptance.mac.acceptance_common import (
+    Verdict,
+    acceptance_parser,
+    capture_logs,
+    failure_evidence,
+    lease_tables,
+    rows,
+    select_station,
+    shut_down,
+)
+from tools.acceptance.probe import probe_result
 
 PROGRAM = r"""
 import json, os, re, subprocess, time, urllib.error, urllib.request
@@ -63,9 +65,12 @@ def report(**value):
     print(json.dumps({'probe': kind, **value}), flush=True)
 
 def wait_for_all():
+    # A station is held from the moment its lease begins and names its holder once the
+    # lease is granted: only then can the firm tell a contender who holds it.
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
-        if call('mac_status', {})[0].count('Held: True') == len(holders):
+        body = call('mac_status', {})[0]
+        if body.count('Held: True') == len(holders) and all(a in body for a in holders):
             return
         time.sleep(1)
     raise AssertionError('the firm never held all stations at once')
@@ -172,15 +177,7 @@ class ProbeProvider:
 
     def parse_result(self, logs, exit_code):
         complete = b'"event": "complete"' in logs
-        return SimpleNamespace(
-            provider_session_id=None,
-            success=exit_code == 0 and complete,
-            error=(
-                None
-                if complete
-                else SimpleNamespace(kind="mac_all_stations_probe", category="unknown")
-            ),
-        )
+        return probe_result(complete, exit_code, name="Mac all-stations probe")
 
 
 def probe_events(box, role_ids):
@@ -237,10 +234,8 @@ def main():
         __doc__, station_help="Station that must participate (all are checked)"
     )
     args = parser.parse_args()
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
     args.station = select_station(box, args.station)
-    stations = list(box.mac.stations)
     # This check builds its own runtime database under --evidence, and a file
     # server may only ever serve one. A firm that has already run rejects it.
     if box.file_server.database_identity() is not None:
@@ -249,6 +244,12 @@ def main():
             "directory whose file server is unbound (a fresh disposable firm, or a new "
             "--evidence run against a firm created for it)"
         )
+    with Verdict(args.evidence, selected_station=args.station) as result:
+        run_check(args, box, result)
+
+
+def run_check(args, box, result):
+    stations = list(box.mac.stations)
     runtime = Runtime(Store.scratch(args.evidence / "firm.sqlite3"))
     founder = runtime.lifecycle.initialize(
         "vm-mac-all-stations",
@@ -276,7 +277,6 @@ def main():
             allowed_origins=[f"http://127.0.0.1:{port}"],
         )
     )
-    result = None
     try:
         with server:
             box.configure_runtime(server.port)
@@ -370,10 +370,8 @@ def main():
                 assert all(
                     not row["held"] and not row["dirty"] for row in after
                 ), after
-                result = {
-                    "passed": False,
+                result.update({
                     "scope": "every station held on one Mac, shared sshd, one files-mac forward",
-                    "selected_station": args.station,
                     "topology": topology,
                     "roles": {"holders": [h["employee_id"] for h in holders],
                               "contender": contender["employee_id"]},
@@ -383,7 +381,7 @@ def main():
                     "lease_endpoints": endpoints,
                     "stations_after": after,
                     "runs": logs,
-                }
+                })
                 dispatcher.stop()
                 stop_deadline = time.monotonic() + 60
                 while runtime.status()["state"] != "stopped":
@@ -391,29 +389,11 @@ def main():
                     if time.monotonic() >= stop_deadline:
                         raise TimeoutError("Runtime drain did not settle")
                     time.sleep(0.2)
-    except BaseException as exc:
-        failure = {
-            "passed": False,
-            "error": type(exc).__name__,
-            "message": str(exc),
-            "activations": rows(runtime),
-            "lease_tables": lease_tables(runtime),
-        }
-        try:
-            failure["runs"] = capture_logs(box, args.evidence)
-        except Exception as capture_error:
-            failure["log_capture_error"] = str(capture_error)
-        write_json(args.evidence / "failure.json", failure)
-        write_json(args.evidence / "result.json", failure)
+    except BaseException:
+        result.cleanup("failure evidence", failure_evidence, box, runtime, args.evidence, result)
         raise
     finally:
-        box.down(force=True)
-    if box.state() != "stopped":
-        raise RuntimeError("All-station acceptance cleanup left a VM running")
-    result["vms_stopped"] = True
-    result["passed"] = True
-    write_json(args.evidence / "result.json", result)
-    print(json.dumps(result))
+        shut_down(result, box, force=True)
 
 
 if __name__ == "__main__":

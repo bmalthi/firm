@@ -15,15 +15,16 @@ import shlex
 from contextlib import closing
 from uuid import uuid4
 
-from acceptance_common import (
+from firm_sandbox import Config, Sandbox
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance.mac.acceptance_common import (
+    Verdict,
     acceptance_parser,
     select_station,
     station_holders,
     station_home,
     station_uid,
-    write_json,
 )
-from firm_sandbox import Config, Sandbox
 
 PYTHON = "/usr/local/firm/bin/python3"
 DENIALS = r'''
@@ -184,15 +185,13 @@ SSHD_REQUIRED = {
 def main():
     parser = acceptance_parser(__doc__)
     args = parser.parse_args()
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
     args.station = select_station(box, args.station)
     if len(box.mac.stations) < 2:
         parser.error("Account isolation needs at least two stations")
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
     shared = "/opt/homebrew/bin/firm-acceptance-" + uuid4().hex
-    report = {"passed": False, "station": args.station, "boundaries": []}
-    try:
-        with station_holders(box, args.evidence) as holders:
+    with Verdict(args.evidence, station=args.station, boundaries=[]) as report:
+        with station_holders(box, args.evidence, report) as holders:
             targets = {}
             try:
                 for number, holder in holders.items():
@@ -307,14 +306,8 @@ def main():
                 report["homebrew"] = {"shared": True, "path": shared, "writes": shared_evidence}
             finally:
                 # Only this check's unique file, even if a later station could not write it.
-                next(iter(holders.values())).owner(f"rm -f {shlex.quote(shared)}")
-        report["passed"] = True
-    except BaseException as exc:
-        report["error"] = {"type": type(exc).__name__, "message": str(exc)}
-        raise
-    finally:
-        write_json(args.evidence / "result.json", report)
-    print(json.dumps(report))
+                report.cleanup("shared Homebrew file", lambda: next(iter(holders.values())).owner(
+                    f"rm -f {shlex.quote(shared)}"))
 
 
 if __name__ == "__main__":

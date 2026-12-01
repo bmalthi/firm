@@ -1,10 +1,9 @@
 """Read-only context, appointment, disk and housekeeping notices for employees."""
 
-import math
-
-from .analysis import disk_state
+from .disk_policy import disk_state
 from .prompt_resources import render
 from .store import encoded
+from .telemetry import classify_context_pressure
 
 # A quiet provider does not make its last measurement a fresh observation.
 STALE_AFTER_SECONDS = 5 * 60
@@ -109,32 +108,18 @@ def _facts(db, role, now: float) -> dict:
         observation = db.execute(
             "SELECT * FROM activation_usage WHERE activation_id=?", (active["activation_id"],)
         ).fetchone()
-    session = db.execute(
-        "SELECT * FROM context_sessions WHERE employee_id=? "
-        "ORDER BY observed_at DESC, session_id LIMIT 1",
-        (employee_id,),
-    ).fetchone()
     current = observation is not None and observation["current_context_tokens"] is not None
-    if current:
-        session = db.execute(
-            "SELECT * FROM context_sessions WHERE session_id=?", (observation["session_id"],)
-        ).fetchone()
-    else:
+    # Only the role's own session speaks for its context; a fresh one has no measurement.
+    session_id = observation["session_id"] if current else role["session_id"]
+    session = db.execute(
+        "SELECT * FROM context_sessions WHERE session_id=?", (session_id,)
+    ).fetchone() if session_id is not None else None
+    if not current:
         observation = session
     tokens = observation["current_context_tokens"] if observation else None
     measured_at = observation["observed_at"] if observation and tokens is not None else None
     age = max(0.0, now - measured_at) if measured_at is not None else None
-    window = (
-        session["soft_context_window"] or session["provider_context_window"] if session else None
-    )
-    level = "unknown"
-    if tokens is not None and window is not None:
-        if tokens >= max(0, window - session["handoff_reserve"]):
-            level = "handoff_required"
-        elif tokens >= math.ceil(window * session["advisory_fraction"]):
-            level = "advisory"
-        else:
-            level = "normal"
+    level, window, _ = classify_context_pressure(tokens, session)
     context = {
         "state": (
             "unknown"

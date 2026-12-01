@@ -19,6 +19,14 @@ from firm_sandbox import mac_vm_guest as guest
 LSTART = "Mon Sep 15 10:00:00 2026"
 
 
+def inline_worker(info, name, timeout, **arguments):
+    """The named station worker run in this process, as the simulated station sees it,
+    its result carried as JSON and checked as the real supervisor carries and checks it."""
+    work = guest.STATION_WORKERS[name]
+    result = work(info, guest.time.monotonic() + timeout, lambda value: None, **arguments)
+    return guest.worker_result(name, json.loads(json.dumps(result)), partial=False), False
+
+
 def root_owned(fstat):
     """The guest's credential files are root's; a test's own files are not."""
     return lambda fd: SimpleNamespace(
@@ -31,10 +39,8 @@ class StationGuest:
 
     def __init__(self, tmp_path, monkeypatch):
         # Simulated processes and command results live in this process. Exercise
-        # the real fork/credential/deadline boundary separately below.
-        monkeypatch.setattr(guest, "station_worker", lambda info, work, timeout: (
-            work(guest.time.monotonic() + timeout, lambda value: None), False,
-        ))
+        # the real subprocess/credential/deadline boundary separately below.
+        monkeypatch.setattr(guest, "station_worker", inline_worker)
         monkeypatch.setattr(guest, "station_command", lambda info, argv, timeout: {
             "completed": self.run(argv).returncode == 0, "timed_out": False, "returncode": 0,
         })
@@ -53,23 +59,25 @@ class StationGuest:
         self.cache = self.temp.with_name("C")
         self.temp.mkdir(parents=True)
         self.cache.mkdir()
-        monkeypatch.setattr(guest.os, "confstr", lambda name: {65537: str(self.temp)}[name])
+        monkeypatch.setattr(guest.privileged, "confstr", lambda name: {65537: str(self.temp)}[name])
         self.keys = tmp_path / "lease-keys"
         self.log = tmp_path / "lease" / "commands.log"
         self.log.parent.mkdir()
         monkeypatch.setattr(guest, "STATE", tmp_path / "state")
+        self.install_lock = tmp_path / "platform-install.lock"
+        monkeypatch.setattr(guest, "PLATFORM_INSTALL_LOCK", self.install_lock)
         monkeypatch.setattr(guest, "station_info", lambda n: self.info)
         monkeypatch.setattr(guest, "LEASE_KEYS", self.keys)
         self.info = local_station_info(self.home)
         self.info["command_log"] = self.log
-        monkeypatch.setattr(guest.subprocess, "run", self.run)
-        monkeypatch.setattr(guest.os, "kill", self.kill)
+        monkeypatch.setattr(guest.privileged, "run", self.run)
+        monkeypatch.setattr(guest.privileged, "signal", self.kill)
         self.now = 0.0
         monkeypatch.setattr(guest.time, "monotonic", lambda: self.now)
         monkeypatch.setattr(guest.time, "sleep", self.advance)
         monkeypatch.setattr(
-            guest.pwd,
-            "getpwnam",
+            guest.privileged,
+            "account",
             lambda name: SimpleNamespace(
                 pw_uid=os.getuid(), pw_gid=os.getgid(), pw_dir=str(self.home)
             ),
@@ -185,7 +193,7 @@ def test_initialize_binds_the_firm_and_creates_no_directories(station, monkeypat
     monkeypatch.setattr(
         guest, "managed_directory", lambda path, **options: created.append((str(path), options))
     )
-    monkeypatch.setattr(guest.pwd, "getpwnam", lambda name: SimpleNamespace(
+    monkeypatch.setattr(guest.privileged, "account", lambda name: SimpleNamespace(
         pw_uid=501 if name == "firmvm" else os.getuid(), pw_gid=os.getgid(), pw_dir="/x",
     ))
     monkeypatch.setattr(guest, "boot", lambda: "boot")
@@ -193,7 +201,7 @@ def test_initialize_binds_the_firm_and_creates_no_directories(station, monkeypat
     assert result == {"firm_id": "demo"}
     assert created == []
     assert guest.dispatch({"operation": "info"})["firm_id"] == "demo"
-    with pytest.raises(ValueError, match="another firm"):
+    with pytest.raises(guest.Refused, match="another firm"):
         guest.initialize({"firm_id": "other", "proxy": PROXY})
     with pytest.raises(ValueError, match="Unknown operation"):
         guest.dispatch({"operation": "provision", "role_id": "analyst"})
@@ -224,7 +232,7 @@ def test_every_service_proxies_the_web_resolves_nothing_and_ssh_sessions_carry_t
             ))
         return SimpleNamespace(returncode=0, stdout="")
 
-    monkeypatch.setattr(guest.subprocess, "run", run)
+    monkeypatch.setattr(guest.privileged, "run", run)
     guest.configure_proxy(PROXY)
     tool = guest.NETWORKSETUP
     for service in ("Ethernet", "Wi-Fi"):
@@ -249,7 +257,7 @@ def test_every_service_proxies_the_web_resolves_nothing_and_ssh_sessions_carry_t
 
 
 def test_a_proxy_setting_sshd_refuses_is_taken_back(monkeypatch, proxy_ssh_config):
-    monkeypatch.setattr(guest.subprocess, "run", lambda argv, **options: SimpleNamespace(
+    monkeypatch.setattr(guest.privileged, "run", lambda argv, **options: SimpleNamespace(
         returncode=1 if argv[0] == guest.SSHD else 0, stdout="",
     ))
     with pytest.raises(RuntimeError, match="sshd refused"):
@@ -266,7 +274,7 @@ def test_initialize_works_on_a_fresh_base_without_the_station_account(station, m
     def missing_station(n):
         raise KeyError(f"firmstation{n}")
 
-    monkeypatch.setattr(guest.pwd, "getpwnam", getpwnam)
+    monkeypatch.setattr(guest.privileged, "account", getpwnam)
     monkeypatch.setattr(guest, "station_info", missing_station)
     result = guest.dispatch({"operation": "initialize", "firm_id": "demo", "proxy": PROXY})
     assert result["firm_id"] == "demo"
@@ -301,7 +309,7 @@ def test_station_services_preserve_domains_from_real_macos_output(monkeypatch):
             returncode=0, stdout=(fixture / f"launchctl-{domain}-502.txt").read_text(),
         )
 
-    monkeypatch.setattr(guest.subprocess, "run", run)
+    monkeypatch.setattr(guest.privileged, "run", run)
     assert guest.station_services({"uid": 502}) == {"unparsed": [], "errors": [], "services": {
         "user/502/com.apple.trustd.agent": 408,
         "user/502/com.apple.CoreSimulator.CoreSimulatorService": None,
@@ -326,7 +334,7 @@ def test_station_services_preserve_domains_from_real_macos_output(monkeypatch):
     "user/502 = {\n\tservices = {\n\t\t0 - label\n\t\t1 - label\n\t}\n}",
 ])
 def test_domain_services_reject_unverified_or_malformed_snapshot(output):
-    with pytest.raises(RuntimeError, match="launchd"):
+    with pytest.raises(guest.Unreadable, match="launchd"):
         guest.domain_services("user/502", output)
 
 
@@ -355,7 +363,7 @@ def test_station_sweep_removes_user_service_without_touching_same_label_in_gui(s
 def test_service_details_reads_only_top_level_fields_from_real_spotlight_instance(monkeypatch):
     raw = (Path(__file__).parent / "fixtures/launchctl-spotlight-instance.txt").read_text()
     target = raw.split(" = {", 1)[0]
-    monkeypatch.setattr(guest.subprocess, "run", lambda *a, **k: SimpleNamespace(
+    monkeypatch.setattr(guest.privileged, "run", lambda *a, **k: SimpleNamespace(
         returncode=0, stdout=raw,
     ))
     detail = guest.service_details(target)
@@ -417,7 +425,7 @@ def test_trusted_service_registrations_explain_only_apple_definitions(monkeypatc
 def test_service_details_read_the_real_notes_datastore_registration(monkeypatch):
     # macOS 26.5.2 registers this service on demand, without a conventional plist path.
     raw = (Path(__file__).parent / "fixtures/launchctl-notes-datastore.txt").read_text()
-    monkeypatch.setattr(guest.subprocess, "run", lambda *a, **k: SimpleNamespace(
+    monkeypatch.setattr(guest.privileged, "run", lambda *a, **k: SimpleNamespace(
         returncode=0, stdout=raw,
     ))
     detail = guest.service_details("user/502/com.apple.Notes.datastore")
@@ -452,6 +460,37 @@ def test_station_report_tolerates_an_apple_registration_but_not_a_lease_agent(
         domain + "com.apple.Notes.datastore"
     ]
     assert report["ok"] is False
+
+
+def test_a_failed_read_is_evidence_but_a_defect_ends_the_check_as_itself(station, monkeypatch):
+    """The lease check records what the Mac did not give; it never records a bug in this
+    controller as a station that merely could not be read."""
+    baseline = guest.station_baseline(guest.station_info(1))
+    for failure in (TimeoutError("crontab timed out"),
+                    subprocess.CalledProcessError(1, ["/usr/bin/crontab"]),
+                    guest.Unreadable("Station crontab read failed: busy")):
+        def fail(info, deadline=None, failure=failure):
+            raise failure
+
+        monkeypatch.setattr(guest, "station_crontab", fail)
+        report = guest.station_report(baseline, guest.station_info(1))
+        assert report["crontab"] == {"ok": False, "verified": False, "error": str(failure)}
+        assert report["launch_agents"]["verified"] is True  # The other parts still ran.
+
+    # A plain RuntimeError is no answer the controller could not read, but a bug.
+    for defect in (KeyError("uid"), RuntimeError("uid")):
+        def defective(info, deadline=None, defect=defect):
+            raise defect
+
+        monkeypatch.setattr(guest, "station_crontab", defective)
+        with pytest.raises(type(defect), match="uid"):
+            guest.station_report(baseline, guest.station_info(1))
+        with pytest.raises(type(defect), match="uid"):
+            guest.station_sweep(baseline, guest.station_info(1), simulators=False)
+    monkeypatch.setattr(guest, "station_drive_mounted", lambda info: [][0])
+    monkeypatch.setattr(guest, "station_crontab", lambda info, deadline=None: "")
+    with pytest.raises(IndexError):
+        guest.station_verify(baseline, guest.station_info(1))
 
 
 @pytest.mark.parametrize("fault", [None, "file-owner", "directory-owner", "file-writable",
@@ -578,7 +617,7 @@ def test_process_provenance_reads_real_procinfo_output(monkeypatch, kind, expect
     raw = (Path(__file__).parent / f"fixtures/launchctl-procinfo-{kind}.txt").read_text()
     pid = {"xpc": 2635, "agent": 2908, "adhoc": 3409}[kind]
     calls = []
-    monkeypatch.setattr(guest.subprocess, "run", lambda argv, **kwargs: (
+    monkeypatch.setattr(guest.privileged, "run", lambda argv, **kwargs: (
         calls.append(argv), SimpleNamespace(returncode=0, stdout=raw))[1])
     detail = guest.process_provenance(pid)
     assert calls == [["/bin/launchctl", "procinfo", str(pid)]]
@@ -590,11 +629,11 @@ def test_process_provenance_reads_real_procinfo_output(monkeypatch, kind, expect
 
 
 def test_process_provenance_needs_launchd_to_answer(monkeypatch):
-    monkeypatch.setattr(guest.subprocess, "run", lambda *a, **k: SimpleNamespace(
+    monkeypatch.setattr(guest.privileged, "run", lambda *a, **k: SimpleNamespace(
         returncode=1, stdout="gui/502/com.apple.x = {\n\tpath = /System/x.plist\n}\n",
     ))
     assert guest.process_provenance(7) is None
-    monkeypatch.setattr(guest.subprocess, "run", lambda *a, **k: SimpleNamespace(
+    monkeypatch.setattr(guest.privileged, "run", lambda *a, **k: SimpleNamespace(
         returncode=0, stdout="program path = /bin/sleep\nentitlements = {\n}\n",
     ))
     assert guest.process_provenance(7) is None
@@ -679,6 +718,9 @@ def test_trusted_program_requires_a_root_owned_unwritable_file(tmp_path, monkeyp
     monkeypatch.setattr(Path, "stat", lambda path, *a, **k: SimpleNamespace(
         st_uid=owner["uid"], st_mode=real_stat(path, *a, **k).st_mode | owner["mode"],
     ))
+    # Outside the roots a lease cannot touch, even a root-owned file is not trusted.
+    assert guest.trusted_program(str(program)) is False
+    monkeypatch.setattr(guest, "TRUSTED_PROGRAM_ROOTS", (tmp_path.resolve(),))
     assert guest.trusted_program(str(program)) is True
     owner["uid"] = 502
     assert guest.trusted_program(str(program)) is False
@@ -692,9 +734,53 @@ def test_trusted_program_requires_a_root_owned_unwritable_file(tmp_path, monkeyp
     (tmp_path / "other").mkdir()
     assert guest.trusted_program(str(program)) is False
     assert guest.trusted_program(str(program), str(tmp_path / "other")) is False
+    monkeypatch.setattr(guest, "TRUSTED_PROGRAM_ROOTS", ())
     assert guest.trusted_program(str(program), str(tmp_path)) is True
     owner.update(uid=502)
     assert guest.trusted_program(str(program), str(tmp_path)) is False
+
+
+def test_apple_agents_outside_system_and_the_helper_launcher_are_trusted_roots():
+    for program in ("/usr/libexec/dprivacyd", "/usr/sbin/cfprefsd",
+                    "/usr/local/libexec/firm-station-launch",
+                    "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"):
+        assert any(Path(program).is_relative_to(root) for root in guest.TRUSTED_PROGRAM_ROOTS)
+    for program in ("/opt/homebrew/bin/git", "/usr/local/bin/tool", "/Users/firmstation1/tool",
+                    "/usr/local/libexec/firm-lease-shell", "/private/tmp/tool"):
+        assert not any(Path(program).is_relative_to(root)
+                       for root in guest.TRUSTED_PROGRAM_ROOTS)
+
+
+@pytest.mark.darwin  # macOS extended ACLs
+def test_a_write_acl_disqualifies_a_program_but_a_deny_entry_does_not(tmp_path, monkeypatch):
+    program = tmp_path / "tool"
+    program.write_text("binary")
+    program.chmod(0o755)
+    real_stat = Path.stat
+    monkeypatch.setattr(Path, "stat", lambda path, *a, **k: SimpleNamespace(
+        st_uid=0, st_mode=real_stat(path, *a, **k).st_mode,
+    ))
+    monkeypatch.setattr(guest, "TRUSTED_PROGRAM_ROOTS", (tmp_path.resolve(),))
+    monkeypatch.setattr(guest, "SYSTEM_ROOTS", (tmp_path.resolve(),))
+    try:
+        # macOS's own system directories carry this; it grants nothing.
+        subprocess.run(["/bin/chmod", "+a", "everyone deny delete", str(program)], check=True)
+        assert guest.has_write_acl(program) is False
+        assert guest.trusted_program(str(program)) is True
+        assert guest.trusted_service_path(str(program), None) is True
+        # Shared Homebrew's form: 0755 and root's, and still writable by a group.
+        subprocess.run(["/bin/chmod", "+a", "group:staff allow write,append", str(program)],
+                       check=True)
+        assert guest.has_write_acl(program) is True
+        assert guest.trusted_program(str(program)) is False
+        assert guest.trusted_service_path(str(program), None) is False
+        subprocess.run(["/bin/chmod", "-N", str(program)], check=True)
+        subprocess.run(["/bin/chmod", "+a", "group:staff allow delete", str(tmp_path)],
+                       check=True)
+        assert guest.trusted_service_path(str(program), None) is False
+    finally:
+        for path in (program, tmp_path):
+            subprocess.run(["/bin/chmod", "-N", str(path)], check=False)
 
 
 @pytest.mark.parametrize("change", ["replace", "rewrite", "mode", "parent-mode", "remove"])
@@ -704,9 +790,9 @@ def test_station_trust_rechecks_changed_files(tmp_path, monkeypatch, change):
     info = {"trust_cache": {}}
     calls = []
 
-    def worker(info, work, timeout):
+    def worker(info, name, timeout, **arguments):
         calls.append(True)
-        return work(None, None), False
+        return guest.STATION_WORKERS[name](info, None, None, **arguments), False
 
     def check(value, xcode):
         path = Path(value)
@@ -714,6 +800,25 @@ def test_station_trust_rechecks_changed_files(tmp_path, monkeypatch, change):
                 and not path.stat().st_mode & 0o022
                 and not path.parent.stat().st_mode & 0o022)
 
+    # The fingerprint covers every directory up to /, so a decision is rechecked when any
+    # of them changes. The ones above this test's tree are shared with every other test
+    # writing to the same temporary root, so only the test's own tree is compared here.
+    fingerprint = guest.trust_fingerprint
+    resolved = program.resolve()
+    assert [entry[0] for entry in fingerprint(str(program), None)] == [
+        str(path) for path in (resolved, *resolved.parents)
+    ]
+    owned = tmp_path.resolve()
+
+    def own_tree(value, xcode):
+        entries = fingerprint(value, xcode)
+        if entries is None:
+            return None
+        return [entry for entry in entries if Path(entry[0]).is_relative_to(owned)]
+
+    monkeypatch.setattr(guest, "trust_fingerprint", own_tree)
+    # A worker is told its check by name, so the check under test stands in for one.
+    monkeypatch.setattr(guest, "trusted_program", check)
     monkeypatch.setattr(guest, "station_worker", worker)
     program.chmod(0o644)
     assert guest.station_trust(info, check, str(program), None, None) is True
@@ -742,19 +847,25 @@ def test_station_trust_does_not_cache_failed_or_changing_checks(tmp_path, monkey
     program = tmp_path / "program"
     program.write_text("initial")
     info = {"trust_cache": {}}
-    monkeypatch.setattr(guest, "station_worker", lambda info, work, timeout: (
-        work(None, None), False,
+    monkeypatch.setattr(guest, "station_worker", lambda info, name, timeout, **arguments: (
+        guest.STATION_WORKERS[name](info, None, None, **arguments), False,
     ))
 
     def changing(value, xcode):
         program.write_text("changed during check")
         return True
 
+    def refused(value, xcode):
+        return False
+
+    # A worker is told its check by name, so the checks under test stand in for them.
+    monkeypatch.setattr(guest, "trusted_program", changing)
+    monkeypatch.setattr(guest, "trusted_service_path", refused)
     assert guest.station_trust(info, changing, str(program), None, None) is True
     assert info["trust_cache"] == {}
-    assert guest.station_trust(info, lambda *args: False, str(program), None, None) is False
+    assert guest.station_trust(info, refused, str(program), None, None) is False
     assert info["trust_cache"] == {}
-    monkeypatch.setattr(guest, "station_worker", lambda *args: ((True, []), True))
+    monkeypatch.setattr(guest, "station_worker", lambda *args, **kwargs: ((True, []), True))
     with pytest.raises(TimeoutError, match="provenance check"):
         guest.station_trust(info, changing, str(program), None, None)
     assert info["trust_cache"] == {}
@@ -773,6 +884,19 @@ def test_sweep_caches_trust_across_processes_and_passes_but_not_reports(
         calls.append(value)
         return True
 
+    # The fingerprint covers every directory up to /, and the ones above this test's tree
+    # are shared with anything else writing to the temporary root. Compare only the
+    # test's own tree, as test_station_trust_rechecks_changed_files does.
+    fingerprint = guest.trust_fingerprint
+    owned = tmp_path.resolve()
+
+    def own_tree(value, xcode):
+        entries = fingerprint(value, xcode)
+        if entries is None:
+            return None
+        return [entry for entry in entries if Path(entry[0]).is_relative_to(owned)]
+
+    monkeypatch.setattr(guest, "trust_fingerprint", own_tree)
     monkeypatch.setattr(guest, "trusted_program", trusted)
     monkeypatch.setattr(guest, "trusted_service_path", trusted)
     monkeypatch.setattr(guest, "installed_xcode", lambda deadline: None)
@@ -804,7 +928,7 @@ def test_station_sweep_records_kill_failure_and_continues_with_other_processes(
             raise PermissionError(errno.EPERM, "Operation not permitted")
         station.kill(pid, signal)
 
-    monkeypatch.setattr(guest.os, "kill", kill)
+    monkeypatch.setattr(guest.privileged, "signal", kill)
     monkeypatch.setattr(guest, "SWEEP_SECONDS", 2)
     report = guest.station_sweep(baseline, guest.station_info(1))
     assert report["ok"] is False and report["processes"]["ok"] is False
@@ -914,7 +1038,7 @@ def test_an_unkillable_process_that_exits_on_its_own_leaves_the_release_clean(
             raise PermissionError(errno.EPERM, "Operation not permitted")
         station.kill(pid, signal)
 
-    monkeypatch.setattr(guest.os, "kill", kill)
+    monkeypatch.setattr(guest.privileged, "signal", kill)
     report = guest.station_sweep(baseline, station.info)
     assert report["ok"] is True and report["processes"]["extra"] == []
     assert [error["pid"] for error in report["processes"]["kill_errors"]] == [304]
@@ -930,7 +1054,7 @@ def test_transient_read_failure_is_history_after_a_complete_clean_read(station, 
         nonlocal failed
         if name == part and not failed:
             failed = True
-            raise RuntimeError("temporary read failure")
+            raise guest.Unreadable("temporary read failure")
         return work_part(name, *args)
 
     monkeypatch.setattr(guest, "work_part", failing_once)
@@ -1102,6 +1226,39 @@ def test_a_platform_installed_through_sudo_is_not_lease_work(station):
     assert not any(pid in (500, 501, 502) for pid, _ in station.killed)
 
 
+@pytest.mark.parametrize("started_by", ["this station", "another station", "the control account"])
+def test_a_detached_platform_install_is_lease_work_only_for_the_station_that_started_it(
+    station, monkeypatch, started_by,
+):
+    import fcntl
+
+    baseline = guest.station_baseline(guest.station_info(1))
+    sudo_uid = {"this station": os.getuid(), "another station": os.getuid() + 1,
+                "the control account": 501 if os.getuid() != 501 else 0}[started_by]
+    held = os.open(station.install_lock, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(held, fcntl.LOCK_EX)
+    os.write(held, json.dumps({"pid": 4242, "pgid": 4243, "sudo_uid": sudo_uid}).encode())
+    reaped = []
+
+    def reap(installer, deadline):
+        reaped.append(installer)
+        os.close(held)  # the installer stops its download and lets the lock go
+
+    monkeypatch.setattr(guest, "reap_platform_install", reap)
+    try:
+        verify = guest.station_verify(baseline, guest.station_info(1))
+        ours = started_by == "this station"
+        assert verify["processes"]["ok"] is not ours
+        assert ("installer" in verify["processes"]) is ours
+        assert reaped == []  # verification terminates nothing
+        sweep = guest.station_sweep(baseline, guest.station_info(1))
+        assert sweep["ok"] is True
+        assert reaped == ([{"pid": 4242, "pgid": 4243}] if ours else [])
+    finally:
+        if not reaped:
+            os.close(held)
+
+
 def test_station_sweep_leaves_the_home_alone_apart_from_agents_and_crontab(station):
     baseline = guest.station_baseline(guest.station_info(1))
     kept = [
@@ -1128,7 +1285,7 @@ def test_station_sweep_reports_what_survives_and_verify_terminates_nothing(stati
     real_kill = station.kill
     station.kill = lambda pid, signal: real_kill(pid, signal) if pid != 300 else None
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(guest.os, "kill", station.kill)
+    monkeypatch.setattr(guest.privileged, "signal", station.kill)
     monkeypatch.setattr(guest, "SWEEP_SECONDS", 2)
     try:
         report = guest.station_sweep(baseline, guest.station_info(1))
@@ -1143,9 +1300,6 @@ def test_station_sweep_reports_what_survives_and_verify_terminates_nothing(stati
     verify = guest.dispatch({"operation": "station-verify", "station": 1, "baseline": baseline})
     assert verify["ok"] is False and verify["sessions"] == [301]
     assert verify["key_present"] is False and verify["drive_mounted"] is False
-    assert guest.dispatch({"operation": "station-status", "station": 1}) == {
-        "key_present": False, "sessions": [301], "drive_mounted": False,
-    }
     assert station.killed == []
 
 
@@ -1161,8 +1315,8 @@ def test_session_kill_reports_missing_worker_acknowledgement(station, monkeypatc
     station.add(400, "/usr/sbin/sshd-session")
     worker = guest.station_worker
 
-    def lost_acknowledgement(info, work, timeout):
-        worker(info, work, timeout)
+    def lost_acknowledgement(info, name, timeout, **arguments):
+        worker(info, name, timeout, **arguments)
         return None, True
 
     monkeypatch.setattr(guest, "station_worker", lost_acknowledgement)
@@ -1211,18 +1365,18 @@ def test_mount_runs_as_the_station_with_the_password_off_argv(station, monkeypat
     info = guest.station_info(1)
     seen = []
 
-    def prompted(argv, passwords, enter, timeout=120):
-        seen.append((argv, passwords, enter))
+    def prompted(argv, passwords, user=None, timeout=120):
+        seen.append((argv, passwords, user))
         return 0, "Password for 127.0.0.1: "
 
     monkeypatch.setattr(guest, "run_with_passwords", prompted)
     monkeypatch.setattr(guest, "unmount_drive", lambda _info: None)
     monkeypatch.setattr(guest, "station_drive_mounted", lambda info: bool(seen))
     guest.mount_drive(info, {"user": "fa", "password": "pw-secret", "port": 4450, "share": "firm"})
-    ((argv, passwords, enter),) = seen
+    ((argv, passwords, user),) = seen
     assert argv == ["/sbin/mount_smbfs", "//fa@127.0.0.1:4450/firm", str(station.home / "drive")]
     assert passwords == ["pw-secret"] and "pw-secret" not in " ".join(argv)
-    assert callable(enter)
+    assert user is info  # mounted as the station account
     monkeypatch.setattr(guest, "run_with_passwords", lambda *a, **k: (64, "pw-secret bad\n"))
     with pytest.raises(guest.DriveMountError, match=r"\(64\): \*\*\* bad"):
         guest.mount_drive(info, {"user": "fa", "password": "pw-secret", "port": 4450,
@@ -1235,7 +1389,7 @@ def test_mount_that_timed_out_connecting_is_tried_once_more(station, monkeypatch
     drive = {"user": "fa", "password": "pw-secret", "port": 4450, "share": "firm"}
     calls = []
 
-    def stalled(argv, passwords, enter, timeout=120):
+    def stalled(argv, passwords, user=None, timeout=120):
         calls.append(argv)
         if len(calls) == 1:
             return 68, "mount_smbfs: server connection failed: Operation timed out\n"
@@ -1267,15 +1421,44 @@ def test_password_prompts_are_answered_in_order_on_a_pty_and_never_echoed():
         [sys.executable, "-c",
          "import getpass, sys; sys.exit(0 if getpass.getpass('New password:') == 'open'"
          " and getpass.getpass('Enter password for firmvm :') == 'sesame' else 3)"],
-        ["open", "sesame"], lambda: None, timeout=20,
+        ["open", "sesame"], timeout=20,
     )
     assert code == 0 and "open" not in output and "sesame" not in output
     code, _ = guest.run_with_passwords(
         [sys.executable, "-c",
          "import getpass; getpass.getpass('Password: '); raise SystemExit(5)"],
-        ["wrong"], lambda: None, timeout=20,
+        ["wrong"], timeout=20,
     )
     assert code == 5
+
+
+def test_only_a_prompt_waiting_for_an_answer_is_answered():
+    # The command mentions a password before it asks for one: answering that line would
+    # spend the secret on the wrong prompt, and the real one would get nothing.
+    code, output = guest.run_with_passwords(
+        [sys.executable, "-c",
+         "import getpass, sys, time\n"
+         "print('Your password expires soon.', flush=True); time.sleep(0.3)\n"
+         "sys.exit(0 if getpass.getpass('Password:') == 'sesame' else 3)"],
+        ["sesame"], timeout=20,
+    )
+    assert code == 0 and "sesame" not in output
+    # Its controlling terminal is the pseudo-terminal, where /dev/tty prompts go.
+    code, _ = guest.run_with_passwords(
+        [sys.executable, "-c", "import os; os.close(os.open('/dev/tty', os.O_RDWR))"], [],
+        timeout=20,
+    )
+    assert code == 0
+
+
+def test_password_commands_start_without_forking_this_process(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("forked a multi-threaded controller")
+
+    monkeypatch.setattr(guest.os, "fork", forbidden)
+    monkeypatch.setattr(guest.os, "forkpty", forbidden)
+    code, _ = guest.run_with_passwords([sys.executable, "-c", "pass"], [], timeout=20)
+    assert code == 0
 
 
 @pytest.fixture
@@ -1305,7 +1488,7 @@ def control_rotation(tmp_path, monkeypatch):
                              actual="old-secret", change=True, unlock=True, prompts=[], commands=[],
                              automatic_login="firmvm")
 
-    def prompted(argv, secrets, enter, timeout):
+    def prompted(argv, secrets, user=None, *, timeout):
         record.prompts.append((argv, secrets))
         if "-authonly" in argv:
             return (0 if secrets == [record.actual] else 10), ""
@@ -1578,6 +1761,20 @@ def test_launch_agents_refuses_linked_ancestors(station, tmp_path, ancestor):
     assert sentinel.read_text() == "other account"
 
 
+def test_a_station_directory_the_station_locked_itself_out_of_is_reopened(tmp_path):
+    agents = tmp_path / "Library" / "LaunchAgents"
+    agents.mkdir(parents=True)
+    (agents / "lease.plist").write_text("lease work")
+    agents.chmod(0o000)
+    info = local_station_info(tmp_path)
+    try:
+        with guest.station_directory(info, "Library/LaunchAgents") as fd:
+            assert os.listdir(fd) == ["lease.plist"]
+        assert stat.S_IMODE(agents.stat().st_mode) == 0o700
+    finally:
+        agents.chmod(0o700)
+
+
 def test_sweep_removes_agent_directories_without_following_links(station, tmp_path):
     baseline = guest.station_baseline(guest.station_info(1))
     outside = tmp_path / "homebrew"
@@ -1597,7 +1794,10 @@ def test_reclaim_categories_keep_policy_and_logical_bytes(station):
         "simulators": ["Library/Developer/CoreSimulator/Devices/A/data",
                        "Library/Developer/XCTestDevices/B/data"],
         "temp": [],
-        "home": ["scratch/build", "ad hoc checkout/output", "file\nwith newline"],
+        # One lease's shell history is never the next lease's to read.
+        "home": ["scratch/build", "ad hoc checkout/output", "file\nwith newline",
+                 ".zsh_history", ".bash_history", ".zsh_sessions/history",
+                 ".bash_sessions/history"],
         "caches": ["Library/Caches/something/data"],
         "logs": ["Library/Logs/something/data"],
         "saved_application_state": ["Library/Saved Application State/app.savedState/data"],
@@ -1616,7 +1816,6 @@ def test_reclaim_categories_keep_policy_and_logical_bytes(station):
         "Library/Saved Application State/dev.firm.station-helper.savedState/data",
         "Applications/app", "Desktop/data", "Documents/data", "Downloads/data", "Movies/data",
         "Music/data", "Pictures/data", "Public/data", "Sites/data", "drive/sentinel",
-        ".zsh_history", ".bash_history", ".zsh_sessions/history", ".bash_sessions/history",
     ]
     for name in [name for names in files.values() for name in names] + kept:
         path = station.home / name
@@ -1675,7 +1874,7 @@ def test_reclaim_empties_only_own_darwin_temp_contents(station, monkeypatch):
 @pytest.mark.parametrize("value", [None, "", "relative/T"])
 def test_reclaim_reports_missing_darwin_directory_without_fallback(station, monkeypatch, value):
     (station.temp / "sentinel").write_text("kept")
-    monkeypatch.setattr(guest.os, "confstr", lambda name: value)
+    monkeypatch.setattr(guest.privileged, "confstr", lambda name: value)
     report = guest.station_reclaim(station.info)
     assert report["categories"]["temp"]["skipped"] == {
         f"errno:{errno.EINVAL}": {"count": 1, "bytes": 0},
@@ -1683,24 +1882,32 @@ def test_reclaim_reports_missing_darwin_directory_without_fallback(station, monk
     assert (station.temp / "sentinel").read_text() == "kept"
 
 
-def test_reclaim_resolves_darwin_paths_after_dropping_credentials(tmp_path, monkeypatch):
+def test_reclaim_resolves_darwin_paths_inside_the_station_worker(tmp_path, monkeypatch):
+    # The worker is started as the station (see the worker tests below), so the Darwin
+    # directory confstr names there is the station's own, never root's or the caller's.
     home = tmp_path / "home"
     home.mkdir()
     info = local_station_info(home)
-    calls = []
-    for name in ("setgroups", "setgid", "setuid"):
-        monkeypatch.setattr(guest.os, name, lambda value, name=name: calls.append((name, value)))
+    in_worker = False
     directories = {65537: tmp_path / "T"}
     directories[65537].mkdir()
     (directories[65537] / "data").write_bytes(b"123")
 
+    def worker(info, name, timeout, **arguments):
+        nonlocal in_worker
+        assert name == "reclaim"
+        in_worker = True
+        try:
+            return inline_worker(info, name, timeout, **arguments)
+        finally:
+            in_worker = False
+
     def confstr(name):
-        assert calls == [("setgroups", info["groups"]), ("setgid", info["gid"]),
-                         ("setuid", info["uid"])]
-        assert os.environ["HOME"] == str(home)
+        assert in_worker
         return str(directories[name])
 
-    monkeypatch.setattr(guest.os, "confstr", confstr)
+    monkeypatch.setattr(guest, "station_worker", worker)
+    monkeypatch.setattr(guest.privileged, "confstr", confstr)
     report = guest.station_reclaim(info)
     assert report["categories"]["temp"]["bytes"] == 3
 
@@ -1717,7 +1924,7 @@ def test_reclaim_refuses_mounted_drive_before_any_deletion(station, monkeypatch)
     assert (station.temp / "Deleting-device").read_text() == "kept"
 
 
-def test_reclaim_unlinks_symlinks_and_skips_hard_links(station, tmp_path):
+def test_reclaim_unlinks_symlinks_and_hard_link_names(station, tmp_path):
     outside = tmp_path / "another-account"
     outside.mkdir()
     sentinel = outside / "sentinel"
@@ -1725,12 +1932,38 @@ def test_reclaim_unlinks_symlinks_and_skips_hard_links(station, tmp_path):
     (station.home / "linked").symlink_to(outside, target_is_directory=True)
     (station.home / "homebrew").symlink_to("/opt/homebrew")
     os.link(sentinel, station.home / "hard-link")
+    # Two names for one file, both in scratch, as a local git clone makes.
+    packs = [station.home / f"scratch/{clone}/.git/objects/pack" for clone in ("a", "b")]
+    for pack in packs:
+        pack.mkdir(parents=True)
+    (packs[0] / "objects.pack").write_bytes(b"123456")
+    os.link(packs[0] / "objects.pack", packs[1] / "objects.pack")
+    links = sum(os.lstat(station.home / name).st_size for name in ("linked", "homebrew"))
     report = guest.station_reclaim(guest.station_info(1))
     assert report["completed"] is True
-    assert report["categories"]["home"]["skipped"] == {"hard_link": {"count": 1, "bytes": 4}}
-    assert sentinel.read_text() == "kept" and (station.home / "hard-link").exists()
+    home = report["categories"]["home"]
+    assert home["skipped"] == {}
+    # A name another name outlives frees nothing; the clone's file counts once, at its last.
+    assert home["bytes"] == links + 6
+    assert sentinel.read_text() == "kept" and not os.path.lexists(station.home / "hard-link")
+    assert list((station.home / "scratch").iterdir()) == []
     assert not os.path.lexists(station.home / "linked")
     assert not os.path.lexists(station.home / "homebrew")
+
+
+@pytest.mark.skipif(not hasattr(os, "chflags"), reason="BSD file flags")
+def test_reclaim_skips_a_user_immutable_hard_link(station, tmp_path):
+    sentinel = tmp_path / "sentinel"
+    sentinel.write_text("kept")
+    link = station.home / "locked-link"
+    os.link(sentinel, link)
+    os.chflags(link, stat.UF_IMMUTABLE)
+    try:
+        report = guest.station_reclaim(guest.station_info(1))
+        assert report["categories"]["home"]["skipped"] == {"hard_link": {"count": 1, "bytes": 4}}
+        assert link.exists() and sentinel.stat().st_flags & stat.UF_IMMUTABLE
+    finally:
+        os.chflags(link, 0)
 
 
 def changed_stat(entry, **changes):
@@ -1854,6 +2087,58 @@ def test_reclaim_handles_a_tree_deeper_than_python_recursion_limit(station):
     assert not directory.exists()
 
 
+def nested(directory, depth, name="d"):
+    """``depth`` directories named ``name``, each inside the last, under ``directory``."""
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for _ in range(depth):
+            os.mkdir(name, dir_fd=fd)
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        with open(os.open("data", os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=fd), "wb") as leaf:
+            leaf.write(b"1234567")
+    finally:
+        os.close(fd)
+
+
+def test_reclaim_of_a_deep_tree_holds_a_bounded_number_of_descriptors(station):
+    import resource
+
+    directory = station.home / "deep"
+    directory.mkdir()
+    nested(directory, 150)
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    # Room for what is open now and CLEAR_MAX_DEPTH levels, not for one 150 deep.
+    budget = len(os.listdir("/dev/fd")) + guest.CLEAR_MAX_DEPTH + 16
+    resource.setrlimit(resource.RLIMIT_NOFILE, (budget, hard))
+    try:
+        report = guest.station_reclaim(guest.station_info(1))
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert report["completed"] is True
+    assert report["categories"]["home"]["skipped"]["depth"] == {"count": 1, "bytes": 0}
+
+
+def test_reclaim_gives_a_station_back_its_own_locked_directories(station):
+    locked = station.home / "locked"
+    sealed = locked / "sealed"
+    sealed.mkdir(parents=True)
+    (sealed / "data").write_bytes(b"1234567")
+    (locked / "data").write_bytes(b"123")
+    sealed.chmod(0o000)
+    locked.chmod(0o500)
+    try:
+        report = guest.station_reclaim(guest.station_info(1))
+    finally:
+        for path in (locked, sealed):
+            if path.exists():
+                path.chmod(0o700)
+    assert report["completed"] is True and report["categories"]["home"]["skipped"] == {}
+    assert report["categories"]["home"]["bytes"] == 10
+    assert not locked.exists()
+
+
 def test_reclaim_deadline_stops_before_touching_files(station):
     (station.home / "work").write_text("kept")
     report = guest.reclaim_station_files(guest.station_info(1), 0, lambda value: None)
@@ -1864,7 +2149,7 @@ def test_reclaim_deadline_stops_before_touching_files(station):
 def test_reclaim_reports_supervisor_timeout_as_partial(station, monkeypatch):
     partial = {"refused": False, "completed": True, "timed_out": False,
                "categories": {"home": {"count": 4, "bytes": 100, "skipped": {}}}}
-    monkeypatch.setattr(guest, "station_worker", lambda *args: (partial, True))
+    monkeypatch.setattr(guest, "station_worker", lambda *args, **kwargs: (partial, True))
     report = guest.station_reclaim(guest.station_info(1))
     assert report["completed"] is False and report["timed_out"] is True
     assert report["categories"]["home"]["bytes"] == 100
@@ -1955,15 +2240,27 @@ def test_new_operations_use_explicit_info_not_default_station(station, tmp_path,
         assert Path(path).stat().st_mode & 0o777 == 0o700
 
 
-def test_mount_refuses_linked_scratch_before_mounting(station, tmp_path, monkeypatch):
+@pytest.mark.parametrize("point", ["drive", "scratch"])
+@pytest.mark.parametrize("kind", ["link", "file"])
+def test_mount_replaces_a_linked_or_file_mount_point_without_following_it(
+    station, tmp_path, monkeypatch, point, kind
+):
     outside = tmp_path / "outside"
     outside.mkdir()
-    (station.home / "scratch").symlink_to(outside, target_is_directory=True)
-    monkeypatch.setattr(guest, "mount_drive", lambda *args: pytest.fail("mounted anyway"))
-    with pytest.raises(OSError):
-        guest.station_mount(
-            {"user": "a", "password": "b", "port": 445, "share": "f"}, guest.station_info(1),
-        )
+    outside.chmod(0o755)
+    if kind == "link":
+        (station.home / point).symlink_to(outside, target_is_directory=True)
+    else:
+        (station.home / point).write_text("left by a lease")
+    mounted = []
+    monkeypatch.setattr(guest, "mount_drive", lambda *args: mounted.append(args))
+    result = guest.station_mount(
+        {"user": "a", "password": "b", "port": 445, "share": "f"}, guest.station_info(1),
+    )
+    assert result["mounted"] is True and len(mounted) == 1
+    for name in ("drive", "scratch"):
+        assert (station.home / name).is_dir() and not (station.home / name).is_symlink()
+    assert list(outside.iterdir()) == [] and outside.stat().st_mode & 0o777 == 0o755
 
 
 def test_mount_unmounts_before_setting_up_directories(station, monkeypatch):
@@ -2021,12 +2318,12 @@ def test_reused_pid_is_signalled_only_under_station_credentials(station, monkeyp
     station.add(701, "/bin/sleep")
     in_worker = False
 
-    def worker(info, work, timeout):
+    def worker(info, name, timeout, **arguments):
         nonlocal in_worker
         assert info["uid"] == os.getuid()
         in_worker = True
         try:
-            return work(time.monotonic() + timeout, lambda value: None), False
+            return inline_worker(info, name, timeout, **arguments)
         finally:
             in_worker = False
 
@@ -2038,13 +2335,9 @@ def test_reused_pid_is_signalled_only_under_station_credentials(station, monkeyp
         station.kill(pid, sig)
 
     monkeypatch.setattr(guest, "station_worker", worker)
-    monkeypatch.setattr(guest.os, "kill", kill)
+    monkeypatch.setattr(guest.privileged, "signal", kill)
     entries = [{"pid": pid, "started": LSTART, "command": "/bin/sleep"} for pid in (700, 701)]
-    result, _ = guest.station_worker(
-        guest.station_info(1), lambda end, publish: guest.kill_station_processes(
-            guest.station_info(1), entries, end, publish,
-        ), 5,
-    )
+    result, _ = guest.station_worker(guest.station_info(1), "kill", 5, entries=entries)
     assert 700 in station.processes and 701 not in station.processes
     assert result["errors"][0]["pid"] == 700
     assert result["errors"][0]["errno"] == errno.EPERM
@@ -2061,7 +2354,7 @@ def test_sweep_bounds_report_commands_and_returns_unverified_on_timeout(station,
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
         return run(argv, **kwargs)
 
-    monkeypatch.setattr(guest.subprocess, "run", hung)
+    monkeypatch.setattr(guest.privileged, "run", hung)
     result = guest.station_sweep(baseline, guest.station_info(1))
     assert result["ok"] is False
     assert result["processes"]["verified"] is False
@@ -2076,45 +2369,146 @@ def local_station_info(tmp_path):
             "command_log": tmp_path / "commands.log", "socket": str(tmp_path / "helper.sock")}
 
 
-def test_worker_drops_credentials_in_order_before_work(tmp_path, monkeypatch):
-    calls = []
-    parent = os.getpid()
-    for name in ("setgroups", "setgid", "setuid"):
-        monkeypatch.setattr(guest.os, name, lambda value, name=name: calls.append((name, value)))
+@pytest.fixture
+def worker_spawns(monkeypatch):
+    """Station workers started for real, as this test's own account.
+
+    Popen is asked for the station's credentials; a test cannot take another account's,
+    so they are recorded and dropped. ``child``, when set, replaces the worker's argv.
+    """
+    popen = subprocess.Popen
+    spawns = SimpleNamespace(credentials=[], child=None, processes=[])
+
+    def start(argv, **kwargs):
+        spawns.credentials.append({key: kwargs.pop(key) for key in
+                                   ("user", "group", "extra_groups")})
+        spawns.credentials[-1]["HOME"] = kwargs["env"]["HOME"]
+        process = popen(spawns.child or argv, **kwargs)
+        spawns.processes.append(process)
+        return process
+
+    monkeypatch.setattr(guest.privileged, "start", start)
+    monkeypatch.setattr(guest.os, "fork", lambda: pytest.fail("forked the controller"))
+    return spawns
+
+
+def test_worker_is_a_new_process_started_with_the_station_credentials(tmp_path, worker_spawns):
+    (tmp_path / "Library" / "LaunchAgents").mkdir(parents=True)
+    (tmp_path / "Library" / "LaunchAgents" / "lease.plist").write_text("lease work")
     info = local_station_info(tmp_path)
-    result, timed_out = guest.station_worker(
-        info, lambda deadline, publish: [os.getpid(), calls, os.environ["HOME"]], 2,
-    )
-    assert timed_out is False and result[0] != parent
-    assert result[1] == [["setgroups", info["groups"]], ["setgid", info["gid"]],
-                         ["setuid", info["uid"]]]
-    assert result[2] == info["home"] and calls == []
+    result, timed_out = guest.station_worker(info, "launch-agents", 10)
+    assert timed_out is False and result == ["lease.plist"]
+    assert worker_spawns.credentials == [{
+        "user": info["uid"], "group": info["gid"], "extra_groups": info["groups"],
+        "HOME": info["home"],
+    }]
+    (process,) = worker_spawns.processes
+    assert process.args[1:] == ["-I", guest.__file__, "--station-worker"]
+    assert process.returncode == 0
 
 
-def test_worker_overrun_is_killed_and_reaped_with_partial_progress(tmp_path, monkeypatch):
-    monkeypatch.setattr(guest, "enter_station", lambda info: None)
+def test_a_worker_refuses_to_run_as_another_account_than_its_stations(tmp_path, worker_spawns):
+    info = {**local_station_info(tmp_path), "uid": os.getuid() + 1}
+    with pytest.raises(guest.Unreadable, match="Station worker failed: PermissionError"):
+        guest.station_worker(info, "launch-agents", 10)
 
-    def stuck(deadline, publish):
-        publish({"pid": os.getpid(), "count": 7})
-        time.sleep(30)
 
+def test_worker_overrun_is_killed_and_reaped_with_partial_progress(tmp_path, worker_spawns):
+    worker_spawns.child = [sys.executable, "-c", (
+        "import json, os, sys, time\n"
+        "sys.stdin.read()\n"
+        "print(json.dumps({'result': {'pid': os.getpid(), 'refused': False, 'completed': False,"
+        " 'timed_out': False, 'categories': {'home': {'count': 7, 'bytes': 0, 'skipped': {}}}}}),"
+        " flush=True)\n"
+        "time.sleep(30)\n"
+    )]
     started = time.monotonic()
-    report, timed_out = guest.station_worker(local_station_info(tmp_path), stuck, 0.1)
-    assert time.monotonic() - started < 2
-    assert timed_out is True and report["count"] == 7
+    report, timed_out = guest.station_worker(local_station_info(tmp_path), "reclaim", 0.5)
+    assert time.monotonic() - started < 3
+    assert timed_out is True and report["categories"]["home"]["count"] == 7
+    (process,) = worker_spawns.processes
+    assert process.returncode == -9
     with pytest.raises(ChildProcessError):
         os.waitpid(report["pid"], os.WNOHANG)
 
 
-def test_worker_crash_after_progress_is_not_success(tmp_path, monkeypatch):
-    monkeypatch.setattr(guest, "enter_station", lambda info: None)
+def test_worker_crash_after_progress_is_not_success(tmp_path, worker_spawns):
+    worker_spawns.child = [sys.executable, "-c", (
+        "import json, os, sys\n"
+        "sys.stdin.read()\n"
+        "print(json.dumps({'result': {'completed': False}}), flush=True)\n"
+        "os._exit(1)\n"
+    )]
+    with pytest.raises(guest.Unreadable, match="Station worker failed"):
+        guest.station_worker(local_station_info(tmp_path), "reclaim", 5)
 
-    def crash(deadline, publish):
-        publish({"completed": False})
-        os._exit(1)
 
-    with pytest.raises(RuntimeError, match="Station worker failed"):
-        guest.station_worker(local_station_info(tmp_path), crash, 2)
+def test_every_worker_has_the_one_result_shape_it_is_checked_against():
+    assert set(guest.WORKER_RESULTS) == set(guest.STATION_WORKERS)
+
+
+TALLY = {"count": 1, "bytes": 2, "skipped": {"mount": {"count": 1, "bytes": 0}}}
+RECLAIMED = {"refused": False, "completed": True, "timed_out": False,
+             "categories": {"home": TALLY}, "kept": {}, "scratch": "/Users/x/scratch"}
+
+
+@pytest.mark.parametrize(("name", "good", "bad"), [
+    ("drive-mounted", [True, False], [None, "false", 0, {}]),
+    ("directories", [True, False], [None, 1, []]),
+    ("launch-agents", [[], ["lease.plist"]], [None, "lease.plist", [1], {"a": 1}]),
+    ("trust", [[True, None], [False, [["/System", 1]]]],
+     [None, True, [True], ["yes", None], [True, "fingerprint"], [True, None, None]]),
+    ("reclaim", [RECLAIMED, {**RECLAIMED, "refused": True, "reason": "drive_mounted"}],
+     [None, [], {**RECLAIMED, "completed": "yes"}, {**RECLAIMED, "categories": []},
+      {**RECLAIMED, "categories": {"home": []}},
+      {**RECLAIMED, "categories": {"home": {**TALLY, "bytes": -1}}},
+      {**RECLAIMED, "categories": {"home": {**TALLY, "skipped": []}}},
+      {**RECLAIMED, "categories": {"home": {**TALLY, "skipped": {"x": {"count": True}}}}},
+      {**RECLAIMED, "reason": 7}]),
+    ("remove-agents", [{"completed": True, "errors": {}},
+                       {"completed": False, "errors": {"a.plist": {"errno": 1, "error": "x"}}}],
+     [None, {"completed": True}, {"completed": 1, "errors": {}},
+      {"completed": True, "errors": []}, {"completed": True, "errors": {"a": "x"}}]),
+    ("kill", [{"completed": True, "errors": []}, {"completed": True, "errors": [{"pid": 7}]}],
+     [None, {"errors": []}, {"completed": True, "errors": {}},
+      {"completed": True, "errors": [7]}]),
+])
+def test_a_workers_result_is_checked_where_it_enters_the_controller(name, good, bad):
+    """The worker runs as the station account: a result of another shape is its failure,
+    never a value its caller trips over (``report.update`` on a list, a string read as
+    true)."""
+    for result in good:
+        assert guest.worker_result(name, result, partial=False) is result
+        assert guest.worker_result(name, result, partial=True) is result
+    for result in bad:
+        if result is None:
+            # A worker killed before its first checkpoint left nothing; a finished one
+            # always reports.
+            assert guest.worker_result(name, None, partial=True) is None
+        with pytest.raises(guest.Unreadable, match=f"malformed {name} result"):
+            guest.worker_result(name, result, partial=False)
+        if result is not None:
+            with pytest.raises(guest.Unreadable, match=f"malformed {name} result"):
+                guest.worker_result(name, result, partial=True)
+
+
+@pytest.mark.parametrize(("finished", "timeout"), [
+    (True, 5),
+    # The last checkpoint of a worker killed at its deadline is checked the same way.
+    (False, 0.5),
+])
+def test_a_real_workers_malformed_reclaim_is_its_failure(
+    tmp_path, worker_spawns, finished, timeout
+):
+    worker_spawns.child = [sys.executable, "-c", (
+        "import json, sys, time\n"
+        "sys.stdin.read()\n"
+        f"print(json.dumps({{'result': ['not', 'a', 'report'], 'done': {finished}}}),"
+        " flush=True)\n"
+        f"time.sleep({0 if finished else 30})\n"
+    )]
+    with pytest.raises(guest.Unreadable, match="malformed reclaim result"):
+        guest.station_worker(local_station_info(tmp_path), "reclaim", timeout)
 
 
 def test_station_command_hung_process_is_reaped(tmp_path, monkeypatch):
@@ -2129,7 +2523,7 @@ def test_station_command_hung_process_is_reaped(tmp_path, monkeypatch):
         processes.append(process)
         return process
 
-    monkeypatch.setattr(guest.subprocess, "Popen", start)
+    monkeypatch.setattr(guest.privileged, "start", start)
     started = time.monotonic()
     result = guest.station_command(
         local_station_info(tmp_path), [sys.executable, "-c", "import time; time.sleep(30)"], 0.1,
@@ -2152,16 +2546,35 @@ def test_password_command_closing_pty_does_not_escape_deadline():
     started = time.monotonic()
     code, _ = guest.run_with_passwords(
         [sys.executable, "-c", "import os,time; os.closerange(0,3); time.sleep(30)"],
-        [], lambda: None, timeout=0.1,
+        [], timeout=0.1,
     )
     assert code == -9 and time.monotonic() - started < 2
+
+
+def test_step_clock_sets_the_macs_clock_only_when_it_is_past_the_tolerance(monkeypatch):
+    stepped = []
+    monkeypatch.setattr(guest.privileged, "set_clock", stepped.append, raising=False)
+    behind = time.time() + 60 * 24 * 3600  # a clone whose image was sealed two months ago
+    assert guest.dispatch({"operation": "step-clock", "host_time": behind}) == {"stepped": True}
+    assert stepped == [behind]
+    stepped.clear()
+    assert guest.dispatch({"operation": "step-clock", "host_time": time.time()}) == {
+        "stepped": False,
+    }
+    assert stepped == []
+    for invalid in ("1000", float("nan"), -1, True):
+        with pytest.raises(ValueError, match="Invalid host time"):
+            guest.dispatch({"operation": "step-clock", "host_time": invalid})
+    assert stepped == []
 
 
 def test_station_keep_awake_sets_the_stations_own_lock_and_screen_saver(station, monkeypatch):
     lock_changes = []
     monkeypatch.setattr(guest, "station_password", lambda info: "synthetic-secret")
     monkeypatch.setattr(guest, "run_with_passwords",
-                        lambda argv, secrets, enter, timeout: lock_changes.append(argv) or (0, ""))
+                        lambda argv, secrets, user=None, *, timeout: (
+                            lock_changes.append(argv) or (0, "")
+                        ))
     real_run = station.run
     idle, locked, answer = [0], [0], [None]
 
@@ -2186,7 +2599,7 @@ def test_station_keep_awake_sets_the_stations_own_lock_and_screen_saver(station,
             ))
         return real_run(argv, **kwargs)
 
-    monkeypatch.setattr(guest.subprocess, "run", run)
+    monkeypatch.setattr(guest.privileged, "run", run)
     as_station = guest.account_command(os.getuid())
     result = guest.dispatch({"operation": "station-keep-awake", "station": 1})
     assert result == {"screen_lock": "screenLock is off",
@@ -2232,11 +2645,11 @@ def machine(monkeypatch, tmp_path):
             return SimpleNamespace(returncode=0, stdout=SYSCTL.get(argv[2], "") + "\n")
         raise AssertionError(f"unexpected command: {argv}")
 
-    monkeypatch.setattr(guest.subprocess, "run", run)
+    monkeypatch.setattr(guest.privileged, "run", run)
     monkeypatch.setattr(guest, "boot", lambda: "{ sec = 1758000000 }")
     monkeypatch.setattr(guest, "DATA_VOLUME", str(tmp_path))
     monkeypatch.setattr(
-        guest.os, "statvfs",
+        guest.privileged, "volume",
         lambda path: SimpleNamespace(f_blocks=1000, f_bfree=250, f_frsize=4096),
     )
 
@@ -2260,7 +2673,7 @@ def test_sample_reports_unavailable_counters_as_unknown(monkeypatch, tmp_path):
     monkeypatch.setattr(guest, "boot", lambda: "boot")
     monkeypatch.setattr(guest, "DATA_VOLUME", str(tmp_path / "gone"))
     monkeypatch.setattr(
-        guest.subprocess, "run",
+        guest.privileged, "run",
         lambda argv, **kwargs: SimpleNamespace(returncode=1, stdout=""),
     )
     assert guest.sample() == {
@@ -2314,7 +2727,7 @@ def test_station_keys_and_command_logs_belong_to_the_named_station(station, tmp_
     ("station_services", "services"), ("station_launch_agents", "launch_agents"),
     ("station_crontab", "crontab"), ("station_processes", "processes"),
 ])
-@pytest.mark.parametrize("error", [RuntimeError("read failed"), TimeoutError("deadline")])
+@pytest.mark.parametrize("error", [guest.Unreadable("read failed"), TimeoutError("deadline")])
 def test_sweep_isolates_failed_reads(station, monkeypatch, reader, part, error):
     baseline = guest.station_baseline(station.info)
     station.add(700, "/bin/sleep")
@@ -2351,14 +2764,14 @@ def test_unknown_launchd_row_is_evidence_and_does_not_stop_sweep(station, monkey
             result.stdout = result.stdout.replace("\tservices = {", "\tservices = {\n" + raw)
         return result
 
-    monkeypatch.setattr(guest.subprocess, "run", listing)
+    monkeypatch.setattr(guest.privileged, "run", listing)
     report = guest.station_sweep(baseline, station.info)
     assert report["ok"] is False
     assert report["services"]["unparsed"] == [{"domain": f"user/{os.getuid()}", "line": raw}]
     assert report["services"]["verified"] is False
     assert report["processes"]["ok"] is True
     assert 700 not in station.processes
-    with pytest.raises(RuntimeError, match="could not be verified"):
+    with pytest.raises(guest.Unreadable, match="could not be verified"):
         guest.station_baseline(station.info)
 
 
@@ -2375,14 +2788,14 @@ def test_process_fallback_preserves_baseline_and_never_targets_other_uids(statio
     for pid, uid in ((701, 0), (702, 501), (703, 503)):
         station.add(pid, "/bin/sleep", uid=uid)
     monkeypatch.setattr(guest, "station_services", lambda *args: (_ for _ in ()).throw(
-        RuntimeError("launchd failed before baseline comparison"),
+        guest.Unreadable("launchd failed before baseline comparison"),
     ))
     workers = []
     worker = guest.station_worker
 
-    def owned_worker(info, action, timeout):
+    def owned_worker(info, name, timeout, **arguments):
         workers.append(info["uid"])
-        return worker(info, action, timeout)
+        return worker(info, name, timeout, **arguments)
 
     monkeypatch.setattr(guest, "station_worker", owned_worker)
     report = guest.station_sweep(baseline, station.info)
@@ -2416,14 +2829,14 @@ def test_crontab_command_failure_is_not_an_empty_crontab(station, monkeypatch):
     monkeypatch.setattr(guest, "deadline_command", lambda *a, **k: SimpleNamespace(
         returncode=1, stdout="", stderr="crontab: permission denied",
     ))
-    with pytest.raises(RuntimeError, match="permission denied"):
+    with pytest.raises(guest.Unreadable, match="permission denied"):
         guest.station_crontab(station.info)
 
 
 def test_verify_preserves_other_checks_when_process_status_read_fails(station, monkeypatch):
     baseline = guest.station_baseline(station.info)
     monkeypatch.setattr(guest, "station_processes", lambda *a: (_ for _ in ()).throw(
-        RuntimeError("ps unavailable"),
+        guest.Unreadable("ps unavailable"),
     ))
     monkeypatch.setattr(guest, "station_drive_mounted", lambda info: False)
     report = guest.station_verify(baseline, station.info)
@@ -2466,7 +2879,7 @@ def test_final_read_catches_work_started_during_another_parts_cleanup(station, m
         kill(pid, sig)
         station.services[target] = None
 
-    monkeypatch.setattr(guest.os, "kill", respawn)
+    monkeypatch.setattr(guest.privileged, "signal", respawn)
     report = guest.station_sweep(baseline, station.info)
     assert ["/bin/launchctl", "bootout", target] in station.commands
     assert target not in station.services
@@ -2485,7 +2898,7 @@ def test_work_that_keeps_returning_stays_dirty_at_the_deadline(station, monkeypa
             station.services[target] = None
         return result
 
-    monkeypatch.setattr(guest.subprocess, "run", returning)
+    monkeypatch.setattr(guest.privileged, "run", returning)
     monkeypatch.setattr(guest, "SWEEP_SECONDS", 2)
     report = guest.station_sweep(baseline, station.info)
     assert report["ok"] is False and report["services"]["ok"] is False
@@ -2497,8 +2910,8 @@ def test_unacknowledged_cleanup_worker_blocks_even_after_a_clean_read(station, m
     station.add(700, "/bin/sleep")
     worker = guest.station_worker
 
-    def lost_acknowledgement(info, work, timeout):
-        result, timed_out = worker(info, work, timeout)
+    def lost_acknowledgement(info, name, timeout, **arguments):
+        result, timed_out = worker(info, name, timeout, **arguments)
         if isinstance(result, dict) and result.get("completed") and "errors" in result:
             return result, True
         return result, timed_out
@@ -2528,5 +2941,128 @@ def test_process_report_classifies_each_process_in_one_inventory(station, monkey
     monkeypatch.setattr(guest, "station_processes", listing)
     monkeypatch.setattr(guest, "process_provenance", lookup)
     report = guest.station_report(baseline, station.info)
-    assert len(listings) == 1 and lookups == [700, 701]
+    # One inventory is judged; the second listing only asks whether what nothing
+    # explained is still running.
+    assert len(listings) == 2 and lookups == [700, 701]
     assert [entry["pid"] for entry in report["processes"]["extra"]] == [700, 701]
+
+
+def test_a_process_that_ends_before_launchd_is_asked_about_it_is_not_extra(
+    station, monkeypatch
+):
+    """A Spotlight worker listed by ps and gone a moment later is not work left running."""
+    baseline = guest.station_baseline(station.info)
+    station.add(700, "/usr/libexec/short-lived")
+    station.add(701, "/bin/sleep")
+    provenance = guest.process_provenance
+
+    def ends_first(pid, deadline=None):
+        if pid == 700:
+            del station.processes[700]
+        return provenance(pid, deadline)
+
+    monkeypatch.setattr(guest, "process_provenance", ends_first)
+    report = guest.station_report(baseline, station.info)["processes"]
+    assert [entry["pid"] for entry in report["extra"]] == [701]
+    assert report["verified"] is True and report["ok"] is False
+    del station.processes[701]
+    assert guest.station_report(baseline, station.info)["processes"]["ok"] is True
+
+
+def test_a_child_left_by_a_process_that_ended_is_judged_and_reported(station, monkeypatch):
+    """The listing that shows a process gone is the one that first shows what it left."""
+    baseline = guest.station_baseline(station.info)
+    station.add(700, "/bin/sh")
+    provenance = guest.process_provenance
+    lookups = []
+
+    def forks_and_ends(pid, deadline=None):
+        lookups.append(pid)
+        if pid == 700:
+            del station.processes[700]
+            station.add(702, "/bin/sleep")
+        return provenance(pid, deadline)
+
+    monkeypatch.setattr(guest, "process_provenance", forks_and_ends)
+    report = guest.station_report(baseline, station.info)["processes"]
+    assert lookups == [700, 702]
+    assert [entry["pid"] for entry in report["extra"]] == [702]
+    assert report["verified"] is True and report["ok"] is False
+
+
+def test_processes_still_turning_up_when_the_rounds_run_out_are_extra(station, monkeypatch):
+    baseline = guest.station_baseline(station.info)
+    station.add(700, "/bin/sh")
+    provenance = guest.process_provenance
+    lookups = []
+
+    def respawns(pid, deadline=None):
+        lookups.append(pid)
+        del station.processes[pid]
+        station.add(pid + 10, "/bin/sh")
+        return provenance(pid, deadline)
+
+    monkeypatch.setattr(guest, "process_provenance", respawns)
+    report = guest.station_report(baseline, station.info)["processes"]
+    # Three rounds, and the last listing's newcomer is judged too with no listing after it.
+    assert guest.PROCESS_ROUNDS == 3 and lookups == [700, 710, 720, 730]
+    assert [entry["pid"] for entry in report["extra"]] == [730]
+    assert report["ok"] is False
+
+
+def test_a_burst_of_explained_workers_does_not_dirty_a_station(station, monkeypatch):
+    """One worker ends before its turn while new ones keep appearing, as Spotlight's do when
+    a release deletes a build tree. Each newcomer is judged, the report stops listing once
+    everything still running is explained, and nothing is called extra."""
+    target = f"gui/{os.getuid()}/com.apple.template"
+    station.services[target] = None
+    baseline = guest.station_baseline(station.info)
+    station.add(700, "/System/Library/template")  # ends before launchd is asked
+    provenance, processes = guest.process_provenance, guest.station_processes
+    listings = []
+
+    def worker(pid):
+        station.services[target] = pid
+        station.add(pid, "/System/Library/template")
+        station.provenance[pid] = (target, "/System/Library/LaunchAgents/template.plist")
+
+    def listing(*args):
+        listings.append(True)
+        if len(listings) == 2:
+            worker(710)  # turns up in the second listing
+        return processes(*args)
+
+    def lookup(pid, deadline=None):
+        if pid == 700:
+            del station.processes[700]
+        return provenance(pid, deadline)
+
+    monkeypatch.setattr(guest, "station_processes", listing)
+    monkeypatch.setattr(guest, "process_provenance", lookup)
+    report = guest.station_report(baseline, station.info)["processes"]
+    assert report["extra"] == [] and report["ok"] is True
+    assert [entry["pid"] for entry in report["tolerated"]] == [710]
+    assert len(listings) == 2  # the second listing's newcomer was explained: no third
+
+
+def test_a_service_registered_after_the_services_were_listed_explains_its_process(
+    station, monkeypatch
+):
+    """Spotlight registers a worker when a release deletes a build tree. One registered
+    between the report's service listing and its process listing is judged as that
+    listing judges a registration, not called extra for starting a moment later."""
+    target = f"user/{os.getuid()}/com.apple.mdworker.shared.0B000000-0100-0000-0000-000000000000"
+    baseline = guest.station_baseline(guest.station_info(1))
+    station.add(210, "/System/Library/mdworker_shared")
+    station.provenance[210] = (target, "/System/Library/LaunchAgents/mdworker.plist")
+    monkeypatch.setattr(guest, "service_details", lambda key, deadline=None: {
+        "domain": target.rsplit("/", 1)[0], "target": target,
+        "path": "/System/Library/LaunchAgents/mdworker.plist",
+        "program": "/System/Library/mdworker_shared",
+    } if key == target else None)
+    report = guest.station_report(baseline, guest.station_info(1))["processes"]
+    assert [entry["pid"] for entry in report["tolerated"]] == [210] and report["ok"] is True
+    # A definition a lease could have written explains nothing, registered when it may be.
+    monkeypatch.setattr(guest, "trusted_service_path", lambda value, xcode: False)
+    report = guest.station_report(baseline, guest.station_info(1))["processes"]
+    assert [entry["pid"] for entry in report["extra"]] == [210] and report["ok"] is False

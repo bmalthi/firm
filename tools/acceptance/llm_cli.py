@@ -8,27 +8,28 @@ Evidence holds booleans, states, and token/timing totals, never credentials or n
 
 import argparse
 import hashlib
-import json
 import os
 import secrets
-import sys
 import time
 import tomllib
 from pathlib import Path
-from types import SimpleNamespace
 
-from firm_sandbox import Config, RunSpec, Sandbox
-
-from firm_runtime import credential_mirror
+from firm_runtime.guest import credential_mirror
 from firm_runtime.hosting import LocalServer
 from firm_runtime.llm_service import LlmService
 from firm_runtime.mcp_http import build_http_app
 from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import Store
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from provider_checks.acceptance_common import PROVIDERS, selected_profile  # noqa: E402
+from firm_sandbox import Config, RunSpec, Sandbox
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance import probe
+from tools.acceptance.provider_checks.acceptance_common import (
+    PROVIDERS,
+    preflight,
+    selected_profile,
+)
+from tools.acceptance.verdict import Verdict, shut_down
 
 PROGRAM = r"""
 import os, re, runpy, subprocess, urllib.request, json
@@ -209,7 +210,7 @@ def sanitize_evidence(provider, runs, probe):
         for r in runs
         if r.get("kind") == "llm"
     ]
-    checks = {
+    probe_checks = {
         "fresh_ok": bool(probe and probe.get("fresh_ok")),
         "recalled": bool(probe and probe.get("recalled")),
         "session_present": bool(probe and probe.get("session_present")),
@@ -220,7 +221,7 @@ def sanitize_evidence(provider, runs, probe):
         "completed_runs": sum(1 for r in llm_runs if r["state"] == "summarized"),
     }
     passed = all(
-        checks[k]
+        probe_checks[k]
         for k in (
             "fresh_ok",
             "recalled",
@@ -230,41 +231,32 @@ def sanitize_evidence(provider, runs, probe):
             "cleanup_clean",
             "session_persisted",
         )
-    ) and checks["completed_runs"] >= 2
+    ) and probe_checks["completed_runs"] >= 2
     return {
         "passed": passed,
         "provider": provider,
-        "checks": checks,
+        "probe_checks": probe_checks,
         "llm_runs": llm_runs,
     }
 
 
-class ProbeProvider:
-    name = "probe"
-    model = "probe"
+class ProbeProvider(probe.ProbeProvider):
+    marker = "llm_cli"
+    failure_category = "unknown"
 
     def __init__(self, cli_provider: str, nonce: str, timeout: int):
         self.cli_provider = cli_provider
         self.nonce = nonce
         self.timeout = timeout
+        self.verdict: dict | None = None
 
-    def validate_credentials(self):
-        return None
-
-    def build_summary_spec(self, request, layout):
-        raise NotImplementedError("probe only executes roles")
-
-    def parse_summary(self, logs, exit_code):
-        raise NotImplementedError("probe only executes roles")
-
-    def parse_usage(self, logs):
-        return None
-
-    def parse_tool_calls(self, logs):
-        return {}
-
-    def parse_subscription(self, logs):
-        return None
+    def parse_result(self, logs, exit_code):
+        # The runtime hands a run's output so far to its provider on each poll while it
+        # runs, and its whole output once it exits. The check reads the probe's verdict
+        # from those same bytes: the first marker row any of them holds, kept as parsed.
+        if self.verdict is None:
+            self.verdict = next(iter(probe.probe_rows(logs, self.marker)), None)
+        return super().parse_result(logs, exit_code)
 
     def build_spec(self, request, *, layout):
         llm_url = request.mcp_url.removesuffix("/mcp") + "/llm"
@@ -291,36 +283,6 @@ class ProbeProvider:
             secret_env={"FIRM_ACTIVATION_TOKEN": "activation-token"},
         )
 
-    def parse_result(self, logs, exit_code):
-        complete = False
-        for line in logs.splitlines():
-            if not line.startswith(b"{"):
-                continue
-            try:
-                row = json.loads(line)
-            except (ValueError, UnicodeError):
-                continue
-            if isinstance(row, dict) and row.get("probe") == "llm_cli":
-                complete = True
-        return SimpleNamespace(
-            provider_session_id=None,
-            success=exit_code == 0 and complete,
-            error=None if complete else SimpleNamespace(kind="llm_cli_probe", category="unknown"),
-        )
-
-
-def _extract_probe_line(logs: bytes) -> dict | None:
-    for line in logs.splitlines():
-        if not line.startswith(b"{"):
-            continue
-        try:
-            row = json.loads(line)
-        except (ValueError, UnicodeError):
-            continue
-        if isinstance(row, dict) and row.get("probe") == "llm_cli":
-            return row
-    return None
-
 
 def main():
     parser = argument_parser()
@@ -333,30 +295,24 @@ def main():
 
     cli_provider = source["profiles"][args.profile]["provider"]
     os.umask(0o077)
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
     if box.file_server.database_identity() is not None:
         raise SystemExit(
             f"{args.root} has already served a runtime database; this check needs a firm "
             "directory whose file server is unbound (a fresh disposable firm)"
         )
+    preflight(config)
+    with Verdict(args.evidence, provider=cli_provider) as result:
+        run_check(args, config, cli_provider, box, result)
 
+
+def run_check(args, config, cli_provider, box, result):
     runtime = Runtime(Store.scratch(args.evidence / "firm.sqlite3"))
     runtime.lifecycle.initialize(
         "vm-llm-cli-live",
         "Validate host-brokered guest LLM CLI execution.",
         config,
     )
-    probe_logs: dict[str, bytearray] = {}
-    follow = box.follow
-
-    def capture_follow(run):
-        buf = probe_logs.setdefault(run.run_id, bytearray())
-        for chunk in follow(run):
-            buf.extend(chunk)
-            yield chunk
-
-    box.follow = capture_follow
     server = LocalServer(
         lambda port: build_http_app(
             runtime,
@@ -365,15 +321,14 @@ def main():
         )
     )
     nonce = secrets.token_hex(16)
-    result = {"passed": False, "provider": cli_provider}
     try:
         with server:
             box.configure_runtime(server.port)
-            probe = ProbeProvider(cli_provider, nonce, args.timeout)
+            provider = ProbeProvider(cli_provider, nonce, args.timeout)
             with SandboxDispatcher(
                 runtime,
                 box,
-                {cli_provider: probe},
+                {args.profile: provider},
                 mcp_url=f"http://127.0.0.1:{server.port}/mcp",
             ) as dispatcher:
                 dispatcher.start()
@@ -384,7 +339,7 @@ def main():
                         rows = [
                             dict(r)
                             for r in db.execute(
-                                "SELECT activation_id,state,failure_reason FROM activations"
+                                "SELECT activation_id,state FROM activations"
                             )
                         ]
                         runs = [
@@ -397,17 +352,19 @@ def main():
                     if rows and all(
                         r["state"] in {"completed", "failed", "interrupted"} for r in rows
                     ):
-                        raw = b"".join(bytes(b) for b in probe_logs.values())
-                        result = sanitize_evidence(cli_provider, runs, _extract_probe_line(raw))
+                        checked = sanitize_evidence(cli_provider, runs, provider.verdict)
                         if any(r["state"] != "completed" for r in rows):
-                            result["passed"] = False
+                            checked["passed"] = False
                         break
                     time.sleep(0.25)
+                else:
+                    raise TimeoutError("The probe's work periods did not settle")
+                passed = checked.pop("passed")
+                result.update(checked)
+                probe.drain(runtime, dispatcher)
+                assert passed, "The LLM CLI probe evidence did not pass; inspect result.json"
     finally:
-        (args.evidence / "result.json").write_text(json.dumps(result, indent=2) + "\n")
-    print(json.dumps(result, indent=2))
-    if not result["passed"]:
-        raise SystemExit(1)
+        shut_down(result, box, force=True)
 
 
 if __name__ == "__main__":

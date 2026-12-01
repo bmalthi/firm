@@ -9,23 +9,24 @@ simulator steps.
 """
 
 import base64
-import json
 import plistlib
 import shlex
 from uuid import uuid4
 
-from acceptance_common import (
+from firm_sandbox import Config, RequestRefused, Sandbox
+from firm_sandbox.errors import NEEDS_RECOVERY, STATION_BUSY
+from firm_sandbox.firm_paths import FirmDirectory
+from firm_sandbox.mac_station import VERIFY_RPC_TIMEOUT
+from tools.acceptance.mac.acceptance_common import (
     Probe,
+    Verdict,
     acceptance_parser,
     cleanup_probe,
     select_station,
     station_home,
     station_status,
     station_uid,
-    write_json,
 )
-from firm_sandbox import Config, Sandbox
-from firm_sandbox.mac_station import VERIFY_RPC_TIMEOUT
 
 ROLE = "lease-cleanup"
 CONTENDER = "lease-contender"
@@ -34,8 +35,7 @@ CONTENDER = "lease-contender"
 def main():
     parser = acceptance_parser(__doc__)
     args = parser.parse_args()
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    firm = Sandbox(Config.load(args.root / "sandbox.toml"))
+    firm = Sandbox(Config.load(FirmDirectory(args.root)))
     args.station = select_station(firm, args.station)
     if not firm.linux._running() or not firm.mac._running():
         raise SystemExit("Start a disposable firm with an enrolled Mac before this check")
@@ -43,11 +43,14 @@ def main():
     if before["held"] or before["dirty"]:
         raise SystemExit("The station must be free and clean before this check")
     probe = Probe(firm, args.evidence, args.station, role=f"{ROLE}-{args.station}")
+    with Verdict(args.evidence, leases=probe.records) as result:
+        run_check(args, firm, probe, result)
+
+
+def run_check(args, firm, probe, result):
     contender = None
-    result = {"passed": False, "leases": probe.records}
     immutable = None
     injected_dirty = False
-    failure = None
     try:
         probe.start()
         for index in range(10):
@@ -148,18 +151,15 @@ def main():
         contender.start()
         try:
             unexpected = firm.mac_acquire(contender_role, "cleanup-refused")
-        except (RuntimeError, OSError) as exc:
-            item["refused"] = {"type": type(exc).__name__, "message": str(exc)}
-            # With another station leased the refusal is busy and names a leased station,
-            # never the dirty one; otherwise it asks for recovery.
+        except RequestRefused as exc:
+            item["refused"] = {"code": exc.code, "message": str(exc)}
+            # With another station leased the refusal is busy, from a leased station: the
+            # dirty one holds no lease to be busy with. Otherwise it asks for recovery.
             another_busy = (
-                len(firm.mac.stations) > 1
-                and "already leased" in str(exc)
-                and f"Mac station {args.station} " not in str(exc)
+                exc.code == STATION_BUSY and len(firm.mac.stations) > 1
+                and not station_status(firm, args.station)["held"]
             )
-            assert "verified release or owner recovery" in str(exc) or another_busy, (
-                item["refused"]
-            )
+            assert exc.code == NEEDS_RECOVERY or another_busy, item["refused"]
         else:
             # A firm with another free station serves the contender there; the dirty
             # station itself must never grant a lease.
@@ -175,42 +175,27 @@ def main():
         probe.acquire("after-recovery")
         probe.command("printf lease-probe-after-recovery")
         probe.release()
-        result["passed"] = True
-    except BaseException as exc:
-        failure = exc
-        result["error"] = {"type": type(exc).__name__, "message": str(exc)}
     finally:
-        cleanup_errors = []
         if immutable is not None:
-            try:
-                probe.remove_immutable(immutable)
-            except Exception as exc:
-                cleanup_errors.append(str(exc))
+            result.cleanup("remove immutable agent", probe.remove_immutable, immutable)
         if probe.lease is not None:
-            try:
-                result["final_release"] = firm.mac_release(probe.lease["lease_id"])
-            except Exception as exc:
-                cleanup_errors.append(str(exc))
-        if injected_dirty and station_status(firm, args.station)["dirty"]:
-            try:
-                result["final_recovery"] = firm.mac_station(args.station).recover(
-                    confirm_cleanup=True
-                )
-                if not result["final_recovery"]["clean"]:
-                    cleanup_errors.append("The station remains dirty after owner cleanup")
-            except Exception as exc:
-                cleanup_errors.append(str(exc))
-        cleanup_errors += cleanup_probe(firm, probe, "holder.log")
-        cleanup_errors += cleanup_probe(firm, contender)
-        if cleanup_errors:
-            result["passed"] = False
-            result["cleanup_errors"] = cleanup_errors
-        write_json(args.evidence / "result.json", result)
-    print(json.dumps({"passed": result["passed"], "evidence": str(args.evidence)}))
-    if failure is not None:
-        raise failure
-    if not result["passed"]:
-        raise SystemExit("Acceptance cleanup failed; inspect result.json")
+            result.cleanup("final release", final_release, firm, probe, result)
+        if injected_dirty:
+            result.cleanup("final recovery", final_recovery, firm, args.station, result)
+        cleanup_probe(result, firm, probe, "holder.log")
+        cleanup_probe(result, firm, contender)
+
+
+def final_release(firm, probe, result):
+    result["final_release"] = firm.mac_release(probe.lease["lease_id"])
+
+
+def final_recovery(firm, station, result):
+    """Recover the station the check dirtied on purpose, if it is still dirty."""
+    if station_status(firm, station)["dirty"]:
+        result["final_recovery"] = firm.mac_station(station).recover(confirm_cleanup=True)
+        if not result["final_recovery"]["clean"]:
+            raise RuntimeError("The station remains dirty after owner cleanup")
 
 
 if __name__ == "__main__":

@@ -13,7 +13,6 @@ loopback ports and Homebrew are shared.
 from __future__ import annotations
 
 import base64
-import fcntl
 import json
 import os
 import re
@@ -31,9 +30,30 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from .guest_control import lifecycle, private_directory, read_record, save
-from .mac_vm import PYTHON
-from .models import firm_identifier, identifier, role_address
+from .errors import (
+    DISK_FULL,
+    HOST_FAILURES,
+    LEASE_NOT_HELD,
+    NEEDS_RECOVERY,
+    NOT_ENROLLED,
+    SESSION_NOT_READY,
+    STATION_BUSY,
+    Attempts,
+    HelperNotReady,
+    RequestRefused,
+    SandboxError,
+    SandboxUnavailable,
+    failing_as_unavailable,
+)
+from .firm_paths import firm_identifier
+from .guest_control import lifecycle, read_record, save
+from .guest_results import HELPER as HELPER_RESULTS
+from .guest_results import checked
+from .host_paths import private_directory
+from .locking import LockBusy, hold
+from .mac_vm import PYTHON, RELAY_MASTER
+from .models import identifier, role_address
+from .strict_json import flag, json_value, mapping, text
 
 MAX_REQUEST = 64 * 1024
 MAX_RESPONSE = 16 * 1024 * 1024
@@ -68,7 +88,9 @@ VERIFY_RPC_TIMEOUT = 285
 RECLAIM_RPC_TIMEOUT = 110
 SESSION_ENSURE_RPC_TIMEOUT = 90
 SESSION_RESET_RPC_TIMEOUT = 210
-MOUNT_RPC_TIMEOUT = 165
+# Mount: 20 s locks + 15 s unmount + 5 s directories + two 120 s mount attempts with
+# their 10 s and 5 s checks = 295 s; 320 s allows 25 s transport.
+MOUNT_RPC_TIMEOUT = 320
 # Refuse a lease on a clean station below this much free: enough that macOS and one
 # build do not fail on a full disk, not a margin for everything a role might do.
 DISK_FLOOR_BYTES = 5 * 1024**3
@@ -79,56 +101,25 @@ LEASE_SSH_HOST = "127.0.0.1"
 _STATION_LIMIT = 8
 LEASE_ID = re.compile(r"[0-9a-f]{32}")
 _HELD_STATION_LOCKS = ContextVar("held_mac_station_locks", default=frozenset())
-OPERATIONS = frozenset(
-    {
-        "status",
-        "bind_lease",
-        "list_apps",
-        "list_windows",
-        "inspect_ax",
-        "launch_app",
-        "action",
-        "focus",
-        "type_text",
-        "press_key",
-        "capture_window",
-        "release",
-        "click",
-        "drag",
-        "scroll",
-        "tap_sequence",
-    }
-)
+# What the station helper serves: one shape per operation, applied as its reply enters.
+OPERATIONS = frozenset(HELPER_RESULTS)
 RECOVERY_OPERATIONS = frozenset({"status", "list_apps", "release"})
 
 
-class StationBusy(OSError):
-    """A lease or an owner operation holds the station lock."""
+def station_busy(station):
+    """The refusal of a station a lease or an owner operation holds."""
+    return RequestRefused(f"Mac station {station} is already leased", code=STATION_BUSY)
 
 
-class StationNeedsRecovery(RuntimeError):
-    """An earlier lease left its record or dirty marker; release or recovery must verify it."""
+class StationDiskFull(RequestRefused):
+    """A clean station's free space, after reclaiming, is still below the admission floor.
 
-
-class StationNotEnrolled(RuntimeError):
-    """The Mac has no station account yet; enrollment must create it before a lease."""
-
-
-class StationSessionNotReady(RuntimeError):
-    """A station account exists, but its desktop session is not ready for a lease."""
-
-    def __init__(self, result):
-        station = result.get("station", "unknown")
-        failure = result.get("failure", "session_not_ready")
-        super().__init__(f"Mac station {station} session is not ready: {failure}")
-        self.result = result
-
-
-class StationDiskFull(RuntimeError):
-    """A clean station's free space, after reclaiming, is still below the admission floor."""
+    Coded ``DISK_FULL`` as every station refusal is coded; this one also carries what
+    was measured, which the sandbox and the runtime record.
+    """
 
     def __init__(self, message, *, station, disk, disk_reclaimed, reclaim=None):
-        super().__init__(message)
+        super().__init__(message, code=DISK_FULL)
         self.station = station
         self.disk = disk
         self.disk_reclaimed = disk_reclaimed
@@ -142,8 +133,8 @@ class StationDiskFull(RuntimeError):
         }
 
 
-class HelperNotReady(OSError):
-    """The helper answered, but its desktop session cannot serve a lease."""
+class RelayNotConnected(HelperNotReady):
+    """The relay ended before reaching the helper, so it may simply be opened again."""
 
 
 @dataclass(frozen=True)
@@ -198,7 +189,10 @@ def lease_ssh_port(station):
 def generate_key_pair():
     """A fresh ed25519 pair; the private half exists only in an owner-only scratch."""
     keygen = shutil.which("ssh-keygen") or "/usr/bin/ssh-keygen"
-    with tempfile.TemporaryDirectory(prefix="firm-mac-key-") as directory:
+    with (
+        failing_as_unavailable("The Mac lease's key pair was not generated"),
+        tempfile.TemporaryDirectory(prefix="firm-mac-key-") as directory,
+    ):
         os.chmod(directory, 0o700)
         path = Path(directory) / "key"
         subprocess.run(
@@ -213,28 +207,14 @@ def generate_key_pair():
 def station_lock(locks, station):
     """Take one station's lock in ``locks``, the firm's lock directory, without waiting.
 
-    Closing the returned descriptor releases it. A lease holds it from acquire to
+    Releasing the returned ``HeldLock`` lets it go. A lease holds it from acquire to
     verified release. Enrollment, sealing, recovery, helper status and replacement
     hold it too, so none meets a lease.
     """
-    private_directory(locks)
-    descriptor = os.open(
-        Path(locks) / f"mac-station-{station_number(station)}",
-        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
-        0o600,
-    )
     try:
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError("Unsafe Mac station lock")
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise StationBusy(f"Mac station {station} is already leased") from exc
-        return descriptor
-    except BaseException:
-        os.close(descriptor)
-        raise
+        return hold(locks, f"mac-station-{station_number(station)}", timeout=0)
+    except LockBusy:
+        raise station_busy(station) from None
 
 
 @contextmanager
@@ -251,7 +231,8 @@ def station_locks(locks, stations, *, skip_busy=False):
     another holder's station alone. A passed-over station is not recorded as held, so
     anything inside that touches it takes its ordinary guard and refuses there.
     """
-    path = Path(locks).absolute()
+    # Resolved, so a firm reached through a link and directly holds one key per lock.
+    path = Path(locks).resolve()
     numbers = tuple(sorted({station_number(station) for station in stations}))
     held = _HELD_STATION_LOCKS.get()
     acquired, busy = [], []
@@ -261,8 +242,8 @@ def station_locks(locks, stations, *, skip_busy=False):
                 continue
             try:
                 acquired.append(station_lock(path, station))
-            except StationBusy:
-                if not skip_busy:
+            except RequestRefused as exc:
+                if not skip_busy or exc.code != STATION_BUSY:
                     raise
                 busy.append(station)
         keys = {(str(path), station) for station in numbers if station not in busy}
@@ -272,8 +253,8 @@ def station_locks(locks, stations, *, skip_busy=False):
         finally:
             _HELD_STATION_LOCKS.reset(token)
     finally:
-        for descriptor in reversed(acquired):
-            os.close(descriptor)
+        for lock in reversed(acquired):
+            lock.release()
 
 
 def _verified_dirty_marker(path):
@@ -289,7 +270,7 @@ def _verified_dirty_marker(path):
         or info.st_size != len(DIRTY_MARKER_CONTENT)
         or path.read_bytes() != DIRTY_MARKER_CONTENT
     ):
-        raise ValueError("Unsafe Mac dirty marker")
+        raise RequestRefused(f"Unsafe Mac dirty marker: {path}")
     return True
 
 
@@ -319,16 +300,14 @@ def _remove(path):
 def _disk_reading(vm):
     """The Mac's data-volume free/total bytes via ``sample``; evidence only.
 
-    A failed sample, one missing a field, or one shaped as something other than a
-    reply mapping, all yield None values. This never raises, never waits past its
-    own short timeout, and must never dirty the acquire or release it rides along
+    A failed sample, one missing a field, or one off its shape (``SandboxUnavailable``
+    as it enters), all yield None values. A failure never raises, this never waits past
+    its own short timeout, and it must never dirty the acquire or release it rides along
     with.
     """
     try:
         sample = vm._rpc("sample", timeout=DISK_SAMPLE_TIMEOUT)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        sample = {}
-    if not isinstance(sample, dict):
+    except (SandboxError, *HOST_FAILURES):
         sample = {}
     used, total = sample.get("disk_used_bytes"), sample.get("disk_total_bytes")
     return {
@@ -347,6 +326,25 @@ def _reclaimed_bytes(reclaim):
     if not isinstance(reclaim, dict) or not isinstance(reclaim.get("categories"), dict):
         return None
     return sum(category.get("bytes", 0) for category in reclaim["categories"].values())
+
+
+def _with_earlier_pass(earlier, reclaim):
+    """A release's `station-reclaim` reply, counting in what its earlier pass removed.
+
+    A release that sweeps twice reclaims twice, and the second pass finds only what the
+    first left: alone, its reply says a release that emptied the scratch removed nothing.
+    What a pass skipped is what it left behind, so the later pass's skips stand alone.
+    """
+    if not all(isinstance(reply, dict) and isinstance(reply.get("categories"), dict)
+               for reply in (earlier, reclaim)):
+        return reclaim
+    return {**reclaim, "categories": {
+        name: {**counts, **{
+            key: counts.get(key, 0) + earlier["categories"].get(name, {}).get(key, 0)
+            for key in ("count", "bytes")
+        }}
+        for name, counts in reclaim["categories"].items()
+    }}
 
 
 def _reclaim_evidence(reclaim):
@@ -417,13 +415,245 @@ def _drive_mounted(unmount, reclaim):
     return None if unmount is None else unmount["mounted"]
 
 
-class MacStation:
-    """The lease over one station account; a file lock excludes another host process.
+def _no_further_step(lease, disk, disk_reclaimed):
+    return lease, disk, disk_reclaimed
 
-    The station lock is taken at the start of ``acquire`` and held through use and
-    verified ``release``. Relay connections open and close under it. A lease record
-    under ``<root>/leases`` and the host dirty marker outlive a runtime crash and
-    block the next acquire until release or recovery verifies the four checks.
+
+class StationLease:
+    """One lease on one station, from taking the station lock to letting it go.
+
+    The lease owns the lock for its whole life, so nothing else, in this process or
+    another, ever meets it half made or half released. ``acquire`` runs every step of
+    the grant in order, the caller's own ``grant`` step last, and each step that leaves
+    something to undo registers that undo as soon as it succeeds. A failure at any step
+    runs every registered undo in reverse while the lock is still held, then is raised
+    as it was: an undo that fails is noted on it, never raised in its place; a defect in
+    one is raised as itself once every undo has run, that failure its context.
+
+    The lease record and the dirty marker are the lease's durable undo. Once written,
+    they come off only through ``clear``, after a verified release, so a crash leaves
+    them to block the next acquire until a release, the owner's recovery or a session
+    reset verifies the station. Everything a later step grants (the drive, the key, the
+    sandbox's tunnel and key file, whatever the holder started) is what that release
+    checks and clears, so those steps register nothing of their own.
+    """
+
+    def __init__(self, station, lease_id):
+        self.station = station
+        self.lease_id = lease_identifier(lease_id)
+        self.path = station._record_path(lease_id)
+        self.record = None
+        self._lock = None
+        self._undo = []
+        # Serializes this lease's acquire and release in this process: a release asked
+        # for while the grant's last step finishes waits for its outcome.
+        self._mutex = threading.Lock()
+
+    @classmethod
+    @contextmanager
+    def recorded(cls, station, lease_id=None):
+        """Under the station lock, the lease a record on the station names; None if none.
+
+        How a lease that another process, or a crashed one, granted is cleared: by
+        ``lease_id`` for its release, or without one the station's record (an acquire
+        refuses while any exists, so there is one) for the owner's recovery and
+        session reset. The lock is taken through ``station_locks``, so a whole-machine
+        operation that already holds the station clears it under its own hold.
+        """
+        if lease_id is not None and not station._record_path(lease_id).is_file():
+            yield None
+            return
+        with station_locks(station.firm_locks, (station.station,)):
+            # Read under the lock: what is cleared is what the lock's holder left, not
+            # a record a release in another process removed after it was seen.
+            records = (
+                station._records() if lease_id is None else [station._record_path(lease_id)]
+            )
+            records = [path for path in records if path.is_file()]
+            if not records:
+                yield None
+                return
+            lease = cls(station, records[-1].stem)
+            lease.record = read_record(lease.path)
+            yield lease
+
+    def acquire(self, role_id, drive, public_key, *, address, activation_id, grant):
+        """Lock, admit, record and mark, mount the drive, install the key, then ``grant``.
+
+        A clean station reclaims and measures its free space before anything is written,
+        so a refusal below the admission floor leaves no marker or record: it granted
+        nothing, so nothing needs recovery. ``grant(lease, disk, disk_reclaimed)`` is the
+        caller's last step, run under the lock; what it returns is returned. A host
+        failure in the station's own steps is ``SandboxUnavailable``; ``grant``'s own
+        failure is raised as it is.
+        """
+        station = self.station
+        failed = f"The Mac station {station.station} lease was not granted"
+        with self._mutex:
+            with failing_as_unavailable(failed):
+                self._lock = station_lock(station.firm_locks, station.station)
+            station._lease = self
+            self._undo.append(("the station lock", self._let_go))
+            try:
+                with failing_as_unavailable(failed):
+                    lease, disk, disk_reclaimed = self._grant(
+                        role_id, drive, public_key, address=address,
+                        activation_id=activation_id,
+                    )
+                result = grant(lease, disk, disk_reclaimed)
+            except BaseException as exc:
+                self._unwind(exc)
+                raise
+            # Held from here until release: the lock is let go there, not undone.
+            self._undo.clear()
+            return result
+
+    def _grant(self, role_id, drive, public_key, *, address, activation_id):
+        station, rpc = self.station, self.station._station_rpc
+        if os.path.lexists(station.root / DIRTY_MARKER) or station._records():
+            raise RequestRefused(
+                "The Mac station needs a verified release or owner recovery before a new lease",
+                code=NEEDS_RECOVERY,
+            )
+        if rpc("station-account")["present"] is not True:
+            raise RequestRefused(
+                "The Mac has no station account; run mac-prepare in an enrollment firm "
+                "or name an enrolled image",
+                code=NOT_ENROLLED,
+            )
+        # The lease's work reads certificates and deadlines against this clock.
+        station.vm.step_clock()
+        session = station._prepare_session()
+        if session.get("ready") is not True:
+            raise RequestRefused(
+                f"Mac station {station.station} session is not ready: "
+                f"{session.get('failure', 'session_not_ready')}",
+                code=SESSION_NOT_READY,
+            )
+        try:
+            reclaim = rpc("station-reclaim", timeout=RECLAIM_RPC_TIMEOUT)
+        except (SandboxError, *HOST_FAILURES):
+            # Best effort: a station that cannot reclaim may still measure enough free
+            # space to admit the lease, so its own reading still decides.
+            reclaim = None
+        # A lost reply leaves nothing unverified here: the station was clean, no lease
+        # exists, and the guest bounds the reclaim and reaps it under its one lock. The
+        # baseline takes that lock, so it returns only once the reclaim is over, and the
+        # free space read after it is never a reading mid-reclaim.
+        baseline = rpc("station-baseline")
+        disk = _disk_reading(station.vm)
+        disk_reclaimed = _reclaimed_bytes(reclaim)
+        if disk["free_bytes"] is not None and disk["free_bytes"] < DISK_FLOOR_BYTES:
+            raise StationDiskFull(
+                f"Mac station {station.station} has {disk['free_bytes']} bytes free after "
+                f"reclaiming, below the {DISK_FLOOR_BYTES} byte admission floor",
+                station=station.station, disk=disk, disk_reclaimed=disk_reclaimed,
+                reclaim=_reclaim_evidence(reclaim),
+            )
+        private_directory(station.root / "leases")
+        self.record = {
+            "lease_id": self.lease_id,
+            "role_id": role_id,
+            "activation_id": activation_id,
+            "address": address,
+            "acquired_at": time.time(),
+            "baseline": baseline,
+            "steps": [],
+            "disk": {"acquired": disk},
+            "disk_reclaimed": disk_reclaimed,
+            "reclaim": _reclaim_evidence(reclaim),
+        }
+        save(self.path, self.record)
+        self._undo.append(("the lease record", self._undo_record))
+        _write_marker(station.root / DIRTY_MARKER)
+        mount = rpc("station-mount", drive=drive.request(), timeout=MOUNT_RPC_TIMEOUT)
+        if mount.get("point") != station.drive:
+            # Not a mount this lease can use: the guest's reply is not the one asked for.
+            raise SandboxUnavailable("Guest mounted the station drive at an unexpected path")
+        self._step("drive_mounted")
+        rpc("station-key-install", public_key=public_key)
+        self._step("key_installed")
+        lease = Lease(
+            self.lease_id,
+            station.station,
+            LEASE_SSH_HOST,
+            lease_ssh_port(station.station),
+            station.user,
+            station.drive,
+            f"{station.drive}/org/{address}/work",
+            mount["scratch"],
+        )
+        return lease, disk, disk_reclaimed
+
+    def _step(self, name):
+        self.record["steps"].append(name)
+        save(self.path, self.record)
+
+    def _unwind(self, error):
+        undone = Attempts("The failed acquire was not wholly undone")
+        while self._undo:
+            name, undo = self._undo.pop()
+            with undone.step(f"Undoing {name}"):
+                undo()
+        undone.finish(after=error)
+
+    def _undo_record(self):
+        """The verified release of a lease that was never granted; unclean keeps it dirty."""
+        if not self.clear(self.station._cleanup)["clean"]:
+            raise RequestRefused(
+                "its release was not verified clean, so the station keeps the lease record "
+                "and dirty marker for a release or owner recovery",
+                code=NEEDS_RECOVERY,
+            )
+
+    def clear(self, verify):
+        """The one way the record and dirty marker come off: ``verify(record)`` says clean.
+
+        The caller holds the station lock. ``verify`` checks the station against the
+        record's baseline and returns its result; clean, the marker and then the record
+        are removed, so a crash between them still leaves the record to block the next
+        acquire. Otherwise both stay and the record keeps the result for the owner. An
+        unsafe marker is refused before anything is checked.
+        """
+        marker = self.station.root / DIRTY_MARKER
+        _verified_dirty_marker(marker)
+        result = verify(self.record)
+        if result["clean"]:
+            _remove(marker)
+            _remove(self.path)
+        else:
+            save(self.path, {**self.record, "cleanup": result})
+        return result
+
+    def release(self):
+        """Verified cleanup of this lease, then the lock is let go, clean or not."""
+        with self._mutex:
+            if self._lock is None:
+                # Unwound by its own failed acquire, or released already.
+                return {"status": "ok", "lease_id": self.lease_id, "gone": True}
+            try:
+                return self.clear(self.station._cleanup)
+            finally:
+                self._let_go()
+
+    def _let_go(self):
+        """Close the station lock; the record and marker, if any, stay as they are."""
+        lock, self._lock = self._lock, None
+        if self.station._lease is self:
+            self.station._lease = None
+        if lock is not None:
+            lock.release()
+
+    abandon = _let_go
+
+
+class MacStation:
+    """The station account and its guest operations; its one lease is a ``StationLease``.
+
+    A lease holds the station lock from acquire through use to verified release.
+    Relay connections open and close under it. A lease record under ``<root>/leases``
+    and the host dirty marker outlive a runtime crash and block the next acquire until
+    release or recovery verifies the four checks.
 
     ``revoke(lease_id)`` is the sandbox's part of access revocation: it closes the
     lease's tunnel and returns what it verified, folded into ``access_revoked``.
@@ -435,11 +665,11 @@ class MacStation:
         self.vm = vm
         self.station = station_number(station)
         self.revoke = revoke
-        self.root = Path(vm.root).absolute() / "stations" / str(self.station)
+        self.root = Path(vm.root).resolve() / "stations" / str(self.station)
         self.firm_locks = vm.firm_locks
         self.firm_id = firm_identifier(vm.settings.firm_id)
         self.relay_seconds = relay_seconds
-        self._held = None
+        self._lease = None  # the StationLease this process holds, from its lock on
 
     @property
     def user(self):
@@ -481,29 +711,41 @@ class MacStation:
         }
 
     def holds(self, lease_id):
-        """Whether this station's records name the lease; how a fresh Sandbox routes it."""
-        return self._record_path(lease_id).is_file()
+        """Whether this process holds the lease here or a record here names it.
+
+        How the sandbox routes a release, in this process or in one started after a crash.
+        """
+        lease = self._lease
+        return (lease is not None and lease.lease_id == lease_id) or (
+            self._record_path(lease_id).is_file()
+        )
 
     def enrolled(self):
         """Whether the Mac image records a sealed station enrollment."""
         return self.station in self.vm.stations and self.vm.enrolled()
 
     def status(self):
-        held = self._held
+        lease = self._lease
         records = self._records()
-        if held is not None:
-            record = held["record"]
-        else:
-            record = read_record(records[-1]) if records else None
+        record = None
+        if lease is not None:
+            record = lease.record
+        elif records:
+            # Read without the station lock, which another process's lease may hold: a
+            # record its release removed after the listing is simply gone.
+            try:
+                record = read_record(records[-1])
+            except FileNotFoundError:
+                records = self._records()
         return {
             "configured": True,
             "station": self.station,
             "enrolled": self.enrolled(),
-            "held": held is not None,
+            "held": lease is not None,
             "lease_id": record["lease_id"] if record else None,
             "holder": record["role_id"] if record else None,
             "since": record["acquired_at"] if record else None,
-            "dirty": held is None
+            "dirty": lease is None
             and (bool(records) or os.path.lexists(self.root / DIRTY_MARKER)),
         }
 
@@ -520,16 +762,16 @@ class MacStation:
     # ---- lease ----------------------------------------------------------------
 
     @lifecycle()
-    def acquire(self, lease_id, role_id, drive, public_key, *, address, activation_id=None):
-        """Reclaim, baseline and measure, dirty marker, drive mount, key install.
+    def acquire(self, lease_id, role_id, drive, public_key, *, address, activation_id=None,
+                grant=None):
+        """Lease this station: a ``StationLease`` runs every step and owns the lock.
 
-        A clean station reclaims and measures its free space before anything else is
-        touched, so a refusal below the admission floor leaves no marker or record: it
-        granted nothing, so nothing needs recovery. Returns the ``Lease``, a best-effort
-        disk reading and what the reclaim removed, never a ``Lease`` field so neither
-        can leak into what a role's endpoint carries by accident.
+        ``grant(lease, disk, disk_reclaimed)`` is the caller's last step, run under the
+        station lock, and a failure in it unwinds the lease like any other step; what it
+        returns is returned. Without one this returns the ``Lease``, a best-effort disk
+        reading and what the reclaim removed, never ``Lease`` fields so neither can leak
+        into what a role's endpoint carries by accident.
         """
-        lease_identifier(lease_id)
         identifier(role_id)
         role_address(address)
         if (
@@ -539,111 +781,41 @@ class MacStation:
             or len(public_key) > 1024
         ):
             raise ValueError("Expected one ed25519 public key line")
-        if self._held is not None:
-            raise StationBusy(f"Mac station {self.station} is already leased")
-        descriptor = station_lock(self.firm_locks, self.station)
-        try:
-            if os.path.lexists(self.root / DIRTY_MARKER) or self._records():
-                raise StationNeedsRecovery(
-                    "The Mac station needs a verified release or owner recovery before "
-                    "a new lease"
-                )
-            if self._station_rpc("station-account")["present"] is not True:
-                raise StationNotEnrolled(
-                    "The Mac has no station account; run mac-prepare in an enrollment firm "
-                    "or name an enrolled image"
-                )
-            session = self._prepare_session()
-            if session.get("ready") is not True:
-                raise StationSessionNotReady(session)
-            try:
-                reclaim = self._station_rpc("station-reclaim", timeout=RECLAIM_RPC_TIMEOUT)
-            except (OSError, ValueError, RuntimeError, TimeoutError):
-                # Best effort: a station that cannot reclaim may still measure enough
-                # free space to admit the lease, so its own reading still decides.
-                reclaim = None
-            # A lost reply leaves nothing unverified here: the station was clean, no lease
-            # exists, and the guest bounds the reclaim and reaps it under its one lock.
-            # The baseline takes that lock, so it returns only once the reclaim is over,
-            # and the free space read after it is never a reading mid-reclaim.
-            baseline = self._station_rpc("station-baseline")
-            disk = _disk_reading(self.vm)
-            disk_reclaimed = _reclaimed_bytes(reclaim)
-            if disk["free_bytes"] is not None and disk["free_bytes"] < DISK_FLOOR_BYTES:
-                raise StationDiskFull(
-                    f"Mac station {self.station} has {disk['free_bytes']} bytes free after "
-                    f"reclaiming, below the {DISK_FLOOR_BYTES} byte admission floor",
-                    station=self.station, disk=disk, disk_reclaimed=disk_reclaimed,
-                    reclaim=_reclaim_evidence(reclaim),
-                )
-            private_directory(self.root / "leases")
-            record = {
-                "lease_id": lease_id,
-                "role_id": role_id,
-                "activation_id": activation_id,
-                "address": address,
-                "acquired_at": time.time(),
-                "baseline": baseline,
-                "steps": [],
-                "disk": {"acquired": disk},
-                "disk_reclaimed": disk_reclaimed,
-                "reclaim": _reclaim_evidence(reclaim),
-            }
-            path = self._record_path(lease_id)
-            save(path, record)
-            _write_marker(self.root / DIRTY_MARKER)
-            mount = self._station_rpc(
-                "station-mount", drive=drive.request(), timeout=MOUNT_RPC_TIMEOUT
-            )
-            if mount.get("point") != self.drive:
-                raise ValueError("Guest mounted the station drive at an unexpected path")
-            record["steps"].append("drive_mounted")
-            save(path, record)
-            self._station_rpc("station-key-install", public_key=public_key)
-            record["steps"].append("key_installed")
-            save(path, record)
-        except BaseException:
-            # The record and marker stay; they block the next acquire. A refusal
-            # before either exists, such as StationDiskFull, leaves nothing to block.
-            os.close(descriptor)
-            raise
-        self._held = {"lease_id": lease_id, "record": record, "lock": descriptor}
-        return Lease(
-            lease_id,
-            self.station,
-            LEASE_SSH_HOST,
-            lease_ssh_port(self.station),
-            self.user,
-            self.drive,
-            f"{self.drive}/org/{address}/work",
-            mount["scratch"],
-        ), disk, disk_reclaimed
+        lease = StationLease(self, lease_id)
+        if self._lease is not None:
+            raise station_busy(self.station)
+        return lease.acquire(
+            role_id, drive, public_key, address=address, activation_id=activation_id,
+            grant=grant or _no_further_step,
+        )
+
+    def abandon(self):
+        """Let go of this process's hold on a lease its Mac was powered off under.
+
+        Only ``Sandbox.up`` calls this, holding the lifecycle lock exclusively, once the
+        Mac is known stopped. The record and dirty marker stay, so the lease is released
+        from its record as a new host would release it.
+        """
+        if self._lease is not None:
+            self._lease.abandon()
 
     @lifecycle()
     def release(self, lease_id):
-        """Verified cleanup of exactly this lease; an unknown ID reports the lease gone."""
-        path = self._record_path(lease_id)
-        held = self._held if self._held and self._held["lease_id"] == lease_id else None
-        if held is None:
-            if not path.is_file():
-                return {"status": "ok", "lease_id": lease_id, "gone": True}
-            descriptor = station_lock(self.firm_locks, self.station)
-        else:
-            descriptor = held["lock"]
-        try:
-            record = read_record(path)
-            result = self._cleanup(record)
-            if result["clean"]:
-                _remove(self.root / DIRTY_MARKER)
-                _remove(path)
-            else:
-                record["cleanup"] = result
-                save(path, record)
-            return result
-        finally:
-            if held is not None:
-                self._held = None
-            os.close(descriptor)
+        """Verified cleanup of exactly this lease; an unknown ID reports the lease gone.
+
+        A host failure on the way (the station's own records, marker or lock) is
+        ``SandboxUnavailable``: the release did not finish, and the station keeps
+        whatever it had not yet cleared.
+        """
+        lease_identifier(lease_id)
+        with failing_as_unavailable(f"The Mac station {self.station} release did not finish"):
+            lease = self._lease
+            if lease is not None and lease.lease_id == lease_id:
+                return lease.release()
+            with StationLease.recorded(self, lease_id) as lease:
+                if lease is None:
+                    return {"status": "ok", "lease_id": lease_id, "gone": True}
+                return lease.clear(self._cleanup)
 
     def _cleanup(self, record, *, revoked=None):
         errors = []
@@ -651,7 +823,7 @@ class MacStation:
         def step(name, action):
             try:
                 return action()
-            except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+            except (SandboxError, *HOST_FAILURES) as exc:
                 errors.append(f"{name}: {exc}")
                 return None
 
@@ -668,7 +840,7 @@ class MacStation:
         # One retry: work that appears while the drive and desktop are checked is worth
         # a second sweep, and a station that keeps producing it is the owner's to see.
         deadline = time.monotonic() + 75 + 360
-        retry, sweeps = {}, []
+        retry, sweeps, reclaim = {}, [], None
         sweep_acknowledged = True
         while True:
             sweep = step(
@@ -696,9 +868,15 @@ class MacStation:
             drive = step("drive", lambda: rpc("station-unmount"))
             # After the unmount, which the guest's own reclaim also requires: it refuses
             # while the drive is still mounted rather than touch it.
-            reclaim = step("reclaim", lambda: rpc("station-reclaim", timeout=RECLAIM_RPC_TIMEOUT))
+            reclaim = _with_earlier_pass(
+                reclaim,
+                step("reclaim", lambda: rpc("station-reclaim", timeout=RECLAIM_RPC_TIMEOUT)),
+            )
             desktop = step("desktop", lambda: self._preflight(record))
-            # The same current-state assessment finishes ordinary release and reset.
+            # The same current-state assessment finishes ordinary release and reset. It
+            # reads the drive after the reclaim, so a reclaim's refusal of a mounted drive
+            # is older evidence, kept in ``reclaim``; recovery's reclaim comes after its
+            # verify, so there the refusal is the newest reading (``_drive_mounted``).
             # Earlier observations remain in sweep/errors; only missing mutation completion
             # acknowledgements survive a later clean read as a cleanliness prerequisite.
             verify = self._verify(record)
@@ -800,7 +978,7 @@ class MacStation:
             return self._station_rpc(
                 "station-verify", baseline=record["baseline"], timeout=VERIFY_RPC_TIMEOUT,
             )
-        except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+        except (SandboxError, *HOST_FAILURES) as exc:
             error = str(exc)
             return {
                 "ok": False, "key_present": None, "sessions": None, "drive_mounted": None,
@@ -861,65 +1039,75 @@ class MacStation:
         last lease record, lets the helper verify and clear its own ledger, terminates
         nothing on the station, reclaims once the four checks hold (never before: a
         station not yet verified stopped is not touched), and clears the marker only
-        when every check holds and the reclaim itself was confirmed.
+        when every check holds and the reclaim itself was confirmed. A lease that was
+        never released still has its key installed, which only a release's cleanup
+        removes, so its recovery is never clean: the result says to reset the session,
+        which gives a retained lease that cleanup. The reclaim runs after the verify, so
+        its refusal of a mounted drive is the newest reading of the drive and decides
+        ``drive_detached``.
         """
         if confirm_cleanup is not True:
             raise ValueError(
                 "Mac recovery requires the owner to confirm station cleanup and inspection"
             )
         if not self.vm.network.ready() or not self.vm._running():
-            raise RuntimeError("Start the isolated VM before recovering its Mac station")
-        marker = self.root / DIRTY_MARKER
-        records = self._records()
-        if not _verified_dirty_marker(marker) and not records:
-            return {"status": "ok", "clean": True, "recovered": False}
-        descriptor = station_lock(self.firm_locks, self.station)
-        try:
-            if not records:
+            raise RequestRefused("Start the isolated VM before recovering its Mac station")
+        with StationLease.recorded(self) as lease:
+            if lease is None:
+                if not _verified_dirty_marker(self.root / DIRTY_MARKER):
+                    return {"status": "ok", "clean": True, "recovered": False}
                 return {
                     "status": "ok",
                     "clean": False,
                     "recovered": False,
                     "message": "No lease record to verify against; replace the firm",
                 }
-            record = read_record(records[-1])
-            verify = self._verify(record)
+            result = lease.clear(self._inspect)
+            if result["checks"]["access_revoked"]["key_present"] is True:
+                # Recovery removes nothing; only a release's cleanup removes the key.
+                result = {**result, "message": (
+                    "The lease's key is still installed: the lease was never released. "
+                    f"Run mac-session-reset --station {self.station}, which releases it, "
+                    "then recover if the station is still dirty"
+                )}
+            return {"status": "ok", "recovered": result["clean"], **result}
+
+    def _inspect(self, record):
+        """Recovery's check of the station against ``record``; it terminates nothing.
+
+        The helper verifies and clears its own ledger, and the station reclaims only once
+        the four checks hold, so a station not yet verified stopped is never touched.
+        Clean needs every check and the reclaim itself confirmed.
+        """
+        verify = self._verify(record)
+        try:
+            desktop = self._preflight(record)
+        except (SandboxError, *HOST_FAILURES) as exc:
+            desktop = {"ready": False, "clean": False, "apps": None, "error": str(exc)}
+        checks = self._checks(
+            key_present=verify["key_present"],
+            sessions=verify["sessions"],
+            sweep=verify,
+            mounted=verify["drive_mounted"],
+            desktop=desktop,
+            revoked=self.revoke(record["lease_id"]),
+        )
+        reclaim = None
+        if all(check["ok"] for check in checks.values()):
             try:
-                desktop = self._preflight(record)
-            except (OSError, ValueError, RuntimeError) as exc:
-                desktop = {"ready": False, "clean": False, "apps": None, "error": str(exc)}
-            checks = self._checks(
-                key_present=verify["key_present"],
-                sessions=verify["sessions"],
-                sweep=verify,
-                mounted=verify["drive_mounted"],
-                desktop=desktop,
-                revoked=self.revoke(record["lease_id"]),
-            )
-            verified = all(check["ok"] for check in checks.values())
-            reclaim = None
-            if verified:
-                try:
-                    reclaim = self._station_rpc(
-                        "station-reclaim", timeout=RECLAIM_RPC_TIMEOUT
-                    )
-                except (OSError, ValueError, RuntimeError, TimeoutError):
-                    reclaim = None
-                # The reclaim's refusal of a mounted drive is newer than the verify above.
-                mounted = _drive_mounted({"mounted": verify["drive_mounted"]}, reclaim)
-                checks["drive_detached"] = {"ok": mounted is False, "mounted": mounted}
-            clean = all(check["ok"] for check in checks.values()) and reclaim is not None
-            if clean:
-                _remove(marker)
-                for path in records:
-                    _remove(path)
-            return {
-                "status": "ok", "clean": clean, "recovered": clean, "checks": checks,
-                "disk": _disk_reading(self.vm), "disk_reclaimed": _reclaimed_bytes(reclaim),
-                "reclaim": _reclaim_evidence(reclaim),
-            }
-        finally:
-            os.close(descriptor)
+                reclaim = self._station_rpc("station-reclaim", timeout=RECLAIM_RPC_TIMEOUT)
+            except (SandboxError, *HOST_FAILURES):
+                reclaim = None
+            # The reclaim's refusal of a mounted drive is newer than the verify above.
+            mounted = _drive_mounted({"mounted": verify["drive_mounted"]}, reclaim)
+            checks["drive_detached"] = {"ok": mounted is False, "mounted": mounted}
+        return {
+            "clean": all(check["ok"] for check in checks.values()) and reclaim is not None,
+            "checks": checks,
+            "disk": _disk_reading(self.vm),
+            "disk_reclaimed": _reclaimed_bytes(reclaim),
+            "reclaim": _reclaim_evidence(reclaim),
+        }
 
     # ---- helper relay -----------------------------------------------------------
 
@@ -929,7 +1117,7 @@ class MacStation:
             return self._station_rpc(
                 "station-session-ensure", timeout=SESSION_ENSURE_RPC_TIMEOUT
             )
-        except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+        except (SandboxError, *HOST_FAILURES) as exc:
             return {
                 "station": self.station,
                 "user": self.user,
@@ -950,7 +1138,7 @@ class MacStation:
             return {**result, "awake": None}
         try:
             awake = self._station_rpc("station-keep-awake")
-        except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+        except (SandboxError, *HOST_FAILURES) as exc:
             return {
                 **result,
                 "ready": False,
@@ -973,11 +1161,10 @@ class MacStation:
     @lifecycle()
     def session_reset(self):
         """Reset this desktop and attest cleanup of any retained lease baseline."""
-        with station_locks(self.firm_locks, (self.station,)):
-            marker = self.root / DIRTY_MARKER
-            records = self._records()
-            dirty = _verified_dirty_marker(marker) or bool(records)
-            if dirty and not records:
+        with StationLease.recorded(self) as lease:
+            if lease is None:
+                if not _verified_dirty_marker(self.root / DIRTY_MARKER):
+                    return self._reset_session()
                 return {
                     "station": self.station,
                     "user": self.user,
@@ -989,29 +1176,25 @@ class MacStation:
                     "failure": "cleanup_baseline_missing",
                     "cleanup": {"clean": False, "errors": ["lease baseline is missing"]},
                 }
-            record = read_record(records[-1]) if records else None
-            revoked = self.revoke(record["lease_id"]) if record is not None else None
-            try:
-                self._station_rpc("station-key-remove")
-                reset = self._station_rpc(
-                    "station-session-reset", timeout=SESSION_RESET_RPC_TIMEOUT
-                )
-            except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
-                reset = {"station": self.station, "ready": False, "reset": False,
-                         "checks": {"session_reset": {"ok": False, "error": str(exc)}}}
-            if record is None:
-                return reset
-            cleanup = self._cleanup(record, revoked=revoked)
-            clean = cleanup["clean"] and reset.get("reset") is True
-            cleanup = {**cleanup, "clean": clean}
-            if clean:
-                _remove(marker)
-                for path in records:
-                    _remove(path)
-            else:
-                saved = {**record, "cleanup": cleanup}
-                save(records[-1], saved)
+            reset = {}
+
+            def verify(record):
+                revoked = self.revoke(record["lease_id"])
+                reset.update(self._reset_session())
+                cleanup = self._cleanup(record, revoked=revoked)
+                return {**cleanup, "clean": cleanup["clean"] and reset.get("reset") is True}
+
+            cleanup = lease.clear(verify)
             return {**reset, "cleanup": cleanup}
+
+    def _reset_session(self):
+        """Remove the station's lease key, then reset its desktop; a failure is not ready."""
+        try:
+            self._station_rpc("station-key-remove")
+            return self._station_rpc("station-session-reset", timeout=SESSION_RESET_RPC_TIMEOUT)
+        except (SandboxError, *HOST_FAILURES) as exc:
+            return {"station": self.station, "ready": False, "reset": False,
+                    "checks": {"session_reset": {"ok": False, "error": str(exc)}}}
 
     def connect(self, lease_id):
         """A bound helper relay for the held lease; the lease and lock are untouched.
@@ -1019,9 +1202,10 @@ class MacStation:
         The binding names the lease, so a connection opened after an earlier one's
         deadline adopts the existing binding and its tracked applications.
         """
-        if self._held is None or self._held["lease_id"] != lease_id:
-            raise OSError("The Mac lease is not held")
-        binding = self._binding(self._held["record"])
+        lease = self._lease
+        if lease is None or lease.lease_id != lease_id or lease.record is None:
+            raise RequestRefused("The Mac lease is not held", code=LEASE_NOT_HELD)
+        binding = self._binding(lease.record)
         connection = self._relay(binding)
         try:
             state = connection.request("status")
@@ -1041,10 +1225,14 @@ class MacStation:
         return connection
 
     def probe(self):
-        """A status-only relay for owner checks; the caller holds the station lock."""
+        """A status-only relay for owner checks; the caller holds the station lock.
+
+        An owner check is often a CLI process that exits right after it, and nothing then
+        closes a master it started: one it starts lasts a minute past its last channel.
+        """
         return self._relay(
             self._binding({"role_id": "owner-probe", "lease_id": "owner-probe"}),
-            recovery_only=True,
+            recovery_only=True, persist="60",
         )
 
     @lifecycle()
@@ -1063,9 +1251,13 @@ class MacStation:
         with station_locks(self.firm_locks, (self.station,)):
             return self._station_rpc("station-awake-status")
 
-    def _relay(self, binding, *, recovery_only=False):
-        # ssh.config is in the Mac's runtime: whichever VM that holds gets the relay.
-        self.vm.paths.verify_runtime()
+    def _relay(self, binding, *, recovery_only=False, persist="yes"):
+        # ssh.config is in the Mac's runtime: whichever VM that holds gets the relay. A
+        # refusal is the runtime's, never the helper's: nothing has been sent anywhere.
+        try:
+            self.vm.paths.verify_runtime()
+        except SandboxUnavailable as exc:
+            raise HelperNotReady(str(exc)) from exc
         argv = [
             "/usr/bin/ssh",
             "-F",
@@ -1077,9 +1269,11 @@ class MacStation:
             # guest's ssh port has hung for twenty seconds at a time after bursts of
             # short connections, with the guest's sshd never seeing it. The master lives
             # in the Mac's runtime, owner-only; a relay's deadline ends its channel.
+            # Every station shares it, so a release leaves it open and MacVM closes it
+            # when the guest stops.
             "-oControlMaster=auto",
-            f"-oControlPath={self.vm.socket_root / 'relay.sock'}",
-            "-oControlPersist=yes",
+            f"-oControlPath={self.vm.socket_root / RELAY_MASTER}",
+            f"-oControlPersist={persist}",
             "-oConnectTimeout=20",
             "-oServerAliveInterval=5",
             "-oServerAliveCountMax=6",
@@ -1091,9 +1285,13 @@ class MacStation:
             ]),
         ]
         for attempt in range(1, RELAY_CONNECT_ATTEMPTS + 1):
-            connection = StationConnection(
-                argv, binding, self.relay_seconds, recovery_only=recovery_only
-            )
+            try:
+                connection = StationConnection(
+                    argv, binding, self.relay_seconds, recovery_only=recovery_only,
+                    popen=self.vm.popen_factory or subprocess.Popen,
+                )
+            except OSError as exc:
+                raise HelperNotReady(f"The station helper relay could not start: {exc}") from exc
             try:
                 connection.wait_connected()
                 return connection
@@ -1101,10 +1299,6 @@ class MacStation:
                 if attempt == RELAY_CONNECT_ATTEMPTS:
                     raise
                 time.sleep(RELAY_CONNECT_RETRY_SECONDS)
-
-
-class RelayNotConnected(OSError):
-    """The relay ended before reaching the helper; nothing was asked of the helper."""
 
 
 class StationConnection:
@@ -1157,6 +1351,7 @@ class StationConnection:
         has been asked of the helper; the caller may connect again.
         """
         deadline = time.monotonic() + RELAY_CONNECT_SECONDS
+        unreachable = "Station helper unreachable"
         with self.lock:
             try:
                 while b"\n" not in self.buffer:
@@ -1167,15 +1362,24 @@ class StationConnection:
                     self.buffer.extend(chunk)
                     if len(self.buffer) > MAX_RESPONSE:
                         raise OSError("Station helper response exceeds limit")
-                line, _, self.buffer = self.buffer.partition(b"\n")
-                if json.loads(line) != {"relay": "connected"}:
-                    raise ValueError("Station relay did not announce its connection")
-            except (OSError, ValueError) as exc:
-                said = self._error_output()
-                self.close()
-                raise RelayNotConnected(
-                    f"Station helper unreachable: {exc}" + (f" ({said})" if said else "")
-                ) from exc
+            except OSError as exc:
+                raise self._broken(RelayNotConnected, unreachable, exc) from exc
+            line, _, self.buffer = self.buffer.partition(b"\n")
+            try:
+                announced = json_value(line) == {"relay": "connected"}
+            except ValueError:  # not JSON at all
+                announced = False
+            if not announced:
+                raise self._broken(
+                    RelayNotConnected, unreachable, "Station relay did not announce its connection"
+                )
+
+    def _broken(self, kind, what, why):
+        """``kind`` saying ``what`` failed and ``why``, with what ssh and the relay said
+        about it; the connection is closed first, so nothing more is asked on it."""
+        said = self._error_output()
+        self.close()
+        return kind(f"{what}: {why}" + (f" ({said})" if said else ""))
 
     def _error_output(self):
         try:
@@ -1214,7 +1418,7 @@ class StationConnection:
             raise ValueError("Recovery connection permits only status, list_apps or release")
         with self.lock:
             if self.closed:
-                raise OSError("Relay connection ended")
+                raise SandboxUnavailable("Relay connection ended")
             if op == "bind_lease":
                 if arguments != self.binding:
                     raise ValueError("Helper lease binding does not match its lease")
@@ -1225,10 +1429,12 @@ class StationConnection:
                 + b"\n"
             )
             if len(encoded) > MAX_REQUEST:
-                raise ValueError("Helper request exceeds 64 KiB")
+                # The holder's own request, refused before anything is sent.
+                raise RequestRefused("Helper request exceeds 64 KiB")
             deadline = time.monotonic() + (
                 STATUS_SECONDS if op == "status" else REQUEST_SECONDS
             )
+            failed = "Helper operation failed; outcome may be unknown"
             try:
                 pending = memoryview(encoded)
                 while pending:
@@ -1245,31 +1451,31 @@ class StationConnection:
                     self.buffer.extend(chunk)
                     if len(self.buffer) > MAX_RESPONSE:
                         raise OSError("Station helper response exceeds limit")
-                line, _, self.buffer = self.buffer.partition(b"\n")
-                response = json.loads(line)
-                if (
-                    not isinstance(response, dict)
-                    or response.get("id") != request_id
-                    or type(response.get("ok")) is not bool
-                ):
-                    raise ValueError("Helper response identity mismatch")
-                value = response.get("result" if response["ok"] else "error")
-                if not isinstance(value, dict):
-                    raise ValueError("Invalid helper response")
-                if response["ok"]:
-                    return {**value, "status": "ok"}
-                return {
-                    "status": "unavailable",
-                    "reason": value.get("code", "helper_error"),
-                    "message": value.get("message", "Station helper rejected the operation"),
-                }
-            except (OSError, ValueError) as exc:
-                said = self._error_output()
-                self.close()
-                raise OSError(
-                    "Helper operation failed; outcome may be unknown: " + str(exc)
-                    + (f" ({said})" if said else "")
-                ) from exc
+            except OSError as exc:
+                raise self._broken(SandboxUnavailable, failed, exc) from exc
+            line, _, self.buffer = self.buffer.partition(b"\n")
+            # The station's session is the role's: its helper's reply is untrusted.
+            try:
+                response = json_value(line)
+            except ValueError as exc:
+                raise self._broken(SandboxUnavailable, failed, exc) from exc
+            ok = flag(response, "ok")
+            if text(response, "id") != request_id or ok is None:
+                raise self._broken(SandboxUnavailable, failed, "Helper response identity mismatch")
+            value = mapping(response, "result" if ok else "error")
+            if value is None:
+                raise self._broken(SandboxUnavailable, failed, "Invalid helper response")
+            if ok:
+                # What the helper answered is read as the shape it has for ``op``.
+                try:
+                    return {**checked(HELPER_RESULTS, op, value, arguments), "status": "ok"}
+                except SandboxUnavailable as exc:
+                    raise self._broken(SandboxUnavailable, failed, exc) from exc
+            return {
+                "status": "unavailable",
+                "reason": text(value, "code") or "helper_error",
+                "message": text(value, "message") or "Station helper rejected the operation",
+            }
 
     def close(self):
         with self.lock:

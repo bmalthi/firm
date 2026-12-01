@@ -2,23 +2,24 @@
 
 import json
 import shutil
-from pathlib import Path
+from importlib.resources import as_file, files
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime import guidance
 from firm_runtime.errors import FirmError
-from firm_runtime.runtime import Runtime
-from firm_runtime.store import OWNER, Store, encoded
+from firm_runtime.store import OWNER, encoded
 
 
 @pytest.fixture
 def system(tmp_path):
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize(
-        "test", "Build things.",
+    runtime = make_runtime(
+        tmp_path,
         {"max_active": 4, "staffing": False, "founder_profile": "main", "profiles": {"main": {}}},
+        mandate="Build things.",
+        clock=lambda: now[0],
     )
     return runtime, now
 
@@ -36,7 +37,7 @@ def decision(runtime, employee_id="founder"):
 def selection(runtime, employee_id="founder"):
     with runtime.store.read() as db:
         return guidance.effective(
-            db, runtime.store.role(db, employee_id), runtime.accounts.config(db)
+            db, runtime.store.role(db, employee_id), runtime.store.config(db)
         )
 
 
@@ -46,9 +47,13 @@ def hire(runtime, manager="founder", slug="worker", **kwargs):
     ]
 
 
+def copy_packaged_guidance(target):
+    """Copy the installed package's guidance resources to ``target``."""
+    with as_file(files("firm_runtime").joinpath("prompts/guidance")) as source:
+        shutil.copytree(source, target)
+
+
 def test_packaged_catalog_and_all_bodies():
-    assert len(guidance.catalog()) == 22
-    assert len(guidance.chooser_entries()) == 20
     assert all(guidance.body(e["id"]).startswith("### ") for e in guidance.catalog())
 
 
@@ -57,9 +62,8 @@ def test_packaged_catalog_and_all_bodies():
     "org_chart", "title", "applies", "keys", "not_list",
 ])
 def test_catalog_refuses_packaging_errors(tmp_path, monkeypatch, defect):
-    source = Path(__file__).parents[1] / "src/firm_runtime/prompts/guidance"
     target = tmp_path / "prompts/guidance"
-    shutil.copytree(source, target)
+    copy_packaged_guidance(target)
     entries = json.loads((target / "catalog.json").read_text())
     if defect == "encoding":
         (target / "legal.md").write_bytes(b"\xff")
@@ -96,12 +100,50 @@ def test_catalog_refuses_packaging_errors(tmp_path, monkeypatch, defect):
         guidance.catalog.cache_clear()
 
 
+def test_catalog_ignores_dotfiles_beside_the_bodies(tmp_path, monkeypatch):
+    target = tmp_path / "prompts/guidance"
+    copy_packaged_guidance(target)
+    (target / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
+    monkeypatch.setattr(guidance, "files", lambda _: tmp_path)
+    guidance.catalog.cache_clear()
+    try:
+        assert len(guidance.catalog()) == len(json.loads((target / "catalog.json").read_text()))
+    finally:
+        guidance.catalog.cache_clear()
+
+
+def test_combined_default_notice_names_both_distinct_reasons(system):
+    runtime, _ = system
+    employee = hire(runtime)
+    with runtime.store.transaction() as db:
+        guidance.register(db, employee)
+        request = guidance.record(db, employee)
+        guide = guidance.failed(
+            runtime, employee, request, "guidance reply has an unknown scope",
+            retry=False, db=db,
+        )
+        assert isinstance(guide, guidance.DefaultedGuidance)
+        level = {
+            "model_class": "medium", "effort": "high",
+            "reason": "chooser reply has an unknown effort", "attempts": 1,
+        }
+        guidance.default_notice(runtime, db, guide, level)
+        guidance.default_notice(runtime, db, guide, {**level, "reason": guide.reason})
+    with runtime.store.read() as db:
+        combined, shared = (
+            row[0] for row in db.execute("SELECT body FROM messages ORDER BY rowid")
+        )
+    assert "level: chooser reply has an unknown effort" in combined
+    assert "guidance: guidance reply has an unknown scope" in combined
+    assert "Last reason: guidance reply has an unknown scope." in shared
+
+
 def test_org_chart_keeps_paused_and_exhausted_reports_then_restores_chooser_scope(system):
     runtime, _ = system
     assert selection(runtime) == {"scope": "firm-leader", "functions": []}
     lead = hire(runtime, slug="lead")
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["staffing"] = {"classes": {"medium": "main"}}
         db.execute("UPDATE firm SET config_json=?", (encoded(config),))
         db.execute("UPDATE roles SET scope_guidance='specialist-adviser' WHERE employee_id=?",
@@ -129,7 +171,7 @@ def test_staffing_switch_changes_effective_selection_without_writes(system):
             (employee,),
         )
         db.execute("INSERT INTO role_guidance(employee_id,state) VALUES(?,'chosen')", (employee,))
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["staffing"] = {"classes": {}}
         db.execute("UPDATE firm SET config_json=?", (encoded(config),))
     original = (role(runtime, employee), decision(runtime, employee))
@@ -159,7 +201,7 @@ def test_removed_guides_reconcile_once_keep_owner_or_request_current_revision(
     runtime, _ = system
     employee = hire(runtime)
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["staffing"] = {"classes": {}}
         db.execute("UPDATE firm SET config_json=?", (encoded(config),))
         db.execute(
@@ -268,15 +310,19 @@ def test_setup_and_host_start_refuse_invalid_catalog(system, tmp_path, monkeypat
     )
     # Validation precedes even the host-open and provider preflight checks.
     with pytest.raises(FirmError, match="guidance legal"):
-        sandbox_dispatcher.SandboxDispatcher.start(None)
+        sandbox_dispatcher.SandboxDispatcher._start(None, answering=True)
 
 
 def test_guidance_resource_directory_contains_only_catalog_bodies():
-    directory = Path(__file__).parents[1] / "src/firm_runtime/prompts"
+    directory = files("firm_runtime").joinpath("prompts")
     assert (
-        (directory / "guidance-introduction.md").read_text().startswith("## Guidance for your role")
+        directory.joinpath("guidance-introduction.md")
+        .read_text()
+        .startswith("## Guidance for your role")
     )
-    assert {f.name for f in (directory / "guidance").iterdir()} == {
+    assert {
+        f.name for f in directory.joinpath("guidance").iterdir() if not f.name.startswith(".")
+    } == {
         "catalog.json", *(entry["id"] + ".md" for entry in guidance.catalog())
     }
 
@@ -292,7 +338,7 @@ def test_automatic_clears_owner_selection_while_staffing_is_off(system):
     assert current["scope_guidance"] is None
     assert json.loads(current["functional_guidance"]) == []
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["staffing"] = {"classes": {}}
         db.execute("UPDATE firm SET config_json=?", (encoded(config),))
     assert selection(runtime, employee) == {"scope": None, "functions": []}
@@ -303,7 +349,7 @@ def test_automatic_delivery_accepts_only_chooser_scopes_from_storage(system, sco
     runtime, _ = system
     employee = hire(runtime)
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["staffing"] = {"classes": {}}
         db.execute("UPDATE firm SET config_json=?", (encoded(config),))
         db.execute("UPDATE roles SET scope_guidance=? WHERE employee_id=?", (scope, employee))

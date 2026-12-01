@@ -7,20 +7,22 @@ import secrets
 from pathlib import Path
 from uuid import uuid4
 
-from . import agy_launch, analysis_history, llm_cli
-from .accounts import llm_settings
+from . import analysis_history
+from .accounts import llm_settings, usage
 from .credential_store import DEFAULT_MARGIN, CredentialStore
-from .errors import FirmError
+from .errors import FirmError, InvalidLlmTokenError
 from .execution_activity import record_activity
+from .guest import guest_support, llm_cli, support_files
 from .prompt_resources import prompt
-from .provider_contract import ProviderSetupError, incident_code
+from .provider_contract import ProviderResult, ProviderSetupError, summary_error
 from .provider_definitions import (
     PROVIDER_DEFINITIONS,
     PROVIDER_NAMES,
+    effective_model,
     resolve_model,
 )
 from .provider_registry import provider_implementation
-from .role_output import _controls, _mail_waiting
+from .role_output import controls, mail_waiting
 from .summaries import SummaryService
 
 LEASE_TTL_SECONDS = 90.0
@@ -58,12 +60,13 @@ class LlmService:
             {"FIRM_LLM_URL": llm_url},
             {
                 "llm-cli": Path(llm_cli.__file__).read_bytes(),
+                **support_files(),
                 "llm-instructions": (prompt("runtime_llm.md") + "\n").encode("utf-8"),
             },
             {},
         )
 
-    def _sweep_expired(self, db, now: float) -> None:
+    def sweep_expired(self, db, now: float) -> None:
         db.execute(
             "UPDATE summary_runs SET state='unavailable',finished_at=?,lease_until=NULL,"
             "reason=COALESCE(reason,'timeout') "
@@ -85,7 +88,10 @@ class LlmService:
         )
 
     def _authenticate_parent(self, db, token: str, now: float) -> dict:
-        activation = self.runtime._authenticate(db, token)
+        try:
+            activation = self.runtime._authenticate(db, token)
+        except FirmError:
+            raise InvalidLlmTokenError("invalid or expired activation token") from None
         sandbox_run = db.execute(
             "SELECT stop_cause,deadline FROM sandbox_runs WHERE activation_id=?",
             (activation["activation_id"],),
@@ -93,8 +99,35 @@ class LlmService:
         if sandbox_run is not None and (
             sandbox_run["stop_cause"] is not None or sandbox_run["deadline"] <= now
         ):
-            raise FirmError("invalid or expired activation token")
+            raise InvalidLlmTokenError("invalid or expired activation token")
         return activation
+
+    @staticmethod
+    def _parent_live(db, activation_id: str, now: float) -> bool:
+        """Whether the calling role is still an active employee in a live work period.
+
+        A fired role drains: it keeps its in-flight period, but its CLI calls stop here.
+        """
+        parent = db.execute(
+            "SELECT a.state,s.stop_cause,s.deadline,r.employment FROM activations a "
+            "JOIN roles r USING(employee_id) "
+            "LEFT JOIN sandbox_runs s USING(activation_id) WHERE a.activation_id=?",
+            (activation_id,),
+        ).fetchone()
+        return (
+            parent is not None
+            and parent["state"] == "running"
+            and parent["employment"] == "active"
+            and parent["stop_cause"] is None
+            and (parent["deadline"] is None or parent["deadline"] > now)
+        )
+
+    def _release(self, db, run_id: str, now: float, reason: str) -> None:
+        db.execute(
+            "UPDATE summary_runs SET state='unavailable',finished_at=?,lease_until=NULL,"
+            "reason=COALESCE(reason,?) WHERE run_id=? AND kind='llm' AND state='running'",
+            (now, reason, run_id),
+        )
 
     def start(
         self,
@@ -115,12 +148,12 @@ class LlmService:
         with self.store.transaction() as db:
             now = self.store.clock()
             activation = self._authenticate_parent(db, token, now)
-            self._sweep_expired(db, now)
+            self.sweep_expired(db, now)
 
             if self.store.firm(db)["state"] != "running":
                 return {"status": "unavailable", "reason": "firm_stopping"}
 
-            config = self.runtime.accounts.config(db)
+            config = self.runtime.store.config(db)
             settings = llm_settings(config.get("llm", {}))
             if not settings["enabled"]:
                 return {"status": "unavailable", "reason": "llm_disabled"}
@@ -145,7 +178,7 @@ class LlmService:
                 }
 
             provider_settings = settings[provider]
-            model = resolve_model(provider, provider_settings["model"])
+            configured_model = resolve_model(provider, provider_settings["model"])
             selected_effort = effort if effort is not None else provider_settings["effort"]
             supported = [
                 item
@@ -160,13 +193,17 @@ class LlmService:
                 }
 
             if provider == "agy":
-                from . import agy_provider
+                from . import agy_provider  # noqa: PLC0415 - lazy provider selection
 
                 try:
-                    agy_provider.native_model_id(model, selected_effort)
+                    agy_provider.native_model_id(configured_model, selected_effort)
                 except ProviderSetupError as exc:
-                    self.runtime.accounts.report_llm_setup(db, provider, model, exc.code)
+                    self.runtime.accounts.report_llm_setup(
+                        db, provider, configured_model, exc.code
+                    )
                     return {"status": "unavailable", "reason": "configuration"}
+            # The run records the model it really draws on (AGY xhigh is always Carbon).
+            model = effective_model(provider, configured_model, selected_effort)
 
             active_role_calls = db.execute(
                 "SELECT COUNT(*) FROM summary_runs t "
@@ -181,87 +218,27 @@ class LlmService:
                     "max_concurrent": settings["max_concurrent"],
                 }
 
-            unheld = []
-            for index, account_id, account in matching:
-                self.runtime.accounts._refresh_quota_threshold(db, account_id, account)
-                if self.runtime.accounts._incident(db, "account", account_id) is None:
-                    unheld.append((index, account_id, account))
+            accounts = self.runtime.accounts
+            unheld = self._unheld_accounts(db, accounts, matching, now)
             if not unheld:
                 return {"status": "unavailable", "reason": "hold"}
 
-            binding = self.runtime.accounts.binding(db, activation["session_id"])
-            caller_bound_account = binding["account_id"] if binding else None
-            candidates = []
-            for index, account_id, account in unheld:
-                can_borrow = (
-                    caller_bound_account == account_id
-                    and db.execute(
-                        "SELECT 1 FROM summary_runs WHERE kind='llm' AND state='running' "
-                        "AND reason IS NULL AND caller_activation_id=? AND account_id=?",
-                        (activation["activation_id"], account_id),
-                    ).fetchone()
-                    is None
-                )
-                projected = self.runtime.accounts._usage(db, account_id) + (0 if can_borrow else 1)
-                if projected <= account["max_active"]:
-                    candidates.append(
-                        (
-                            not can_borrow,
-                            self.runtime.accounts._low_quota(db, account_id, account),
-                            projected / account["max_active"],
-                            index,
-                            account_id,
-                            account,
-                        )
-                    )
+            binding = accounts.binding(db, activation["session_id"])
+            candidates = self._account_candidates(db, accounts, activation, binding, unheld, now)
             if not candidates:
                 return {"status": "unavailable", "reason": "capacity"}
 
             *_, selected_account_id, selected_account = min(candidates)
-            run_id = "llm-" + uuid4().hex
-            run_token = secrets.token_urlsafe(32)
-            timeout = settings["timeout_seconds"]
-            deadline = now + timeout
-            lease_until = min(deadline, now + LEASE_TTL_SECONDS)
-            profile_name = (
-                binding["profile"]
-                if binding and binding["account_id"] == selected_account_id
-                else None
-            )
-            db.execute(
-                "INSERT INTO summary_runs(run_id,started_at,state,input_bytes,account_id,profile,"
-                "provider,model,deadline,lease_until,token_hash,provider_started_at,kind,"
-                "caller_activation_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    run_id,
-                    now,
-                    "running",
-                    0,
-                    selected_account_id,
-                    profile_name,
-                    provider,
-                    model,
-                    deadline,
-                    lease_until,
-                    hashlib.sha256(run_token.encode("utf-8")).hexdigest(),
-                    now,
-                    "llm",
-                    activation["activation_id"],
-                ),
-            )
-            analysis_history.summary_bound(
+            run_id, run_token, timeout = self._insert_reservation(
                 db,
                 now,
-                run_id,
-                activation["session_id"],
-                {
-                    "account_id": selected_account_id,
-                    "profile": profile_name,
-                    "provider": provider,
-                    "model": model,
-                    "effort": selected_effort,
-                },
-                activation_id=activation["activation_id"],
+                activation,
+                binding,
+                settings,
+                provider,
+                model,
+                selected_effort,
+                selected_account_id,
             )
             reservation = (
                 run_id,
@@ -275,23 +252,13 @@ class LlmService:
             )
 
         run_id, run_token, account_id, account, model, selected_effort, timeout, aid = reservation
-        margin = agy_launch.STARTUP_MARGIN + 1 if provider == "agy" else DEFAULT_MARGIN
-        try:
-            snapshot = CredentialStore(provider, account["auth_file"]).snapshot(margin=margin)
-        except ProviderSetupError as exc:
-            refusal_reason = "configuration" if exc.category == "config" else "provider_failure"
-            with self.store.transaction() as db:
-                now = self.store.clock()
-                db.execute(
-                    "UPDATE summary_runs SET state='unavailable',finished_at=?,lease_until=NULL,"
-                    "reason=? WHERE run_id=? AND kind='llm' AND state='running'",
-                    (now, refusal_reason, run_id),
-                )
-                if exc.category == "auth":
-                    self.runtime.accounts.hold(db, "account", account_id, "auth", code=exc.code)
-                elif exc.category == "config":
-                    self.runtime.accounts.report_llm_setup(db, provider, model, exc.code)
-            return {"status": "unavailable", "reason": refusal_reason}
+        snapshot, refusal = self._snapshot_or_release(provider, account, account_id, model, run_id)
+        if refusal is not None:
+            return refusal
+
+        refusal = self._reverify(run_id, aid)
+        if refusal is not None:
+            return refusal
 
         record_activity(self.store, aid)
         return {
@@ -305,9 +272,165 @@ class LlmService:
             "credentials": snapshot,
         }
 
+    @staticmethod
+    def _unheld_accounts(db, accounts, matching: list, now: float) -> list:
+        """The matching accounts without an open hold, after refreshing each quota threshold."""
+        unheld = []
+        for index, account_id, account in matching:
+            accounts._refresh_quota_threshold(db, account_id, account, now=now)
+            if accounts._incident(db, "account", account_id, now=now) is None:
+                unheld.append((index, account_id, account))
+        return unheld
+
+    @staticmethod
+    def _account_candidates(db, accounts, activation, binding, unheld: list, now: float) -> list:
+        """Sortable choices among ``unheld`` that have room, borrowing the caller's own slot."""
+        caller_bound_account = binding["account_id"] if binding else None
+        candidates = []
+        for index, account_id, account in unheld:
+            can_borrow = (
+                caller_bound_account == account_id
+                and db.execute(
+                    "SELECT 1 FROM summary_runs WHERE kind='llm' AND state='running' "
+                    "AND reason IS NULL AND caller_activation_id=? AND account_id=?",
+                    (activation["activation_id"], account_id),
+                ).fetchone()
+                is None
+            )
+            projected = usage(db, account_id, now) + (0 if can_borrow else 1)
+            if projected <= account["max_active"]:
+                candidates.append(
+                    (
+                        not can_borrow,
+                        accounts._low_quota(db, account_id, account, now=now),
+                        projected / account["max_active"],
+                        index,
+                        account_id,
+                        account,
+                    )
+                )
+        return candidates
+
+    @staticmethod
+    def _insert_reservation(
+        db,
+        now: float,
+        activation,
+        binding,
+        settings: dict,
+        provider: str,
+        model: str,
+        selected_effort: str,
+        selected_account_id: str,
+    ) -> tuple[str, str, float]:
+        """Insert the running row and its history binding; return run id, token and timeout."""
+        run_id = "llm-" + uuid4().hex
+        run_token = secrets.token_urlsafe(32)
+        timeout = settings["timeout_seconds"]
+        deadline = now + timeout
+        lease_until = min(deadline, now + LEASE_TTL_SECONDS)
+        profile_name = (
+            binding["profile"]
+            if binding and binding["account_id"] == selected_account_id
+            else None
+        )
+        db.execute(
+            "INSERT INTO summary_runs(run_id,started_at,state,input_bytes,account_id,profile,"
+            "provider,model,deadline,lease_until,token_hash,provider_started_at,kind,"
+            "caller_activation_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                run_id,
+                now,
+                "running",
+                0,
+                selected_account_id,
+                profile_name,
+                provider,
+                model,
+                deadline,
+                lease_until,
+                hashlib.sha256(run_token.encode("utf-8")).hexdigest(),
+                now,
+                "llm",
+                activation["activation_id"],
+            ),
+        )
+        analysis_history.summary_bound(
+            db,
+            now,
+            run_id,
+            activation["session_id"],
+            {
+                "account_id": selected_account_id,
+                "profile": profile_name,
+                "provider": provider,
+                "model": model,
+                "effort": selected_effort,
+            },
+            activation_id=activation["activation_id"],
+        )
+        return run_id, run_token, timeout
+
+    def _snapshot_or_release(
+        self, provider: str, account: dict, account_id: str, model: str, run_id: str
+    ) -> tuple[object, dict | None]:
+        """Snapshot the account's credential, or release the reserved run and return the refusal.
+
+        An error that is not a provider setup error is re-raised after the release.
+        """
+        margin = guest_support.AGY_STARTUP_MARGIN + 1 if provider == "agy" else DEFAULT_MARGIN
+        # Renewal can take a while outside the transaction; whatever ends it, the
+        # reserved slot is released rather than left to its lease.
+        try:
+            snapshot = CredentialStore(provider, account["auth_file"]).snapshot(margin=margin)
+        except BaseException as exc:
+            setup = exc if isinstance(exc, ProviderSetupError) else None
+            refusal_reason = (
+                "configuration" if setup is not None and setup.category == "config"
+                else "provider_failure"
+            )
+            with self.store.transaction() as db:
+                self._release(db, run_id, self.store.clock(), refusal_reason)
+                if setup is not None and setup.category == "auth":
+                    self.runtime.accounts.hold(db, "account", account_id, "auth", code=setup.code)
+                elif setup is not None and setup.category == "config":
+                    self.runtime.accounts.report_llm_setup(db, provider, model, setup.code)
+            if setup is None:
+                raise
+            return None, {"status": "unavailable", "reason": refusal_reason}
+        return snapshot, None
+
+    def _reverify(self, run_id: str, aid: str) -> dict | None:
+        """Extend the reserved run's lease, or release it and return the refusal if it ended."""
+        # The caller, the firm or the reservation may have ended during renewal.
+        with self.store.transaction() as db:
+            now = self.store.clock()
+            reserved = db.execute(
+                "SELECT state,deadline,lease_until FROM summary_runs WHERE run_id=? AND kind='llm'",
+                (run_id,),
+            ).fetchone()
+            firm_running = self.store.firm(db)["state"] == "running"
+            if (
+                not firm_running
+                or not self._parent_live(db, aid, now)
+                or reserved is None
+                or reserved["state"] != "running"
+                or (reserved["lease_until"] is not None and reserved["lease_until"] <= now)
+            ):
+                self._release(db, run_id, now, "cancelled")
+                return {
+                    "status": "unavailable",
+                    "reason": "cancelled" if firm_running else "firm_stopping",
+                }
+            db.execute(
+                "UPDATE summary_runs SET lease_until=? WHERE run_id=? AND kind='llm'",
+                (min(reserved["deadline"], now + LEASE_TTL_SECONDS), run_id),
+            )
+        return None
+
     def heartbeat(self, run_token: str, *, progress: bool = False) -> dict:
         if not isinstance(run_token, str) or not 1 <= len(run_token) <= 256:
-            raise FirmError("invalid llm run token")
+            raise InvalidLlmTokenError("invalid llm run token")
         if type(progress) is not bool:
             raise FirmError("progress must be a boolean")
         digest = hashlib.sha256(run_token.encode("utf-8")).hexdigest()
@@ -317,40 +440,27 @@ class LlmService:
         with self.store.transaction() as db:
             now = self.store.clock()
             row = db.execute(
-                "SELECT run_id,state,deadline,caller_activation_id FROM summary_runs "
+                "SELECT run_id,state,deadline,lease_until,caller_activation_id FROM summary_runs "
                 "WHERE token_hash=? AND kind='llm'",
                 (digest,),
             ).fetchone()
             if row is None:
-                raise FirmError("invalid llm run token")
+                raise InvalidLlmTokenError("invalid llm run token")
             if row["state"] != "running":
                 return {"status": "stop", "reason": "cancelled"}
 
             firm_state = self.store.firm(db)["state"]
-            parent = db.execute(
-                "SELECT a.state,s.stop_cause,s.deadline FROM activations a "
-                "LEFT JOIN sandbox_runs s USING(activation_id) WHERE a.activation_id=?",
-                (row["caller_activation_id"],),
-            ).fetchone()
-            parent_live = (
-                parent is not None
-                and parent["state"] == "running"
-                and parent["stop_cause"] is None
-                and (parent["deadline"] is None or parent["deadline"] > now)
-            )
-            if firm_state not in {"running", "draining"} or not parent_live:
-                db.execute(
-                    "UPDATE summary_runs SET state='unavailable',finished_at=?,lease_until=NULL,"
-                    "reason='cancelled' WHERE run_id=? AND kind='llm' AND state='running'",
-                    (now, row["run_id"]),
-                )
+            if firm_state not in {"running", "draining"} or not self._parent_live(
+                db, row["caller_activation_id"], now
+            ):
+                self._release(db, row["run_id"], now, "cancelled")
                 return {"status": "stop", "reason": "cancelled"}
-            if row["deadline"] <= now:
-                db.execute(
-                    "UPDATE summary_runs SET state='unavailable',finished_at=?,lease_until=NULL,"
-                    "reason='timeout' WHERE run_id=? AND kind='llm' AND state='running'",
-                    (now, row["run_id"]),
-                )
+            # Admission already counts an expired lease's slot as free; extending it
+            # now would oversubscribe the account behind that admission's back.
+            if row["deadline"] <= now or (
+                row["lease_until"] is not None and row["lease_until"] <= now
+            ):
+                self._release(db, row["run_id"], now, "timeout")
                 return {"status": "stop", "reason": "timeout"}
 
             new_lease = min(row["deadline"], now + LEASE_TTL_SECONDS)
@@ -376,7 +486,7 @@ class LlmService:
         resumed: bool = False,
     ) -> dict:
         if not isinstance(run_token, str) or not 1 <= len(run_token) <= 256:
-            raise FirmError("invalid llm run token")
+            raise InvalidLlmTokenError("invalid llm run token")
         if type(exit_code) is not int:
             raise FirmError("exit_code must be an integer")
         if isinstance(logs, str):
@@ -398,34 +508,16 @@ class LlmService:
                 "SELECT * FROM summary_runs WHERE token_hash=? AND kind='llm'", (digest,)
             ).fetchone()
             if row is None:
-                raise FirmError("invalid llm run token")
+                raise InvalidLlmTokenError("invalid llm run token")
             if row["state"] != "running":
                 return {"status": "already_settled"}
             row = dict(row)
 
+        # Everything below comes from the guest, which holds the run token and can write
+        # any logs it likes. It settles this one run and nothing shared: no account hold,
+        # no subscription reading and no owner notice is derived from it.
         parser = provider_implementation(row["provider"])
-        parsed = parser.parse_result(logs, exit_code)
-        observed = parser.parse_usage(logs)
-        reading = parser.parse_subscription(logs)
-        if reason is None and reading is not None and row["account_id"]:
-            self.runtime.accounts.record_subscription(
-                row["account_id"],
-                list(reading.windows),
-                status=reading.status,
-                warning=reading.warning,
-            )
-
-        counters = dict(observed.__dict__) if observed else {}
-        if not resumed:
-            for name in (
-                "input_tokens",
-                "cached_input_tokens",
-                "output_tokens",
-                "reasoning_output_tokens",
-            ):
-                if counters.get(name) is None:
-                    counters[name] = counters.get("session_" + name)
-        usage = SummaryService._safe_usage(counters) or {}
+        parsed, usage = self._parse_logs(parser, logs, exit_code, resumed)
 
         caller_running = False
         with self.store.transaction() as db:
@@ -438,64 +530,9 @@ class LlmService:
                 return {"status": "already_settled"}
             now = self.store.clock()
             latency_ms = max(0, round((now - current["started_at"]) * 1000))
-
-            if reason is not None:
-                state, final_reason = "unavailable", reason
-            elif parsed.error is not None:
-                error = parsed.error
-                rejected_setup = error.category == "config" or error.code == "model_quota_reached"
-                if rejected_setup:
-                    self.runtime.accounts.report_llm_setup(
-                        db, row["provider"], row["model"], incident_code(error.code)
-                    )
-                    final_reason = "configuration"
-                else:
-                    if error.category in {"auth", "quota"} and row["account_id"]:
-                        limits = []
-                        if error.reset_at is not None:
-                            limits.append(error.reset_at)
-                        if error.retry_after_seconds is not None:
-                            limits.append(now + error.retry_after_seconds)
-                        until = max(limits) if limits else None
-                        self.runtime.accounts.hold(
-                            db,
-                            "account",
-                            row["account_id"],
-                            error.category,
-                            until if error.category == "quota" else None,
-                            code=error.code,
-                        )
-                    final_reason = "provider_failure"
-                state = "unavailable"
-            else:
-                state, final_reason = "summarized", None
-
-            db.execute(
-                "UPDATE summary_runs SET finished_at=?,state=?,output_tokens=?,"
-                "latency_ms=?,reason=?,lease_until=NULL,"
-                "input_tokens=COALESCE(?,input_tokens),"
-                "cached_input_tokens=COALESCE(?,cached_input_tokens),"
-                "output_token_usage=COALESCE(?,output_token_usage),"
-                "reasoning_output_tokens=COALESCE(?,reasoning_output_tokens),"
-                "provider_context_window=COALESCE(?,provider_context_window),"
-                "native_compactions=COALESCE(?,native_compactions),"
-                "resolved_model=COALESCE(?,resolved_model) "
-                "WHERE run_id=? AND kind='llm' AND state='running'",
-                (
-                    now,
-                    state,
-                    usage.get("output_tokens"),
-                    latency_ms,
-                    final_reason,
-                    usage.get("input_tokens"),
-                    usage.get("cached_input_tokens"),
-                    usage.get("output_tokens"),
-                    usage.get("reasoning_output_tokens"),
-                    usage.get("provider_context_window"),
-                    usage.get("native_compactions"),
-                    usage.get("resolved_model"),
-                    row["run_id"],
-                ),
+            state, final_reason = self._final_state(reason, parsed, exit_code)
+            self._record_settlement(
+                db, row["run_id"], now, state, final_reason, latency_ms, usage
             )
             parent = db.execute(
                 "SELECT state FROM activations WHERE activation_id=?",
@@ -505,12 +542,7 @@ class LlmService:
 
         controls_notice = ""
         if caller_running:
-            record_activity(self.store, row["caller_activation_id"])
-            try:
-                presented = self.runtime.present_controls(row["caller_activation_id"], {})
-                controls_notice = "\n".join(_controls(presented) + _mail_waiting(presented))
-            except FirmError:
-                controls_notice = ""
+            controls_notice = self._controls_notice(row["caller_activation_id"])
 
         return {
             "status": "completed" if state == "summarized" else "unavailable",
@@ -518,6 +550,101 @@ class LlmService:
             "session_id": parsed.provider_session_id,
             "controls_notice": controls_notice,
         }
+
+    @staticmethod
+    def _parse_logs(
+        parser, logs: str | bytes, exit_code: int, resumed: bool
+    ) -> tuple[ProviderResult, dict]:
+        """The call's result and usage from the guest's logs; unreadable logs are a failure."""
+        parsed = parser.parse_result(logs, exit_code)
+        observed = parser.parse_usage(logs)
+        counters = dict(observed.__dict__) if observed else {}
+        if not resumed:
+            for name in (
+                "input_tokens",
+                "cached_input_tokens",
+                "output_tokens",
+                "reasoning_output_tokens",
+            ):
+                if counters.get(name) is None:
+                    counters[name] = counters.get("session_" + name)
+        usage = SummaryService._safe_usage(counters) or {}
+        return parsed, usage
+
+    @staticmethod
+    def _final_state(
+        reason: str | None, parsed: ProviderResult, exit_code: int
+    ) -> tuple[str, str | None]:
+        """The run's settled state and reason: the guest's reason, a provider error, or success."""
+        if reason is not None:
+            state, final_reason = "unavailable", reason
+        elif parsed.error is not None:
+            error = parsed.error
+            rejected_setup = error.category == "config" or error.code == "model_quota_reached"
+            # A refused login is authentication and a spent allowance provider_failure (the
+            # credentials sentence). Anything else records the provider's short failure kind,
+            # so a CLI that exits before any turn is process_exit and the wrapper says so.
+            if rejected_setup:
+                final_reason = "configuration"
+            elif error.category == "auth":
+                final_reason = "authentication"
+            elif error.category == "quota":
+                final_reason = "provider_failure"
+            else:
+                final_reason = summary_error(parsed, exit_code)
+            state = "unavailable"
+        else:
+            state, final_reason = "summarized", None
+        return state, final_reason
+
+    @staticmethod
+    def _record_settlement(
+        db,
+        run_id: str,
+        now: float,
+        state: str,
+        final_reason: str | None,
+        latency_ms: int,
+        usage: dict,
+    ) -> None:
+        """Write the final state, reason, latency and usage onto the still-running row."""
+        db.execute(
+            "UPDATE summary_runs SET finished_at=?,state=?,output_tokens=?,"
+            "latency_ms=?,reason=?,lease_until=NULL,"
+            "input_tokens=COALESCE(?,input_tokens),"
+            "cached_input_tokens=COALESCE(?,cached_input_tokens),"
+            "output_token_usage=COALESCE(?,output_token_usage),"
+            "reasoning_output_tokens=COALESCE(?,reasoning_output_tokens),"
+            "provider_context_window=COALESCE(?,provider_context_window),"
+            "native_compactions=COALESCE(?,native_compactions),"
+            "resolved_model=COALESCE(?,resolved_model) "
+            "WHERE run_id=? AND kind='llm' AND state='running'",
+            (
+                now,
+                state,
+                usage.get("output_tokens"),
+                latency_ms,
+                final_reason,
+                usage.get("input_tokens"),
+                usage.get("cached_input_tokens"),
+                usage.get("output_tokens"),
+                usage.get("reasoning_output_tokens"),
+                usage.get("provider_context_window"),
+                usage.get("native_compactions"),
+                usage.get("resolved_model"),
+                run_id,
+            ),
+        )
+
+    def _controls_notice(self, caller_activation_id: str) -> str:
+        """Record the caller's activity and render its pending controls and mail notice."""
+        record_activity(self.store, caller_activation_id)
+        try:
+            presented = self.runtime.present_controls(caller_activation_id, {})
+            controls_notice = "\n".join(controls(presented) + mail_waiting(presented))
+        except FirmError:
+            controls_notice = ""
+        return controls_notice
 
     def settle_activation(self, db, activation_id: str, *, reason: str = "cancelled") -> int:
         now = self.store.clock()

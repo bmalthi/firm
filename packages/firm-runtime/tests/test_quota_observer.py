@@ -1,16 +1,25 @@
 import io
 import json
+import logging
 import urllib.error
 from copy import deepcopy
 
 import pytest
+from runtime_test_support import make_runtime
 
-from firm_runtime import claude_subscription, codex_subscription, quota_observer, subscription_http
+from firm_runtime import (
+    claude_subscription,
+    codex_subscription,
+    quota_observer,
+    remote_http,
+    subscription_http,
+)
 from firm_runtime.claude_subscription import poll_subscription as claude_quota
 from firm_runtime.codex_provider import parse_subscription
 from firm_runtime.codex_subscription import poll_subscription as codex_quota
 from firm_runtime.provider_contract import SubscriptionPollResult
 from firm_runtime.quota_observer import QuotaObserver
+from firm_runtime.remote_http import RemoteRefused
 
 
 def test_claude_quota_only_returns_allowlisted_subscription_fields(tmp_path, monkeypatch):
@@ -31,7 +40,7 @@ def test_claude_quota_only_returns_allowlisted_subscription_fields(tmp_path, mon
             assert timeout == 5
             return io.BytesIO(json.dumps(payload).encode())
 
-    monkeypatch.setattr(subscription_http.urllib.request, "build_opener", lambda *_: Opener())
+    monkeypatch.setattr(remote_http.urllib.request, "build_opener", lambda *_: Opener())
     windows = claude_quota(auth).windows
     assert [w["used_percent"] for w in windows] == [5, 85]
     assert [w["window"] for w in windows] == ["five_hour", "seven_day"]
@@ -39,7 +48,16 @@ def test_claude_quota_only_returns_allowlisted_subscription_fields(tmp_path, mon
     assert "must not escape" not in json.dumps(windows)
 
 
-@pytest.mark.parametrize("payload", [b"x" * 65537, b"[]", b"{}", b'{"five_hour": null}'])
+@pytest.mark.parametrize("payload", [
+    b"x" * 65537, b"[]", b"{}", b'{"five_hour": null}', b"",
+    b'{"five_hour": {"utilization": NaN, "resets_at": "2030-01-01T00:00:00Z"}}',
+    b'{"five_hour": {"utilization": 1e999, "resets_at": "2030-01-01T00:00:00Z"}}',
+    b'{"five_hour": {"utilization": 5, "resets_at": "2030-01-01T00:00:00"}}',
+    b'{"five_hour": {"utilization": 5, "resets_at": "\\ud800"}}',
+    b'{"five_hour": {"utilization": 5, "resets_at": 1900000000}}',
+    b'{"five_hour": {}, "five_hour": {"utilization": 5, "resets_at": "2030-01-01T00:00:00Z"}}',
+    b'{"n": ' + b"[" * 5000 + b"]" * 5000 + b"}",
+])
 def test_invalid_quota_is_unknown_not_zero(tmp_path, monkeypatch, payload):
     auth = tmp_path / "auth.json"
     auth.write_text(json.dumps({"claudeAiOauth": {"accessToken": "private-token"}}))
@@ -49,7 +67,7 @@ def test_invalid_quota_is_unknown_not_zero(tmp_path, monkeypatch, payload):
         def open(self, *_args, **_kwargs):
             return io.BytesIO(payload)
 
-    monkeypatch.setattr(subscription_http.urllib.request, "build_opener", lambda *_: Opener())
+    monkeypatch.setattr(remote_http.urllib.request, "build_opener", lambda *_: Opener())
     assert claude_quota(auth) == SubscriptionPollResult("unavailable", reason="reading_unavailable")
 
 
@@ -273,11 +291,11 @@ def test_unusable_stream_keeps_existing_poll_as_stale_without_mutation(
 @pytest.mark.parametrize("provider", ["claude", "codex"])
 @pytest.mark.parametrize("poll_outcome", [None, "unavailable", "stream_only", "unsupported_auth"])
 def test_empty_stream_without_usable_poll_stays_unavailable(provider, poll_outcome):
+    # Only an unavailable reading carries a reason; any other with one is no reading.
+    reason = "reading_unavailable" if poll_outcome == "unavailable" else None
     observer = QuotaObserver(
         lambda: {"account": {"provider": provider, "auth_file": "private"}},
-        fetchers={
-            provider: lambda _: SubscriptionPollResult(poll_outcome, reason="reading_unavailable")
-        },
+        fetchers={provider: lambda _: SubscriptionPollResult(poll_outcome, reason=reason)},
         clock=lambda: 100,
     )
     if poll_outcome is not None:
@@ -332,7 +350,8 @@ def test_observer_keeps_last_reading_on_failure_and_expires_windows(provider):
     def fetch(path):
         calls.append(path)
         if len(calls) > 1:
-            raise urllib.error.HTTPError("private", 429, "private error", {}, None)
+            # As the real pollers do: their own failures are an unavailable reading.
+            return subscription_http.unavailable(RemoteRefused(429))
         return SubscriptionPollResult(
             "reading", ({"window": "five_hour", "used_percent": 5, "resets_at": 200},)
         )
@@ -360,14 +379,10 @@ def test_observer_keeps_last_reading_on_failure_and_expires_windows(provider):
 
 
 def test_observer_cannot_change_admission_observations(tmp_path):
-    from firm_runtime.runtime import Runtime
-    from firm_runtime.store import Store
-
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "quota-test",
-        "Work",
+    runtime = make_runtime(
+        tmp_path,
         {"max_active": 1, "staffing": False, "founder_profile": "p", "profiles": {"p": {}}},
+        name="quota-test", mandate="Work",
     )
     with runtime.store.read() as db:
         before = list(db.iterdump())
@@ -412,11 +427,11 @@ def test_quota_requests_do_not_forward_credentials_on_redirect(monkeypatch):
 
     monkeypatch.setattr(urllib.request.HTTPHandler, "http_open", http_open)
     monkeypatch.setattr(urllib.request, "getproxies", dict)
-    with pytest.raises(urllib.error.HTTPError) as refused:
+    with pytest.raises(RemoteRefused) as refused:
         subscription_http.read_quota(
             "http://source.test/quota", {"Authorization": "Bearer private-token"}
         )
-    assert refused.value.code == 302
+    assert refused.value.status == 302
     assert reached == []
 
 
@@ -467,7 +482,7 @@ def test_codex_quota_uses_reported_duration_and_ignores_unrelated_buckets(tmp_pa
             assert timeout == 5
             return io.BytesIO(json.dumps(payload).encode())
 
-    monkeypatch.setattr(subscription_http.urllib.request, "build_opener", lambda *_: Opener())
+    monkeypatch.setattr(remote_http.urllib.request, "build_opener", lambda *_: Opener())
     windows = codex_quota(auth).windows
     assert [w["label"] for w in windows] == ["Weekly allowance"]
     assert [w["used_percent"] for w in windows] == [96]
@@ -511,20 +526,16 @@ def test_codex_api_key_is_not_sent_to_subscription_endpoint(tmp_path, monkeypatc
 
 
 def test_provider_polling_failure_is_isolated_and_never_changes_admission(tmp_path):
-    from firm_runtime.runtime import Runtime
-    from firm_runtime.store import Store
-
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "quota-test",
-        "Work",
+    runtime = make_runtime(
+        tmp_path,
         {"max_active": 1, "staffing": False, "founder_profile": "p", "profiles": {"p": {}}},
+        name="quota-test", mandate="Work",
     )
     with runtime.store.read() as db:
         before = list(db.iterdump())
 
     def unavailable(_):
-        raise urllib.error.HTTPError("private", 401, "private error", {}, None)
+        return subscription_http.unavailable(RemoteRefused(401))
 
     observer = QuotaObserver(
         lambda: {
@@ -564,10 +575,13 @@ def test_provider_poll_failures_are_bounded(tmp_path, monkeypatch, provider, sta
     )
     auth.chmod(0o600)
 
-    def fail(*_):
-        raise urllib.error.HTTPError("private-url", status, "private response", {}, None)
+    class Opener:
+        def open(self, request, timeout):
+            raise urllib.error.HTTPError(
+                "private-url", status, "private response", {}, io.BytesIO(b"private")
+            )
 
-    monkeypatch.setattr(module, "read_quota", fail)
+    monkeypatch.setattr(remote_http.urllib.request, "build_opener", lambda *_: Opener())
     result = module.poll_subscription(auth)
     assert result == SubscriptionPollResult("unavailable", reason=reason)
     assert "private" not in repr(result)
@@ -659,3 +673,117 @@ def test_display_freshness_exact_boundary_and_snapshot_has_no_io(age, state):
     assert observer.snapshot("a")["windows"][0]["used_percent"] == 5
     assert calls == ["fetch"]
     assert "expired" not in original
+
+
+def test_one_accounts_unusable_settings_never_hide_the_others():
+    reading = {"window": "five_hour", "used_percent": 5, "resets_at": 3000}
+    observer = QuotaObserver(
+        lambda: {
+            "broken": {"provider": "retired-provider", "auth_file": "/unused"},
+            "missing": {"provider": "claude"},
+            "a": {"provider": "claude", "auth_file": "/unused"},
+        },
+        fetchers={"claude": lambda _: SubscriptionPollResult("reading", (reading,))},
+        clock=lambda: 1000,
+    )
+    observer.refresh()
+    assert observer.snapshot("a")["windows"][0]["used_percent"] == 5
+    assert observer.snapshot("broken")["state"] == "unsupported"
+
+
+def test_one_accounts_defective_poll_is_logged_and_never_hides_the_others(caplog):
+    # The real pollers answer every failure of their own with an unavailable reading,
+    # so anything else a poller raises is a bug: logged with its traceback, never shown
+    # as an invented reading, and never in the way of the accounts after it.
+    broken = [False]
+    reading = {"window": "five_hour", "used_percent": 5, "resets_at": 3000}
+
+    def claude(_):
+        if broken[0]:
+            raise TypeError("a defect in the poller")
+        return SubscriptionPollResult("reading", (reading,))
+
+    observer = QuotaObserver(
+        lambda: {
+            "first": {"provider": "claude", "auth_file": "/unused"},
+            "after": {"provider": "codex", "auth_file": "/unused"},
+        },
+        fetchers={
+            "claude": claude,
+            "codex": lambda _: SubscriptionPollResult("reading", (reading,)),
+        },
+        clock=lambda: 1000,
+    )
+    observer.refresh()
+    broken[0] = True
+    reading["used_percent"] = 7
+    with caplog.at_level(logging.ERROR, logger=quota_observer.__name__):
+        observer.refresh()
+    # The defective account keeps its last reading; the account after it was read.
+    assert observer.snapshot("first")["windows"][0]["used_percent"] == 5
+    assert observer.snapshot("after")["windows"][0]["used_percent"] == 7
+    (logged,) = [record for record in caplog.records if record.name == quota_observer.__name__]
+    assert logged.exc_info[0] is TypeError and "first" in logged.getMessage()
+
+
+def test_the_poll_loop_waits_out_only_a_store_it_cannot_read():
+    import sqlite3
+
+    rounds = []
+
+    def accounts():
+        rounds.append("read")
+        observer._stop.set()
+        raise sqlite3.OperationalError("database is locked")
+
+    observer = QuotaObserver(accounts)
+    observer._run()  # Returns once stopped: the locked store raised nothing out of it.
+    assert rounds == ["read"]
+
+
+def test_a_pollers_defect_is_logged_and_the_next_pass_still_runs(monkeypatch, caplog):
+    monkeypatch.setattr(quota_observer, "POLL_SECONDS", 0)
+    passes = []
+
+    def fetch(_):
+        passes.append(observer.snapshot("a")["state"])
+        if len(passes) == 1:
+            raise TypeError("a defect in the poller")
+        observer._stop.set()
+        return SubscriptionPollResult(
+            "reading", ({"window": "five_hour", "used_percent": 5, "resets_at": 3000},)
+        )
+
+    observer = QuotaObserver(
+        lambda: {"a": {"provider": "claude", "auth_file": "/unused"}},
+        fetchers={"claude": fetch},
+        clock=lambda: 1000,
+    )
+    with caplog.at_level(logging.ERROR, logger=quota_observer.__name__):
+        observer._run()  # The thread's own loop: the defect did not end it.
+    # The failed pass invented no reading; the next one read the account again.
+    assert passes == ["loading", "loading"]
+    assert observer.snapshot("a")["windows"][0]["used_percent"] == 5
+    (logged,) = [record for record in caplog.records if record.name == quota_observer.__name__]
+    assert logged.exc_info[0] is TypeError and "defect in the poller" in caplog.text
+
+
+def test_snapshot_with_known_provider_does_not_reread_every_account():
+    calls = []
+
+    def accounts():
+        calls.append("accounts")
+        return {"a": {"provider": "claude", "auth_file": "/unused"}}
+
+    observer = QuotaObserver(
+        accounts,
+        fetchers={"claude": lambda _: SubscriptionPollResult("stream_only")},
+    )
+    observer.refresh()
+    calls.clear()
+    assert observer.snapshot("a", provider="claude")["state"] == "awaiting_stream"
+    assert observer.snapshot("x", provider="unknown") == {
+        "state": "unsupported", "windows": [], "polled": False,
+        "capability": {"stream": False, "poll": "unsupported"},
+    }
+    assert calls == []

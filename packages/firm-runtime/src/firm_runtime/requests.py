@@ -18,24 +18,11 @@ from .prompt_resources import render
 from .store import OWNER, encoded
 
 MAX_PURPOSE = 300
+MAX_KIND = 64
+MAX_RESOURCE = 1024
+# The owner's note is quoted in a notice body bounded in bytes; 1000 characters are at
+# most 4000 UTF-8 bytes, so this limit bounds both.
 MAX_REASON = 1000
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS owner_requests (
-    request_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    employee_id TEXT NOT NULL REFERENCES roles(employee_id),
-    activation_id TEXT REFERENCES activations(activation_id),
-    payload_json TEXT NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('pending','granted','denied','withdrawn')),
-    created_at REAL NOT NULL,
-    decided_at REAL,
-    decided_by TEXT CHECK(decided_by IN ('owner','runtime')),
-    decision_note TEXT
-);
-CREATE UNIQUE INDEX IF NOT EXISTS one_open_request_per_role_kind_and_resource
-    ON owner_requests(employee_id,kind,json_extract(payload_json,'$.resource'))
-    WHERE status='pending';
-"""
 
 
 class AskOwner(NamedTuple):
@@ -160,10 +147,18 @@ class OwnerRequests:
     def request_access(self, actor, request_id, kind, resource, purpose):
         """A role asks for access to something that exists: granted, refused or one request."""
         employee_id = actor["employee_id"]
+        # Checked first: a refusal is recorded with the whole payload. Anything else
+        # malformed is the kind's to refuse.
+        if isinstance(kind, str) and len(kind) > MAX_KIND:
+            raise FirmError(f"kind must be at most {MAX_KIND} characters")
+        if isinstance(resource, str) and len(resource) > MAX_RESOURCE:
+            raise FirmError(f"resource must be at most {MAX_RESOURCE} characters")
         if not isinstance(purpose, str) or not purpose.strip() or len(purpose) > MAX_PURPOSE:
             raise FirmError(f"purpose must contain 1–{MAX_PURPOSE} characters")
         payload = {"kind": kind, "resource": resource, "purpose": purpose}
+        live = self.runtime.require_live_activation
         with self.store.read() as db:
+            live(db, actor["activation_id"], employee_id)
             prior = self.store.replay(db, employee_id, request_id, "request_access", payload)
         if prior is not None:
             return prior
@@ -178,6 +173,8 @@ class OwnerRequests:
         if isinstance(outcome, Unrecorded):
             return outcome.result
         with self.store.transaction() as db:
+            # The work period may have ended while the kind was asked.
+            live(db, actor["activation_id"], employee_id)
 
             def action():
                 if isinstance(outcome, AskOwner):

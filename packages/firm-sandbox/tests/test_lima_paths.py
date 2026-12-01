@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import shutil
@@ -8,6 +9,8 @@ from uuid import uuid4
 import pytest
 
 from firm_sandbox import lima_paths as paths_module
+from firm_sandbox.errors import SandboxUnavailable
+from firm_sandbox.host_paths import UnsafeDirectory
 
 
 @pytest.mark.parametrize("projected", [False, True])
@@ -97,6 +100,46 @@ def test_lima_atomic_replacement_is_synchronized_back_into_firm(projection):
     assert (paths.durable_instance / "lima.yaml").read_text() == "new Lima metadata"
     assert not (paths.instance / "ssh.config").is_symlink()
     assert not (paths.durable_instance / "ssh.config").exists()
+
+
+def test_a_rewritten_lima_yaml_is_synchronized_back_across_volumes(projection, monkeypatch):
+    """/private/tmp and the firm can be different volumes; the durable file is replaced."""
+    paths = projection
+    paths.prepare()
+    config = paths.instance / "lima.yaml"
+    config.unlink()
+    config.write_text("new Lima metadata")
+    real = os.replace
+
+    def replace(source, destination, **kwargs):
+        if Path(source) == config:
+            raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+        return real(source, destination, **kwargs)
+
+    monkeypatch.setattr(paths_module.os, "replace", replace)
+    paths.synchronize()
+    assert config.is_symlink()
+    assert (paths.durable_instance / "lima.yaml").read_text() == "new Lima metadata"
+    assert not [e for e in paths.durable_instance.iterdir() if e.name.startswith(".")]
+
+
+def test_host_records_are_written_owner_only(projection):
+    paths = projection
+    paths.prepare()
+    paths._record(paths.running_record, {"runtime": str(paths.runtime), "pids": [99999]})
+    for record in (paths.running_record, paths.runtime / "owner.json"):
+        assert record.stat().st_mode & 0o777 == 0o600
+    assert not [e for e in paths.root.iterdir() if e.name.endswith(".new")]
+
+
+def test_a_running_record_that_is_a_link_is_refused(projection, tmp_path):
+    paths = projection
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"runtime": str(paths.runtime), "pids": [99999]}))
+    paths.running_record.symlink_to(outside)
+    reloaded = paths_module.lima_paths(paths.root, instance="linux")
+    with pytest.raises(RuntimeError, match="Unsafe host record: .* must not be a link"):
+        reloaded.verify_runtime()
 
 
 def test_runtime_alias_collision_and_symlink_substitution_fail_closed(projection, tmp_path):
@@ -233,7 +276,8 @@ def test_a_stop_refuses_a_runtime_that_is_a_link_to_another_directory(projection
     elsewhere.mkdir(mode=0o700)
     paths_module.RUNTIME_PARENT.mkdir(mode=0o700, parents=True)
     paths.runtime.symlink_to(elsewhere, target_is_directory=True)
-    with pytest.raises(RuntimeError, match="runtime is unsafe"):
+    # An unsafe host path is the owner's refusal, saying how to fix it.
+    with pytest.raises(UnsafeDirectory, match=f"{paths.runtime} must be a real directory"):
         paths.verify_runtime()
 
 
@@ -243,7 +287,7 @@ def test_a_runtime_that_cannot_be_read_is_refused_not_an_os_error(projection):
     paths.prepare()
     paths.runtime.chmod(0o000)
     try:
-        with pytest.raises(RuntimeError, match="runtime is unsafe|cannot be checked"):
+        with pytest.raises(SandboxUnavailable, match="cannot be checked"):
             paths.verify_runtime()
     finally:
         paths.runtime.chmod(0o700)
@@ -352,9 +396,11 @@ def test_a_recorded_runtime_under_a_hostile_parent_is_refused(projection, tmp_pa
     paths._record(paths.running_record, {"runtime": str(paths.runtime), "pids": [99999]})
 
     reloaded = paths_module.lima_paths(paths.root, instance="linux")
-    with pytest.raises(RuntimeError, match="runtime parent is unsafe"):
+    # The owner's refusal, kept by construction and raised as itself each time.
+    unsafe = f"{parent} must be a real directory"
+    with pytest.raises(UnsafeDirectory, match=unsafe):
         reloaded.verify_runtime()
-    with pytest.raises(RuntimeError, match="runtime parent is unsafe"):
+    with pytest.raises(UnsafeDirectory, match=unsafe):
         reloaded.prepare()
 
 
@@ -390,6 +436,25 @@ def test_durable_instance_removal_requires_runtime_instance_removed(projection):
     shutil.rmtree(paths.instance)
     paths.remove_instance()
     assert not paths.durable_instance.exists()
+
+
+def test_a_stopped_vms_runtime_is_removed_and_its_firm_files_are_not(projection):
+    paths = projection
+    paths.prepare()
+    assert paths.instance.is_dir()
+    paths.remove_runtime()
+    assert not paths.runtime.exists()
+    assert (paths.durable_instance / "disk").read_text() == "durable disk fixture"
+    paths.remove_runtime()  # nothing left is not a failure
+
+
+def test_a_running_vms_runtime_is_not_removed(projection, monkeypatch):
+    paths = projection
+    paths.prepare()
+    monkeypatch.setattr(type(paths), "has_live_processes", lambda self: True)
+    with pytest.raises(RuntimeError, match="running VM's runtime"):
+        paths.remove_runtime()
+    assert paths.instance.is_dir()
 
 
 def test_short_roots_keep_existing_layout_without_creating_projection():
@@ -666,3 +731,12 @@ def test_non_projected_firm_needs_no_log_preservation():
         assert not (paths.durable_instance / "logs").exists()
     finally:
         shutil.rmtree(root)
+
+
+def test_a_pid_file_that_is_a_link_is_no_evidence(tmp_path: Path):
+    target = tmp_path / "elsewhere"
+    target.write_text("4242\n")
+    assert paths_module._pid(target) == 4242
+    link = tmp_path / "ha.pid"
+    link.symlink_to(target)
+    assert paths_module._pid(link) is None

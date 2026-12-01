@@ -70,13 +70,13 @@ uv tool install --force --python 3.12 \
 #### Step 3 — Ensure a dedicated provider login exists
 
 Firm stores Codex and Claude credentials in `~/.config/firm-runtime/credentials/<account>.json` (`0600`).
-* **Recommended (isolated browser login for Codex or Claude):** Check if `~/.config/firm-runtime/credentials/codex-personal.json` (or `claude-personal.json`) exists. If not, run the isolated sign-in helper, which opens the user's browser in a temporary profile so Firm gets its own refresh token without signing out the user's everyday host CLI:
+* **Recommended (isolated browser login for Codex or Claude):** Check if `~/.config/firm-runtime/credentials/codex-personal.json` (or `claude-personal.json`) exists. If not, run the isolated sign-in command, which opens the user's browser in a temporary profile so Firm gets its own refresh token without signing out the user's everyday host CLI:
   ```sh
   # For Codex:
-  uv run --directory ~/firm-src python -c 'from firm_runtime.onboarding import login_provider; print(login_provider("codex", "codex-personal"))'
+  ~/.local/bin/firm login codex-personal --provider codex
 
   # For Claude:
-  uv run --directory ~/firm-src python -c 'from firm_runtime.onboarding import login_provider; print(login_provider("claude", "claude-personal"))'
+  ~/.local/bin/firm login claude-personal --provider claude
   ```
 * **AGY (experimental subscription):** Install the native CLI on the host, then create a dedicated login as described in [Experimental AGY integration](#experimental-agy-integration):
   ```sh
@@ -113,7 +113,7 @@ Write three files inside `"$FIRM_DIR"`:
      provider = "codex"
      max_active = 4
      ```
-   * **Single-model account override:** Automatic staffing (`gpt-6.1-terra` / `gpt-6.2-sol` / `gpt-6.2-astra` for Codex; `sonnet` / `opus` / `fable` for Claude), correspondence `[summary]`, and `[llm]` guest CLI calls each have their own default models. If the user's account only has access to a single model (`<MODEL>`), pin all three in `firm.toml`:
+   * **Single-model account override:** Automatic staffing (`gpt-6.1-terra` / `gpt-6.2-sol` / `gpt-6.2-astra` for Codex; `sonnet` / `opus` / `fable` for Claude; `gemini-4-hydrogen` / `gemini-4-neon` / `gemini-4-neon` for AGY), correspondence `[summary]`, and `[llm]` guest CLI calls each have their own default models. If the user's account only has access to a single model (`<MODEL>`), pin all three in `firm.toml`:
      ```toml
      max_active = 2
      staffing = false
@@ -161,7 +161,7 @@ Write three files inside `"$FIRM_DIR"`:
   --mandate "$FIRM_DIR/mandate.md" \
   --config "$FIRM_DIR/firm.toml"
 
-# 3. Launch the detached local host + Linux VM (prints JSON with console_url and unlock_url)
+# 3. Launch the detached local host + Linux VM (prints JSON with url and unlock_url)
 ~/.local/bin/firm start "$FIRM_DIR" --sandbox-config "$FIRM_DIR/sandbox.toml"
 ```
 
@@ -191,7 +191,12 @@ When `firm start "$FIRM_DIR"` returns JSON, give the user the `unlock_url` so th
 
 # Gracefully drain active work and shut down the VM
 ~/.local/bin/firm stop "$FIRM_DIR"
+
+# Start the stopped firm again
+~/.local/bin/firm start "$FIRM_DIR" --sandbox-config "$FIRM_DIR/sandbox.toml"
 ```
+
+`firm stop` leaves the local host and its console running. `firm start` on that stopped firm asks the running host to start it, the same request the console's **Resume** makes, and returns once the request is recorded; its JSON then shows `"reused": true` and `"request": "start"`. While a stop is still draining, or until VM shutdown is confirmed after a failed start, it refuses and prints the console's unlock URL: wait until `firm status` shows the firm stopped, or use `firm stop DIRECTORY --force`, then run it again. A `firm stop` while a start is still preparing cancels that start.
 
 ### Path (B): For Humans (Interactive Wizard)
 
@@ -218,7 +223,7 @@ Every guest VM's network interfaces are locked down at the host boundary: there 
 * **Web Search works out of the box:** Provider-native web search (`web_search` in Codex, `WebSearch` in Claude Code, and `search_web` in AGY roles and guest CLI runs) is enabled by default and executes on the provider's servers over the pre-allowed provider API hosts. Firm denies AGY's native page fetch (`read_url`); AGY tool-free runs do not enable search.
 * **Default mode (`egress = "observe"`):** Allows all public HTTP/HTTPS hosts while blocking private/loopback/LAN ranges and logging per-role traffic. Observe is the default because the baseline already includes GitHub, PyPI, npm and Docker Hub, which can receive data, so hostname allowlisting offers little protection while blocking legitimate sites.
 * **Stricter opt-in (`egress = "enforce"`):** Allows the built-in baseline, `[network] allow_hosts`, and owner-granted hosts:
-  * **Providers & Web Search:** `*.anthropic.com`, `*.claude.com`, `*.openai.com`, `chatgpt.com`, `*.chatgpt.com`
+  * **Providers & Web Search:** `*.anthropic.com`, `*.claude.com`, `*.openai.com`, `chatgpt.com`, `*.chatgpt.com`, and for AGY `www.googleapis.com`, `daily-cloudcode-pa.googleapis.com`
   * **GitHub & Containers:** `github.com`, `*.github.com`, `*.githubusercontent.com`, `ghcr.io`, `*.docker.com`, `*.docker.io`
   * **Package Registries & OS Mirrors:** `pypi.org`, `files.pythonhosted.org`, `astral.sh`, `releases.astral.sh`, `registry.npmjs.org`, `nodejs.org`, `*.ubuntu.com`, `*.debian.org`, `formulae.brew.sh`, `*.apple.com`, `*.cdn-apple.com`
   * Unlisted third-party domains return HTTP `403`. When a role needs an unlisted host for `curl`, `WebFetch`, or an SDK call, it calls `request_access(kind="network_host", resource="...", purpose="...")`, which creates a pending **Owner Request** you can grant in the console or via `firm requests DIRECTORY grant <id>` / `firm network DIRECTORY allow <host>`.
@@ -235,7 +240,7 @@ Every guest VM's network interfaces are locked down at the host boundary: there 
 
 The first firm on a Mac builds the shared [Linux base image](linux-vm.md#create-and-start-a-firm), which can take several minutes. Later firms clone it and configure their guests offline. Keep the Mac connected to power and ensure enough free disk space for the VM. The owner console opens in your browser (`http://127.0.0.1:8766/` by default) and the local host continues running in the background after `firm start` returns and after its terminal closes. Bookmark the console URL to reconnect to the same firm.
 
-The console can be ready before the Linux VM finishes starting. If startup fails, the console stays available and shows the cause. Before clicking **Resume**, wait until the console confirms the VM has stopped; then retry from the console. If shutdown is still in progress, wait and check again.
+The console can be ready before the Linux VM finishes starting. If startup fails, the console stays available and shows the cause. Before retrying, wait until the console confirms the VM has stopped; then click **Resume** or run `firm start DIRECTORY`. If shutdown is still in progress, wait and check again.
 
 ### Provider sign-in and model defaults
 
@@ -248,7 +253,7 @@ login and file-backed credentials. Claude uses `setup-token`; Firm captures the
 token without printing it and saves it in its owner-only credential store. If setup
 is interrupted, rerun `firm start` and choose the incomplete firm to resume.
 
-The first Codex founder defaults to `gpt-6.1-terra`; Claude defaults to Sonnet. Generated
+The first Codex founder defaults to `gpt-6.1-terra`; Claude defaults to Sonnet; AGY defaults to `gemini-4-neon`. Generated
 firms enable automatic staffing: hires can use the provider's low, medium or high model
 tier rather than the founder's model. The founder is guided to delegate distinct areas
 of work. Guidance selection also consumes subscription quota at initialization, hire
@@ -270,7 +275,8 @@ Use **Overview** for instructions and decisions, **Inbox** to reply or mark mail
 **Results** to read attached files and follow up, **Team** for roles and mandates, and
 **System** for health, diagnostics and history. The [console](runtime.md#console) itself
 remains available when execution is stopped, but file browsing does not start a stopped
-VM; choose **Firm → Resume Firm** when you need its guest files again. Stop
+VM; choose **Firm → Resume Firm** or run `firm start DIRECTORY` when you need its guest
+files again. Stop
 the firm before closing its host: choose **Firm → Stop after current work**, wait for both
 execution and VM state to report stopped, then **Firm → Close Firm**. Start it again
 with `firm start DIRECTORY` or choose it under **Resume** in `firm start`.
@@ -385,8 +391,11 @@ Firm does not fetch it through npm. The guest package pins CLI 1.5.11.
 host-owned profile. The default credential is
 `~/.config/firm-runtime/credentials/ACCOUNT-agy/home/.gemini/antigravity-cli/antigravity-oauth-token`.
 An explicit `--auth-file PATH` must be absolute and end in
-`home/.gemini/antigravity-cli/antigravity-oauth-token`; that profile's `home`
-must not be the owner's own HOME. Firm does not import ordinary AGY HOME,
+`home/.gemini/antigravity-cli/antigravity-oauth-token`. Every directory of the profile,
+from the one holding `home` down to the token's, must be owner-only: Firm creates the
+missing ones that way and refuses, never changes, one that is open to others. The
+directory holding `home` must not be or contain the owner's own HOME, however that is
+spelled. Firm does not import ordinary AGY HOME,
 `.gemini`, API keys, or keyring credentials. On macOS, host login and renewal run
 under a macOS sandbox that blocks the `security` tool, so the CLI keeps its
 credentials in the profile's token file and shows no Keychain dialog.
@@ -396,8 +405,8 @@ Both `useG1Credits: false` in CLI settings and `userSettings.useAiCredits: false
 in native config disable credit overages. Refresh credentials stay on the host;
 guests receive an access-only projection with a blank refresh token and no email
 or unknown fields. Repeating login retries sign-in in the same profile; login
-does not prove model entitlement. Quota/context telemetry are unavailable.
-`gemini` is not a provider alias.
+does not prove model entitlement. Subscription quota telemetry is unavailable, while
+context occupancy is tracked from stream step updates. `gemini` is not a provider alias.
 
 Long turns yield after roughly 45–55 minutes and resume the same conversation
 with fresh credentials. AGY reads its token once; replacing it mid-turn cannot

@@ -1,12 +1,10 @@
 import json
 
 import pytest
-from firm_sandbox import Config, Layout, Organization
-from firm_sandbox.file_server import FileServer, local_runner
 
 from firm_runtime.errors import FirmError
 from firm_runtime.lifecycle import Lifecycle
-from firm_runtime.messaging import MAX_BODY_BYTES, Messaging
+from firm_runtime.messaging import MAX_BODY_BYTES, MAX_NOTICE_TITLE_CHARS, Messaging
 from firm_runtime.role_output import render_tool_result
 from firm_runtime.store import OPERATIONS, OWNER, Store, encoded  # noqa: F401
 from firm_runtime.summaries import (
@@ -16,6 +14,9 @@ from firm_runtime.summaries import (
     SummaryService,
 )
 from firm_runtime.workspaces import sandbox_role_id
+from firm_sandbox import Config, Layout, Organization
+from firm_sandbox.file_server import FileServer
+from tools.test_support.linux_stand_in import local_runner
 
 
 @pytest.fixture
@@ -59,7 +60,7 @@ def scalar(store, statement, parameters=()):
 def attachment_files(messaging, monkeypatch):
     """Provision a real ledger, then forbid guest I/O during attachment validation."""
     root = messaging.store.path.parent / "files"
-    (root / "locks").mkdir(parents=True)
+    (root / "locks").mkdir(mode=0o700, parents=True)
     files = FileServer(Config(root, firm_id="test"), local_runner(root / "guest"))
     ledger = files._load()
     ledger["port"] = 445
@@ -279,7 +280,7 @@ def summary_provider(messaging, callback=None, text="Derived: the author asks fo
                 callback(snapshot)
             return super().summarize(snapshot, **kwargs)
 
-    messaging.summary_service = Service(provider=Runner())
+    messaging.summary_service = Service(provider=Runner(), store=messaging.store)
 
 
 def test_thread_creation_and_immutable_subject(mailroom):
@@ -546,6 +547,29 @@ def test_full_read_uses_detail_byte_budget(mailroom, monkeypatch):
     assert len(encoded(result).encode()) <= 2800
 
 
+def test_send_budget_measures_the_envelope_and_read_result_a_reader_gets(mailroom, monkeypatch):
+    _, mail, founder, (alice, *_), _ = mailroom
+    checked = []
+    check = Messaging._check_budget
+
+    def capture(value, limit, label):
+        if label == "message envelope":
+            checked.append(value)
+        return check(value, limit, label)
+
+    monkeypatch.setattr(Messaging, "_check_budget", staticmethod(capture))
+    sent = mail.send(founder, [alice], [], "Body", subject="Plan", request_id="budget")
+    (estimate,) = checked
+    result = mail.read(alice, sent["message_id"])
+    assert estimate["messages"] == result["messages"]
+    assert set(estimate) == set(result)
+    # The estimate reads as nobody, so it keeps every participant the reader would drop.
+    assert {k: v for k, v in estimate.items() if k not in {"reader_id", "participants"}} == {
+        k: v for k, v in result.items() if k not in {"reader_id", "participants"}
+    }
+    assert all(p in estimate["participants"] for p in result["participants"])
+
+
 def test_summary_reads_only_covered_messages_and_reread_is_newest_first(mailroom, monkeypatch):
     import firm_runtime.messaging as module
     store, mail, founder, (alice, *_), _ = mailroom
@@ -592,6 +616,40 @@ def test_dismiss_boundary_requires_no_peek_and_is_idempotent(mailroom):
     assert "No unread mail" in render_tool_result(
         "dismiss", mail.dismiss(alice, sent[1]["message_id"]),
     )
+
+
+def test_dismiss_and_clear_cover_more_pending_mail_than_sqlite_binds_at_once(mailroom):
+    store, mail, founder, (alice, bob, *_), _ = mailroom
+    # 32,761 ids plus the statement's own five values is SQLite's default variable limit.
+    count = 32_800
+
+    def flood(recipient, request_id, base):
+        first = mail.send(founder, [recipient], [], "first", request_id=request_id)
+        with store.transaction() as db:
+            db.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?) "
+                "INSERT INTO messages(message_id,sequence,conversation_id,author_id,"
+                "author_address,author_identity,recipients_json,participants_json,subject,"
+                "body,created_at) "
+                "SELECT m.message_id||'-'||i,?+i,m.conversation_id,m.author_id,m.author_address,"
+                "m.author_identity,m.recipients_json,m.participants_json,m.subject,m.body,"
+                "m.created_at FROM n, messages AS m WHERE m.message_id=?",
+                (count - 1, base, first["message_id"]),
+            )
+            db.execute(
+                "INSERT INTO message_deliveries(message_id,employee_id) "
+                "SELECT message_id,? FROM messages WHERE message_id LIKE ?",
+                (recipient, first["message_id"] + "-%"),
+            )
+        return f"{first['message_id']}-{count - 1}"
+
+    last = flood(alice, "flood-alice", 1_000_000)
+    assert len(mail.dismiss(alice, last)["message_ids"]) == count
+    assert set(states(store, alice).values()) == {"dismissed"}
+
+    last = flood(bob, "flood-bob", 2_000_000)
+    assert mail.clear(bob, last)["cleared_count"] == count
+    assert set(states(store, bob).values()) == {"dismissed"}
 
 
 def test_owner_reply_and_exact_dismiss_touch_only_target_with_receipts(mailroom):
@@ -691,6 +749,22 @@ def test_notice_combined_body_limit_and_owner_notification_title(mailroom, monke
         with pytest.raises(FirmError, match="message body exceeds"):
             mail.notice(db, [founder], "x" * (MAX_BODY_BYTES - 2), subject="Title")
     assert notified == ["Notice title"]
+
+
+def test_notice_titles_are_not_thread_subjects(mailroom):
+    store, mail, founder, *_ = mailroom
+    title = "Access granted: " + "h" * 200
+    with store.transaction() as db:
+        sent = mail.notice(db, [founder], "Body", subject=title)
+        for bad in ("", "t" * (MAX_NOTICE_TITLE_CHARS + 1), None):
+            with pytest.raises(FirmError, match="notice title"):
+                mail.notice(db, [founder], "Body", subject=bad)
+        with pytest.raises(FirmError, match="nonempty"):
+            mail.notice(db, [founder], "", subject="Title")
+        body = db.execute(
+            "SELECT body,subject FROM messages WHERE message_id=?", (sent["message_id"],)
+        ).fetchone()
+    assert tuple(body) == (title + "\n\nBody", None)
 
 
 def test_clear_across_threads_without_peek_preserves_later_and_other_readers(mailroom):

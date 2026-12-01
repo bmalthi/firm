@@ -1,8 +1,10 @@
 import json
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime import providers as providers_module
 from firm_runtime.claude_provider import ClaudeProvider
@@ -10,7 +12,6 @@ from firm_runtime.codex_provider import CodexProvider
 from firm_runtime.credential_files import read_private_credential
 from firm_runtime.provider_contract import ProviderSetupError
 from firm_runtime.providers import Providers
-from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import OWNER, Store
 
@@ -21,10 +22,8 @@ def runtime_with_accounts(tmp_path):
     good.chmod(0o600)
     broken = tmp_path / "missing.json"
     (tmp_path / "durable").mkdir()
-    runtime = Runtime(Store.scratch(tmp_path / "durable" / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test",
-        "Build",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 2,
             "staffing": False,
@@ -42,6 +41,7 @@ def runtime_with_accounts(tmp_path):
                 }
             },
         },
+        mandate="Build", store=Store.scratch(tmp_path / "durable" / "firm.sqlite3"),
     )
     return runtime, broken
 
@@ -93,9 +93,10 @@ def test_dispatcher_reports_new_preflight_failures_once_and_reports_local_repair
     tmp_path, caplog
 ):
     runtime, broken = runtime_with_accounts(tmp_path)
+    # The firm the advice names is the sandbox's, the one the host serves.
     dispatcher = SandboxDispatcher(
         runtime,
-        object(),
+        SimpleNamespace(config=SimpleNamespace(root=tmp_path)),
         Providers(runtime),
         mcp_url="http://127.0.0.1:9000/mcp",
     )
@@ -145,7 +146,7 @@ def test_primary_preflight_config_failure_leaves_independent_fallback_eligible(
 ):
     runtime, _ = runtime_with_accounts(tmp_path)
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["profiles"]["codex"]["accounts"] = ["good"]
         config["profiles"]["fallback"] = {**config["profiles"]["codex"], "model": "fallback"}
         config["profiles"]["codex"]["alternates"] = ["fallback"]
@@ -162,8 +163,10 @@ def test_primary_preflight_config_failure_leaves_independent_fallback_eligible(
 
     monkeypatch.setattr(providers_module, "provider_adapter", adapter)
     report = providers.preflight()
+    # No profile names "broken" any more, but [llm] CLI calls can still draw on it.
     assert report["failures"] == [
-        {"scope": "profile", "dependency": "codex", "code": "invalid_model"}
+        {"scope": "profile", "dependency": "codex", "code": "invalid_model"},
+        {"scope": "account", "dependency": "broken", "code": "credential_unreadable"},
     ]
     runtime.start()
     invocation = runtime.admit()

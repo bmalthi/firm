@@ -1,20 +1,14 @@
 #!/bin/sh
 set -eu
-test_source=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-test_build=$(mktemp -d /private/tmp/firm-peer-auth.XXXXXX)
-trap 'rm -rf "$test_build"' EXIT HUP INT TERM
-mkdir -p "$test_build/module-cache"
-for target in helper impostor; do
+. "$(dirname -- "$0")/suite.sh"
+for target in helper impostor nonhardened; do
   if [ "$target" = impostor ]; then set -- -D IMPOSTOR; else set --; fi
-  xcrun swiftc -module-cache-path "$test_build/module-cache" "$@" \
-    "$test_source/PeerAuthentication.swift" "$test_source/UnixSocketListener.swift" \
-    "$test_source/tests/PeerAuthenticationTests.swift" -o "$test_build/$target"
-  codesign --force --options runtime --timestamp=none --sign - "$test_build/$target"
+  suite_compile "$target" "$@" \
+    PeerAuthentication.swift UnixSocketListener.swift HelperError.swift \
+    tests/PeerAuthenticationTests.swift
 done
-"$test_build/helper" "$test_build/impostor"
-
-xcrun swiftc -module-cache-path "$test_build/module-cache" \
-  "$test_source/PeerAuthentication.swift" "$test_source/UnixSocketListener.swift" \
-  "$test_source/tests/PeerAuthenticationTests.swift" -o "$test_build/nonhardened"
-codesign --force --timestamp=none --sign - "$test_build/nonhardened"
-"$test_build/nonhardened" "$test_build/nonhardened" --expect-nonhardened
+codesign --force --options runtime --timestamp=none --sign - "$suite_build/helper"
+codesign --force --options runtime --timestamp=none --sign - "$suite_build/impostor"
+"$suite_build/helper" "$suite_build/impostor"
+codesign --force --timestamp=none --sign - "$suite_build/nonhardened"
+"$suite_build/nonhardened" "$suite_build/nonhardened" --expect-nonhardened

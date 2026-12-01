@@ -5,15 +5,23 @@ import hashlib
 import json
 
 import pytest
-from test_agy_credentials import account
-from test_agy_provider import encode, stream
+from runtime_test_support import (
+    CONSOLE_HOST,
+    FakeSandbox,
+    agy_quota_stream,
+    console_login,
+    encode,
+    make_runtime,
+    use_chooser,
+)
+from runtime_test_support import agy_account as account
+from runtime_test_support import agy_stream as stream
 
 from firm_runtime import accounts, levels
 from firm_runtime.agy_provider import AgyProvider
 from firm_runtime.errors import FirmError
 from firm_runtime.providers import Providers, provider_adapter
 from firm_runtime.quota_observer import QuotaObserver
-from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store
 from firm_runtime.summaries import SummaryLaunch
 from firm_runtime.telemetry import context_policy
@@ -40,13 +48,14 @@ def runtime_for(tmp_path, *, staffing=False):
     config = configuration(account(tmp_path))
     if staffing:
         config.pop("staffing")
-    runtime = Runtime(Store.scratch(tmp_path / "runtime.sqlite3"))
-    runtime.lifecycle.initialize("test", "Synthetic work.", config)
+    runtime = make_runtime(
+        tmp_path, config, mandate="Synthetic work.",
+        store=Store.scratch(tmp_path / "runtime.sqlite3"),
+    )
     return runtime
 
 
-def test_defaults_and_factory_keep_model_effort_separate(tmp_path, monkeypatch):
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path)
+def test_defaults_and_factory_keep_model_effort_separate():
     config = configuration("unused")
     config["accounts"]["subscription"].pop("auth_file")
     accounts.validate_accounts(config)
@@ -109,20 +118,20 @@ def test_xhigh_chooser_pick_routes_to_owner_selected_native_variant(tmp_path):
     employee = runtime.lifecycle.hire("founder", "reviewer", "Synthetic review.", request_id="h")[
         "employee_id"
     ]
-    runtime.levels.chooser = lambda _: {
+    use_chooser(runtime, lambda _: {
         "model_class": "low",
         "effort": "xhigh",
         "reason": "Synthetic choice.",
         "scope_guidance": None,
         "functional_guidance": [],
-    }
+    })
     runtime.start()
     assert runtime.levels.tick(background=False) == [employee]
     with runtime.store.read() as db:
         record = runtime.levels.record(db, employee)
         assert record["state"] == "chosen" and record["effort"] == "xhigh"
         role = runtime.store.role(db, employee)
-        profile = runtime.accounts.config(db)["profiles"][role["execution_profile"]]
+        profile = runtime.store.config(db)["profiles"][role["execution_profile"]]
         assert profile["model"] == "gemini-4-hydrogen"
         assert native_model_id(profile["model"], role["effort"]) == "gemini-4-carbon-high"
 
@@ -134,7 +143,7 @@ def test_retained_account_and_model_survive_config_edits(tmp_path):
     assert invocation is not None
     providers = Providers(runtime)
     with runtime.store.transaction() as db:
-        config = runtime.accounts.config(db)
+        config = runtime.store.config(db)
         config["profiles"]["main"]["model"] = "gemini-4-argon"
         db.execute("UPDATE firm SET config_json=?", (json.dumps(config),))
     adapter = providers.for_session(invocation.session_id)
@@ -191,8 +200,6 @@ def test_validation_does_not_mutate_callers_staffing_input(tmp_path):
 
 
 def test_console_shows_reported_native_variant_separately_from_configured_base(tmp_path):
-    from test_console import HOST, _login
-
     from firm_runtime.agy_provider import parse_usage
     from firm_runtime.console import build_console_app
 
@@ -202,8 +209,8 @@ def test_console_shows_reported_native_variant_separately_from_configured_base(t
     events = stream()
     events[0]["init"]["model"] = "gemini-4-carbon-high"
     runtime.record_usage(invocation.activation_id, parse_usage(encode(events)))
-    app = build_console_app(runtime, allowed_host=HOST)
-    with _login(app) as client:
+    app = build_console_app(runtime, allowed_host=CONSOLE_HOST)
+    with console_login(app) as client:
         roles = client.get("/api/snapshot").json()["roles"]
     founder = next(role for role in roles if role["employee_id"] == "founder")
     assert founder["execution"]["model"] == "gemini-4-hydrogen"
@@ -211,8 +218,6 @@ def test_console_shows_reported_native_variant_separately_from_configured_base(t
 
 
 def test_transient_build_failure_retries_without_shared_hold(tmp_path, monkeypatch):
-    from runtime_test_support import FakeSandbox
-
     from firm_runtime.provider_contract import ProviderSetupError
     from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 
@@ -236,14 +241,12 @@ def test_transient_build_failure_retries_without_shared_hold(tmp_path, monkeypat
             assert role["retry_at"] > runtime.store.clock()
 
 
-def test_llm_model_quota_refusal_is_reported_once_and_holds_nothing(tmp_path):
-    from test_agy_provider import quota_stream
-
+def test_llm_model_quota_refusal_settles_only_the_run(tmp_path):
     runtime = runtime_for(tmp_path)
     runtime.start()
     call = runtime.admit()
     runtime.mark_started(call.activation_id)
-    logs = encode(quota_stream())
+    logs = encode(agy_quota_stream())
 
     def notices():
         with runtime.store.read() as db:
@@ -263,18 +266,18 @@ def test_llm_model_quota_refusal_is_reported_once_and_holds_nothing(tmp_path):
                  call.activation_id),
             )
 
-    # Cancelled runs do not inspect provider errors or report setup failures.
+    # Cancelled runs do not inspect provider errors.
     seed("llm-0", "tok-0")
     stopped = runtime.llm_service.finish("tok-0", exit_code=0, logs=logs, reason="cancelled")
     assert stopped["status"] == "unavailable" and stopped["reason"] == "cancelled"
-    assert notices() == []
+    # A refusal read from guest logs names the run's reason only: the guest wrote those
+    # logs, so they open no hold and send the owner no setup notice.
     for idx in (1, 2):
         seed(f"llm-{idx}", f"tok-{idx}")
         refused = runtime.llm_service.finish(f"tok-{idx}", exit_code=0, logs=logs)
         assert refused["status"] == "unavailable" and refused["reason"] == "configuration"
     assert runtime.accounts.status()["incidents"] == []
-    (notice,) = notices()
-    assert "gemini-4-llm" in notice[0] and "model_quota_reached" in notice[0]
+    assert notices() == []
 
 
 @pytest.mark.parametrize("code", ["resume_state_missing", "settings_invalid", "token_headroom"])
@@ -293,5 +296,32 @@ def test_local_llm_failure_never_creates_account_hold(tmp_path, code):
         )
     logs = encode([{"type": "firm.launch_failed", "kind": "launcher_setup", "code": code}])
     result = runtime.llm_service.finish("tok-local", exit_code=71, logs=logs)
-    assert result["status"] == "unavailable" and result["reason"] == "provider_failure"
+    assert result["status"] == "unavailable" and result["reason"] == "launcher_setup"
+    assert runtime.accounts.status()["incidents"] == []
+
+
+@pytest.mark.parametrize("code", ["authentication_failed", "service_unavailable"])
+def test_guest_reported_mirror_errors_never_hold_the_shared_account(tmp_path, code):
+    # A guest can print any error event; only host-side credential reads may hold accounts.
+    runtime = runtime_for(tmp_path)
+    runtime.start()
+    call = runtime.admit()
+    runtime.mark_started(call.activation_id)
+    with runtime.store.transaction() as db:
+        now = runtime.store.clock()
+        db.execute(
+            "INSERT INTO summary_runs(run_id,started_at,state,input_bytes,account_id,provider,"
+            "model,deadline,token_hash,provider_started_at,kind,caller_activation_id) "
+            "VALUES('llm-forged',?,'running',0,'subscription','agy','gemini-4-hydrogen',?,?,?,"
+            "'llm',?)",
+            (now, now + 60, hashlib.sha256(b"tok-forged").hexdigest(), now, call.activation_id),
+        )
+    logs = encode([{"type": "error", "error": {"code": code}}])
+    result = runtime.llm_service.finish("tok-forged", exit_code=72, logs=logs)
+    # A refused login is authentication; any other error records the failure kind.
+    reason = "authentication" if code == "authentication_failed" else "turn_failed"
+    assert result == {
+        "status": "unavailable", "reason": reason, "session_id": None,
+        "controls_notice": result["controls_notice"],
+    }
     assert runtime.accounts.status()["incidents"] == []

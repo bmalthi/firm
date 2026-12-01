@@ -15,6 +15,8 @@ from dataclasses import asdict
 from pathlib import Path
 
 from firm_sandbox import Config, Organization, Run, RunSpec, Sandbox
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance.verdict import Verdict, shut_down
 
 ROLE = "runtime-recovery"
 
@@ -66,72 +68,75 @@ def main():
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--child", action="store_true")
     args = parser.parse_args()
-    config = Config.load(args.root / "sandbox.toml")
+    config = Config.load(FirmDirectory(args.root))
     if args.child:
         child(config, args.evidence)
         return
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
     box = Sandbox(config)
     process = None
-    result = {}
-    try:
-        with (args.evidence / "runtime.log").open("wb") as log:
-            process = subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), "--root", str(args.root),
-                 "--evidence", str(args.evidence), "--child"],
-                stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-            )
-            deadline = time.monotonic() + 660
-            ready = args.evidence / "ready.json"
-            while not ready.exists():
-                if process.poll() is not None:
-                    raise RuntimeError("Synthetic runtime exited; inspect runtime.log")
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("Synthetic runtime did not reach its crash point")
-                time.sleep(0.5)
-            run = Run(**json.loads(ready.read_text()))
-            process.kill()
-            process.wait(timeout=10)
-            assert process.returncode == -signal.SIGKILL
-        result["runtime_killed"] = True
-        box.up()
-        state = box.status(run)
-        assert state.get("running")
-        result["retained_run_observed"] = True
-        terminal = box.stop(run)
-        assert not terminal.get("running") and not terminal.get("unresolved")
-        settled = box.status(run)
-        assert not settled.get("running") and not settled.get("unresolved")
-        role = box.linux.info()["guest"]["roles"][ROLE]
-        slice_state = box.linux._shell(
-            "sudo", "-n", "systemctl", "is-active", role["slice"], check=False, timeout=20
-        ).stdout.decode().strip()
-        assert slice_state == "inactive", slice_state
-        account = role["account"]
-        processes = box.linux._shell("sudo", "-n", "pgrep", "-u", account, check=False, timeout=20)
-        assert processes.returncode == 1, (processes.stdout, processes.stderr)
-        result["slice_empty_after_recovery"] = True
-        check = box.start(RunSpec(
-            ROLE,
-            ("/bin/bash", "-lc",
-             'test "$(cat recovery-output.txt)" = container-retained; '
-             "docker ps -a --format '{{.Names}}' | grep -q firm-recovery-live; "
-             "docker rm -f firm-recovery-live"),
-            organization=Organization(ROLE),
-        ))
-        assert box.wait(check, timeout=120)["exit_code"] == 0, box.logs(check).decode()
-        result["container_output_retained"] = True
-        box.down()
-        assert box.state() == "stopped"
-        result["vms_stopped"] = True
-        result["passed"] = True
-        (args.evidence / "result.json").write_text(json.dumps(result, indent=2))
-        print(json.dumps(result, indent=2), flush=True)
-    finally:
+
+    def kill():
         if process is not None and process.poll() is None:
             process.kill()
             process.wait(timeout=10)
-        box.down(force=True)
+
+    with Verdict(args.evidence) as report:
+        try:
+            with (args.evidence / "runtime.log").open("wb") as log:
+                process = subprocess.Popen(
+                    # The child inherits this process's directory and environment, so
+                    # the package resolves for it as it did here.
+                    [sys.executable, "-m", "tools.acceptance.recovery", "--root", str(args.root),
+                     "--evidence", str(args.evidence), "--child"],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                )
+                deadline = time.monotonic() + 660
+                ready = args.evidence / "ready.json"
+                while not ready.exists():
+                    if process.poll() is not None:
+                        raise RuntimeError("Synthetic runtime exited; inspect runtime.log")
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Synthetic runtime did not reach its crash point")
+                    time.sleep(0.5)
+                run = Run(**json.loads(ready.read_text()))
+                process.kill()
+                process.wait(timeout=10)
+                assert process.returncode == -signal.SIGKILL
+            report["runtime_killed"] = True
+            box.up()
+            state = box.status(run)
+            assert state.get("running")
+            report["retained_run_observed"] = True
+            terminal = box.stop(run)
+            assert not terminal.get("running") and not terminal.get("unresolved")
+            settled = box.status(run)
+            assert not settled.get("running") and not settled.get("unresolved")
+            role = box.linux.info()["guest"]["roles"][ROLE]
+            slice_state = box.linux._shell(
+                "sudo", "-n", "systemctl", "is-active", role["slice"], check=False, timeout=20
+            ).stdout.decode().strip()
+            assert slice_state == "inactive", slice_state
+            processes = box.linux._shell(
+                "sudo", "-n", "pgrep", "-u", role["account"], check=False, timeout=20
+            )
+            assert processes.returncode == 1, (processes.stdout, processes.stderr)
+            report["slice_empty_after_recovery"] = True
+            check = box.start(RunSpec(
+                ROLE,
+                ("/bin/bash", "-lc",
+                 'test "$(cat recovery-output.txt)" = container-retained; '
+                 "docker ps -a --format '{{.Names}}' | grep -q firm-recovery-live; "
+                 "docker rm -f firm-recovery-live"),
+                organization=Organization(ROLE),
+            ))
+            assert box.wait(check, timeout=120)["exit_code"] == 0, box.logs(check).decode()
+            report["container_output_retained"] = True
+            box.down()
+            assert box.state() == "stopped"
+            report["vms_stopped"] = True
+        finally:
+            report.cleanup("kill synthetic runtime", kill)
+            shut_down(report, box, force=True)
 
 
 if __name__ == "__main__":

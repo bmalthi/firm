@@ -56,6 +56,10 @@ def verify(root: Path, dist: Path, tag: str) -> None:
     checks = release.get("checks")
     if not isinstance(checks, dict) or not checks or set(checks.values()) != {"passed"}:
         raise ValueError("The release evidence has missing or unsuccessful checks")
+    if (release.get("tag") is not None or "tag_matches_release" in checks) and release.get(
+        "tag"
+    ) != tag:
+        raise ValueError("The release evidence was produced for a different tag")
     if release.get("release") != version:
         raise ValueError("The release evidence names a different release")
     if release.get("source_dirty") is not False:

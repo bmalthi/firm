@@ -2,9 +2,10 @@
 
 import json
 
-from . import analysis_history, github, guidance
+from . import analysis_history, github, github_app, guidance
+from .addresses import require_address
 from .errors import FirmError
-from .lifecycle import _require_address, validate_config
+from .lifecycle import validate_config
 from .store import OWNER, encoded
 
 
@@ -19,15 +20,12 @@ class OwnerControls:
         payload = dict(recipients=recipients, body=body, subject=subject,
                        attachments=attachments, action_recipients=action_recipients)
         with self.store.transaction() as db:
-            def send():
-                intended = mail._intended_recipients(db, recipients)
-                actions = action_recipients
-                if actions is None:
-                    actions = recipients if len(intended) == 1 else []
-                keys = mail._normalize_actions(db, actions, intended)
-                return mail._send(db, actor, recipients, body, subject,
-                                  attachments=attachments, action_keys=keys)
-            return self.store.request(db, actor, request_id, "send", payload, send)
+            return self.store.request(
+                db, actor, request_id, "send", payload,
+                lambda: mail.send_as_owner(db, recipients, body, subject=subject,
+                                           attachments=attachments,
+                                           action_recipients=action_recipients),
+            )
 
     def reply_mail(self, actor, message_id, body, *, attachments=None,
                    action_recipients=None, request_id):
@@ -36,14 +34,11 @@ class OwnerControls:
         payload = dict(message_id=message_id, body=body, attachments=attachments,
                        action_recipients=action_recipients)
         with self.store.transaction() as db:
-            def reply():
-                _, _, audience = mail._thread(db, actor, message_id)
-                others = [p for p in audience if p["employee_id"] != actor]
-                actions = action_recipients
-                if actions is None:
-                    actions = [p["employee_id"] for p in others] if len(others) == 1 else []
-                return mail._reply(db, actor, message_id, actions, body, attachments)
-            return self.store.request(db, actor, request_id, "reply", payload, reply)
+            return self.store.request(
+                db, actor, request_id, "reply", payload,
+                lambda: mail.reply_as_owner(db, message_id, body, attachments=attachments,
+                                            action_recipients=action_recipients),
+            )
 
     @staticmethod
     def _require_owner(actor):
@@ -58,9 +53,9 @@ class OwnerControls:
         # eventual write is still based on current role state.
         with self.store.read() as db:
             self.validate_reconfiguration(db, config)
-        app = github.connect(config["github"]) if "github" in config else None
+        app = github_app.connect(config["github"]) if "github" in config else None
         with self.store.transaction() as db:
-            self.runtime.llm_service._sweep_expired(db, self.store.clock())
+            self.runtime.llm_service.sweep_expired(db, self.store.clock())
             self.validate_reconfiguration(db, config)
             corrected = self.runtime.context.refresh_policies(db, config)
             db.execute("UPDATE firm SET config_json=?", (encoded(config),))
@@ -86,27 +81,50 @@ class OwnerControls:
         if self.runtime.accounts.enabled(db) and "accounts" not in config:
             raise FirmError("cannot remove named accounts from an execution host")
         now = self.store.clock()
-        for row in db.execute(
-            "SELECT DISTINCT t.account_id,t.provider FROM summary_runs t "
-            "JOIN activations a ON a.activation_id=t.caller_activation_id "
-            "LEFT JOIN sandbox_runs s ON s.activation_id=a.activation_id "
-            "WHERE t.kind='llm' AND t.state='running' "
-            "AND (t.deadline IS NULL OR t.deadline>?) "
-            "AND (t.lease_until IS NULL OR t.lease_until>?) "
-            "AND a.state='running' AND s.stop_cause IS NULL "
-            "AND (s.deadline IS NULL OR s.deadline>?)",
-            (now, now, now),
-        ):
-            account = config.get("accounts", {}).get(row["account_id"])
-            if account is None or account["provider"] != row["provider"]:
-                raise FirmError("configuration must retain accounts held by active LLM CLI runs")
+        held = (
+            (
+                "active LLM CLI runs",
+                "SELECT DISTINCT t.account_id,t.provider FROM summary_runs t "
+                "JOIN activations a ON a.activation_id=t.caller_activation_id "
+                "LEFT JOIN sandbox_runs s ON s.activation_id=a.activation_id "
+                "WHERE t.kind='llm' AND t.state='running' "
+                "AND (t.deadline IS NULL OR t.deadline>?) "
+                "AND (t.lease_until IS NULL OR t.lease_until>?) "
+                "AND a.state='running' AND s.stop_cause IS NULL "
+                "AND (s.deadline IS NULL OR s.deadline>?)",
+                (now, now, now),
+            ),
+            (
+                "active work periods",
+                # A run a crashed host left open frees its account by its stop cause
+                # or deadline, as LLM CLI runs do.
+                "SELECT DISTINCT b.account_id,b.provider FROM activations a "
+                "JOIN execution_bindings b ON b.session_id=a.session_id "
+                "LEFT JOIN sandbox_runs s ON s.activation_id=a.activation_id "
+                "WHERE a.state IN ('admitted','running') AND s.stop_cause IS NULL "
+                "AND (s.deadline IS NULL OR s.deadline>?)",
+                (now,),
+            ),
+            (
+                "running summary and staffing calls",
+                "SELECT DISTINCT account_id,provider FROM summary_runs "
+                "WHERE kind!='llm' AND state='running' AND account_id IS NOT NULL "
+                "AND (deadline IS NULL OR deadline>?)",
+                (now,),
+            ),
+        )
+        for holders, query, parameters in held:
+            for row in db.execute(query, parameters):
+                account = config.get("accounts", {}).get(row["account_id"])
+                if account is None or account["provider"] != row["provider"]:
+                    raise FirmError(f"configuration must retain accounts held by {holders}")
 
     @staticmethod
     def _scope(address):
         """A role address and its subtree, or every role of the firm."""
         if address is None:
             return ""
-        _require_address(address)
+        require_address(address)
         return address
 
     def revoke_github(self, actor, repo, address=None):
@@ -145,8 +163,10 @@ class OwnerControls:
                     db.execute(
                         "UPDATE activations SET token_hash=NULL WHERE activation_id=?", (aid,)
                     )
+                    # An earlier cause (a timeout, a host restart) is the real one.
                     db.execute(
-                        "UPDATE sandbox_runs SET stop_cause='owner_stop' WHERE activation_id=?",
+                        "UPDATE sandbox_runs SET stop_cause='owner_stop' "
+                        "WHERE activation_id=? AND stop_cause IS NULL",
                         (aid,),
                     )
                 analysis_history.role_changed(db, self.store.clock(), role, employee_id)
@@ -177,7 +197,7 @@ class OwnerControls:
                     raise FirmError(
                         "confirm the old execution has stopped before routing fresh work"
                     )
-                if profile not in self.runtime.accounts.config(db)["profiles"]:
+                if profile not in self.runtime.store.config(db)["profiles"]:
                     raise FirmError("unknown execution profile")
                 recovery = json.loads(role["recovery_json"]) if role["recovery_json"] else None
                 if recovery:
@@ -260,7 +280,7 @@ class OwnerControls:
             def change():
                 if role["employment"] == "retired":
                     raise FirmError("retired roles cannot be given guidance")
-                config = self.runtime.accounts.config(db)
+                config = self.runtime.store.config(db)
                 revision = db.execute("SELECT MAX(revision) FROM mandates WHERE employee_id=?",
                                       (employee_id,)).fetchone()[0]
                 db.execute(

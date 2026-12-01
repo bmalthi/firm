@@ -5,6 +5,7 @@ import io
 import json
 import subprocess
 import tarfile
+import tomllib
 import zipfile
 from pathlib import Path
 
@@ -31,35 +32,44 @@ def synthetic_release(tmp_path, monkeypatch):
     (root / "LICENSE").write_bytes(b"license\n")
     (root / "NOTICE").write_bytes(b"notice\n")
     monkeypatch.setattr(release_check, "ROOT", root)
-    monkeypatch.setattr(
-        release_check,
-        "ASSETS",
-        {
-            "firm-runtime": ("firm_runtime/resources/starter_mandate.md",),
-            "firm-sandbox": (),
-        },
-    )
     return root, package, source
 
 
+def test_packaged_assets_are_read_from_the_current_root_without_finder_metadata(
+    synthetic_release,
+):
+    _root, _package, source = synthetic_release
+    (source / "resources/.DS_Store").write_bytes(b"finder")
+
+    assert release_check.packaged_assets() == {
+        "firm-runtime": ("firm_runtime/resources/starter_mandate.md",),
+        "firm-sandbox": (),
+    }
+    assert ".DS_Store" not in "\n".join(release_check.package_source_files("firm-runtime"))
+
+
 def _wheel(path: Path, source: Path, *, fault: str | None = None) -> None:
+    headers = [
+        "Name: firm-runtime",
+        "Version: 0.1.0",
+        "License-Expression: Apache-2.0",
+        "Requires-Python: >=3.12",
+        "Project-URL: Source, https://github.com/bmalthi/firm",
+        "Requires-Dist: firm-sandbox==0.1.0",
+    ]
+    if fault != "no-content-type":
+        headers.append("Description-Content-Type: text/markdown")
+    readme = {"no-readme": "", "stale-readme": "old README\n"}.get(
+        fault, (source.parents[1] / "README.md").read_text()
+    )
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr(
-            "firm_runtime-0.1.0.dist-info/METADATA",
-            "\n".join(
-                (
-                    "Name: firm-runtime",
-                    "Version: 0.1.0",
-                    "License-Expression: Apache-2.0",
-                    "Requires-Python: >=3.12",
-                    "Project-URL: Source, https://github.com/bmalthi/firm",
-                    "Requires-Dist: firm-sandbox==0.1.0",
-                    "",
-                )
-            ),
+            "firm_runtime-0.1.0.dist-info/METADATA", "\n".join(headers) + "\n\n" + readme
         )
         archive.writestr("firm_runtime-0.1.0.dist-info/licenses/LICENSE", b"license\n")
         archive.writestr("firm_runtime-0.1.0.dist-info/licenses/NOTICE", b"notice\n")
+        if fault == "finder":
+            archive.writestr("firm_runtime/resources/.DS_Store", b"finder")
         for file in source.rglob("*"):
             if not file.is_file():
                 continue
@@ -74,8 +84,12 @@ def _wheel(path: Path, source: Path, *, fault: str | None = None) -> None:
 
 def _sdist(path: Path, package: Path, source: Path, *, fault: str | None = None) -> None:
     with tarfile.open(path, "w:gz") as archive:
-        files = {
-            "LICENSE": b"license\n",
+        files = {}
+        if fault == "nested-license":
+            # A correct nested copy listed first must not stand in for a stale top-level file.
+            files["tests/fixtures/LICENSE"] = b"license\n"
+        files |= {
+            "LICENSE": b"stale license\n" if fault == "nested-license" else b"license\n",
             "NOTICE": b"notice\n",
             "README.md": (package / "README.md").read_bytes(),
             "pyproject.toml": (package / "pyproject.toml").read_bytes(),
@@ -89,6 +103,8 @@ def _sdist(path: Path, package: Path, source: Path, *, fault: str | None = None)
                 if fault == "stale" and relative.endswith("__init__.py"):
                     contents = b"stale module\n"
                 files[relative] = contents
+        if fault == "finder":
+            files["tests/.DS_Store"] = b"finder"
         for name, contents in files.items():
             member = tarfile.TarInfo(f"firm-runtime-0.1.0/{name}")
             member.size = len(contents)
@@ -121,6 +137,50 @@ def test_release_archive_source_bytes_match_current_checkout(
                 release_check.verify_wheel(path, "firm-runtime", "0.1.0")
             else:
                 release_check.verify_sdist(path, "firm-runtime", "0.1.0", rebuild=False)
+
+
+@pytest.mark.parametrize(
+    "fault, message",
+    [
+        ("no-content-type", "Markdown README description"),
+        ("no-readme", "README description"),
+        ("stale-readme", "README description"),
+        ("finder", "Finder metadata"),
+    ],
+)
+def test_wheel_requires_markdown_readme_and_rejects_finder_metadata(
+    synthetic_release, fault, message
+):
+    root, _package, source = synthetic_release
+    path = root / "firm_runtime-0.1.0-py3-none-any.whl"
+    _wheel(path, source, fault=fault)
+    with pytest.raises(RuntimeError, match=message):
+        release_check.verify_wheel(path, "firm-runtime", "0.1.0")
+
+
+@pytest.mark.parametrize(
+    "fault, message",
+    [("finder", "Finder metadata"), ("nested-license", "stale or different LICENSE")],
+)
+def test_sdist_checks_top_level_files_and_rejects_finder_metadata(
+    synthetic_release, fault, message
+):
+    root, package, source = synthetic_release
+    path = root / "firm-runtime-0.1.0.tar.gz"
+    _sdist(path, package, source, fault=fault)
+    with pytest.raises(RuntimeError, match=message):
+        release_check.verify_sdist(path, "firm-runtime", "0.1.0", rebuild=False)
+
+
+@pytest.mark.parametrize("tag", ["", "{version}", "vv{version}", "v{version}.post1"])
+def test_release_tag_must_be_the_exact_v_prefixed_version(monkeypatch, tag):
+    project = release_check.ROOT / "packages/firm-runtime/pyproject.toml"
+    version = tomllib.loads(project.read_text())["project"]["version"]
+    monkeypatch.setattr(
+        release_check, "run", lambda *args, **kwargs: pytest.fail("must refuse before building")
+    )
+    with pytest.raises(RuntimeError, match="does not match release v"):
+        release_check.main(["--tag", tag.format(version=version)])
 
 
 def test_isolated_install_resolves_repository_wheel_paths_before_changing_cwd(

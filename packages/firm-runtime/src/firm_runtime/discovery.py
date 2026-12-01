@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import hmac
 import json
 import math
 import re
@@ -12,7 +11,9 @@ import sqlite3
 from collections import Counter
 from dataclasses import dataclass
 
+from firm_sandbox import SandboxError
 from firm_sandbox.file_grants import in_line
+from firm_sandbox.strict_json import json_value
 
 from .errors import FirmError
 from .prompt_resources import render
@@ -125,7 +126,7 @@ class Discovery:
         self.files = files
 
     def resolve_continuation(self, activation_id: str, reference: str | None) -> str | None:
-        """Role tools expose short work-period handles; signed view validation stays below."""
+        """Role tools expose short work-period handles; view validation stays below."""
         if reference is None:
             return None
         if not isinstance(reference, str) or re.fullmatch(r"d[1-9][0-9]{0,18}", reference) is None:
@@ -154,43 +155,27 @@ class Discovery:
             ).fetchone()[0]
             return {**result, "continuation": f"d{number}"}
 
-    def _secret(self, db: sqlite3.Connection) -> bytes:
-        row = db.execute(
-            "SELECT value FROM runtime_secrets WHERE name='discovery_cursor'"
-        ).fetchone()
-        if row is None:
-            raise RuntimeError("discovery cursor secret is unavailable")
-        return bytes.fromhex(row["value"])
-
     def _firm_id(self, db: sqlite3.Connection) -> str:
         return self.store.firm(db)["firm_id"]
 
-    def _cursor(self, db: sqlite3.Connection, payload: dict) -> str:
+    # A cursor is the view's own description, not a credential: roles see only the short
+    # handles above, and every position it names is bounds-checked against the view, whose
+    # snapshot digests must still match.
+    def _cursor(self, payload: dict) -> str:
         raw = encoded(payload).encode("utf-8")
-        signature = hmac.new(self._secret(db), raw, hashlib.sha256).digest()
-        return ".".join(
-            base64.urlsafe_b64encode(part).rstrip(b"=").decode("ascii") for part in (raw, signature)
-        )
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
-    def _open_cursor(self, db: sqlite3.Connection, cursor: str, expected: dict) -> dict:
+    def _open_cursor(self, cursor: str, expected: dict) -> dict:
         if not isinstance(cursor, str) or not cursor or len(cursor) > MAX_CURSOR_CHARACTERS:
             raise FirmError("invalid discovery continuation")
         try:
-            left, right = cursor.split(".", 1)
-            raw = base64.urlsafe_b64decode(left + "=" * (-len(left) % 4))
-            supplied = base64.urlsafe_b64decode(right + "=" * (-len(right) % 4))
-            if any(
-                base64.urlsafe_b64encode(part).rstrip(b"=").decode("ascii") != value
-                for part, value in ((raw, left), (supplied, right))
-            ):
+            raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+            if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != cursor:
                 raise ValueError
-            valid = hmac.compare_digest(
-                supplied, hmac.new(self._secret(db), raw, hashlib.sha256).digest()
-            )
-            payload = json.loads(raw)
-        except (ValueError, TypeError, json.JSONDecodeError):
+            payload = json_value(raw)  # A role sent it back: untrusted.
+        except (ValueError, TypeError):
             raise FirmError("invalid discovery continuation") from None
-        if not valid or not isinstance(payload, dict):
+        if not isinstance(payload, dict):
             raise FirmError("invalid discovery continuation")
         if any(payload.get(key) != value for key, value in expected.items()):
             raise FirmError(render("references", "changed_view"))
@@ -247,7 +232,8 @@ class Discovery:
         elif line and references.get("drive") and self.files is not None:
             try:
                 path = workspace_path(self.files, target["employee_id"])
-            except (ValueError, OSError):
+            except SandboxError:
+                # The file server's ledger cannot be read: the path is not offered.
                 path = None
             if path is not None:
                 workspace = f"{references['drive']}/{path}"
@@ -278,15 +264,7 @@ class Discovery:
             raise FirmError("section must be all, profile, or mandate")
         with self.store.read() as db:
             self.store.require_actor(db, actor_id)
-            if address is not None:
-                row = db.execute(
-                    "SELECT * FROM roles WHERE address=? AND employment!='retired'", (address,)
-                ).fetchone()
-                if row is None:
-                    raise FirmError("unknown current role address")
-                role = dict(row)
-            else:
-                role = self.store.role(db, employee_id or "")
+            role = self._target_role(db, address, employee_id)
             mandate = self._mandate(db, role["employee_id"])
             snapshot = self._source_snapshot(role, mandate)
             expected = {
@@ -299,7 +277,7 @@ class Discovery:
             }
             source_index, offset = 0, 0
             if cursor is not None:
-                payload = self._open_cursor(db, cursor, expected)
+                payload = self._open_cursor(cursor, expected)
                 source_index, offset = payload.get("source_index"), payload.get("offset")
                 if type(source_index) is not int or type(offset) is not int:
                     raise FirmError("invalid discovery continuation position")
@@ -307,54 +285,20 @@ class Discovery:
             selected = ["profile", "mandate"] if section == "all" else [section]
             if not 0 <= source_index < len(selected) or offset < 0:
                 raise FirmError("invalid discovery continuation position")
-            profile_status = role["public_profile_status"]
-            sources = {
-                "profile": {
-                    "status": profile_status,
-                    "author_id": role["employee_id"],
-                    "digest": role["public_profile_digest"],
-                    "body": role["public_profile"] if profile_status == "available" else "",
-                    "label": "last_recorded" if role["employment"] == "retired" else "current",
-                },
-                "mandate": {
-                    "status": mandate["status"],
-                    "author_id": mandate["author_id"],
-                    "revision": mandate["revision"],
-                    "digest": _digest(mandate["body"])
-                    if mandate["status"] == "available"
-                    else None,
-                    "body": mandate["body"],
-                    "label": "last_recorded" if role["employment"] == "retired" else "current",
-                },
-            }
+            sources = self._role_sources(role, mandate)
             if offset > len(sources[selected[source_index]]["body"]):
                 raise FirmError("invalid discovery continuation position")
 
-            direct_reports = db.execute(
-                "SELECT COUNT(*) FROM roles WHERE manager_id=? AND employment!='retired'",
-                (role["employee_id"],),
-            ).fetchone()[0]
-            base = {
-                "role": compact_role(self.store, db, role),
-                "direct_report_count": direct_reports,
-                "tree": f'org_tree(root="{role["address"]}", depth=1)',
-                "workspace": (
-                    self._workspace(db, actor_id, role, activation_id)
-                    if activation_id is not None
-                    else {"status": "owner_console_inspection"}
-                ),
-                "selection": section,
-            }
+            base = self._role_base(db, actor_id, role, activation_id, section)
 
             shown: dict[str, dict] = {}
 
-            def render(next_position: tuple[int, int] | None) -> dict:
+            def page(next_position: tuple[int, int] | None) -> dict:
                 result = {**base, "documents": shown, "complete": next_position is None}
                 if next_position is None:
                     result["continuation"] = None
                 else:
                     result["continuation"] = self._cursor(
-                        db,
                         {
                             **expected,
                             "source_index": next_position[0],
@@ -372,7 +316,7 @@ class Discovery:
                 if source["status"] != "available":
                     shown[name] = {**metadata, "text": "", "character_end": 0, "complete": True}
                     if (
-                        _bytes(render((index + 1, 0) if index + 1 < len(selected) else None))
+                        _bytes(page((index + 1, 0) if index + 1 < len(selected) else None))
                         > MAX_DISCOVERY_BYTES
                     ):
                         raise FirmError("role metadata exceeds the discovery response budget")
@@ -386,30 +330,17 @@ class Discovery:
                 }
                 shown[name] = complete_doc
                 next_position = (index + 1, 0) if index + 1 < len(selected) else None
-                if _bytes(render(next_position)) <= MAX_DISCOVERY_BYTES:
+                if _bytes(page(next_position)) <= MAX_DISCOVERY_BYTES:
                     continue
 
-                low, high = 0, len(body) - start
-                while low < high:
-                    amount = (low + high + 1) // 2
-                    end = start + amount
-                    shown[name] = {
-                        **metadata,
-                        "text": body[start:end],
-                        "character_end": end,
-                        "complete": False,
-                    }
-                    if _bytes(render((index, end))) <= MAX_DISCOVERY_BYTES:
-                        low = amount
-                    else:
-                        high = amount - 1
+                low = self._longest_fit(shown, name, metadata, body, start, index, page)
                 if low == 0:
                     # A completed earlier document can legitimately consume the rest of
                     # this page. Advance to the next selected document without requiring
                     # its metadata and first character to fit on the prior page.
                     shown.pop(name)
                     if index > source_index:
-                        return render((index, start))
+                        return page((index, start))
                     raise FirmError("role metadata exceeds the discovery response budget")
                 end = start + low
                 shown[name] = {
@@ -418,11 +349,90 @@ class Discovery:
                     "character_end": end,
                     "complete": False,
                 }
-                return render((index, end))
-            result = render(None)
+                return page((index, end))
+            result = page(None)
             if _bytes(result) > MAX_DISCOVERY_BYTES:
                 raise FirmError("role metadata exceeds the discovery response budget")
             return result
+
+    def _target_role(
+        self, db: sqlite3.Connection, address: str | None, employee_id: str | None
+    ) -> dict:
+        """The current role at an address, or any role by employee ID."""
+        if address is not None:
+            return self.store.current_role(db, address)
+        return self.store.role(db, employee_id or "")
+
+    @staticmethod
+    def _role_sources(role: dict, mandate: dict) -> dict:
+        """The role's public profile and mandate as pageable documents."""
+        profile_status = role["public_profile_status"]
+        return {
+            "profile": {
+                "status": profile_status,
+                "author_id": role["employee_id"],
+                "digest": role["public_profile_digest"],
+                "body": role["public_profile"] if profile_status == "available" else "",
+                "label": "last_recorded" if role["employment"] == "retired" else "current",
+            },
+            "mandate": {
+                "status": mandate["status"],
+                "author_id": mandate["author_id"],
+                "revision": mandate["revision"],
+                "digest": _digest(mandate["body"])
+                if mandate["status"] == "available"
+                else None,
+                "body": mandate["body"],
+                "label": "last_recorded" if role["employment"] == "retired" else "current",
+            },
+        }
+
+    def _role_base(
+        self,
+        db: sqlite3.Connection,
+        actor_id: str,
+        role: dict,
+        activation_id: str | None,
+        section: str,
+    ) -> dict:
+        """The fields every page of a role view repeats: the role, its reports and workspace."""
+        direct_reports = db.execute(
+            "SELECT COUNT(*) FROM roles WHERE manager_id=? AND employment!='retired'",
+            (role["employee_id"],),
+        ).fetchone()[0]
+        return {
+            "role": compact_role(self.store, db, role),
+            "direct_report_count": direct_reports,
+            "tree": f'org_tree(root="{role["address"]}", depth=1)',
+            "workspace": (
+                self._workspace(db, actor_id, role, activation_id)
+                if activation_id is not None
+                else {"status": "owner_console_inspection"}
+            ),
+            "selection": section,
+        }
+
+    @staticmethod
+    def _longest_fit(shown, name, metadata, body, start, index, page) -> int:
+        """Binary-search the most characters of a document that fit the page budget.
+
+        Leaves the last probe in ``shown[name]``; the caller replaces or removes it.
+        """
+        low, high = 0, len(body) - start
+        while low < high:
+            amount = (low + high + 1) // 2
+            end = start + amount
+            shown[name] = {
+                **metadata,
+                "text": body[start:end],
+                "character_end": end,
+                "complete": False,
+            }
+            if _bytes(page((index, end))) <= MAX_DISCOVERY_BYTES:
+                low = amount
+            else:
+                high = amount - 1
+        return low
 
     def _search_roles(self, db: sqlite3.Connection) -> list[_SearchRole]:
         return [
@@ -522,7 +532,7 @@ class Discovery:
             }
             offset = 0
             if cursor is not None:
-                payload = self._open_cursor(db, cursor, expected)
+                payload = self._open_cursor(cursor, expected)
                 offset = payload.get("offset")
             ranked = self._rank(roles, query)
             if type(offset) is not int or not 0 <= offset <= len(ranked):
@@ -560,7 +570,7 @@ class Discovery:
                 next_offset = offset + len(items)
                 remaining = len(ranked) - next_offset
                 continuation = (
-                    self._cursor(db, {**expected, "offset": next_offset}) if remaining else None
+                    self._cursor({**expected, "offset": next_offset}) if remaining else None
                 )
                 return {
                     "query": query,
@@ -623,10 +633,7 @@ class Discovery:
             if root is None:
                 root_role = next((row for row in rows if row["address"] == "founder"), None)
             else:
-                root_role = next(
-                    (row for row in rows if row["address"] == root or row["employee_id"] == root),
-                    None,
-                )
+                root_role = next((row for row in rows if row["address"] == root), None)
             if root_role is None:
                 raise FirmError("unknown or retired organization root")
             children: dict[str, list[dict]] = {}
@@ -659,7 +666,7 @@ class Discovery:
             }
             offset = 0
             if cursor is not None:
-                payload = self._open_cursor(db, cursor, expected)
+                payload = self._open_cursor(cursor, expected)
                 offset = payload.get("offset")
             if type(offset) is not int or not 0 <= offset <= len(eligible):
                 raise FirmError("invalid discovery continuation position")
@@ -702,7 +709,7 @@ class Discovery:
                     "nodes": items,
                     "remaining": remaining,
                     "continuation": (
-                        self._cursor(db, {**expected, "offset": next_offset}) if remaining else None
+                        self._cursor({**expected, "offset": next_offset}) if remaining else None
                     ),
                 }
 

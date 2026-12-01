@@ -12,6 +12,11 @@ version and build, both read from their plists, and the Homebrew version, asked 
 ``brew`` as station 1. Root runs nothing of Xcode's or Homebrew's here; the
 host reads the simulator runtimes itself, as the control account.
 
+Each check that fails is a refusal (``Refused``): the Mac is not one to seal as it
+stands, and the message says what to do. The script then writes that reason as the last
+line of its stderr and exits ``REFUSED``, which the host reads as a refusal
+(``mac_vm.root_script``). Anything else that stops it is its fault and exits 1.
+
 Print only public image metadata. The control account's synthetic password and SSH
 authorization remain image bootstrap material and rotate normally after cloning.
 """
@@ -27,6 +32,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -49,7 +55,9 @@ SYSTEM_PATHS = (Path("/etc/paths"), Path("/etc/paths.d"))
 LEASE_SHELL = Path("/usr/local/libexec/firm-lease-shell")
 LEASE_PATH = "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/opt/homebrew/sbin"
 # Station accounts' zsh startup files: /etc/zshenv sends them to a root-owned
-# ZDOTDIR, so nothing a lease leaves in the home runs in a later lease's shell. The
+# ZDOTDIR, so a ~/.zshrc a lease leaves never runs in a later lease's shell. That is
+# startup hygiene, not isolation: Homebrew and the home's programs are shared and
+# writable, and a later lease that runs one runs what an earlier lease left. The
 # texts are the installer's; a unit test keeps them in step.
 ZSHENV = Path("/etc/zshenv")
 ZSHENV_BLOCK = """# firm-lease begin
@@ -82,7 +90,7 @@ PLATFORM_INSTALL_LOCK = "/var/run/firm-station-add-platform.lock"
 # The one argument that only asks whether an install is running; mac_image.py sends it.
 NO_INSTALL_RUNNING = "--no-install-running"
 WORKER = "--seal-worker"
-PLATFORM_INSTALLER_SHA256 = "ef8052a4f19659c5c5ba2d24de962f2d429f08fe159012c251158f8a5671dd0b"
+PLATFORM_INSTALLER_SHA256 = "57c796b07c3ec90fd00dfe4197d4a1132c884fa17585187e3f4d97624828a303"
 # The platform installer runs the selected Xcode's xcodebuild as root; no part of an
 # Xcode bundle may be writable by a group or other.
 APPLICATIONS = Path("/Applications")
@@ -100,6 +108,12 @@ REMOTE_MANAGEMENT_MARKER = Path(
 )
 STATION_SUDOERS_SHA256 = "0b5975a045b57a9581b16637983d5c121b6a55f178536c70924bba200dce29af"
 PLATFORMS = ("iOS", "watchOS", "tvOS", "visionOS")
+# The exit status of a refusal; mac_vm.ROOT_SCRIPT_REFUSED is the host's name for it.
+REFUSED = 3
+
+
+class Refused(Exception):
+    """The Mac is not one to seal as it stands; the message says what to do about it."""
 
 
 def station_info(number):
@@ -114,20 +128,28 @@ def as_station(station, *command):
     ]
 
 
+def account(name):
+    """The account ``name``, or refuse an image that has none."""
+    try:
+        return pwd.getpwnam(name)
+    except KeyError:
+        raise Refused(f"The image has no {name} account; create a fresh enrollment VM") from None
+
+
 def verify_accounts(station_count):
     """Return exactly the recipe's numbered ordinary accounts and verify inventory."""
     stations = [station_info(number) for number in range(1, station_count + 1)]
-    if pwd.getpwnam("firmvm").pw_uid != 501:
-        raise SystemExit("Unexpected control account identity")
+    if account("firmvm").pw_uid != 501:
+        raise Refused("Unexpected control account identity")
     for station in stations:
-        account = pwd.getpwnam(station["user"])
-        if account.pw_uid != station["uid"] or account.pw_dir != f"/Users/{station['user']}":
-            raise SystemExit("Unexpected station account identity")
+        entry = account(station["user"])
+        if entry.pw_uid != station["uid"] or entry.pw_dir != f"/Users/{station['user']}":
+            raise Refused("Unexpected station account identity")
     ordinary = [
         entry.pw_name for entry in pwd.getpwall() if entry.pw_uid >= 500 and entry.pw_uid < 65534
     ]
     if set(ordinary) != {"firmvm", *(station["user"] for station in stations)}:
-        raise SystemExit("Image has additional ordinary accounts; create a fresh enrollment VM")
+        raise Refused("Image has additional ordinary accounts; create a fresh enrollment VM")
     info = STATION_INVENTORY.lstat()
     if (
         not stat.S_ISREG(info.st_mode)
@@ -135,7 +157,7 @@ def verify_accounts(station_count):
         or info.st_mode & 0o077
         or json.loads(STATION_INVENTORY.read_text()) != {"stations": station_count}
     ):
-        raise SystemExit("The private station inventory does not match the recipe")
+        raise Refused("The private station inventory does not match the recipe")
     return stations
 
 
@@ -144,21 +166,21 @@ def verify_lease_access(stations):
     config = Path("/etc/ssh/sshd_config").read_text()
     block = re.search(r"# firm-lease begin\n(.*?)# firm-lease end\n", config, re.S)
     if block is None or not block.group(1).startswith("Match Group firmstations\n"):
-        raise SystemExit("sshd_config has no firm-lease Match block for firmstations")
+        raise Refused("sshd_config has no firm-lease Match block for firmstations")
     lines = {line.strip() for line in block.group(1).splitlines()}
     missing = [directive for directive in LEASE_DIRECTIVES if directive not in lines]
     if missing:
-        raise SystemExit("sshd_config lease block lacks: " + ", ".join(missing))
+        raise Refused("sshd_config lease block lacks: " + ", ".join(missing))
     if subprocess.run(["/usr/sbin/sshd", "-t"], capture_output=True).returncode:
-        raise SystemExit("sshd_config does not validate")
+        raise Refused("sshd_config does not validate")
     wrapper = LEASE_SHELL
     text = wrapper.read_text()
     if not wrapper.stat().st_mode & 0o111 or "SSH_ORIGINAL_COMMAND" not in text:
-        raise SystemExit("The lease shell wrapper is not installed")
+        raise Refused("The lease shell wrapper is not installed")
     if LEASE_PATH not in text.splitlines():
-        raise SystemExit("The lease shell wrapper does not set the lease PATH")
+        raise Refused("The lease shell wrapper does not set the lease PATH")
     if any(Path("/etc/ssh/firm-lease-keys").iterdir()):
-        raise SystemExit("A lease key is installed; release the station before sealing")
+        raise Refused("A lease key is installed; release the station before sealing")
     for station in stations:
         log = Path(f"/var/log/firm-station/{station['user']}/commands.log")
         directory = log.parent
@@ -171,7 +193,55 @@ def verify_lease_access(stations):
             or not log.is_file()
             or log.stat().st_uid != ROOT_UID
         ):
-            raise SystemExit(f"The lease command log is unsafe for {station['user']}")
+            raise Refused(f"The lease command log is unsafe for {station['user']}")
+
+
+# <sys/acl.h>: the rights that let someone change a file or what a directory holds:
+# write or append data (add a file or subdirectory), delete it or a child, and write
+# its attributes, extended attributes, ACL or owner.
+ACL_TYPE_EXTENDED = 0x100
+ACL_EXTENDED_ALLOW = 1
+ACL_WRITE_RIGHTS = (1 << 2, 1 << 4, 1 << 5, 1 << 6, 1 << 8, 1 << 10, 1 << 12, 1 << 13)
+
+
+def has_write_acl(path):
+    """Whether ``path``'s own ACL (never a link's target) allows anyone to change it.
+
+    Mode bits say nothing about an ACL. Only allow entries count: macOS gives its own
+    directories "everyone deny delete", which grants nothing.
+    """
+    import ctypes
+    import errno
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.acl_get_link_np.restype = ctypes.c_void_p
+    libc.acl_get_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    libc.acl_get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+    libc.acl_get_tag_type.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    libc.acl_get_permset.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    libc.acl_get_perm_np.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+    ctypes.set_errno(0)
+    acl = libc.acl_get_link_np(os.fsencode(path), ACL_TYPE_EXTENDED)
+    if not acl:
+        if ctypes.get_errno() != errno.ENOENT:
+            raise SystemExit(f"Could not read the access control list of {path}")
+        return False
+    try:
+        entry, which = ctypes.c_void_p(), 0
+        while libc.acl_get_entry(acl, which, ctypes.byref(entry)) == 0:
+            which = -1
+            tag, permset = ctypes.c_int(), ctypes.c_void_p()
+            if (libc.acl_get_tag_type(entry, ctypes.byref(tag))
+                    or libc.acl_get_permset(entry, ctypes.byref(permset))):
+                raise SystemExit(f"Could not read the access control list of {path}")
+            if tag.value == ACL_EXTENDED_ALLOW and any(
+                libc.acl_get_perm_np(permset, right) == 1 for right in ACL_WRITE_RIGHTS
+            ):
+                return True
+        return False
+    finally:
+        libc.acl_free(acl)
 
 
 def root_file(path, *, directory=False):
@@ -181,27 +251,28 @@ def root_file(path, *, directory=False):
     except OSError:
         return False
     kind = stat.S_ISDIR if directory else stat.S_ISREG
-    return kind(info.st_mode) and info.st_uid == ROOT_UID and not info.st_mode & 0o022
+    return (kind(info.st_mode) and info.st_uid == ROOT_UID and not info.st_mode & 0o022
+            and not has_write_acl(path))
 
 
 def verify_lease_shell_startup():
     """The station account's zsh reads only the root-owned startup files the installer wrote."""
     if not root_file(ZSHENV) or not ZSHENV.read_text().startswith(ZSHENV_BLOCK):
-        raise SystemExit("/etc/zshenv does not keep station shells out of the home's startup files")
+        raise Refused("/etc/zshenv does not keep station shells out of the home's startup files")
     if not root_file(LEASE_ZDOTDIR, directory=True) or set(os.listdir(LEASE_ZDOTDIR)) != set(
         LEASE_ZDOTDIR_FILES
     ):
-        raise SystemExit("The lease shell startup directory is not the root-owned one installed")
+        raise Refused("The lease shell startup directory is not the root-owned one installed")
     for name, content in LEASE_ZDOTDIR_FILES.items():
         path = LEASE_ZDOTDIR / name
         if not root_file(path) or path.read_text() != content:
-            raise SystemExit(f"{path} is not the root-owned startup file the installer writes")
+            raise Refused(f"{path} is not the root-owned startup file the installer writes")
 
 
 def verify_access_scope(stations):
     """Plain Screen Sharing and every installed access policy select only firmstations."""
     if REMOTE_MANAGEMENT_MARKER.exists():
-        raise SystemExit("Remote Management must be disabled")
+        raise Refused("Remote Management must be disabled")
     remote = subprocess.run(
         [
             "/usr/bin/defaults", "read",
@@ -210,12 +281,12 @@ def verify_access_scope(stations):
         capture_output=True, text=True, check=False,
     )
     if remote.returncode or remote.stdout.strip() not in {"0", "false"}:
-        raise SystemExit("Remote Management must be disabled")
+        raise Refused("Remote Management must be disabled")
     disabled = subprocess.check_output(
         ["/bin/launchctl", "print-disabled", "system"], text=True
     )
     if not re.search(r'"com\.apple\.screensharing"\s*=>\s*(enabled|false)\b', disabled):
-        raise SystemExit("Screen Sharing must be enabled")
+        raise Refused("Screen Sharing must be enabled")
     group = plistlib.loads(
         subprocess.check_output(
             [
@@ -233,7 +304,7 @@ def verify_access_scope(stations):
         or group.get("dsAttrTypeStandard:GroupMembership")
         or group.get("dsAttrTypeStandard:GroupMembers")
     ):
-        raise SystemExit("Screen Sharing must admit only firmstations")
+        raise Refused("Screen Sharing must admit only firmstations")
     station_group = grp.getgrnam("firmstations")
     # The group's own member list and anyone whose primary group it is. Not
     # os.getgrouplist over every account: macOS's nobody has gid 4294967294, which it
@@ -243,7 +314,7 @@ def verify_access_scope(stations):
         if account.pw_gid == station_group.gr_gid
     }
     if members != {station["user"] for station in stations}:
-        raise SystemExit("firmstations must contain exactly the enrolled station accounts")
+        raise Refused("firmstations must contain exactly the enrolled station accounts")
     automatic = subprocess.check_output(
         [
             "/usr/bin/defaults", "read", "/Library/Preferences/com.apple.loginwindow",
@@ -252,13 +323,13 @@ def verify_access_scope(stations):
         text=True,
     ).strip()
     if automatic != "firmvm":
-        raise SystemExit("Automatic login must return to firmvm before sealing")
+        raise Refused("Automatic login must return to firmvm before sealing")
     launcher = HELPER_LAUNCHER.read_text()
     sudoers = STATION_SUDOERS.read_text()
     if "checkmember -m \"$user\" firmstations" not in launcher:
-        raise SystemExit("The helper launcher is not keyed by firmstations")
+        raise Refused("The helper launcher is not keyed by firmstations")
     if "%firmstations ALL = (root) NOPASSWD:" not in sudoers:
-        raise SystemExit("The station sudoers rule is not keyed by firmstations")
+        raise Refused("The station sudoers rule is not keyed by firmstations")
 
 
 SU_POLICY = Path("/etc/pam.d/su")
@@ -272,11 +343,11 @@ def verify_su_closed():
     a macOS update that rewrites the file would take it away without a word.
     """
     if SU_POLICY.is_symlink():
-        raise SystemExit("The su PAM policy must not be a symlink")
+        raise Refused("The su PAM policy must not be a symlink")
     account_rules = [line.strip() for line in SU_POLICY.read_text().splitlines()
                      if line.split()[:1] == ["account"]]
     if not account_rules or account_rules[0] != SU_RULE:
-        raise SystemExit("su is not closed to firmstations; finish enrollment (mac-prepare)")
+        raise Refused("su is not closed to firmstations; finish enrollment (mac-prepare)")
 
 
 CONTROL_JOURNAL = Path("/var/db/firm/control-password-rotation.json")
@@ -291,17 +362,17 @@ def verify_credentials_settled(stations):
     form enrollment left it in, because every clone rotates it at first boot.
     """
     if CONTROL_JOURNAL.exists() or CONTROL_JOURNAL.is_symlink():
-        raise SystemExit("A control password rotation is unfinished; run up again first")
+        raise Refused("A control password rotation is unfinished; run up again first")
     for station in stations:
         pending = STATION_PASSWORDS / (station["user"] + ".pending")
         if pending.exists() or pending.is_symlink():
-            raise SystemExit(f"{station['user']}'s password change is unfinished")
+            raise Refused(f"{station['user']}'s password change is unfinished")
         recorded = (STATION_PASSWORDS / station["user"]).read_text().strip()
         if not re.fullmatch(r"[0-9a-f]{48}", recorded):
-            raise SystemExit(f"{station['user']} still has an enrollment-turn password")
+            raise Refused(f"{station['user']} still has an enrollment-turn password")
     control = Path("/Users/firmvm/password").read_text().strip()
     if not re.fullmatch(r"[0-9a-f]{48}|[0-9]{8}", control):
-        raise SystemExit("The control password is not one this image's tools made")
+        raise Refused("The control password is not one this image's tools made")
 
 
 def verify_system_paths():
@@ -314,13 +385,31 @@ def verify_system_paths():
             sources.append(source)
     for source in sources:
         if "homebrew" in source.name.lower():
-            raise SystemExit(f"A system PATH entry names Homebrew: {source}")
+            raise Refused(f"A system PATH entry names Homebrew: {source}")
         try:
             text = source.read_text(errors="replace")
         except OSError:
             continue
         if any(str(HOMEBREW) in line for line in text.splitlines()):
-            raise SystemExit(f"A system PATH entry names Homebrew: {source}")
+            raise Refused(f"A system PATH entry names Homebrew: {source}")
+
+
+def homebrew_shared(listing):
+    """Whether ``ls -lde``'s listing grants firmstations read and write, inherited.
+
+    Rights are read as whole tokens: "readattr" is not "read". ls names a directory's
+    rights for what they do there, so "list" is read and "add_file" write.
+    """
+    for line in listing.splitlines():
+        _, found, rights = line.partition("group:firmstations allow ")
+        if not found:
+            continue
+        granted = {right.strip() for right in rights.split(",")}
+        if {"file_inherit", "directory_inherit"} <= granted and all(
+            granted & choices for choices in ({"read", "list"}, {"write", "add_file"})
+        ):
+            return True
+    return False
 
 
 def verify_homebrew(stations):
@@ -334,20 +423,18 @@ def verify_homebrew(stations):
         return None
     info = HOMEBREW.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != ROOT_UID:
-        raise SystemExit("Homebrew is not the root-owned shared prefix made by mac-prepare")
+        raise Refused("Homebrew is not the root-owned shared prefix made by mac-prepare")
     acl = subprocess.run(
         ["/bin/ls", "-lde", str(HOMEBREW)], capture_output=True, text=True, check=True
     ).stdout
-    if "group:firmstations allow" not in acl or not all(
-        right in acl for right in ("file_inherit", "directory_inherit", "read", "write")
-    ):
-        raise SystemExit("Homebrew lacks the inheritable firmstations ACL")
+    if not homebrew_shared(acl):
+        raise Refused("Homebrew lacks the inheritable firmstations ACL")
     for station in stations:
         writable = subprocess.run(
             ["/usr/bin/sudo", "-n", "-u", station["user"], "/bin/test", "-w", str(HOMEBREW)]
         )
         if writable.returncode:
-            raise SystemExit(f"Homebrew is not writable by {station['user']}")
+            raise Refused(f"Homebrew is not writable by {station['user']}")
     directories = [
         *(Path(f"/Users/{station['user']}/Library/LaunchAgents") for station in stations),
         *SYSTEM_SERVICE_DIRECTORIES,
@@ -358,7 +445,7 @@ def verify_homebrew(stations):
         except FileNotFoundError:
             continue
         if any(name.startswith("homebrew.mxcl.") for name in names):
-            raise SystemExit("A Homebrew service is installed; stop it before sealing")
+            raise Refused("A Homebrew service is installed; stop it before sealing")
     for domain in (
         *(f"gui/{station['uid']}" for station in stations),
         *(f"user/{station['uid']}" for station in stations),
@@ -368,13 +455,13 @@ def verify_homebrew(stations):
             ["/bin/launchctl", "print", domain], capture_output=True, text=True, check=False
         )
         if "homebrew.mxcl." in listing.stdout:
-            raise SystemExit("A Homebrew service is loaded; stop it before sealing")
+            raise Refused("A Homebrew service is loaded; stop it before sealing")
     # The installed and loaded checks above are authoritative for services. This one
     # also catches a detached program, by the executable the kernel reports for each
     # process rather than an argv[0] the process can set.
     prefixes = (f"{HOMEBREW}/", f"/System/Volumes/Data{HOMEBREW}/")
     if any(path.startswith(prefixes) for path in running_executables()):
-        raise SystemExit("A Homebrew program is running; stop it before sealing")
+        raise Refused("A Homebrew program is running; stop it before sealing")
     return str(HOMEBREW)
 
 
@@ -459,7 +546,7 @@ def exclude_platform_installs():
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(descriptor)
-        raise SystemExit(
+        raise Refused(
             "A simulator platform install is still running; wait for it before sealing"
         ) from None
     return descriptor
@@ -476,7 +563,7 @@ def machine_lock():
         except BlockingIOError:
             if time.monotonic() >= deadline:
                 os.close(descriptor)
-                raise SystemExit("The Mac is busy with another operation; try again") from None
+                raise Refused("The Mac is busy with another operation; try again") from None
             time.sleep(0.1)
 
 
@@ -518,6 +605,7 @@ def supervise(recipe):
     sys.stdout.write(stdout)
     sys.stderr.write(stderr)
     if process.returncode:
+        # The worker's own status, a refusal's REFUSED included, with its reason last.
         raise SystemExit(process.returncode)
 
 
@@ -533,14 +621,14 @@ def verify_platform_installer(stations):
             info = path.lstat()
             data = path.read_bytes()
         except OSError:
-            raise SystemExit(f"{path} is missing; install the helper again") from None
+            raise Refused(f"{path} is missing; install the helper again") from None
         if (
             not stat.S_ISREG(info.st_mode)
             or info.st_uid != ROOT_UID
             or stat.S_IMODE(info.st_mode) != mode
             or hashlib.sha256(data).hexdigest() != digest
         ):
-            raise SystemExit(f"{path} is not the root-owned file the installer writes")
+            raise Refused(f"{path} is not the root-owned file the installer writes")
     # Validate the files Firm owns. A whole-configuration `visudo -c` also checks
     # Lima's /etc/sudoers.d/90-cloud-init-users, which Lima writes mode 0400 and
     # visudo's strict mode check rejects; sudo itself still reads it, and the
@@ -549,7 +637,7 @@ def verify_platform_installer(stations):
         if subprocess.run(
             ["/usr/sbin/visudo", "-c", "-f", str(sudoers)], capture_output=True
         ).returncode:
-            raise SystemExit("The sudoers configuration does not validate")
+            raise Refused("The sudoers configuration does not validate")
     expected = sorted(f"{PLATFORM_INSTALLER} {platform}" for platform in PLATFORMS)
     for station in stations:
         listing = subprocess.run(
@@ -558,18 +646,22 @@ def verify_platform_installer(stations):
         )
         commands = sudo_commands(listing.stdout)
         if listing.returncode or commands is None or sorted(commands) != expected:
-            raise SystemExit(
+            raise Refused(
                 f"{station['user']} may sudo more or less than the platform installer"
             )
 
 
 def writable_entries(root):
-    """Non-symlink paths in ``root``, itself included, that a group or other can write."""
+    """Non-symlink paths in ``root``, itself included, that a group or other can write.
+
+    By mode or by ACL; a link's own ACL is not its target's, and its target is checked
+    where it lives.
+    """
     found = []
 
     def check(path):
         info = os.lstat(path)
-        if not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o022:
+        if not stat.S_ISLNK(info.st_mode) and (info.st_mode & 0o022 or has_write_acl(path)):
             found.append(path)
 
     check(root)
@@ -587,21 +679,21 @@ def verify_interpreter_tree():
     try:
         info = python.lstat()
     except OSError:
-        raise SystemExit("The guest controller's Python is missing") from None
+        raise Refused("The guest controller's Python is missing") from None
     if (
         not python.is_relative_to(FIRM_TREE)
         or not stat.S_ISREG(info.st_mode)
         or info.st_uid != ROOT_UID
         or info.st_mode & 0o022
     ):
-        raise SystemExit(f"The guest controller's Python is not root's alone: {python}")
+        raise Refused(f"The guest controller's Python is not root's alone: {python}")
     found = writable_entries(str(FIRM_TREE))
     if found:
-        raise SystemExit(f"The firm interpreter tree has a writable entry: {found[0]}")
+        raise Refused(f"The firm interpreter tree has a writable entry: {found[0]}")
     for directory, names, files in os.walk(FIRM_TREE):
         for path in (directory, *(os.path.join(directory, name) for name in names + files)):
             if os.lstat(path).st_uid != ROOT_UID:
-                raise SystemExit(f"The firm interpreter tree is not root-owned throughout: {path}")
+                raise Refused(f"The firm interpreter tree is not root-owned throughout: {path}")
 
 
 def verify_xcode_permissions():
@@ -611,7 +703,7 @@ def verify_xcode_permissions():
             continue
         found = writable_entries(str(app))
         if found:
-            raise SystemExit(f"Xcode has a group- or world-writable entry: {found[0]}")
+            raise Refused(f"Xcode has a group- or world-writable entry: {found[0]}")
 
 
 def verify_station_awake(station):
@@ -629,7 +721,7 @@ def verify_station_awake(station):
     )
     answer = (lock.stderr + lock.stdout).strip().rsplit("] ", 1)[-1]
     if lock.returncode or answer != "screenLock is off":
-        raise SystemExit(
+        raise Refused(
             f"{station['user']} locks its screen ({answer or 'no answer'}); run mac-restart, "
             "which turns it off for every station"
         )
@@ -638,14 +730,14 @@ def verify_station_awake(station):
         line.split()[0]: line.split()[1] for line in power.splitlines() if len(line.split()) >= 2
     }
     if any(settings.get(key) != "0" for key in ("displaysleep", "sleep", "disksleep")):
-        raise SystemExit("The Mac sleeps; run mac-restart first")
+        raise Refused("The Mac sleeps; run mac-restart first")
     idle = subprocess.run(
         as_station(station, "/usr/bin/defaults", "-currentHost", "read",
                    "com.apple.screensaver", "idleTime"),
         capture_output=True, text=True, check=False,
     )
     if idle.returncode != 0 or idle.stdout.strip() != "0":
-        raise SystemExit(
+        raise Refused(
             f"{station['user']} starts its screen saver; run mac-restart first"
         )
     relock = subprocess.run(
@@ -654,7 +746,7 @@ def verify_station_awake(station):
         capture_output=True, text=True, check=False,
     )
     if relock.returncode == 0 and relock.stdout.strip() == "1":
-        raise SystemExit("The Mac would relock at login; run mac-restart first")
+        raise Refused("The Mac would relock at login; run mac-restart first")
 
 
 def read_application(name):
@@ -664,11 +756,11 @@ def read_application(name):
         with plist_path.open("rb") as source:
             plist = plistlib.load(source)
     except (OSError, plistlib.InvalidFileException) as exc:
-        raise SystemExit(f"{name} has no readable Info.plist") from exc
+        raise Refused(f"{name} has no readable Info.plist") from exc
     identifier = plist.get("CFBundleIdentifier")
     version = plist.get("CFBundleShortVersionString") or plist.get("CFBundleVersion")
     if not isinstance(identifier, str) or not isinstance(version, str):
-        raise SystemExit(f"{name} has no bundle identifier or version")
+        raise Refused(f"{name} has no bundle identifier or version")
     return {"name": name, "bundle_id": identifier, "version": version}
 
 
@@ -687,10 +779,10 @@ def read_xcode():
         with (Path(developer).parent / "version.plist").open("rb") as source:
             plist = plistlib.load(source)
     except (OSError, plistlib.InvalidFileException):
-        raise SystemExit("The selected Xcode has no readable version.plist") from None
+        raise Refused("The selected Xcode has no readable version.plist") from None
     version, build = plist.get("CFBundleShortVersionString"), plist.get("ProductBuildVersion")
     if not isinstance(version, str) or not isinstance(build, str):
-        raise SystemExit("The selected Xcode does not state its version and build")
+        raise Refused("The selected Xcode does not state its version and build")
     return {"version": version, "build": build}
 
 
@@ -750,23 +842,27 @@ def main():
             / station["user"]
             / ".firm-station-helper-ledger.json"
         )
-        if ledger.exists():
-            raise SystemExit(f"{station['user']} has an unfinished application ledger")
+        # lexists: a dangling link at the ledger's name is unfinished business too.
+        if os.path.lexists(ledger):
+            raise Refused(f"{station['user']} has an unfinished application ledger")
     os_build = subprocess.check_output(["/usr/bin/sw_vers", "-buildVersion"], text=True).strip()
     for station in stations:
         defaults = as_station(station, "/usr/bin/defaults")
-        # macOS 27 Setup Assistant no longer shows the privacy pane, so DidSeePrivacy
-        # stays 0 after a genuine first login; these panes are shown on 26 and 27.
+        # Only what every genuine first login records. macOS 27 Setup Assistant no longer
+        # shows the privacy pane, and it does not always show the Apple Account pane: a
+        # station whose Setup Assistant ran to its end on 27.0 kept DidSeeCloudSetup 0. The
+        # appearance pane is the flow's last and is shown on 26 and 27. A key never
+        # written (defaults exits 1) is a first login not done either.
         for key, expected in (
             ("LastSeenBuddyBuildVersion", os_build),
-            ("DidSeeCloudSetup", "1"),
             ("DidSeeAppearanceSetup", "1"),
         ):
-            completed = subprocess.check_output(
-                defaults + ["read", "com.apple.SetupAssistant", key], text=True
-            ).strip()
-            if completed != expected:
-                raise SystemExit(f"Complete {station['user']}'s first login before sealing")
+            completed = subprocess.run(
+                defaults + ["read", "com.apple.SetupAssistant", key],
+                capture_output=True, text=True, check=False,
+            )
+            if completed.returncode or completed.stdout.strip() != expected:
+                raise Refused(f"Complete {station['user']}'s first login before sealing")
         # Apply the reviewed post-enrollment repair only after genuine completion.
         # A stale global resume flag otherwise relaunches Setup Assistant on reboot.
         for scope in ([], ["-currentHost"]):
@@ -794,8 +890,9 @@ def main():
         Path("/etc/ssh/firm-lease-keys"),
     ):
         info = path.lstat()
-        if stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
-            raise SystemExit("The station helper installation is not root-owned and sealed")
+        if (stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+                or has_write_acl(path)):
+            raise Refused("The station helper installation is not root-owned and sealed")
     verify_lease_access(stations)
     verify_lease_shell_startup()
     verify_access_scope(stations)
@@ -824,20 +921,24 @@ def main():
         or "cdhash" in requirement
         or not re.search(r"certificate|anchor", requirement)
     ):
-        raise SystemExit("An enrolled image requires a persistent signing identity")
+        raise Refused("An enrolled image requires a persistent signing identity")
     # Everything that can still refuse comes before the identity below is cleared.
     applications = [read_application(name) for name in application_names]
     xcode = read_xcode()
     homebrew = read_homebrew(homebrew_prefix, stations[0])
     # Remove only the template's firm identity; each new clone binds its own. Never
     # scan or wipe the station account's data or TCC; this is a dedicated enrollment image.
-    temporary = record.with_suffix(".seal-new")
-    with temporary.open("x") as stream:
-        json.dump({}, stream)
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.chmod(0o600)
-    temporary.replace(record)
+    # A fresh name each time: a draft an interrupted seal left would refuse a fixed one.
+    descriptor, temporary = tempfile.mkstemp(dir=record.parent, prefix=".firm.", suffix=".seal")
+    try:
+        with os.fdopen(descriptor, "w") as stream:
+            json.dump({}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, record)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
     print(
         json.dumps(
             {
@@ -856,5 +957,15 @@ def main():
     )
 
 
+def run():
+    """The script's entry: a refusal exits ``REFUSED`` with its reason as stderr's last
+    line; anything else ends the script as it would."""
+    try:
+        main()
+    except Refused as refusal:
+        sys.stderr.write(f"{refusal}\n")
+        raise SystemExit(REFUSED) from None
+
+
 if __name__ == "__main__":
-    main()
+    run()

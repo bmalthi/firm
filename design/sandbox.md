@@ -13,6 +13,9 @@
 
 * **`firm-sandbox`** owns VM lifecycles (`LinuxVM`, `MacVM`), guest controllers, the SMB file server (`FileServer`), the userspace packet filter and egress proxy, SSH reverse forwards, and Mac station leases (`MacStation`). It has zero dependency on providers, prompts, or SQLite scheduling.
 * **`firm-runtime`** calls `Sandbox` to provision role accounts, launch uniquely identified runs, broker Mac desktop actions, update allowed network hosts, and sample VM resource counters.
+* **Import rule:** the runtime imports `firm-sandbox` only through the names the package root exports (`Config`, `Layout`, `Organization`, `Run`, `RunSpec`, `Sandbox` and the error kinds) and a declared list of its modules: `firm_paths`, `host_paths`, `locking`, `file_grants`, `models`, `linux_base`, `errors`, `strict_json` and `events` (whose `read_log` is the one reader of the sandbox's event log). It never imports an underscore name. Nothing in `firm-sandbox` imports the runtime. `packages/firm-runtime/tests/test_layering.py` asserts the first two rules.
+* **Untrusted JSON:** `strict_json` is the one stdlib-only decoder and emitter for JSON a role or remote service can shape, shared by both packages and the role VM. It refuses NaN/Infinity, duplicate keys, deep nesting, and oversized integers with `ValueError`, and splits NDJSON on `\n` only. On guests it is staged beside the runtime's guest scripts and installed root-owned beside each guest controller under one recorded digest (`guest_control.staged_install`), loaded by path rather than `sys.path`.
+* **Error rule:** every sandbox operation the runtime and owner CLI call fails with `SandboxError` (`RunUnsettled`, `SandboxUnavailable`, or `RequestRefused` with an optional `code` from `firm_sandbox/errors.py`), while malformed caller arguments stay `ValueError` and bugs propagate unchanged. Unsafe host directories, records, and locks raise `RequestRefused` with actionable fix instructions. Guest controllers reply `ok: false` only for named refusals (`GuestRefused`) and exit non-zero on faults (`SandboxUnavailable`), with replies validated against `guest_results` shapes on entry; Mac root scripts follow the same split via `mac_vm.root_script`. Multi-step stops and cleanups run through `errors.Attempts` so defects propagate and cleanup failures attach as notes. `tools/tests/test_sandbox_catch_sites.py` enforces that runtime handlers around sandbox calls catch no builtin families and sandbox host code catches or raises no plain bug families (`Exception`, `BaseException`, `RuntimeError`).
 
 ---
 
@@ -36,6 +39,11 @@ reach an external time server. Each run launch therefore supplies the host time;
 the guest controller steps its clock when the difference exceeds two seconds. This
 keeps provider credential-expiry calculations aligned after host sleep. It is a
 launch-time correction, not continuous synchronization during an existing run.
+
+The Mac VM is corrected the same way: every start, and each lease before its work
+begins, gives the Mac the host's time. A Mac's clock stops whenever its VM does, so
+without this a clone starts at the hour its image was sealed and refuses every TLS
+certificate issued since as not yet valid.
 
 ## Roles on the Linux VM
 
@@ -91,23 +99,25 @@ Each VM's network interface is spliced through a host-owned userspace packet fil
 
 ```text
 [ Guest Role / Container ]
-        |  HTTP_PROXY / HTTPS_PROXY (with per-role proxy credential on Linux)
+        |  HTTP_PROXY / HTTPS_PROXY (with per-role label on Linux)
         v
 [ Host Userspace Packet Filter ]  <-- Drops all UDP, raw DNS, LAN/loopback, and direct IPs;
         |                             only passes DHCP, management SSH, and TCP to proxy.
         v
 [ Host Egress Proxy ]             <-- Resolves DNS on host, checks TLS SNI in both modes;
         |                             enforces allowlist in enforce mode, blocks private IPs,
-        |                             logs {role, host, port, bytes}.
+        |                             logs {role, host, port, bytes} (untagged as unknown).
         v
 [ Public Internet ]
 ```
 
 1. **Fail-closed packet filter:** Rather than relying on macOS host `pf` firewall rules (which fail *open* if flushed or reloaded), the filter process holds the upstream socket directly; if the filter dies, the guest's network link is severed.
-2. **Hostname validation without TLS MITM:** For HTTPS (`CONNECT :443`), the proxy resolves the hostname on the host, dials only public IPs, and inspects the initial TLS `ClientHello` SNI to verify it matches the `CONNECT` hostname (preventing domain fronting) without terminating TLS or installing a root CA in the guest. For plain HTTP (`:80`), it forwards one request per connection with a rewritten `Host` header and fixed `Content-Length`.
+2. **Hostname validation without TLS MITM:** For HTTPS (`CONNECT :443`), the proxy resolves the hostname on the host, dials only public IPs, and inspects the first TLS `ClientHello`'s cleartext SNI to verify it matches the `CONNECT` hostname, without terminating TLS or installing a root CA in the guest. The proxy does not see inside TLS: an Encrypted Client Hello's inner name goes unchecked, so a site served by the same ECH front end as an allowed host stays reachable. The extension is not refused, because Chromium and Firefox send a GREASE one in every `ClientHello`. For plain HTTP (`:80`), it forwards one request per connection with a rewritten `Host` header and fixed `Content-Length`.
 3. **Two Egress Modes (`[network] egress`):** Observe is the default because the baseline already includes GitHub, PyPI, npm and Docker Hub, which can receive data, so hostname allowlisting offers little protection while blocking legitimate sites.
    * **`"observe"` (Default):** Allows all public HTTP/HTTPS hosts while still blocking private/loopback/LAN IP ranges and recording per-role traffic in the proxy log.
-   * **`"enforce"` (Stricter opt-in):** Allows `BASELINE_HOSTS` (Anthropic/Claude, OpenAI/ChatGPT, including provider-native **Web Search**, plus GitHub, GHCR, Docker Hub, PyPI, Astral/uv, npm, Node, Ubuntu/Debian apt, Homebrew, and Apple CDNs), `[network] allow_hosts`, and owner-granted domains in `hosts.json` (reloaded live on disk change; revoking a host immediately closes open tunnels).
+   * **`"enforce"` (Stricter opt-in):** Allows the baseline, `[network] allow_hosts`, and owner-granted domains in `hosts.json` (reloaded live on disk change; revoking a host immediately closes open tunnels). The baseline, `BASELINE_HOSTS`, has two tranches:
+     * **Model providers:** `*.anthropic.com`, `*.claude.com`, `*.openai.com`, `chatgpt.com`, `*.chatgpt.com`, `www.googleapis.com`, `daily-cloudcode-pa.googleapis.com` (`PROVIDER_BASELINE_HOSTS`: every role needs them to run, and provider-native **Web Search** runs on them).
+     * **Developer tooling:** `github.com`, `*.github.com`, `*.githubusercontent.com`, `ghcr.io`, `*.docker.com`, `*.docker.io`, `pypi.org`, `files.pythonhosted.org`, `astral.sh`, `releases.astral.sh`, `registry.npmjs.org`, `nodejs.org`, `*.ubuntu.com`, `*.debian.org`, `formulae.brew.sh`, `*.apple.com`, `*.cdn-apple.com` (`TOOLING_BASELINE_HOSTS`: GitHub, the package registries, apt mirrors, Homebrew and Apple's downloads). `[network] tooling_hosts = false` drops this tranche from the proxies of both the Linux VM and the Mac VM, so a firm that needs only some of it names those hosts in `allow_hosts`. The choice is part of the filter's policy and changes on the next VM start.
 4. **Live Egress Cutoff (`firm network DIR off`):** Closes the proxy exception across all VMs while keeping the host's management SSH channels open so the owner can still inspect or shut down the firm.
 
 The traffic snapshot includes `dropped_frames.outbound` (guest to usernet) and
@@ -167,7 +177,7 @@ A leased station cannot be acquired by another role until `mac_release` (or owne
 
 ## Security Boundaries
 
-* **Host isolation:** Guest VMs have no host filesystem mounts, no access to host credentials (`~/.config/firm-runtime/credentials/` stays on the host), and no route to the host's loopback or LAN. If the host-side packet filter process exits, the guest's network link fails closed.
+* **Host isolation:** Guest VMs have no host filesystem mounts, no access to host credentials (`~/.config/firm-runtime/credentials/` stays on the host), and no route to the host's LAN, nor to its loopback except three endpoints reachable by design: the VM's egress proxy port, the runtime's bearer-token-checked MCP port, and, during a Mac lease, the Mac VM's forwarded sshd port. If the host-side packet filter process exits, the guest's network link fails closed.
 * **Credential staging:** On the Linux VM, per-run credentials (short-lived OAuth access tokens, GitHub installation tokens, and Mac lease SSH keys) are written to a memory-backed `tmpfs` (`/run/firm/<role>/credentials`, mode `0600`) and removed at settlement.
 * **Shared-kernel and allowlist limits:** Employees share the Linux guest kernel and (when leasing a Mac) share `/opt/homebrew` and `/tmp` on the Mac guest. The sandbox enforces per-role Linux slices, separate Samba vs. execution UIDs, and reporting-line POSIX ACLs on `/srv/firm`, but it does not claim protection against guest kernel/hypervisor 0-days or data sent over hosts the owner has allowed through the egress proxy.
 

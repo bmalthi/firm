@@ -6,6 +6,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .firm_paths import DURABLE, LOCKS, FirmDirectory, firm_identifier
 from .host_paths import read_text_file
 from .linux_vm_guest import role_account
 
@@ -45,18 +46,6 @@ class Organization:
     def ancestors(self) -> tuple[str, ...]:
         parts = self.address.split("/")
         return tuple("/".join(parts[:index]) for index in range(1, len(parts)))
-
-
-def firm_identifier(value: str) -> str:
-    if (
-        not isinstance(value, str)
-        or len(value) > 64
-        or not re.fullmatch(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", value)
-    ):
-        raise ValueError(
-            "Firm IDs must use at most 64 lowercase letters/digits with single - or _ separators"
-        )
-    return value
 
 
 EGRESS_MODES = ("enforce", "observe")
@@ -116,6 +105,12 @@ def egress_mode(value) -> str:
     return value
 
 
+def tooling_choice(value) -> bool:
+    if type(value) is not bool:
+        raise ValueError("[network] tooling_hosts must be true or false")
+    return value
+
+
 def _absolute_image(value, label):
     if value is None:
         return
@@ -142,6 +137,9 @@ class Config:
     mac_memory_gib: int = 24
     egress_mode: str = "observe"
     allow_hosts: tuple[str, ...] = ()
+    # The developer tooling tranche of the proxy's baseline; false keeps the model
+    # providers only.
+    tooling_hosts: bool = True
 
     def __post_init__(self):
         object.__setattr__(self, "root", self.root.resolve())
@@ -157,15 +155,23 @@ class Config:
         _absolute_image(self.mac_image, "mac.image")
         egress_mode(self.egress_mode)
         object.__setattr__(self, "allow_hosts", host_entries(self.allow_hosts))
+        tooling_choice(self.tooling_hosts)
 
     @classmethod
-    def load(cls, path: Path) -> Config:
-        path = path.resolve()
+    def load(cls, firm: FirmDirectory, path: Path | None = None) -> Config:
+        """The settings of the firm in ``firm``, read from ``path``, by default the firm's
+        ``firm.config``.
+
+        The root is the firm directory's, never the file's location: the file is the
+        owner's configuration and may be a link to wherever they keep it, while the
+        firm's records and locks stay in the directory the caller checked.
+        """
+        path = firm.config if path is None else Path(path).expanduser()
         raw = tomllib.loads(read_text_file(path))
         sections = {
             "firm": {"id", "cpus", "memory_gib", "disk_gib"},
             "mac": {"image", "cpus", "memory_gib"},
-            "network": {"egress", "allow_hosts"},
+            "network": {"egress", "allow_hosts", "tooling_hosts"},
         }
         if set(raw) - set(sections):
             raise ValueError("Unknown configuration section")
@@ -176,35 +182,36 @@ class Config:
             unknown = set(values) - keys
             if unknown:
                 raise ValueError(f"Unknown {section} setting: {', '.join(sorted(unknown))}")
-        firm = dict(raw.get("firm", {}))
+        settings = dict(raw.get("firm", {}))
         mac = dict(raw.get("mac", {}))
         network = dict(raw.get("network", {}))
         if "mac" in raw and mac.get("image") is None:
             raise ValueError("[mac] must name the station image")
         return cls(
-            root=path.parent,
-            firm_id=firm.get("id", "firm"),
-            cpus=firm.get("cpus", 8),
-            memory_gib=firm.get("memory_gib", 16),
-            disk_gib=firm.get("disk_gib", 60),
+            root=firm.root,
+            firm_id=settings.get("id", "firm"),
+            cpus=settings.get("cpus", 8),
+            memory_gib=settings.get("memory_gib", 16),
+            disk_gib=settings.get("disk_gib", 60),
             mac_image=mac.get("image"),
             mac_cpus=mac.get("cpus", 8),
             mac_memory_gib=mac.get("memory_gib", 24),
             egress_mode=network.get("egress", "observe"),
             allow_hosts=network.get("allow_hosts", ()),
+            tooling_hosts=network.get("tooling_hosts", True),
         )
 
     @property
     def durable(self) -> Path:
         """Persistent state: the identity file, events, the file server ledger and one directory
         per VM, beside the runtime's database."""
-        return self.root / "durable"
+        return self.root / DURABLE
 
     @property
     def locks(self) -> Path:
         """Every host lock of the firm, kept separate from persistent state: the lifecycle
         lock, the station lock, and the file server's, events' and each tunnel's lock."""
-        return self.root / "locks"
+        return self.root / LOCKS
 
     @property
     def identity_file(self) -> Path:
@@ -221,10 +228,10 @@ class VMSettings:
     """What one VM driver needs from the firm; ``Sandbox`` takes it from ``Config``.
 
     ``root`` is the VM's own directory, ``durable/linux`` or ``durable/mac``: its
-    record, its Lima disk, the saved egress decision, the granted hosts, the proxy key
-    and its host network's reconstructible files. ``firm_locks`` is the firm's lock
-    directory, where every lifecycle operation of the firm locks; a VM keeps no lock
-    of its own. ``egress_mode`` and ``allow_hosts`` are the firm's ``[network]``.
+    record, its Lima disk, the saved egress decision, the granted hosts and its host
+    network's reconstructible files. ``firm_locks`` is the firm's lock directory, where
+    every lifecycle operation of the firm locks; a VM keeps no lock of its own.
+    ``egress_mode``, ``allow_hosts`` and ``tooling_hosts`` are the firm's ``[network]``.
     """
 
     root: Path
@@ -235,9 +242,13 @@ class VMSettings:
     disk_gib: int = 60
     egress_mode: str = "observe"
     allow_hosts: tuple[str, ...] = ()
+    tooling_hosts: bool = True
 
     def __post_init__(self):
-        object.__setattr__(self, "root", Path(self.root).absolute())
+        # The parent is resolved and the leaf is not: the drivers refuse a root that is
+        # itself a link, and a fully resolved path would hide one from them.
+        root = Path(self.root)
+        object.__setattr__(self, "root", root.parent.resolve() / root.name)
         object.__setattr__(self, "firm_locks", Path(self.firm_locks).absolute())
         firm_identifier(self.firm_id)
         if os.getuid() == 0:
@@ -246,6 +257,7 @@ class VMSettings:
             raise ValueError("VM resource values must be positive")
         egress_mode(self.egress_mode)
         object.__setattr__(self, "allow_hosts", host_entries(self.allow_hosts))
+        tooling_choice(self.tooling_hosts)
 
 
 @dataclass(frozen=True)

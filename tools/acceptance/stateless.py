@@ -10,7 +10,16 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from firm_sandbox import Config, RunSpec, Sandbox
+from firm_sandbox import (
+    Config,
+    RequestRefused,
+    RunSpec,
+    RunUnsettled,
+    Sandbox,
+    SandboxError,
+)
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance.verdict import Verdict, shut_down
 
 PROBE = r"""
 import array, ctypes, errno, json, os, re, socket, subprocess, sys, time
@@ -94,10 +103,14 @@ def main():
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--evidence", type=Path, required=True)
     args = parser.parse_args()
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
+    with Verdict(args.evidence) as report:
+        run_check(box, report)
+
+
+def run_check(box, report):
     results, launched = [], []
-    report = {"passed": False, "calls": results}
+    report["calls"] = results
 
     def launch(slot, delay=0):
         run = box.start(RunSpec(
@@ -167,15 +180,15 @@ def main():
             report["dirty_reboot_quarantined"] = True
             try:
                 box.stop(blocked, timeout=60)
-            except RuntimeError:
-                pass
+            except RunUnsettled:
+                pass  # Its cleanup cannot finish while the marker is immutable.
             deadline = time.monotonic() + 60
             while box.status(blocked)["running"] and time.monotonic() < deadline:
                 time.sleep(0.1)
             assert box.status(blocked).get("unresolved"), box.status(blocked)
             try:
                 launch(0)
-            except RuntimeError:
+            except RequestRefused:
                 pass
             else:
                 raise AssertionError("Slot reused despite unconfirmed cleanup")
@@ -194,7 +207,7 @@ def main():
         try:
             try:
                 box.start(RunSpec("s-slot-0", ("true",), run_id=blocked_id, stateless=True))
-            except RuntimeError:
+            except RequestRefused:
                 pass
             else:
                 raise AssertionError("Before-launch cleanup failure was ignored")
@@ -203,7 +216,7 @@ def main():
             assert box.status(blocked).get("unresolved") and box.logs(blocked) == b""
             try:
                 launch(0)
-            except RuntimeError:
+            except RequestRefused:
                 pass
             else:
                 raise AssertionError("Before-launch failure did not quarantine the slot")
@@ -222,19 +235,16 @@ def main():
         record(run)
         roles = box.linux.rpc("info")["roles"]
         assert all(not roles[f"s-slot-{slot}"].get("retired") for slot in range(4))
-        report["passed"] = True
     finally:
         for run in launched:
             try:
                 status = box.status(run)
                 if status["running"] or status.get("unresolved"):
                     box.stop(run, timeout=60)
-            except (OSError, RuntimeError, ValueError):
-                pass
-        box.linux.flush()
-        box.down(force=True)
-        (args.evidence / "result.json").write_text(json.dumps(report, indent=2) + "\n")
-    print(json.dumps(report, indent=2))
+            except SandboxError:
+                pass  # The forced stop below still ends the run; its verdict is the record.
+        report.cleanup("flush", box.linux.flush)
+        shut_down(report, box, force=True)
 
 
 if __name__ == "__main__":

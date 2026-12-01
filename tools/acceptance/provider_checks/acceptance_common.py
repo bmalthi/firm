@@ -1,12 +1,17 @@
 """Sanitized evidence shared by the integrated provider acceptance checks."""
 
+import copy
 import json
 import re
-
-from agy_protocol import analyze
+import tempfile
+from pathlib import Path
 
 from firm_runtime.agy_auth import profile_home
 from firm_runtime.provider_contract import ProviderSetupError
+from firm_runtime.providers import Providers
+from firm_runtime.runtime import Runtime
+from firm_runtime.store import Store
+from tools.acceptance.agy_protocol import analyze
 
 PROVIDERS = ("codex", "claude", "agy")
 AGY_MODELS = {
@@ -35,10 +40,26 @@ def selected_profile(source, name, provider=None):
     return profile, accounts
 
 
-# This exact validator also runs in the guest. It reads the access projection,
-# never the host profile, and returns only fixed labels and booleans.
-AGY_PROJECTION_CHECK = r'''
+def preflight(config):
+    """Refuse, before any evidence exists, a run whose provider preflight fails.
+
+    This is the runtime's own `Providers.preflight`, run against a throwaway database
+    holding `config`, so the holds a failure places land nowhere the run keeps. Like the
+    other refusals it leaves nothing behind, and the same command can be retried once the
+    owner has signed in again.
+    """
+    with tempfile.TemporaryDirectory(prefix="firm-acceptance-preflight-") as scratch:
+        runtime = Runtime(Store.scratch(Path(scratch) / "firm.sqlite3"))
+        runtime.lifecycle.initialize(
+            "acceptance-preflight", "Provider preflight.", copy.deepcopy(config)
+        )
+        failures = Providers(runtime).preflight()["failures"]
+    if failures:
+        raise SystemExit(f"Provider preflight failed: {failures}; run `firm login` and retry")
+
+
 def agy_projection_evidence(raw):
+    """Check an AGY access projection; returns only fixed labels and booleans."""
     result = {'kind': 'agy-access', 'access_only': False,
               'no_refresh_token': False, 'no_email': False, 'passed': False}
     try:
@@ -71,10 +92,6 @@ def agy_projection_evidence(raw):
     except (ValueError, TypeError, UnicodeError, RecursionError):
         pass
     return result
-'''
-_projection_namespace = {"json": json}
-exec(AGY_PROJECTION_CHECK, _projection_namespace)
-agy_projection_evidence = _projection_namespace["agy_projection_evidence"]
 
 
 def agy_launch_evidence(spec):

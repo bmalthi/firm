@@ -11,8 +11,11 @@ import pytest
 import yaml
 
 from firm_sandbox import linux_base
+from firm_sandbox.commands import CommandError
+from firm_sandbox.errors import SandboxUnavailable
+from firm_sandbox.host_paths import UnsafeDirectory
 from firm_sandbox.lima_paths import LimaPaths
-from firm_sandbox.linux_vm import GUEST_DEPENDENCY_CHECK
+from firm_sandbox.linux_base import GUEST_DEPENDENCY_CHECK
 from firm_sandbox.locking import locked
 
 
@@ -83,13 +86,22 @@ def test_failed_build_names_logs_and_keeps_other_images(cache, monkeypatch):
 
     def fail(*args):
         calls.append(args)
-        raise RuntimeError("download failed")
+        raise CommandError("download failed")
 
     monkeypatch.setattr(linux_base, "_build", fail)
-    with pytest.raises(RuntimeError, match=r"download failed.*build-logs"):
+    with pytest.raises(SandboxUnavailable, match=r"download failed.*build-logs"):
         linux_base.base_image("fake-limactl")
     assert len(calls) == 1
     assert earlier.exists()
+
+
+def test_a_bug_in_the_build_is_not_reported_as_a_failed_build(cache, monkeypatch):
+    def broken(*args):
+        raise KeyError("images")
+
+    monkeypatch.setattr(linux_base, "_build", broken)
+    with pytest.raises(KeyError):
+        linux_base.base_image("fake-limactl")
 
 
 def test_lock_wait_checkpoints(cache):
@@ -103,10 +115,18 @@ def test_lock_wait_checkpoints(cache):
         if len(calls) == 3:
             raise Cancelled
 
-    with locked(cache.parent, "linux-base.lock"):
+    with locked(cache.parent, "linux-base.lock", others_may_read=True):
         with pytest.raises(Cancelled):
             linux_base.base_image("fake-limactl", checkpoint)
     assert len(calls) == 3
+
+
+def test_a_cache_others_may_write_is_refused_before_its_image_is_used(image, monkeypatch):
+    monkeypatch.setattr(linux_base, "_build", lambda *a: pytest.fail("built an image"))
+    image.parent.parent.chmod(0o775)
+    with pytest.raises(UnsafeDirectory):
+        linux_base.base_image("fake-limactl")
+    assert not (image.parent.parent / "linux-base.lock").exists()
 
 
 @pytest.fixture
@@ -139,17 +159,18 @@ def lima(monkeypatch):
             state.starts += 1
             if state.starts == 2:
                 assert yaml.safe_load((instance / "lima.yaml").read_text())["provision"] == []
+        # A command that fails ends as Commands.run reports it.
         if state.fail and state.fail(argv):
-            raise RuntimeError("original build error")
+            raise CommandError("original build error")
         if command == "start":
             state.running = True
         if command == "stop":
             if state.stop_fails:
-                raise RuntimeError("stop error")
+                raise CommandError("stop error")
             state.running = False
         if command == "delete":
             if state.delete_fails:
-                raise RuntimeError("delete error")
+                raise CommandError("delete error")
             shutil.rmtree(instance)
         if command == "list":
             status = "Running" if state.running else "Stopped"
@@ -215,6 +236,35 @@ def test_build_error_survives_stop_failure_and_removes_builder(cache, lima, dele
     assert (logs / "cloud-init.log").read_bytes() == b"guest diagnostic\n"
     assert (logs / "cloud-init-output.log").is_file()
     assert (logs / "ha.stderr.log").read_text() == "Lima diagnostic"
+
+
+def test_an_interrupted_builder_removal_attempts_every_step_and_stays_an_interruption(
+    cache, lima, monkeypatch
+):
+    builder = linux_base.Builder(cache / "builder", "fake-limactl", lambda: None)
+    builder.prepare()
+    lima.calls.clear()
+    recorded = linux_base.Commands.run
+
+    def run(self, argv, **kwargs):
+        if argv[1] == "stop":
+            raise KeyboardInterrupt
+        return recorded(self, argv, **kwargs)
+
+    monkeypatch.setattr(linux_base.Commands, "run", run)
+    with pytest.raises(KeyboardInterrupt):
+        builder.remove()
+    assert [args[0] for args, _ in lima.calls] == ["delete"]
+    assert not (cache / "builder").exists()
+
+
+def test_a_failed_builder_removal_names_each_failure(cache, lima):
+    builder = linux_base.Builder(cache / "builder", "fake-limactl", lambda: None)
+    builder.prepare()
+    lima.stop_fails = lima.delete_fails = True
+    with pytest.raises(SandboxUnavailable, match="leftover Linux base builder") as raised:
+        builder.remove()
+    assert "stop error" in str(raised.value) and "delete error" in str(raised.value)
 
 
 def test_cancellation_after_publish_keeps_image_without_retry(cache, lima):

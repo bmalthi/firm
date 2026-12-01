@@ -1,10 +1,31 @@
 import json
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
 
 from firm_sandbox import lima_paths, linux_base
+
+# Every test runs in an isolated process state, integration tests keeping the
+# developer's environment: see tools.test_support.isolation. ``~`` paths such as a sandbox CLI
+# configuration and the tools the sandbox runs (ssh, git) resolve in the test's own HOME.
+from tools.test_support.isolation import (  # noqa: F401
+    pytest_runtest_setup,
+    pytest_runtest_teardown,
+    temporary_home,
+    umask,
+)
+
+
+def pytest_collection_modifyitems(config, items):
+    """``@pytest.mark.darwin`` tests need macOS facilities; elsewhere they are skipped."""
+    if sys.platform == "darwin":
+        return
+    skip = pytest.mark.skip(reason="requires macOS")
+    for item in items:
+        if item.get_closest_marker("darwin"):
+            item.add_marker(skip)
 
 
 @pytest.fixture(autouse=True)

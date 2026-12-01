@@ -10,7 +10,8 @@ from pathlib import Path
 
 from . import mac_enrollment, mac_image
 from .commands import CommandError
-from .firm_paths import validate_firm_directories
+from .errors import HOST_FAILURES, RequestRefused, SandboxError
+from .firm_paths import FirmDirectory
 from .models import Config, RunSpec
 from .sandbox import NO_MAC, Sandbox
 
@@ -66,6 +67,17 @@ def _network(sandbox, mode):
     return sandbox.set_network_enabled(mode == "on")
 
 
+def _load_config(path: Path | None) -> Config:
+    """The configuration at ``path``, for the firm in the directory that names it, checked
+    before anything is read; without ``path``, the configuration of the firm in the
+    working directory. The file may be a link; the firm's records stay in that
+    directory wherever the link points."""
+    if path is None:
+        return Config.load(FirmDirectory(Path.cwd()))
+    path = path.expanduser()
+    return Config.load(FirmDirectory(path.absolute().parent), path)
+
+
 @contextmanager
 def _terminate_interrupts():
     """Unwind SIGTERM like Ctrl-C, so an image verb's cleanup runs before the process exits."""
@@ -80,12 +92,14 @@ def _terminate_interrupts():
         signal.signal(signal.SIGTERM, previous)
 
 
-def main() -> None:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Operate one firm's execution infrastructure: its Linux VM, where every "
         "role lives, and its optional Mac stations."
     )
-    parser.add_argument("--config", type=Path, default=Path("sandbox.toml"))
+    parser.add_argument(
+        "--config", type=Path, help="the firm's sandbox.toml; by default the working directory's"
+    )
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser(
         "init", help="Prepare a sandbox-only firm without starting VMs"
@@ -222,144 +236,209 @@ def main() -> None:
         "mac-image-apply",
         help="install every simulator runtime RECIPE names that the enrollment firm's Mac VM lacks",
     ).add_argument("recipe", type=Path)
+    return parser
+
+
+def _cmd_init(args):
+    config = _load_config(args.config)
+    return {"directory": str(config.root), "status": "initialized"}
+
+
+def _cmd_mac_image_build(args):
+    with _terminate_interrupts():
+        return mac_image.build_base_image(args.destination, mac_image.Recipe.load(args.recipe))
+
+
+def _sandbox_method(name):
+    """A verb that is one argument-free call on the sandbox."""
+    return lambda sandbox, args: getattr(sandbox, name)()
+
+
+def _cmd_mac_session_reset(sandbox, args):
+    return sandbox.mac_session_reset(_station(sandbox, args.station))
+
+
+def _cmd_network(sandbox, args):
+    return _network(sandbox, args.mode)
+
+
+def _cmd_mac_status(sandbox, args):
+    # Without --station every station is reported, each with its own probes.
+    result = sandbox.mac_status()
+    if args.station is not None:
+        chosen = _station(sandbox, args.station)
+        result["stations"] = [row for row in result["stations"] if row["station"] == chosen]
+    for row in result["stations"]:
+        station = sandbox.mac_station(row["station"])
+        for name, probe in (
+            ("helper", station.helper_status),
+            ("awake", station.awake_status),
+        ):
+            # A stopped Mac has already answered for both; nothing is asked of it.
+            if name in row:
+                continue
+            try:
+                row[name] = probe()
+            except (SandboxError, *HOST_FAILURES) as exc:
+                row[name] = {"error": str(exc)}
+    return result
+
+
+def _cmd_mac_recover(sandbox, args):
+    result = sandbox.mac_station(_station(sandbox, args.station)).recover(
+        confirm_cleanup=args.confirm_cleanup
+    )
+    if result.get("clean") is not True or result.get("status") != "ok":
+        print(json.dumps(result, indent=2))
+        raise SystemExit(2)
+    return result
+
+
+def _cmd_mac_install_helper(sandbox, args):
+    return mac_enrollment.install_helper(sandbox.mac, args.app, mode=args.mode)
+
+
+def _cmd_mac_prepare(sandbox, args):
+    try:
+        result = mac_enrollment.prepare(sandbox.mac, args.app, mac_image.Recipe.load(args.recipe))
+    except BaseException as exc:
+        # A turn reboots the Mac, which drops the file server's forward into it,
+        # and can fail afterwards (a station that does not come back ready): the
+        # next thing the owner runs is the drive handoff, which needs the forward.
+        # The turn's own failure is what is reported, a failed reconnect noted on it.
+        try:
+            if sandbox.mac._running():
+                sandbox.file_server.reconnect()
+        except (SandboxError, *HOST_FAILURES) as failed:
+            exc.add_note(f"The file server's forward into the Mac was not reopened: {failed}")
+        raise
+    sandbox.file_server.reconnect()
+    return result
+
+
+def _cmd_mac_image_seal(sandbox, args):
+    with _terminate_interrupts():
+        return mac_image.seal_enrolled_image(
+            sandbox, args.destination, mac_image.Recipe.load(args.recipe)
+        )
+
+
+def _cmd_mac_image_apply(sandbox, args):
+    with _terminate_interrupts():
+        return mac_image.apply_recipe(sandbox.mac, mac_image.Recipe.load(args.recipe))
+
+
+def _cmd_storage(sandbox, args):
+    return sandbox.storage(args.role)
+
+
+def _cmd_dispose(sandbox, args):
+    return sandbox.dispose(args.role)
+
+
+def _cmd_retire(sandbox, args):
+    sandbox.retire(args.role)
+
+
+def _cmd_role_run(sandbox, args):
+    """``stop``, ``logs``, ``wait`` and ``remove``: one of a role's runs, the current one
+    unless ``logs --run-id`` names a retained one."""
+    if args.action == "logs" and args.run_id:
+        selected = next((run for run in sandbox.runs()
+                         if run.role_id == args.role and run.run_id == args.run_id), None)
+        if selected is None:
+            raise ValueError("No retained run matches that role and run ID")
+    else:
+        selected = sandbox.current(args.role)
+    return getattr(sandbox, args.action)(selected)
+
+
+def _cmd_run(sandbox, args):
+    """``run`` and ``start``: launch a command; ``run`` follows it and exits with its code."""
+    command = args.command
+    if command and command[0] == "--":
+        command = command[1:]
+    spec = RunSpec(
+        role_id=args.role,
+        argv=tuple(command),
+        env=_assignments(args.env, "--env"),
+        secrets={
+            name: Path(path).read_bytes()
+            for name, path in _assignments(args.secret, "--secret").items()
+        },
+        stdin=sys.stdin.buffer.read() if args.stdin else b"",
+        secret_env=_assignments(args.secret_env, "--secret-env"),
+    )
+    run = sandbox.start(spec)
+    if args.action == "start":
+        return sandbox.status(run)
+    try:
+        for chunk in sandbox.follow(run):
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+        result = sandbox.wait(run)
+    except (KeyboardInterrupt, CommandError, OSError):
+        sandbox.stop(run)
+        raise
+    sys.exit(result["exit_code"])
+
+
+# Verbs that run before, or without, a sandbox.
+_COMMANDS = {
+    "init": _cmd_init,
+    "mac-image-build": _cmd_mac_image_build,
+}
+
+# Verbs on the firm's sandbox.
+_SANDBOX_COMMANDS = {
+    "up": _sandbox_method("up"),
+    "down": _sandbox_method("down"),
+    "force-down": _sandbox_method("force_down"),
+    "status": _sandbox_method("infrastructure_status"),
+    "data-status": _sandbox_method("data_status"),
+    "ps": _sandbox_method("states"),
+    "resources": _sandbox_method("resources"),
+    "events": _sandbox_method("events"),
+    "state": _sandbox_method("state"),
+    "network-status": _sandbox_method("network_status"),
+    "mac-restart": _sandbox_method("mac_restart"),
+    "replace": _sandbox_method("replace"),
+    "mac-replace": _sandbox_method("mac_replace"),
+    "mac-session-reset": _cmd_mac_session_reset,
+    "network": _cmd_network,
+    "mac-status": _cmd_mac_status,
+    "mac-recover": _cmd_mac_recover,
+    "mac-install-helper": _cmd_mac_install_helper,
+    "mac-prepare": _cmd_mac_prepare,
+    "mac-image-seal": _cmd_mac_image_seal,
+    "mac-image-apply": _cmd_mac_image_apply,
+    "storage": _cmd_storage,
+    "dispose": _cmd_dispose,
+    "retire": _cmd_retire,
+    "stop": _cmd_role_run,
+    "logs": _cmd_role_run,
+    "wait": _cmd_role_run,
+    "remove": _cmd_role_run,
+    "run": _cmd_run,
+    "start": _cmd_run,
+}
+
+
+def _run_command(args):
+    command = _COMMANDS.get(args.action)
+    if command is not None:
+        return command(args)
+    sandbox = Sandbox(_load_config(args.config))
+    if args.action in MAC_ACTIONS and sandbox.mac is None:
+        raise RequestRefused(NO_MAC)
+    return _SANDBOX_COMMANDS[args.action](sandbox, args)
+
+
+def main() -> None:
+    parser = _build_parser()
     args = parser.parse_args()
     try:
-        if args.action == "init":
-            config = Config.load(args.config)
-            validate_firm_directories(config.root)
-            result = {"directory": str(config.root), "status": "initialized"}
-            print(json.dumps(result, indent=2))
-            return
-        if args.action == "mac-image-build":
-            with _terminate_interrupts():
-                result = mac_image.build_base_image(
-                    args.destination, mac_image.Recipe.load(args.recipe)
-                )
-            print(json.dumps(result, indent=2))
-            return
-        if args.action not in {"down", "force-down"}:
-            validate_firm_directories(args.config.expanduser().absolute().parent)
-        sandbox = Sandbox(Config.load(args.config))
-        if args.action in MAC_ACTIONS and sandbox.mac is None:
-            raise RuntimeError(NO_MAC)
-        result = None
-        if args.action in {"up", "down", "resources", "events", "state", "network-status"}:
-            method = "network_status" if args.action == "network-status" else args.action
-            result = getattr(sandbox, method)()
-        elif args.action == "force-down":
-            result = sandbox.force_down()
-        elif args.action == "mac-restart":
-            result = sandbox.mac_restart()
-        elif args.action == "mac-session-reset":
-            result = sandbox.mac_session_reset(_station(sandbox, args.station))
-        elif args.action == "replace":
-            result = sandbox.replace()
-        elif args.action == "mac-replace":
-            result = sandbox.mac_replace()
-        elif args.action == "network":
-            result = _network(sandbox, args.mode)
-        elif args.action == "mac-status":
-            # Without --station every station is reported, each with its own probes.
-            result = sandbox.mac_status()
-            if args.station is not None:
-                chosen = _station(sandbox, args.station)
-                result["stations"] = [row for row in result["stations"] if row["station"] == chosen]
-            for row in result["stations"]:
-                station = sandbox.mac_station(row["station"])
-                for name, probe in (
-                    ("helper", station.helper_status),
-                    ("awake", station.awake_status),
-                ):
-                    # A stopped Mac has already answered for both; nothing is asked of it.
-                    if name in row:
-                        continue
-                    try:
-                        row[name] = probe()
-                    except (OSError, ValueError, RuntimeError) as exc:
-                        row[name] = {"error": str(exc)}
-        elif args.action == "mac-recover":
-            result = sandbox.mac_station(_station(sandbox, args.station)).recover(
-                confirm_cleanup=args.confirm_cleanup
-            )
-            if result.get("clean") is not True or result.get("status") != "ok":
-                print(json.dumps(result, indent=2))
-                raise SystemExit(2)
-        elif args.action == "mac-install-helper":
-            result = mac_enrollment.install_helper(sandbox.mac, args.app, mode=args.mode)
-        elif args.action == "mac-prepare":
-            try:
-                result = mac_enrollment.prepare(
-                    sandbox.mac, args.app, mac_image.Recipe.load(args.recipe)
-                )
-            except BaseException:
-                # A turn reboots the Mac, which drops the file server's forward into it,
-                # and can fail afterwards (a station that does not come back ready): the
-                # next thing the owner runs is the drive handoff, which needs the forward.
-                # The turn's own failure is what is reported.
-                try:
-                    if sandbox.mac._running():
-                        sandbox.file_server.reconnect()
-                except Exception:
-                    pass
-                raise
-            sandbox.file_server.reconnect()
-        elif args.action == "mac-image-seal":
-            with _terminate_interrupts():
-                result = mac_image.seal_enrolled_image(
-                    sandbox, args.destination, mac_image.Recipe.load(args.recipe)
-                )
-        elif args.action == "mac-image-apply":
-            with _terminate_interrupts():
-                result = mac_image.apply_recipe(sandbox.mac, mac_image.Recipe.load(args.recipe))
-        elif args.action == "storage":
-            result = sandbox.storage(args.role)
-        elif args.action == "dispose":
-            result = sandbox.dispose(args.role)
-        elif args.action == "retire":
-            sandbox.retire(args.role)
-        elif args.action == "status":
-            result = sandbox.infrastructure_status()
-        elif args.action == "data-status":
-            result = sandbox.data_status()
-        elif args.action == "ps":
-            result = sandbox.states()
-        elif args.action in {"stop", "logs", "wait", "remove"}:
-            if args.action == "logs" and args.run_id:
-                selected = next((run for run in sandbox.runs()
-                                 if run.role_id == args.role and run.run_id == args.run_id), None)
-                if selected is None:
-                    raise ValueError("No retained run matches that role and run ID")
-            else:
-                selected = sandbox.current(args.role)
-            result = getattr(sandbox, args.action)(selected)
-        else:
-            command = args.command
-            if command and command[0] == "--":
-                command = command[1:]
-            spec = RunSpec(
-                role_id=args.role,
-                argv=tuple(command),
-                env=_assignments(args.env, "--env"),
-                secrets={
-                    name: Path(path).read_bytes()
-                    for name, path in _assignments(args.secret, "--secret").items()
-                },
-                stdin=sys.stdin.buffer.read() if args.stdin else b"",
-                secret_env=_assignments(args.secret_env, "--secret-env"),
-            )
-            run = sandbox.start(spec)
-            if args.action == "start":
-                result = sandbox.status(run)
-            else:
-                try:
-                    for chunk in sandbox.follow(run):
-                        sys.stdout.buffer.write(chunk)
-                        sys.stdout.buffer.flush()
-                    result = sandbox.wait(run)
-                except (KeyboardInterrupt, CommandError, OSError):
-                    sandbox.stop(run)
-                    raise
-                sys.exit(result["exit_code"])
+        result = _run_command(args)
         if isinstance(result, bytes):
             sys.stdout.buffer.write(result)
         elif result is not None:
@@ -368,8 +447,19 @@ def main() -> None:
         parser.exit(1, "error: sandbox operation timed out\n")
     except KeyboardInterrupt:
         parser.exit(130, "interrupted\n")
-    except (ValueError, RuntimeError, OSError, CommandError) as exc:
-        parser.exit(1, f"error: {exc}\n")
+    except RequestRefused as exc:
+        # The refusal's code, when it has one, is what a script decides by.
+        parser.exit(1, f"refused{f' [{exc.code}]' if exc.code else ''}: {_said(exc)}\n")
+    except (ValueError, SandboxError, *HOST_FAILURES) as exc:
+        # An argument of the owner's refused as malformed, or a failure the sandbox named
+        # or the host reported. Anything else is a bug and keeps its traceback.
+        parser.exit(1, f"error: {_said(exc)}\n")
+
+
+def _said(exc):
+    """What the owner reads of an error: its message, then what was noted on it (where a
+    failed boot left its logs, what a cleanup could not finish)."""
+    return "\n".join((str(exc), *getattr(exc, "__notes__", ())))
 
 
 if __name__ == "__main__":

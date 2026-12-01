@@ -107,7 +107,8 @@ conversations or simulator runtime. Xcode first-launch setup happens while build
 image, and so does Homebrew, below. A different Xcode, or a different disk size, means a
 new base.
 
-The destination must be new or empty. The builder finds `uv` with `shutil.which`; pass
+The destination must be new, or an empty owner-only (`chmod 700`) directory that is not
+a link; Firm makes a new one owner-only and never changes an existing one. The builder finds `uv` with `shutil.which`; pass
 `uv_binary=` when calling the Python API if it is outside `PATH`. The build works in
 `/private/tmp/firm-<uid>/image-*`. A failed build, or one interrupted with Ctrl-C or
 `SIGTERM`, stops its VM (forcing it if needed) and removes that directory and a
@@ -229,25 +230,33 @@ writes `durable/mac/enrollment-credentials.txt` (mode 600) with the administrato
 password and the console station's, both eight digits for this turn only, because the
 VM window takes no pasted text. Open the file locally when the guest asks for a
 password; the values are never printed. When the turn ends, that station's password is
-made 48 characters again.
+made 48 characters again. Once su is closed and no turn is left, `mac-prepare` removes
+the file.
 
 ### Console turns
 
-The steps alternate between the VM window and the host. Some macOS 27 builds name
-**Privacy & Security** **Device Control and Data Access**; its grants live there.
+The steps alternate between the VM window and the host. The privacy grants live in
+System Settings under **Device Control and Data Access**, which is what macOS 27 calls
+the page earlier releases named **Privacy & Security**. It is not the **Accessibility**
+page in the sidebar, which has no list of apps.
 
 For **each station**, in turn:
 
 1. **VM window:** the station is logged in automatically. Complete the macOS welcome
    screens; leave FileVault off. Its screen lock is already off.
 2. **On the first station's turn only, VM window:** grant `/Applications/Firm Station
-   Helper.app` **Accessibility** and **Screen Recording** under **Privacy & Security**;
-   under **General > Sharing > Remote Login**, enable Remote Login and, behind the (i),
+   Helper.app` **Accessibility** and **Screen Recording** under **Device Control and
+   Data Access**. The helper never asks for these itself, so it is in neither list
+   until you add it there and switch it on. macOS may quit the helper so the Screen
+   Recording grant can take effect; launchd starts it again within seconds, with the
+   grant. Under **General > Sharing > Remote Login**, enable Remote
+   Login and, behind the (i),
    **Allow full disk access for remote users** (the same grant as adding
    `sshd-keygen-wrapper` under **Full Disk Access**). Without it, the drive mounts but
    reads and writes over SSH fail with `Operation not permitted`. These are machine-wide
    and are asked once. Do not enable password logins; the installer's sshd block admits
-   the station group by key only.
+   the station group by key only. Then check with `firm-sandbox mac-status`: the station
+   must report `ready: true`.
 3. **Host, then VM window:** raise the **Files and Folders > Network Volumes** prompt.
    macOS shows it only the first time an app the helper spawned touches the drive, and
    only while that account owns the console; off console the access is refused without
@@ -322,12 +331,14 @@ Before touching the guest, `mac-image-seal` checks two prerequisites:
 - **Disk size match:** Refuses if the Mac's disk size differs from the recipe (every clone's Lima config carries its base image's disk size; a different size requires a new base build, not a reseal).
 - **Simulator runtimes:** Refuses while a platform install is still running or if any simulator runtime named in the recipe is missing (run `mac-image-apply` first).
 
-It then verifies every station and system boundary before sealing:
+It then verifies every station and system boundary before sealing. A check that fails is
+printed as a refusal (`refused: ...`) saying what to put right, never as an error; an
+`error:` line means the check itself could not run:
 - **Station login & desktop state:** Every station has completed first login, holds an unlocked desktop session that will not sleep, start a screen saver, or relock at login (if refused, run `mac-restart` to restate these settings), has a 48-character password with no half-finished rotation, and has an empty helper ledger.
 - **Enrollment & console lockdown:** `su` is closed to the `firmstations` group, Screen Sharing admits only that group, Remote Management is off, and `firmvm` is configured for automatic console login.
 - **SSH & shell startup isolation:** The `sshd` lease block, command wrapper, empty key directory, and command logs are in place; `/etc/zshenv` and the root-owned `/usr/local/libexec/firm-lease-zsh` startup files match the expected bytes.
 - **Homebrew & service hygiene:** `firmstations` owns `/opt/homebrew`, neither `/etc/paths` nor `/etc/paths.d` puts it on the system path, no Homebrew `LaunchAgents` or `LaunchDaemons` are installed or loaded, and no running process executes from `/opt/homebrew`.
-- **Root-owned system paths:** The platform installer, sudoers drop-in (allowing station accounts no other `sudo` rule), `/Applications/Xcode*.app` trees, and `/usr/local/firm` guest controller are root-owned and not group/world-writable.
+- **System paths & interpreter permissions:** The platform installer, sudoers drop-in (allowing station accounts no other `sudo` rule), and `/usr/local/firm` Python/uv interpreter tree (which runs `/usr/local/libexec/firm-controller.py`) are root-owned and not group/world-writable (by mode or ACL), while `/Applications/Xcode*.app` trees (copied as `firmvm`) contain no group/world-writable or write-ACL entries.
 
 Finally, `mac-image-seal` reads the live guest to record `image.json` (installed simulator runtimes, recipe app bundle versions, selected Xcode version/build, Homebrew version, station count, and recipe SHA-256), clears the stale resume flag, disables app restoration, stops the source VM, and copies only the stopped VM assets and bootstrap keys into the sealed directory. Create normal firms from this enrolled base.
 

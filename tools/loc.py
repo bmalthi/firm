@@ -16,6 +16,7 @@ EXCLUDED_DIRS = {
     ".git",
     ".venv",
     "venv",
+    "venv.nosync",
     "__pycache__",
     ".cache",
     ".state",

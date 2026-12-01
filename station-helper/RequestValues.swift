@@ -19,14 +19,22 @@ struct Tap {
   let afterMilliseconds: Int
 }
 
+// Request arguments follow one rule. A required argument is present with its exact type;
+// JSON null is not a value. An optional argument that is absent or null takes its
+// default; present, it must have the exact type and range a required one would, and is
+// refused rather than replaced by the default when it does not.
+
+/// A required JSON integer: a whole number, never a boolean or a fraction-typed number.
+/// It is read exactly as a 64-bit integer, or refused when it does not fit one.
 func integer(_ request: [String: Any], _ key: String) throws -> Int {
   guard let value = request[key] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
-    value.doubleValue.isFinite, floor(value.doubleValue) == value.doubleValue,
-    let exact = Int(exactly: value.doubleValue)
+    !CFNumberIsFloatType(value),
+    // The 64-bit reading is the number itself only when it compares equal to it.
+    case let exact = value.int64Value, value.compare(NSNumber(value: exact)) == .orderedSame
   else {
     throw HelperError.invalid("\(key) must be an integer")
   }
-  return exact
+  return Int(exact)
 }
 
 /// A whole-number argument that may be absent or JSON null, meaning the caller gave none.
@@ -35,16 +43,33 @@ func optionalInteger(_ r: [String: Any], _ key: String) throws -> Int? {
   return try integer(r, key)
 }
 
-func bounded(_ value: Any?, _ fallback: Int, _ range: ClosedRange<Int>) -> Int {
-  guard let value, let number = value as? NSNumber,
-    CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite,
-    floor(number.doubleValue) == number.doubleValue
-  else { return fallback }
-  if number.doubleValue <= Double(range.lowerBound) { return range.lowerBound }
-  if number.doubleValue >= Double(range.upperBound) { return range.upperBound }
-  return Int(number.doubleValue)
+/// A whole number in `range`, or `fallback` when absent or null. Out of range is refused,
+/// never clamped: the caller asked for something else.
+func optionalBoundedInteger(
+  _ r: [String: Any], _ key: String, default fallback: Int, _ range: ClosedRange<Int>
+) throws -> Int {
+  guard let value = try optionalInteger(r, key) else { return fallback }
+  guard range.contains(value) else {
+    throw HelperError.invalid("\(key) must be between \(range.lowerBound) and \(range.upperBound)")
+  }
+  return value
 }
 
+/// A required nonempty string of at most `maximumInputBytes` UTF-8 bytes.
+func string(_ r: [String: Any], _ key: String) throws -> String {
+  guard let v = r[key] as? String, !v.isEmpty, v.utf8.count <= maximumInputBytes else {
+    throw HelperError.invalid("\(key) must be a nonempty string up to \(maximumInputBytes) bytes")
+  }
+  return v
+}
+
+/// A string as `string` requires, or nil when absent or null.
+func optionalString(_ r: [String: Any], _ key: String) throws -> String? {
+  guard let raw = r[key], !(raw is NSNull) else { return nil }
+  return try string(r, key)
+}
+
+/// A required finite coordinate; unlike an integer argument it may be fractional.
 func number(_ r: [String: Any], _ key: String) throws -> CGFloat {
   guard let value = r[key] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
     value.doubleValue.isFinite,
@@ -55,6 +80,24 @@ func number(_ r: [String: Any], _ key: String) throws -> CGFloat {
 
 func point(_ r: [String: Any], _ x: String, _ y: String) throws -> CGPoint {
   CGPoint(x: try number(r, x), y: try number(r, y))
+}
+
+func pid(_ r: [String: Any]) throws -> pid_t {
+  let v = try integer(r, "pid")
+  guard v > 0, v <= Int(Int32.max) else { throw HelperError.invalid("pid must be positive") }
+  return pid_t(v)
+}
+/// A pid, or nil when absent or null.
+func optionalPID(_ r: [String: Any]) throws -> pid_t? {
+  guard let raw = r["pid"], !(raw is NSNull) else { return nil }
+  return try pid(r)
+}
+func windowID(_ r: [String: Any]) throws -> CGWindowID {
+  let value = try integer(r, "window_id")
+  guard value >= 0, value <= Int(UInt32.max) else {
+    throw HelperError.invalid("window_id must be an unsigned 32-bit integer")
+  }
+  return CGWindowID(value)
 }
 
 /// A millisecond argument. Absent or null means the operation's own default (the runtime

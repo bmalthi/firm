@@ -13,19 +13,20 @@ running; evidence survives failures.
 import json
 from uuid import uuid4
 
-from acceptance_common import (
+from firm_sandbox import Config, Sandbox
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance.mac.acceptance_common import (
     AWAIT_LEASE,
+    Verdict,
     acceptance_parser,
     acquire_station,
     await_output,
     close_out,
     control_probe,
-    raise_failures,
     require_free_station,
     select_station,
     start_worker,
 )
-from firm_sandbox import Config, Sandbox
 
 ROLE = "mac-self-service"
 READY = "SELF_SERVICE_ROLE_READY"
@@ -140,16 +141,18 @@ print(json.dumps({
 def main():
     parser = acceptance_parser(__doc__)
     args = parser.parse_args()
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
     args.station = select_station(box, args.station)
     role = f"{ROLE}-{args.station}"
+    probe = uuid4().hex[:12]
+    with Verdict(args.evidence, role=role, probe=probe, formula=FORMULA) as report:
+        run_check(args, box, role, probe, report)
+
+
+def run_check(args, box, role, probe, report):
     run, lease = None, None
     acquire_started = False
-    probe = uuid4().hex[:12]
     agent = f"homebrew.mxcl.firm-acceptance-{probe}.plist"
-    report = {"passed": False, "role": role, "probe": probe, "formula": FORMULA}
-    failure = None
     try:
         require_free_station(box, args.station)
         run = start_worker(
@@ -176,15 +179,9 @@ def main():
         )
         report["after_release"] = after
         assert after == {"formula": True, "runtime": True, "agent_removed": True}, after
-        report["passed"] = True
-    except BaseException as exc:
-        failure = exc
-        report["error"] = {"type": type(exc).__name__, "message": str(exc)}
     finally:
         close_out(box, args.evidence, report, station=args.station, role=role, run=run,
                   lease=lease, acquire_started=acquire_started)
-    raise_failures(failure, report, args.evidence)
-    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

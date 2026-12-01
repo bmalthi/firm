@@ -13,25 +13,23 @@ import sqlite3
 import stat
 import subprocess
 import tomllib
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from firm_sandbox import Config, linux_base
-from firm_sandbox.firm_paths import validate_firm_directories
+from firm_sandbox.firm_paths import FirmDirectory, UnsafeFirmDirectory, default_firm_id
 from firm_sandbox.host_paths import read_text_file
 
 from .claude_auth import setup_token_warning
 from .errors import FirmError
-from .lifecycle import validate_config
+from .lifecycle import MAX_MANDATE_BYTES, validate_config
 from .provider_contract import ProviderSetupError
-from .providers import provider_adapter
+from .providers import validate_account_credentials
 from .store import read_employee_sequence
 
 MIN_LIMA_VERSION = (2, 2, 0)
 HOST_MEMORY_RESERVE_GIB = 4
-_TABLE_DECLARATION = re.compile(
-    r"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_][A-Za-z_0-9]*)",
-    re.IGNORECASE,
-)
 
 
 def _result(name: str, status: str, message: str, *, action: str | None = None) -> dict:
@@ -41,37 +39,48 @@ def _result(name: str, status: str, message: str, *, action: str | None = None) 
     return result
 
 
-def _check_directory(path: Path) -> dict:
-    """Apply init's leaf ownership and permissions policy without changing the path."""
+def _behind_refused_directory(name: str) -> dict:
+    """A check that reads the firm directory, skipped while the directory check fails.
+
+    Nothing is read in a refused directory, and no check advises a repair for a file whose
+    only fault may be the directory around it.
+    """
+    return _result(name, "skipped", "This cannot be checked until the firm directory check passes.")
+
+
+def _check_directory(path: Path) -> tuple[dict, FirmDirectory | None]:
+    """The firm directory as every command takes it, without changing anything.
+
+    Returns the check and the directory, or None when it is refused.
+    """
     try:
-        details = path.lstat()
-    except OSError:
-        details = None
-    if (
-        details is None
-        or not stat.S_ISDIR(details.st_mode)
-        or details.st_uid != os.getuid()
-        or details.st_mode & 0o022
-    ):
+        firm = FirmDirectory(path)
+    except UnsafeFirmDirectory as exc:
+        return _result("directory", "failure", exc.problem, action=exc.action), None
+    except OSError as exc:
         return _result(
             "directory",
             "failure",
-            "The firm directory is missing or is not owner-controlled.",
-            action=(
-                "Use a real directory owned by the current user and remove group/other "
-                "write permissions."
-            ),
-        )
-    return _result("directory", "good", "The firm directory is owner-controlled.")
+            f"The firm directory {path} cannot be inspected: {exc.strerror or exc}.",
+            action="Use a readable firm directory owned by the current user.",
+        ), None
+    return _result("directory", "good", "The firm directory is private to its owner."), firm
+
+
+@contextmanager
+def _read_only(path: Path) -> Iterator[sqlite3.Connection]:
+    """A read-only connection that is closed on exit, not merely committed."""
+    # Store uses WAL, so immutable mode could miss a concurrent committed update.
+    uri = path.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=2)) as database:
+        database.execute("PRAGMA query_only=ON")
+        yield database
 
 
 def _read_database(path: Path) -> tuple[dict | None, dict]:
     """Read the current singleton through SQLite's read-only connection mode."""
     try:
-        # Store uses WAL, so immutable mode could miss a concurrent committed update.
-        uri = path.resolve().as_uri() + "?mode=ro"
-        with sqlite3.connect(uri, uri=True, isolation_level=None, timeout=2) as database:
-            database.execute("PRAGMA query_only=ON")
+        with _read_only(path) as database:
             row = database.execute(
                 "SELECT firm_id,config_json,initial_mandate FROM firm WHERE singleton=1"
             ).fetchone()
@@ -106,25 +115,15 @@ def _read_database(path: Path) -> tuple[dict | None, dict]:
         )
 
 
-def _runtime_table_names() -> set[str]:
-    """Read the schema declarations without constructing a Store or opening writes."""
-    from .store import schema_modules
-
-    return {
-        name for module in schema_modules() for name in _TABLE_DECLARATION.findall(module.SCHEMA)
-    }
-
-
-def database_initialization_state(path: Path) -> str:
-    """Read-only classification for first-init recovery and initialized firms.
+def database_initialization_state(firm: FirmDirectory) -> str:
+    """Read-only classification of ``firm``'s database for first-init recovery.
 
     A partial state is safe to resume only when no firm or user data was committed.
-    Store creates one discovery cursor before lifecycle.initialize writes the firm.
+    Store seeds the file server identity before lifecycle.initialize writes the firm.
+    The table set is not compared with this revision's: Store creates what is missing on
+    open, and any unknown table that holds rows makes a partial state invalid below.
     """
-    try:
-        validate_firm_directories(Path(path).parent.parent)
-    except (OSError, ValueError):
-        return "invalid"
+    path = firm.database
     try:
         details = path.lstat()
     except FileNotFoundError:
@@ -138,9 +137,7 @@ def database_initialization_state(path: Path) -> str:
     except (OSError, ValueError):
         return "invalid"
     try:
-        uri = path.resolve().as_uri() + "?mode=ro"
-        with sqlite3.connect(uri, uri=True, isolation_level=None, timeout=2) as database:
-            database.execute("PRAGMA query_only=ON")
+        with _read_only(path) as database:
             tables = [
                 row[0]
                 for row in database.execute(
@@ -148,20 +145,11 @@ def database_initialization_state(path: Path) -> str:
                 )
             ]
             quick_check = database.execute("PRAGMA quick_check").fetchone()
-            expected_tables = _runtime_table_names()
-            if quick_check != ("ok",) or not set(tables) <= expected_tables:
+            if quick_check != ("ok",):
                 return "invalid"
             if "firm" in tables:
                 initialized = database.execute("SELECT COUNT(*) FROM firm").fetchone()[0]
                 if initialized:
-                    if not expected_tables <= set(tables):
-                        return "invalid"
-                    view = database.execute(
-                        "SELECT 1 FROM sqlite_master "
-                        "WHERE type='view' AND name='scheduling_opportunities'"
-                    ).fetchone()
-                    if view is None:
-                        return "invalid"
                     saved, _check = _read_database(path)
                     if saved is None:
                         return "invalid"
@@ -186,7 +174,7 @@ def database_initialization_state(path: Path) -> str:
                         ]
                     except sqlite3.Error:
                         return "invalid"
-                    if keys == ["discovery_cursor"]:
+                    if set(keys) <= {"file_server_identity"}:
                         continue
                 if table == "employee_sequence":
                     try:
@@ -347,9 +335,10 @@ def _check_lima() -> dict:
     )
 
 
-def _check_linux_base(directory: Path) -> dict:
-    # Only a firm without a Linux VM yet is created from the base image.
-    if (directory / "durable" / "linux" / "vm.json").exists():
+def _check_linux_base(firm: FirmDirectory | None) -> dict:
+    # Only a firm without a Linux VM yet is created from the base image. A refused firm
+    # directory's durable/ is not looked into.
+    if firm is not None and (firm.durable / "linux" / "vm.json").exists():
         return _result("linux_base", "skipped", "This firm's Linux VM already exists.")
     age = linux_base.image_age_days()
     if age is None:
@@ -456,6 +445,26 @@ def _check_vm_resources(directory: Path, memory_gib: int, disk_gib: int) -> list
     return results
 
 
+def configured_account_profiles(config: dict) -> dict[str, dict | None]:
+    """Every configured account that work can run on, with the first profile naming it.
+
+    An account no profile names is still used by the `llm` CLIs while ``[llm]`` is
+    enabled, so it is included with no profile. Accounts that nothing can use are left out.
+    """
+    profiles: dict[str, dict] = {}
+    for profile in config.get("profiles", {}).values():
+        if profile.get("provider") is None:
+            continue
+        for account_id in profile["accounts"]:
+            profiles.setdefault(account_id, profile)
+    llm_enabled = config.get("llm", {}).get("enabled", True)
+    return {
+        account_id: profiles.get(account_id)
+        for account_id in config.get("accounts") or {}
+        if account_id in profiles or llm_enabled
+    }
+
+
 def _check_credentials(config: dict | None) -> list[dict]:
     if config is None:
         return [
@@ -475,28 +484,21 @@ def _check_credentials(config: dict | None) -> list[dict]:
             )
         ]
 
-    profiles_by_account: dict[str, dict] = {}
-    for profile in config["profiles"].values():
-        if profile.get("provider") is None:
-            continue
-        for account_id in profile["accounts"]:
-            profiles_by_account.setdefault(account_id, profile)
-
+    used = configured_account_profiles(config)
     results = []
     for account_id, account in accounts.items():
-        profile = profiles_by_account.get(account_id)
         name = f"credential:{account_id}"
-        if profile is None:
+        if account_id not in used:
             results.append(
                 _result(
                     name,
                     "skipped",
-                    "The account is not used by any execution profile.",
+                    "The account is not used by any execution profile, and LLM CLIs are off.",
                 )
             )
             continue
         try:
-            provider_adapter(profile, account).validate_credentials()
+            validate_account_credentials(account["provider"], account["auth_file"])
         except ProviderSetupError as exc:
             results.append(
                 {
@@ -536,12 +538,19 @@ def check_setup(
     *,
     mcp_port: int = 8765,
     console_port: int = 8766,
-    check_ports: bool = True,
+    check_ports: bool | None = None,
 ) -> dict:
-    """Return a safe local setup report without constructing Store, Runtime, or Sandbox."""
+    """Return a safe local setup report without constructing Store, Runtime, or Sandbox.
+
+    By default the ports are probed only before `init`: an initialized firm's own host
+    holds them while it runs, so a bind failure would not be a setup fault. While the
+    firm directory is refused, nothing in it is read, and the checks that would read it,
+    the ports among them since whether the firm is initialized is unknown, are skipped.
+    """
     directory = directory.absolute()
-    checks = [_check_directory(directory)]
-    from .guidance import catalog
+    directory_check, firm = _check_directory(directory)
+    checks = [directory_check]
+    from .guidance import catalog  # noqa: PLC0415 - tests patch guidance.catalog
 
     try:
         catalog()
@@ -549,76 +558,156 @@ def check_setup(
     except FirmError as exc:
         checks.append(_result("guidance_catalog", "failure", str(exc)))
 
-    database_path = directory / "durable" / "firm.sqlite3"
-    database_state = database_initialization_state(database_path)
-    initialized = database_state == "initialized"
-    saved = None
-    if initialized:
-        saved, database_check = _read_database(database_path)
-        checks.append(database_check)
-    elif database_state == "missing":
-        checks.append(
-            _result(
-                "database",
-                "skipped",
-                "No firm database exists yet; checking files for initialization.",
-            )
+    if firm is None:
+        initialized = False
+        saved = active_config = sandbox_settings = None
+        checks.extend(
+            _behind_refused_directory(name)
+            for name in ("database", "mandate", "firm_config", "sandbox_config")
         )
-    elif database_state == "partial":
-        checks.append(
-            _result(
-                "database",
-                "skipped",
-                "Firm initialization was interrupted before its first durable record; `firm init` "
-                "can resume it.",
-            )
+    else:
+        database_check, saved, initialized = _check_database(firm)
+        checks.append(database_check)
+        mandate_check, mandate = _check_mandate(directory)
+        checks.append(mandate_check)
+        config_check, local_config = _check_firm_config(directory)
+        checks.append(config_check)
+        saved_checks, active_config, expected_firm_id = _check_saved(
+            directory, saved, local_config, mandate
+        )
+        checks.extend(saved_checks)
+        sandbox_check, sandbox_settings = _check_sandbox_config(firm, expected_firm_id)
+        checks.append(sandbox_check)
+
+    checks.append(_check_host_platform())
+    checks.append(_check_lima())
+    checks.append(_check_linux_base(firm))
+    if sandbox_settings is not None:
+        checks.extend(
+            _check_vm_resources(directory, sandbox_settings.memory_gib, sandbox_settings.disk_gib)
         )
     else:
         checks.append(
             _result(
-                "database",
-                "failure",
-                "durable/firm.sqlite3 or its durable parent is not a safe owner-controlled path.",
-                action=("Use a real owner-controlled durable directory and regular firm database."),
+                "host_memory",
+                "skipped",
+                "VM resource needs cannot be checked until sandbox.toml is valid.",
+            )
+        )
+        checks.append(
+            _result(
+                "host_disk",
+                "skipped",
+                "VM resource needs cannot be checked until sandbox.toml is valid.",
             )
         )
 
+    if firm is None:
+        checks.append(_behind_refused_directory("credentials"))
+    else:
+        checks.extend(_check_credentials(active_config))
+    if check_ports is None:
+        check_ports = firm is not None and not initialized
+        if firm is None:
+            checks.extend(
+                _behind_refused_directory(name) for name in ("mcp_port", "console_port")
+            )
+    if check_ports:
+        checks.extend(_check_ports((("mcp_port", mcp_port), ("console_port", console_port))))
+    failures = sum(check["status"] == "failure" for check in checks)
+    return {
+        "directory": str(directory),
+        "initialized": initialized and saved is not None,
+        "ok": failures == 0,
+        "failure_count": failures,
+        "checks": checks,
+        "credential_scope": "local format and readability only; remote validity is not tested",
+    }
+
+
+def _check_database(firm: FirmDirectory) -> tuple[dict, dict | None, bool]:
+    """Classify the firm database; returns its check, the saved firm, and whether it is set up."""
+    database_state = database_initialization_state(firm)
+    initialized = database_state == "initialized"
+    saved = None
+    if initialized:
+        saved, database_check = _read_database(firm.database)
+    elif database_state == "missing":
+        database_check = _result(
+            "database",
+            "skipped",
+            "No firm database exists yet; checking files for initialization.",
+        )
+    elif database_state == "partial":
+        database_check = _result(
+            "database",
+            "skipped",
+            "Firm initialization was interrupted before its first durable record; `firm init` "
+            "can resume it.",
+        )
+    else:
+        database_check = _result(
+            "database",
+            "failure",
+            "The firm database is not one Firm can open or resume.",
+            action="Restore the database from a matching Firm export or use a new directory.",
+        )
+    return database_check, saved, initialized
+
+
+def _check_mandate(directory: Path) -> tuple[dict, str | None]:
+    """Check mandate.md; returns the check and the mandate text, even when it is invalid."""
     mandate = None
     mandate_path = directory / "mandate.md"
     try:
         mandate = read_text_file(mandate_path)
-        if not mandate.strip():
+        if not mandate.strip() or len(mandate.encode()) > MAX_MANDATE_BYTES:
             raise ValueError
     except (OSError, UnicodeError, ValueError):
-        checks.append(
-            _result(
-                "mandate",
-                "failure",
-                "mandate.md must be a readable, non-empty UTF-8 regular file up to 1 MiB.",
-                action="Write a bounded regular mandate.md file in the firm directory.",
-            )
+        check = _result(
+            "mandate",
+            "failure",
+            "mandate.md must be a readable, non-empty UTF-8 regular file up to "
+            f"{MAX_MANDATE_BYTES // 1024} KiB.",
+            action="Write a bounded regular mandate.md file in the firm directory.",
         )
     else:
-        checks.append(_result("mandate", "good", "mandate.md is readable and non-empty."))
+        check = _result("mandate", "good", "mandate.md is readable and non-empty.")
+    return check, mandate
 
+
+def _check_firm_config(directory: Path) -> tuple[dict, dict | None]:
+    """Check firm.toml; returns the check and the validated config, or None."""
     local_config = None
     config_path = directory / "firm.toml"
     try:
         local_config = validate_config(tomllib.loads(read_text_file(config_path)))
     except (OSError, UnicodeError, tomllib.TOMLDecodeError, ValueError, TypeError):
-        checks.append(
-            _result(
-                "firm_config",
-                "failure",
-                "firm.toml must be readable, valid UTF-8 TOML in a regular file up to 1 MiB.",
-                action="Write a bounded regular firm.toml using documented configuration fields.",
-            )
+        check = _result(
+            "firm_config",
+            "failure",
+            "firm.toml must be readable, valid UTF-8 TOML in a regular file up to 1 MiB.",
+            action="Write a bounded regular firm.toml using documented configuration fields.",
         )
     else:
-        checks.append(_result("firm_config", "good", "firm.toml is valid."))
+        check = _result("firm_config", "good", "firm.toml is valid.")
+    return check, local_config
 
+
+def _check_saved(
+    directory: Path, saved: dict | None, local_config: dict | None, mandate: str | None
+) -> tuple[list[dict], dict | None, str | ValueError]:
+    """Check an initialized firm's saved settings against the local files.
+
+    Returns the checks, the config firm start will use, and the expected firm ID: the
+    saved one, else the directory's default, or the refusal when its name cannot be one.
+    """
+    checks = []
     active_config = local_config
-    expected_firm_id = directory.resolve().name
+    try:
+        expected_firm_id = default_firm_id(directory)
+    except ValueError as exc:
+        expected_firm_id = exc
     if saved is not None:
         expected_firm_id = saved["firm_id"]
         try:
@@ -691,83 +780,51 @@ def check_setup(
                     "mandate.md matches the initialized mandate.",
                 )
             )
+    return checks, active_config, expected_firm_id
 
-    sandbox_path = directory / "sandbox.toml"
+
+def _check_sandbox_config(
+    firm: FirmDirectory, expected_firm_id: str | ValueError
+) -> tuple[dict, Config | None]:
+    """Check sandbox.toml; returns the check and the settings when they identify this firm.
+
+    ``expected_firm_id`` is the refusal itself when the directory's name cannot be an ID.
+    """
     sandbox_settings = None
     try:
-        sandbox_config = Config.load(sandbox_path)
+        sandbox_config = Config.load(firm)
     except (OSError, UnicodeError, tomllib.TOMLDecodeError, ValueError, TypeError):
-        checks.append(
-            _result(
-                "sandbox_config",
-                "failure",
-                "sandbox.toml must be readable, valid UTF-8 TOML in a regular file up to 1 MiB.",
-                action=(
-                    "Write a bounded regular sandbox.toml using documented configuration fields."
-                ),
-            )
+        check = _result(
+            "sandbox_config",
+            "failure",
+            "sandbox.toml must be readable, valid UTF-8 TOML in a regular file up to 1 MiB.",
+            action=(
+                "Write a bounded regular sandbox.toml using documented configuration fields."
+            ),
         )
     else:
-        if sandbox_config.root != directory.resolve():
-            checks.append(
-                _result(
-                    "sandbox_config",
-                    "failure",
-                    "sandbox.toml belongs to a different firm directory.",
-                    action="Keep sandbox.toml inside the firm directory.",
-                )
+        if isinstance(expected_firm_id, ValueError):
+            check = _result(
+                "sandbox_config",
+                "failure",
+                f"sandbox.toml cannot be matched with this firm: {expected_firm_id}.",
+                action=(
+                    "Rename the firm directory to a valid firm ID and set sandbox.toml "
+                    "[firm].id to that name in lower case."
+                ),
             )
         elif sandbox_config.firm_id != expected_firm_id:
-            checks.append(
-                _result(
-                    "sandbox_config",
-                    "failure",
-                    "sandbox.toml firm.id does not match the expected firm ID.",
-                    action=f"Set sandbox.toml [firm].id to {expected_firm_id!r}.",
-                )
+            check = _result(
+                "sandbox_config",
+                "failure",
+                "sandbox.toml firm.id does not match the expected firm ID.",
+                action=f"Set sandbox.toml [firm].id to {expected_firm_id!r}.",
             )
         else:
             sandbox_settings = sandbox_config
-            checks.append(
-                _result(
-                    "sandbox_config",
-                    "good",
-                    "sandbox.toml is valid and identifies this firm.",
-                )
+            check = _result(
+                "sandbox_config",
+                "good",
+                "sandbox.toml is valid and identifies this firm.",
             )
-
-    checks.append(_check_host_platform())
-    checks.append(_check_lima())
-    checks.append(_check_linux_base(directory))
-    if sandbox_settings is not None:
-        checks.extend(
-            _check_vm_resources(directory, sandbox_settings.memory_gib, sandbox_settings.disk_gib)
-        )
-    else:
-        checks.append(
-            _result(
-                "host_memory",
-                "skipped",
-                "VM resource needs cannot be checked until sandbox.toml is valid.",
-            )
-        )
-        checks.append(
-            _result(
-                "host_disk",
-                "skipped",
-                "VM resource needs cannot be checked until sandbox.toml is valid.",
-            )
-        )
-
-    checks.extend(_check_credentials(active_config))
-    if check_ports:
-        checks.extend(_check_ports((("mcp_port", mcp_port), ("console_port", console_port))))
-    failures = sum(check["status"] == "failure" for check in checks)
-    return {
-        "directory": str(directory),
-        "initialized": initialized and saved is not None,
-        "ok": failures == 0,
-        "failure_count": failures,
-        "checks": checks,
-        "credential_scope": "local format and readability only; remote validity is not tested",
-    }
+    return check, sandbox_settings

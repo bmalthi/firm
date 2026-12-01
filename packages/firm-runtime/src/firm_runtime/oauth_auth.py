@@ -2,27 +2,17 @@
 
 from __future__ import annotations
 
-import http.client
 import json
-import urllib.error
-import urllib.request
+
+from firm_sandbox.strict_json import json_text, text
 
 from . import claude_auth, codex_auth
 from .credential_files import MAX_AUTH_BYTES, failure
 from .provider_contract import ProviderSetupError
+from .remote_http import RemoteRefused, RemoteUnavailable, remote_json
 
 REFRESH_MARGIN = 600
 MAX_RESPONSE_BYTES = MAX_AUTH_BYTES
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def open_without_redirects(request, *, timeout):
-    """Open ``request`` refusing every redirect, so a bearer token is never forwarded."""
-    return urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout)
 
 
 def refresh_credentials(provider, document, now):
@@ -35,35 +25,38 @@ def refresh_credentials(provider, document, now):
     except KeyError:
         raise failure("credential_provider_invalid") from None
     endpoint, body = codec.refresh_request(document)
-    request = urllib.request.Request(
-        endpoint,
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
-    )
     try:
-        with open_without_redirects(request, timeout=15) as response:
-            raw = response.read(MAX_RESPONSE_BYTES + 1)
-        if len(raw) > MAX_RESPONSE_BYTES:
-            raise ValueError
-        result = json.loads(raw)
-        if not isinstance(result, dict):
-            raise ValueError
-        access = result.get("access_token")
-        if not isinstance(access, str) or not access.strip():
-            raise ValueError
-        rotated = result.get("refresh_token", body["refresh_token"])
-        if not isinstance(rotated, str) or not rotated.strip():
-            raise ValueError
-        return codec.apply_refresh(document, result, now, rotated)
-    except urllib.error.HTTPError as exc:
+        result = remote_json(
+            endpoint,
+            method="POST",
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            body=body,
+            timeout=15,
+            limit=MAX_RESPONSE_BYTES,
+        )
+    except RemoteRefused as refusal:
+        rejected = refusal.status in (400, 401, 403)
         raise failure(
-            "credential_refresh_rejected"
-            if exc.code in (400, 401, 403)
-            else "credential_refresh_unavailable",
-            transient=exc.code not in (400, 401, 403),
+            "credential_refresh_rejected" if rejected else "credential_refresh_unavailable",
+            transient=not rejected,
         ) from None
-    except (OSError, ValueError, TypeError, http.client.HTTPException):
+    except RemoteUnavailable:
         raise failure("credential_refresh_unavailable", transient=True) from None
+    if not isinstance(result, dict):
+        raise failure("credential_refresh_unavailable", transient=True)
+    access = text(result, "access_token")
+    rotated = text(result, "refresh_token") if "refresh_token" in result else body["refresh_token"]
+    if not access or not access.strip() or not rotated or not rotated.strip():
+        raise failure("credential_refresh_unavailable", transient=True)
+    try:
+        renewed = codec.apply_refresh(document, result, now, rotated)
+        # Saved as strict JSON: a lifetime so long its expiry overflows is no lifetime.
+        json_text(renewed)
+    except ProviderSetupError:
+        raise
+    except (ValueError, OverflowError):  # A lifetime left out, or too large for a float.
+        raise failure("credential_refresh_unavailable", transient=True) from None
+    return renewed
 
 
 def snapshot(provider, codec, files, force, *, margin, clock, refresh):

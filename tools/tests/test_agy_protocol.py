@@ -1,16 +1,14 @@
 """Offline acceptance protocol regressions; no host provider processes."""
-import importlib.util
 import json
-import sys
 from pathlib import Path
 
 import pytest
 
-path = Path(__file__).resolve().parents[1] / "acceptance/agy_protocol.py"
-spec = importlib.util.spec_from_file_location("agy_protocol", path)
-protocol = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = protocol
-spec.loader.exec_module(protocol)
+from tools.acceptance import agy_protocol as protocol
+
+ROOT = Path(__file__).resolve().parents[2]
+# The runtime package owns the fixtures; its provider tests read the same streams.
+FIXTURES = ROOT / "packages/firm-runtime/tests/fixtures/agy"
 
 @pytest.fixture
 def events():
@@ -26,8 +24,7 @@ def analyze(events, exit_code=0):
 
 @pytest.mark.parametrize("mode", ["role", "task"])
 def test_captured_subscription_search_without_page_fetch(mode):
-    fixture = json.loads((Path(__file__).parent / "fixtures/agy" /
-                          f"captured_search_{mode}.json").read_text())
+    fixture = json.loads((FIXTURES / f"captured_search_{mode}.json").read_text())
     result = analyze(fixture["events"], fixture["exit_code"])
     assert result["success"]
     assert result["tool_steps"]["search_web"] > 0
@@ -147,7 +144,7 @@ def test_multiple_turns_require_explicit_count_and_keep_latest_cumulative_usage(
     'captured_expiry_resume_stale_error',
 ])
 def test_real_expiry_capture_exit_zero_does_not_mean_success(name):
-    fixture = json.loads((Path(__file__).parent / 'fixtures/agy' / (name + '.json')).read_text())
+    fixture = json.loads((FIXTURES / (name + '.json')).read_text())
     assert fixture['exit_code'] == 0
     result = analyze(fixture['events'], fixture['exit_code'])
     assert result['protocol_complete'] and not result['success']
@@ -157,7 +154,7 @@ def test_real_expiry_capture_exit_zero_does_not_mean_success(name):
 
 @pytest.mark.parametrize('cycle', [1, 2])
 def test_captured_print_yield_is_not_completion_and_fresh_resume_is_normal(cycle):
-    fixtures = Path(__file__).parent / 'fixtures/agy'
+    fixtures = FIXTURES
     yielded = json.loads((fixtures / f'captured_print_cycle_{cycle}_yield.json').read_text())
     resumed = json.loads((fixtures / f'captured_print_cycle_{cycle}_resume.json').read_text())
     result = analyze(yielded['events'], yielded['exit_code'])
@@ -170,7 +167,7 @@ def test_captured_print_yield_is_not_completion_and_fresh_resume_is_normal(cycle
     assert resumed['nonce_recalled']
 
 def test_captured_mcp_inventory_and_success_do_not_prove_tool_availability():
-    fixtures = Path(__file__).parent / 'fixtures/agy'
+    fixtures = FIXTURES
     for label, expected in [('float_ignored', {}),
                             ('integer_authenticated', {'mcp_firm_org_tree': 1})]:
         captured = json.loads((fixtures / f'captured_mcp_{label}.json').read_text())
@@ -183,8 +180,11 @@ def test_captured_mcp_inventory_and_success_do_not_prove_tool_availability():
         assert calls == ([{'authorized': True, 'method': 'tools/call', 'tool': 'org_tree'}]
                          if expected else [])
 
-@pytest.mark.parametrize("path", sorted((Path(__file__).parent / "fixtures/agy").glob("*.json")),
-                         ids=lambda p: p.stem)
+def test_fixtures_are_present():
+    assert len(list(FIXTURES.glob("*.json"))) > 20
+
+
+@pytest.mark.parametrize("path", sorted(FIXTURES.glob("*.json")), ids=lambda p: p.stem)
 def test_protocol_fixture(path):
     fixture = json.loads(path.read_text())
     assert fixture["fixture_kind"] in {"synthetic", "captured_sanitized"}

@@ -117,19 +117,30 @@ drive rather than in a station's home. What a lease leaves where:
   the Linux VM's file server, at `org/<address>/work/captures/<UTC time>-<app>.png` on
   the drive; it outlives the lease like any other work there. The helper writes no file.
 
+The lease holds its station's lock from the start of acquire until its release has run.
+Each of these is made under that lock, and so is the runtime's own record of the grant,
+the last step. A step that fails is undone before the lock is let go: once the record
+and marker exist, by the same verified release described below, which keeps them if it
+does not come out clean. The role's call then fails with the step's own error.
+
 The image's sshd block for the `firmstations` group allows public-key authentication
 only, no forwarding of any kind, a TTY, `AuthorizedKeysFile /etc/ssh/firm-lease-keys/%u`
 and `ForceCommand /usr/local/libexec/firm-lease-shell`. The wrapper sets `PATH` to
 `/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/opt/homebrew/sbin` (a login shell's
 `path_helper` then puts the system's `/etc/paths` entries first and keeps Homebrew after
-them). It runs a login shell for an empty `SSH_ORIGINAL_COMMAND`; otherwise it appends
-the command with a timestamp to the station's root-owned
+them). It runs a login shell for an empty `SSH_ORIGINAL_COMMAND`, logging
+`[interactive]`; otherwise it appends the command with a timestamp, on one line with
+any carriage return or newline written as `\r` or `\n`, to the station's root-owned
 `/var/log/firm-station/firmstation<n>/commands.log` and runs it through `/bin/zsh -lc`.
+sshd runs the wrapper as the station account, so the log grants that account append:
+it is the lease's own operational record, not evidence the lease could not have shaped.
+Below the 5 GiB lease floor it warns of low disk space, only when stderr is a terminal.
 The block also sets `PermitUserRC no`, and lease shells never read zsh startup files
 from a station home: the installer puts a block at the top of `/etc/zshenv` that, for
 any member of `firmstations`, points `ZDOTDIR` at the root-owned
 `/usr/local/libexec/firm-lease-zsh`, whose `.zprofile` keeps Homebrew after the system
-directories and whose `.zshrc` keeps history in `~/.zsh_history`. It has to be
+directories and whose `.zshrc` writes history to `~/.zsh_history`, which release
+clears with other best-effort shell history files during home reclaim. It has to be
 `/etc/zshenv` because sshd starts even the `ForceCommand` through the account's
 `zsh -c`, which reads `.zshenv` before the wrapper runs. The system's own `/etc/zprofile`
 and `/etc/zshrc` still run. A `~/.zshenv`, `~/.zprofile`, `~/.zshrc` or `~/.ssh/rc` a
@@ -145,6 +156,9 @@ When a role calls `mac_release` (or its activation ends), the sandbox runs a str
 2. **Stop apps, simulators, and background work:** Run helper `release`, shut down and delete the station's Simulator device sets (`simctl`), boot out non-baseline `launchd` services/LaunchAgents/crontabs, and kill any remaining station processes not in the pre-lease baseline.
 3. **Unmount & reclaim:** Unmount `~/drive` and run `station-reclaim` (which refuses to run if `~/drive` is still mounted) to wipe `~/scratch`, `$TMPDIR`, and Xcode/Library caches.
 4. **Verify all 4 checks (`access_revoked`, `work_stopped`, `drive_detached`, `desktop_usable`):** Run a fresh helper preflight and final assessment, copy the command log to `durable/mac/stations/<n>/leases/<lease_id>.log`, and clear `mac-station-dirty` only if every check is verified clean.
+
+An SSH session that will not end fails both `access_revoked` and `work_stopped`: it is
+a way into the station and a station process outside the baseline.
 
 For `work_stopped`, the cleanup
 report records every tolerated process with its service and definition path (an
@@ -208,7 +222,10 @@ scratch, and the contents of the station user's Darwin temp directory (`.../T`, 
 deleted simulators, as `Deleting-*` trees whose background removal release stops; the
 directory itself, the Darwin cache directory (`.../C`, still used by the logged-in
 session) and other users' directories stay. Temp bytes appear under `temp` and count in
-`disk_reclaimed`.
+`disk_reclaimed`. A hard-linked name, such as a file a local `git clone` shares with its
+source, is removed like any other; its bytes count in `disk_reclaimed` only when it was the
+last name. Only a hard link that is also user-immutable (`uchg`) is kept, because clearing
+the flag would change the other name too.
 What stays in the home is that station's, and a later lease may be granted
 another station; what lands in Homebrew is every station's, and every role in the firm
 shares it ([why](../design/sandbox.md#the-mac-lease)). A service started with `brew services`
@@ -241,9 +258,14 @@ pointer: a click or drag can hold a modifier, hold its press and pace its moveme
 these do not guarantee when the simulated app receives the input. The
 [Device Hub acceptance check](../tools/acceptance/mac/README.md) measures both ends
 with monotonic app receipt times and requires the app's touch cadence to match within
-150 ms. Device Hub can still deliver taps in bursts even when the helper posts near
-the requested cadence. The desktop tools cannot make a two-finger gesture or
-guarantee app receipt timing.
+150 ms. A simulated device keeps the Mac busy for up to a few minutes after its first
+boot (40 to 155 seconds when measured): its home screen, widgets and daemons start at
+once and leave the Mac no idle CPU. An app launched then can be refused, taps posted
+then arrive late and bunched, and the helper posting them is held up too, by up to
+seconds. The acceptance checks wait for the Mac to go quiet after every device boot,
+and a role should do the same before it launches into a new device or sends a passage
+whose timing matters. The desktop tools cannot make a two-finger gesture or guarantee
+app receipt timing.
 Run XCTest UI tests through the lease shell for app timing and multi-touch assertions.
 The host acceptance driver `ui_test_play.py` demonstrates this: its XCTest target drives
 a pinch, long press and velocity swipe through the simulator's touch pipeline, reads
@@ -263,17 +285,20 @@ installed with the helper. From a lease it accepts exactly one argument, `iOS`,
 in `/Applications` through `xcode-select` under a fixed environment, checks that
 `xcodebuild` and every directory above it up to the `.app` bundle is no symlink, is
 owned by root or `firmvm` (the build copies Xcode as `firmvm`) and is writable by no
-group or other, and runs `xcodebuild -downloadPlatform <platform>`; it passes nothing
-else through. One install runs at a time in a Mac, whichever station asked: it holds a
-lock while the download lives, a second caller is told one is still running, and it
-stops a download that passes 110 minutes. The drop-in `/etc/sudoers.d/firm-station`
-(mode 440) grants each station account `NOPASSWD` for the installer with each platform
-spelled out, states `env_reset` (sudo's default, so the caller's environment is
-dropped) and needs no TTY, so it works over a lease's SSH commands. The installer runs
-as root and the runtime mounts through the system's `simdiskimaged`, so neither is a
-station process the release checks count; the runtime stays installed afterwards, for
-every station. Any other command or argument, including `sudo -n true`, is refused. It
-is the route to a system-wide install of the image's current platform, not the only
+group or other, by its mode or by an ACL, and runs `xcodebuild -downloadPlatform
+<platform>`; it passes nothing else through. One install runs at a time in a Mac,
+whichever station asked: it holds a lock while the download lives, a second caller is
+told one is still running, and it stops a download that passes 110 minutes. The lock
+also records which account asked, so a station's release stops an install that station
+left running (detached from its session, say) and leaves another station's alone. The
+drop-in `/etc/sudoers.d/firm-station` (mode 440) grants each station account
+`NOPASSWD` for the installer with each platform spelled out, states `env_reset` (sudo's
+default, so the caller's environment is dropped) and needs no TTY, so it works over a
+lease's SSH commands. The installer runs as root and the runtime mounts through the
+system's `simdiskimaged`, so neither is a station process; release finds a running
+install through the lock instead, and the runtime stays installed afterwards, for every
+station. Any other command or argument, including `sudo -n true`, is refused. It is the
+route to a system-wide install of the image's current platform, not the only
 route to a runtime: a lease shell can run the selected Xcode's own `xcodebuild` with no
 privilege, and `-downloadPlatform iOS -buildVersion 26.0` resolves an older runtime and
 downloads it without an Apple ID.
@@ -296,10 +321,15 @@ against the last lease's baseline, closing a leftover lease tunnel as part of
 marker and the record only when all four hold and the reclaim itself was confirmed. A
 failed check, or an unconfirmed reclaim, leaves everything in place. A failed read
 appears in the structured checks with its error, including a lost verification RPC;
-it does not hide the checks that could be read. A lease that was
+it does not hide the checks that could be read. Recovery's reclaim comes after its
+verification, so a reclaim that finds the drive mounted again fails `drive_detached`:
+it is the newest reading of the drive. (A release reads the drive after its reclaim,
+so there such a refusal is only evidence in `reclaim`.) A lease that was
 never released — a host process killed mid-lease — still holds its key and its mount,
-so recovery refuses it; release the lease by its ID first (the acceptance tools do this
-through `Sandbox.mac_release`), then recover if the station is still dirty. Replace the
+and recovery removes neither, so it is never clean and its result says so. The runtime
+releases such a lease on its next tick; without the runtime, run
+`mac-session-reset --station N`, which gives a retained lease the release's cleanup,
+then recover if the station is still dirty. Replace the
 firm when cleanup cannot be verified. The runtime records the station recovered on its
 next tick and answers every role whose `mac_acquire` was waiting on recovery, so a
 `firm requests grant` is not needed for those; it is still enough on its own.

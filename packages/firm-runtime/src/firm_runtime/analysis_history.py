@@ -1,60 +1,14 @@
-"""Best-effort observations, including sample-derived owner disk notices."""
+"""Best-effort observations recorded into the analysis event log."""
 
 import json
 import logging
 import math
-import shlex
 import threading
 from functools import wraps
-from uuid import uuid4
-
-from .prompt_resources import render
 
 LOGGER = logging.getLogger(__name__)
 _failures = set()
 _failure_lock = threading.Lock()
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS analysis_events (
-    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-    observed_at REAL NOT NULL,
-    kind TEXT NOT NULL,
-    employee_id TEXT,
-    activation_id TEXT,
-    summary_run_id TEXT,
-    payload_json TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS analysis_events_by_time ON analysis_events(observed_at,sequence);
-CREATE INDEX IF NOT EXISTS analysis_events_by_role_kind
-    ON analysis_events(employee_id,kind,sequence);
-CREATE INDEX IF NOT EXISTS analysis_events_by_summary_run
-    ON analysis_events(kind,summary_run_id,sequence)
-    WHERE summary_run_id IS NOT NULL;
-CREATE TABLE IF NOT EXISTS resource_samples (
-    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-    observed_at REAL NOT NULL,
-    machine TEXT NOT NULL,
-    boot TEXT,
-    cpus INTEGER,
-    memory_total_bytes INTEGER,
-    memory_available_bytes INTEGER,
-    memory_stall_usec INTEGER,
-    memory_full_stall_usec INTEGER,
-    cpu_stall_usec INTEGER,
-    cpu_usec INTEGER,
-    oom_kills INTEGER,
-    swapouts INTEGER,
-    compressed_bytes INTEGER,
-    pressure_level INTEGER,
-    disk_used_bytes INTEGER,
-    disk_total_bytes INTEGER,
-    host_footprint_bytes INTEGER,
-    host_cpu_usec INTEGER
-);
-CREATE INDEX IF NOT EXISTS resource_samples_by_machine
-    ON resource_samples(machine,observed_at);
-"""
-RESOURCE_INTERVAL = 60.0
-DISK_RECOVERY_FRACTION = 0.80
 RESOURCE_FIELDS = (
     "boot",
     "cpus",
@@ -101,7 +55,7 @@ EVENT_FIELDS = frozenset(
     "expires_at error repository source messages senders lease_id station phase free_bytes "
     "total_bytes reclaimed_bytes reclaim completed timed_out refused categories category "
     "count bytes skipped skipped_bytes skipped_reasons simulators step returncode said "
-    "request_id resource purpose scope functions removed state revision".split()
+    "request_id resource purpose scope functions removed state revision immediate".split()
 )
 
 
@@ -111,6 +65,15 @@ def public_event(value):
     if isinstance(value, list):
         return [public_event(v) for v in value]
     return value
+
+
+def _unknown_fields(value):
+    if isinstance(value, dict):
+        own = {key for key in value if key not in EVENT_FIELDS}
+        return own.union(*(_unknown_fields(item) for item in value.values()))
+    if isinstance(value, list):
+        return set().union(*(_unknown_fields(item) for item in value))
+    return set()
 
 
 def best_effort(function):
@@ -154,7 +117,16 @@ def _record(
 ):
     if event_kind not in EVENT_KINDS:
         raise ValueError("unknown analysis event kind")
-    body = json.dumps(public_event(payload), separators=(",", ":"), sort_keys=True, allow_nan=False)
+    unknown = _unknown_fields(payload)
+    if unknown:
+        LOGGER.warning(
+            "Dropping unknown analysis event fields from %s: %s",
+            event_kind,
+            ", ".join(sorted(unknown)),
+        )
+    body = json.dumps(
+        public_event(payload), separators=(",", ":"), sort_keys=True, allow_nan=False
+    )
     if len(body.encode()) > 4096:
         raise ValueError("analysis event exceeds 4 KiB")
     path = db.execute("PRAGMA database_list").fetchone()[2]
@@ -268,8 +240,6 @@ def context_observed(db, now, session_id, cause):
     current = row["current_context_tokens"]
     level = None
     if window is not None and current is not None:
-        import math
-
         level = (
             "handoff_required"
             if current >= max(0, window - row["handoff_reserve"])
@@ -304,157 +274,3 @@ def context_observed(db, now, session_id, cause):
             current_context_tokens=current,
             context_window=window,
         )
-
-
-def _linux_disk_alerted(db):
-    from .analysis import LOW_DISK_FRACTION
-
-    # resource_samples_by_machine(machine, observed_at) scans newest readings first.
-    outside_band = db.execute(
-        "SELECT 1.0*disk_used_bytes/disk_total_bytes AS fraction FROM resource_samples "
-        "WHERE machine='linux' AND disk_used_bytes IS NOT NULL AND disk_total_bytes>0 "
-        "AND (1.0*disk_used_bytes/disk_total_bytes>=? "
-        "OR 1.0*disk_used_bytes/disk_total_bytes<?) "
-        "ORDER BY observed_at DESC,sequence DESC LIMIT 1",
-        (LOW_DISK_FRACTION, DISK_RECOVERY_FRACTION),
-    ).fetchone()
-    return outside_band is not None and outside_band["fraction"] >= LOW_DISK_FRACTION
-
-
-def record_resources(db, now, machine, sample, *, notice=None, sandbox_toml=None):
-    from .analysis import disk_state
-    from .store import OWNER
-
-    state = disk_state({**sample, "observed_at": now, "machine": machine,
-                        "disk_used_bytes": sample.get("disk_used_bytes"),
-                        "disk_total_bytes": sample.get("disk_total_bytes")}, now)
-    notify = (machine == "linux" and notice is not None
-              and not state["unknown"])
-    before = _linux_disk_alerted(db) if notify else None
-    columns = ",".join(RESOURCE_FIELDS)
-    marks = ",".join("?" for _ in RESOURCE_FIELDS)
-    db.execute(
-        f"INSERT INTO resource_samples(observed_at,machine,{columns}) VALUES(?,?,{marks})",
-        (now, machine, *(sample.get(field) for field in RESOURCE_FIELDS)),
-    )
-    if not notify:
-        return
-    after = _linux_disk_alerted(db)
-    if before == after:
-        return
-    used_percent = state["used_bytes"] / sample["disk_total_bytes"] * 100
-    free = state["free_bytes"] / (1024**3)
-    if after:
-        config = shlex.quote(str(sandbox_toml)) if sandbox_toml is not None else "PATH"
-        body = render("notices", "linux_disk_low_body", config=config,
-                      used_percent=f"{used_percent:.0f}", free=f"{free:.1f}")
-        if sandbox_toml is None:
-            body += render("notices", "sandbox_config_path_suffix")
-        subject = render("notices", "linux_disk_low_subject")
-    else:
-        subject = render("notices", "linux_disk_recovered_subject")
-        body = render("notices", "linux_disk_recovered_body",
-                      used_percent=math.floor(used_percent), free=f"{free:.1f}")
-    notice(db, [OWNER], body, subject=subject)
-
-
-class AnalysisObserver:
-    """Post-tick samples in separate transactions; errors never alter host control flow."""
-
-    def __init__(self, store, sandbox, *, messaging=None, sandbox_toml=None):
-        from .messaging import Messaging
-
-        self.messaging = messaging if messaging is not None else Messaging(store)
-        self.sandbox_toml = sandbox_toml
-        self.store = store
-        self.sandbox = sandbox
-        self.epoch = uuid4().hex
-        self.previous = {}
-        self.failed = False
-        self.sampled_resources_at = None
-
-    def event(self, kind):
-        try:
-            with self.store.transaction() as db:
-                record(db, self.store.clock(), kind, epoch=self.epoch)
-        except Exception:
-            self.failed = True
-            LOGGER.exception("Analysis host observation failed")
-
-    def start(self):
-        self.event("analysis.started")
-
-    def stop(self):
-        self.event("analysis.stopped")
-
-    def resources(self):
-        """A machine-wide sample a minute while a VM runs; counters are cumulative.
-
-        Nothing is recorded while both VMs are stopped: the host's own counters say
-        nothing about a firm that is not running.
-        """
-        now = self.store.clock()
-        if (
-            self.sampled_resources_at is not None
-            and now - self.sampled_resources_at < RESOURCE_INTERVAL
-        ):
-            return
-        self.sampled_resources_at = now
-        try:
-            samples = self.sandbox.resources()
-            if not any(sample for machine, sample in samples.items() if machine != "host"):
-                return
-            with self.store.transaction() as db:
-                for machine, sample in samples.items():
-                    if sample is not None:
-                        record_resources(
-                            db, now, machine, sample, notice=self.messaging.notice,
-                            sandbox_toml=self.sandbox_toml,
-                        )
-        except Exception:
-            LOGGER.exception("Resource sample failed; observation coverage is incomplete")
-
-    def sample(self):
-        try:
-            from .analysis import AnalysisReader
-
-            reader = AnalysisReader(self.store.path, clock=self.store.clock)
-            # Internal sampling visits all roles; public responses are paged.
-            with reader.snapshot() as (db, now):
-                rows = reader.readiness(db, now)
-            with self.store.transaction() as db:
-                if self.failed:
-                    record(db, now, "analysis.gap", epoch=self.epoch)
-                updates = {}
-                for row in rows:
-                    if row["activity"] == "retired":
-                        continue
-                    key = json.dumps(
-                        [
-                            row["activity"],
-                            row["reasons"],
-                            row["next_check_at"],
-                            row["stable_evidence"],
-                        ],
-                        sort_keys=True,
-                    )
-                    if self.previous.get(row["employee_id"]) != key:
-                        saved = record(
-                            db,
-                            now,
-                            "readiness.observed",
-                            row["employee_id"],
-                            epoch=self.epoch,
-                            activity=row["activity"],
-                            reasons=row["reasons"],
-                            next_check_at=row["next_check_at"],
-                            evidence=row["stable_evidence"],
-                        )
-                        if saved is None:
-                            raise RuntimeError("readiness observation was not recorded")
-                        updates[row["employee_id"]] = key
-            self.previous.update(updates)
-            self.failed = False
-        except Exception:
-            self.failed = True
-            LOGGER.exception("Analysis sample failed; observation coverage is incomplete")

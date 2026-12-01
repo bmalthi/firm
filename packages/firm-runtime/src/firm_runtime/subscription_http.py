@@ -1,34 +1,30 @@
-"""Bounded, redirect-refusing transport for display-only allowance reads."""
+"""Bounded reads of the display-only allowance endpoints, and their one failure reading."""
 
-import json
-import urllib.error
-import urllib.request
-
-from .oauth_auth import open_without_redirects
 from .provider_contract import SubscriptionPollResult
+from .remote_http import RemoteRefused, RemoteUnavailable, remote_json
+
+MAX_QUOTA_BYTES = 65536
 
 
 def read_quota(url, headers):
-    request = urllib.request.Request(url, headers={"Accept": "application/json", **headers})
-    with open_without_redirects(request, timeout=5) as response:
-        raw = response.read(65537)
-    if len(raw) > 65536:
-        raise ValueError("Quota response exceeds size limit")
-    data = json.loads(raw)
+    """The endpoint's JSON object; ``RemoteRefused``/``RemoteUnavailable`` otherwise."""
+    data = remote_json(
+        url, headers={"Accept": "application/json", **headers}, timeout=5, limit=MAX_QUOTA_BYTES
+    )
     if not isinstance(data, dict):
-        raise ValueError("Invalid quota response")
+        raise RemoteUnavailable("reply is not a JSON object")
     return data
 
 
 def unavailable(exc: Exception) -> SubscriptionPollResult:
     """Retain only a fixed reason; provider responses and secrets never escape."""
     reason = "reading_unavailable"
-    if isinstance(exc, urllib.error.HTTPError):
+    if isinstance(exc, RemoteRefused):
         reason = (
             "rate_limited"
-            if exc.code == 429
+            if exc.status == 429
             else "authentication_unavailable"
-            if exc.code in (401, 403)
+            if exc.status in (401, 403)
             else "provider_unavailable"
         )
     return SubscriptionPollResult("unavailable", reason=reason)

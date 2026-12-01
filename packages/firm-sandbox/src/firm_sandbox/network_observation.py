@@ -32,7 +32,7 @@ class Traffic:
             return
         _, destination, protocol, payload = packet
         source_port, port = struct.unpack("!HH", payload[:4])
-        if destination == self.gateway and source_port == 22:
+        if allowed and protocol == 6 and destination == self.gateway and source_port == 22:
             return  # The runtime's management SSH channel is not egress.
         key = (str(ipaddress.IPv4Address(destination)), port, "tcp" if protocol == 6 else "udp")
         now = time.time()

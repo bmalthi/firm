@@ -12,7 +12,7 @@ and, for an optional Mac station, the [Mac station guide](mac-station.md). The
 
 ## Contents
 
-- [Firm configuration](#firm-configuration) ([Hiring levels](#hiring-levels))
+- [Firm configuration](#firm-configuration) ([Role guidance](#role-guidance), [Hiring levels](#hiring-levels))
 - [Provider credentials](#provider-credentials) ([Claude](#claude), [Codex](#codex), [Renewal](#renewal), [Correspondence summaries](#correspondence-summaries), [LLM CLIs](#llm-clis))
 - [GitHub](#github) ([Organization settings](#organization-settings), [Configuration](#configuration), [Registering the App](#registering-the-app), [Repositories on request](#repositories-on-request), [What roles get](#what-roles-get), [Revoking access](#revoking-access))
 - [Owner requests](#owner-requests) ([Network hosts](#network-hosts))
@@ -24,6 +24,8 @@ and, for an optional Mac station, the [Mac station guide](mac-station.md). The
 - [Analysis](#analysis) ([Sizing a firm from its resource history](#sizing-a-firm-from-its-resource-history))
 - [Firm inventory, export and deletion](#firm-inventory-export-and-deletion) ([Moving a stopped firm](#moving-a-stopped-firm))
 - [Inspecting a firm without providers](#inspecting-a-firm-without-providers)
+- [Changing the schema](#changing-the-schema)
+- [Experimental AGY configuration](#experimental-agy-configuration)
 
 ## Firm configuration
 
@@ -132,14 +134,16 @@ suffixes `-1`, `-2` and so on. If the founder profile lists `alternates`, defaul
 generates matching class and chooser routes for those providers too.
 
 Codex uses Terra (`gpt-6.1-terra`), Sol (`gpt-6.2-sol`) and Astra (`gpt-6.2-astra`) for low,
-medium and high; Claude uses Sonnet (`sonnet`), Opus (`opus`) and Fable (`fable`). Initialization
-saves the expanded settings in the firm's database. The generated Codex high-class
-profile uses medium effort. A hire's chosen effort still overrides its profile default.
+medium and high; Claude uses Sonnet (`sonnet`), Opus (`opus`) and Fable (`fable`); AGY uses
+Hydrogen (`gemini-4-hydrogen`) for low and Neon (`gemini-4-neon`) for medium and high.
+Initialization saves the expanded settings in the firm's database. The generated Codex
+high-class profile uses medium effort, and the AGY high-class profile is Neon at high effort.
+A hire's chosen effort still overrides its profile default.
 
 Explicit profiles, `[summary]`, and `[llm]` may also use family or class aliases in place
 of versioned model IDs: Codex resolves `terra`/`sol`/`astra` and `low`/`medium`/`high` to
-`gpt-6.1-terra`/`gpt-6.2-sol`/`gpt-6.2-astra`; AGY resolves `hydrogen`/`neon`/`carbon` to
-`gemini-4-hydrogen`/`gemini-4-neon`/`gemini-4-carbon` and `low`/`medium`/`high` to
+`gpt-6.1-terra`/`gpt-6.2-sol`/`gpt-6.2-astra`; AGY resolves `hydrogen`/`neon`/`carbon`/`argon` to
+`gemini-4-hydrogen`/`gemini-4-neon`/`gemini-4-carbon`/`gemini-4-argon` and `low`/`medium`/`high` to
 `gemini-4-hydrogen`/`gemini-4-neon`/`gemini-4-neon`; Claude
 resolves `low`/`medium`/`high` to `sonnet`/`opus`/`fable` (which the Claude CLI routes natively).
 New Linux VMs install Codex CLI 0.170.0, Claude Code 2.1.327, and AGY CLI 1.5.11. Model
@@ -187,7 +191,9 @@ It validates credentials from stdin (or a paste ended with Ctrl-D) and installs 
 outside the repository and firm directories. Accounts without `auth_file` use that path;
 initialization and `firm configure` record it.
 
-When a provider refuses an account with a structured error Firm recognizes, or a saved
+When a provider refuses an account with a structured error Firm recognizes (for Codex,
+also its own terminal refusal notice, `workspace routing discovery unauthorized (401)`,
+recorded as the code `unauthorized`), or a saved
 login can no longer be read or renewed, Firm pauses that account with an `auth` incident
 and records the cause on it: the provider's own code, or Firm's credential code such as
 `credential_refresh_rejected`. The notice carries the cause known when the incident
@@ -220,7 +226,9 @@ help, and asks whether to resume. `server_error` uses Firm's bounded transient r
 
 An explicit absolute `auth_file` (`~` is expanded) overrides the default. Pointing it at a
 CLI's own login, such as `~/.codex/auth.json` or an export of Claude Code's Keychain item,
-works but shares that login's refresh token as described above.
+works but shares that login's refresh token as described above. Firm makes a missing
+directory for it owner-only, and refuses to save into one that is a link or that other
+users can write, since they could replace the credential.
 
 ### Provider differences
 
@@ -242,7 +250,7 @@ class entries are ordered low, medium, high. Quota and context depend on provide
 | [Web search](installation.md#4-default-firewall-web-search-and-network-egress) | Provider-side `web_search` | Provider-side `WebSearch` | Provider-side `search_web` for roles and CLIs |
 | Image generation | Native `image_gen` (`gpt-image-2`) for roles and CLIs | None natively; use `codex` / `agy` CLI when configured | Native `generate_image` for roles and CLIs |
 | [Page fetch](linux-vm.md#network-access-and-cutoff) | Shell `curl` through firewall | `WebFetch` through firewall | Shell `curl` through firewall; native page fetch denied |
-| [Quota](#accounts-quota-and-recovery) / [context](#context-pressure) | Quota polling/stream; context from rollout | Quota stream (OAuth JSON also polling); context from stream | Unavailable |
+| [Quota](#accounts-quota-and-recovery) / [context](#context-pressure) | Quota polling/stream; context from rollout | Quota stream (OAuth JSON also polling); context from stream | Quota unavailable; context from stream |
 | [Provider network hosts](linux-vm.md#network-access-and-cutoff) | `*.openai.com`, `chatgpt.com`, `*.chatgpt.com` | `*.anthropic.com`, `*.claude.com` | `www.googleapis.com`, `daily-cloudcode-pa.googleapis.com` |
 | Status | Supported | Supported | Experimental subscription provider |
 
@@ -356,8 +364,11 @@ temporary files and IPC, a read-only guest filesystem except its own home and ru
 and a complete wipe before reuse. Unconfirmed process exit or cleanup keeps that slot
 unavailable until reconciliation confirms cleanup; other slots remain usable.
 
-An unavailable summary or hiring-level assessment records a short reason in
-`summary_runs.reason`, such as `busy`, `timeout`, `output_limit` or `empty_summary`.
+An unavailable summary or hiring-level assessment returns a short reason. Pre-reservation
+refusals (`busy`, `input_limit`, and unconfigured `provider_unavailable`)
+return before inserting a `summary_runs` row, whereas runs that reserved a slot record
+their terminal reason in `summary_runs.reason`, such as `timeout`, `output_limit`,
+`empty_summary` or `host_restart`.
 `output_limit` means a chooser answer exceeded 16 KiB or the provider stream exceeded 256 KiB.
 Thread summaries are limited to 16 KiB of text. A longer summary is cut to fit and
 ends with the line `[THIS SUMMARY WAS CUT OFF at 16 KiB; the rest was not delivered.]`.
@@ -402,17 +413,42 @@ Roles can invoke any configured provider regardless of their own provider (cross
 are allowed). One active CLI call on the role's own bound account borrows the caller's slot;
 additional concurrent calls on that account, or calls to other providers/accounts, take a free
 account slot or are refused at once (`capacity`), and calls beyond `max_concurrent` are refused
-as `busy`. Account and profile holds apply as they do to roles, and a CLI call whose login is
-refused or whose account allowance is exhausted pauses the account. A call whose own settings
-fail (an invalid model/effort, failed CLI setup, or on AGY a CLI model whose allowance is
-spent) is refused as `configuration` and pauses nothing: roles keep working, and Operations
-tells you once per model and code so you can correct `[llm.<provider>]`. Each wrapper strips
+as `busy`. Account and profile holds apply as they do to roles. The host renews the account's
+credential before it grants a call: a login refused there pauses the account, and a
+configuration error there, or on AGY a CLI model the host cannot map, refuses the call as
+`configuration` and pauses nothing; Operations tells you once per model and code so you can
+correct `[llm.<provider>]`. A failure the CLI reports from inside the VM (an invalid model,
+failed CLI setup, a refused login or a spent allowance) refuses only that call, as
+`configuration`, `authentication` or `provider_failure`. `configuration` prints "`<provider>` CLI settings were
+rejected; continue directly or try another configured CLI"; `provider_failure` prints
+"`<provider>` credentials are currently unavailable; try again later, continue directly or try
+another configured CLI" and exits 75; `authentication` (a login the provider refused) prints
+"the provider refused the `<provider>` login; retrying will not help; continue directly or try
+another configured CLI" and returns the CLI's own exit status. Any other CLI failure settles the call with the
+provider's failure kind (`process_exit`, `turn_failed`, `result_error`, `launcher_setup`, ...)
+as its stored reason and returns the CLI's own exit status. The role sees no code: a CLI that
+exits before any turn prints "`<provider>` stopped before answering; check the command's
+arguments, then retry or continue directly", a failed sandbox preparation prints "`<provider>`
+CLI could not be prepared in this sandbox; continue directly or try another configured CLI",
+and the rest print "`<provider>` did not complete the call; try again later, continue directly
+or try another configured CLI". That report comes from the role's own account, so the
+host derives no account hold, allowance reading or owner notice from it. The `claude` wrapper
+puts the caller's prompt after a single `--`, after all options, so the variadic `--tools` and
+`--mcp-config` never read it as a value; each caller option takes one value (comma-separated
+lists, not space-separated). The `codex` wrapper drops caller copies of the flags it adds
+itself. Each wrapper strips
 `FIRM_*`, `GH_TOKEN`, `GITHUB_TOKEN`, and raw API key environment variables, sets
-`FIRM_LLM_CHILD=1` (preventing nested CLI recursion), stages credentials only transiently
-on `/run` during the live lease, persists transcripts under `<private_home>/.firm/cli/<provider>`,
-writes only the answer to `stdout`, and prints the session ID and waiting-mail cues to `stderr`.
-A timeout or the end of the work period stops the CLI process and closes its lease. `firm
-analyze` attributes CLI calls to the calling role, with tokens counted apart from the role's own.
+`FIRM_LLM_CHILD=1` so a nested wrapper call refuses to start, stages credentials only
+transiently on `/run` during the live lease, persists transcripts under
+`<private_home>/.firm/cli/<provider>`, writes only the answer to `stdout`, and prints the
+session ID and waiting-mail cues to `stderr`. These are guardrails against accidents, not a
+boundary: the wrapper runs as the role's own account, and a role can run the provider binaries
+itself or call the broker with its own token. The host checks the caller, `max_concurrent`,
+account holds and free slots, chooses the account whose credential is issued, and renews it
+only while the call's lease is live. The wrapper stops the CLI process at the timeout and the
+host closes the lease; the end of the work period stops both. `firm analyze` attributes CLI
+calls to the calling role, with tokens counted apart from the role's own, from the usage the
+wrapper reports.
 Changes applied with `firm configure` affect later calls.
 [`tools/acceptance/llm_cli.py`](../tools/acceptance/llm_cli.py) checks this live.
 
@@ -655,12 +691,15 @@ Requests are the `request.opened`, `request.granted`, `request.denied` and
 
 ### Network hosts
 
-A firm's VMs reach only named hosts: a built-in baseline, `[network] allow_hosts` in
-`sandbox.toml`, and what you grant while the firm runs. How the proxy and filter work,
-and `firm network status|on|off`, are in the
-[Linux VM guide](linux-vm.md#network-access-and-cutoff). A role that finds a host refused
-asks for it with `request_access`, kind `network_host`, naming the host and what it is
-for; a host already allowed answers `granted` at once.
+With `[network] egress = "enforce"` in `sandbox.toml`, a firm's VMs reach only named
+hosts: a built-in baseline (which `tooling_hosts = false` narrows to provider APIs),
+`[network] allow_hosts`, and what you grant while the firm runs. Under the default
+`egress = "observe"`, all public HTTP/HTTPS hosts are allowed (while private, loopback,
+and LAN ranges stay blocked) and `network_host` requests return `granted` at once. How
+the proxy and filter work, and `firm network status|on|off`, are in the
+[Linux VM guide](linux-vm.md#network-access-and-cutoff). Under `"enforce"`, a role that
+finds a host refused asks for it with `request_access`, kind `network_host`, naming the
+host and what it is for; a host already allowed answers `granted` at once.
 
 ```sh
 uv run firm network firms/2026-09-09_demo allow api.example.com
@@ -693,9 +732,14 @@ uv run firm start firms/2026-09-09_demo --sandbox-config firms/2026-09-09_demo/s
 `firm check DIRECTORY` is safe to run before `init` or against an existing firm. It reads
 `mandate.md`, `firm.toml`, `sandbox.toml`, and an existing database through a query-only SQLite
 connection. It checks that the file identities agree, `limactl` is on `PATH`, locally configured
-provider credentials are private, readable, and well formed, and loopback ports 8765 and 8766 are
-free. `--mcp-port` and `--console-port` check the values intended for `start`. The bind probes are
-temporary, so another process can still claim a port after the command exits.
+provider credentials are private, readable, and well formed, and, before `init`, that loopback
+ports 8765 and 8766 are free. `--mcp-port` and `--console-port` check the values intended for
+`start`. The bind probes are temporary, so another process can still claim a port after the command
+exits. An initialized firm's ports are not probed, because its own running host holds them; a port
+conflict on restart is reported by `start`. When the firm directory itself is refused, because it,
+its `durable` or its `locks` is open to other users or a link, only that check fails, with the fix:
+nothing in the directory is read, and the database, files, credentials and ports are reported as
+`skipped` until it passes.
 Opening a WAL database may create SQLite's normal `-wal` or `-shm` bookkeeping files; the
 query-only connection does not alter logical firm state.
 
@@ -714,13 +758,20 @@ Advanced operators can inspect its connection details with
 
 `firm start` opens the console and prints its local address, which defaults to
 `http://127.0.0.1:8766/`; bookmark it to reconnect. In guided mode it prints the unlock
-URL directly, while `firm start DIRECTORY` emits a JSON object containing `console_url`
-(`http://127.0.0.1:8766/`) and `unlock_url` (`http://127.0.0.1:8766/unlock/<key>`):
+URL directly, while `firm start DIRECTORY` emits a JSON object containing `url`
+(`http://127.0.0.1:8766/`) and `unlock_url` (`http://127.0.0.1:8766/unlock/<key>`).
+`reused` says whether it found the firm's host already running, and `request` is `"start"`
+when it asked that host to start the stopped firm:
 
 ```json
 {
-  "console_url": "http://127.0.0.1:8766/",
-  "unlock_url": "http://127.0.0.1:8766/unlock/<key>"
+  "pid": 12345,
+  "mcp_port": 8765,
+  "console_port": 8766,
+  "url": "http://127.0.0.1:8766/",
+  "unlock_url": "http://127.0.0.1:8766/unlock/<key>",
+  "reused": false,
+  "request": null
 }
 ```
 
@@ -729,14 +780,26 @@ can connect to the port: the unlock URL sets an HttpOnly session cookie holding 
 console key, and every other route requires it. The key is `durable/console-key`, created on
 first start with mode `0600` and reused afterwards. The console also checks Host and Origin,
 refusing DNS-rebinding and cross-origin requests. Its owner actions use the same durable
-services as the CLI and require explicit same-origin POSTs. Owners can send and reply to
+services as the CLI and are JSON POSTs that must carry the console's exact `Origin` and
+`Sec-Fetch-Site: same-origin`; no other marker header is needed. Owners can send and reply to
 messages, grant or deny requests, stop or resume the firm, close the stopped host, and
 browse, preview or download files under firm workspaces and shared deliverables.
 
 By default, `firm start DIRECTORY` starts a detached host, opens the browser, prints its
 console details and returns. That host survives terminal closure and remains available
 when the firm is stopped. Repeating the command reconnects to the authenticated console
-for the same firm instead of creating a second host. Use `firm start DIRECTORY --foreground`
+for the same firm instead of creating a second host. If that firm is stopped, it also asks
+the host to start it, the same durable request **Firm → Resume Firm** makes, and returns
+once the request is recorded. While a stop is still draining, or VM shutdown after a
+failed start is unconfirmed, it refuses, says to wait for `firm status` to show the firm
+stopped or to use `firm stop DIRECTORY --force`, and names the console's unlock URL,
+where the cause is shown; the browser is not opened for a refusal.
+
+Every start the host makes, its own first start as it launches included, answers that one
+durable request, and the start takes it in the transaction that opens it. A `firm stop`
+before then cancels the start: nothing boots and no failed start is shown. The console
+does not offer **Close host** while a start request waits. Use
+`firm start DIRECTORY --foreground`
 to keep the host in the terminal for diagnosis; Ctrl-C or SIGTERM requests a drain and
 waits for confirmed VM shutdown, then closes the foreground host. Repeated Ctrl-C does not
 silently escalate. Choose **Firm → Stop after current work** to drain while keeping its
@@ -749,7 +812,8 @@ runs; this is a firm-wide startup failure, not an isolated role failure.
 The console can finish opening while a new VM is still booting. If guest setup fails,
 the console remains available and displays the startup cause. A short package-download
 retry may recover transient network errors; if setup remains incomplete, Firm keeps the
-firm resumable. Use **Firm → Resume Firm** after the console confirms VM shutdown. If shutdown
+firm resumable. Use **Firm → Resume Firm** or `firm start DIRECTORY` after the console
+confirms VM shutdown. If shutdown
 is still in progress, wait for confirmation before trying again.
 
 To close the detached host, stop execution and wait until both firm and VM states are
@@ -948,13 +1012,15 @@ current cause.
 Reading mail changes nothing. **Mark done** sets aside that pending delivery to you; it
 does not complete the role's work or decide a request. Sending a reply also marks the
 replied-to message done. **Ask or instruct** sends a new message to the selected role.
-Failed sends retain the draft and check recorded operations before retrying. Runtime
+Failed sends retain the draft and reuse the same in-memory `operation_id` when the
+unchanged message is resubmitted in that tab, so the server deduplicates interrupted
+sends without creating a second message. Runtime
 notices have no Reply action: notices about the same incident are grouped together, and
 request notices appear with the decision they refer to. Their status follows the current
 incident or request record; the message text stays unchanged.
 
-Every role message states who is asked to act and who is FYI. `send` takes `to_action`
-and `to_fyi`, and `reply` and `introduce` take `action`; the lists may not overlap, and a
+Every role message states who is asked to act and who is FYI. `send` takes `action`
+and `fyi`, and `reply` and `introduce` take `action`; the lists may not overlap, and a
 `send` needs at least one recipient. Everyone still receives the message; body mentions
 have no scheduling effect. The choice belongs to that one message and is never inherited
 from the thread or an earlier message. Receipts label each recipient Action or FYI; a
@@ -1103,16 +1169,16 @@ Interpret the evidence by its scope:
   summaries in the aggregate rows. Session rows also identify the captured `model` alias and
   `execution_profile`. These identities cover executions admitted in the selected window,
   just like the token totals. Each execution records its last non-empty reported model:
-  Claude's assistant `message.model` or result `model`, and Codex's rollout
-  `turn_context.payload.model` forwarded by the launcher. This is provider-reported identity,
+  Claude's assistant `message.model` or result `model`, Codex's rollout
+  `turn_context.payload.model` forwarded by the launcher, and AGY's `init.model`. This is
+  provider-reported identity,
   not per-request token attribution or a promise about the next run. No alias is expanded or
   guessed. `null` in `resolved_models` means unknown; `missing_resolved_model_identity` counts
   executions without a report, including runs without usage. `missing_model_identity` still
   counts missing **configured** model identity. Old unmeasured runs remain unknown; analysis
   does not backfill logs. The console renders unknown identities as “Unknown”.
-  This recording adds columns to `activation_usage` and `summary_runs`; there is no migration
-  for databases created by older code. Follow the schema-change procedure in
-  [development.md](development.md) before updating a firm.
+  A database created by older code is not upgraded; see
+  [Changing the schema](#changing-the-schema).
 - Timelines include overlapping executions. Open or interrupted intervals have uncertain ends, and
   observed concurrency may overstate overlap across host gaps. Clock anomalies produce unknown
   durations. Process exits do not prove task completion. Each work period includes its
@@ -1128,8 +1194,10 @@ Interpret the evidence by its scope:
   provider whose shape changed — as much as it means a period that called nothing, and the
   `usage` section's `tool` breakdown reports how many periods were tallied out of how many were
   eligible. Names are provider-shaped: Claude reports `Bash` and `Edit`, Codex reports
-  `command_execution` and `file_change`, and both report runtime tools as `mcp__firm__…`, which is
-  how the `by_group` split separates runtime work from building in the guest. `operations` is
+  `command_execution` and `file_change`, AGY reports its native tool names (normalizing
+  `mcp_firm_…` to `mcp__firm__…`), and all three report runtime tools as `mcp__firm__…`,
+  which is how the `by_group` split separates runtime work from building in the guest.
+  `operations` is
   exact rather than parsed, but covers only mutating runtime operations that carry a request ID:
   peeks, discovery, desktop calls and everything inside the guest are not in it.
 - Messages count once; each recipient delivery counts separately. A role filter selects messages
@@ -1254,8 +1322,16 @@ uv run firm discard-vms firms/2026-09-09_demo --confirm 2026-09-09_demo
 uv run firm delete firms/2026-09-09_demo --confirm 2026-09-09_demo
 ```
 
-`firm list` reports state and durable size for each immediate subdirectory with a
-`durable/firm.json` identity file.
+`firm list` lists the same firms guided `firm start` offers to resume: each immediate
+subdirectory that is an initialized firm (`state` `initialized`, so it appears before its
+first start) or a setup not yet initialized (`incomplete`), with its sandbox state and
+durable size once it has a database. The size, `durable_bytes`, is the disk space
+allocated to `durable/`, not its files' apparent sizes, so a sparse VM disk counts what it
+holds. It still counts blocks a VM disk shares with the base image it was cloned from, so
+removing a firm can free less than it shows, a Mac firm most of all. A subdirectory with a
+`durable` entry or setup files that Firm refuses as a firm directory, because it, its `durable` or its `locks` is open to
+other users or a link, or that cannot be inspected, is listed as `needs attention` with
+`needs_attention` saying what to do; nothing in it is read or written.
 
 `firm export` saves what is worth keeping from a run in `firms/<id>/export/`: the runtime
 database as `firm.sqlite3`, `events.jsonl`, the captured `inputs/`, the Mac lease records and
@@ -1267,8 +1343,12 @@ refuses to replace a directory that is not an export. A stopped firm boots only 
 for the copy and stops it again; a firm running under `firm start` is copied from its running
 VM. The detached host remains available while a firm is stopped; close it from the console
 when you want to release its ports. Each export is
-verified and then replaces the previous one whole. Links that would point outside the export
-and special files are skipped and listed as `refused` in the manifest.
+verified and then replaces the previous one whole. Only files, directories and links leave the
+VM, and nothing is ever overwritten: a link that could point outside the export, a special
+file, a name the host volume cannot store, and a later entry whose name the volume takes as an
+earlier one's (on a case-insensitive volume, `makefile` after `Makefile`) are skipped and
+listed under `refused` in the manifest, each with a reason. So is everything under a skipped
+link or file; what lies under a skipped directory lands in the earlier directory of that name.
 
 `firm discard-vms` keeps a finished run without its VMs. It requires what deletion requires,
 exports afresh, and only after the export verifies discards both VMs and every guest disk. Its
@@ -1303,8 +1383,8 @@ verified relocation the host updates the saved path; identity and runtime histor
 
 ## Inspecting a firm without providers
 
-The offline simulation dispatcher exercises the durable contracts without providers or a VM;
-it is for development and tests, not a sandbox. To inspect a persistent
+The runtime tests' offline simulation dispatcher (`packages/firm-runtime/tests/simulation_support.py`)
+exercises the durable contracts without providers or a VM; it is not a sandbox. To inspect a persistent
 stopped firm, create a mandate file and this minimal configuration — `staffing = false` is
 required, since staffing defaults otherwise demand a provider-backed founder profile:
 
@@ -1328,6 +1408,20 @@ Initialization is repeatable with identical inputs and creates only the founder,
 Owner mail queues work without starting execution. `firm_id` and role slugs use lowercase letters,
 digits, underscores and hyphens.
 
+## Changing the schema
+
+The firm database's tables, indexes and views are defined in
+`packages/firm-runtime/src/firm_runtime/schema.py`. `Store` runs every script there, each
+`CREATE ... IF NOT EXISTS`, whenever it opens a database, so a new table, index or view appears
+in an existing firm, but a change to one that already exists, such as an added column, does not.
+Firm is in development and allows breaking changes ([AGENTS.md](../AGENTS.md)):
+
+1. Change the DDL in `schema.py` and the code that reads and writes it in the same change.
+2. Add no migration, version marker or fallback for databases made by older code.
+3. Test against fresh state: the tests build new databases, and a live check uses a new
+   disposable firm (`firm init`), not one created before the change.
+4. To read an older firm the current code cannot open, use the code it was made with.
+
 ## Experimental AGY configuration
 
 `agy` is an experimental subscription provider; see [host setup and login](installation.md#experimental-agy-integration).
@@ -1349,7 +1443,7 @@ max_active = 1
 
 Firm stores model and effort separately. Low selects `gemini-4-hydrogen` (medium effort),
 medium selects `gemini-4-neon` (medium effort), and high selects `gemini-4-neon` (high
-effort); the family aliases `hydrogen`, `neon`, `carbon` map to their base IDs, while class
+effort); the family aliases `hydrogen`, `neon`, `carbon`, `argon` map to their base IDs, while class
 aliases `low`, `medium`, `high` map to `gemini-4-hydrogen`, `gemini-4-neon`,
 `gemini-4-neon`. The founder's high/high override selects Neon high. Chooser defaults to
 Hydrogen low, summary defaults to Hydrogen medium, and `[llm.agy]` defaults to Neon
@@ -1415,12 +1509,14 @@ profile whose effort selects another model (`xhigh` always selects Carbon), and 
 opened by such a role, which keeps the ordinary retries because no profile stands for the
 model it ran. Summaries and staffing assessments refused this way only fail that turn. See [expiry recovery and clock requirements](installation.md#experimental-agy-integration).
 
-Usage is cumulative per conversation: input, output, cache-read and thinking map
-to session counters, with thinking included in output. Activation deltas, context
-occupancy/window, compactions and quota are unknown. Fresh summary, chooser and guest CLI
-sessions also report session totals as run totals, without double counting.
+Terminal `result.usage` supplies cumulative per-conversation session counters (input,
+output, cache-read, and thinking, with thinking included in output), while
+`agent_response` `step_update` events supply per-activation token totals and live/peak
+context occupancy against the soft `context_window` default of `500,000`. Native context
+window, compactions, and subscription quota remain unknown. Fresh summary, chooser and
+guest CLI sessions also report session totals as run totals, without double counting.
 Summary/chooser `output_tokens` use the raw reported total; reasoning is also
-reported separately. Those turns use a 30-second timeout, configured effort,
-brevity instructions, a 256 KiB stream cap and 16 KiB answer-text cap. Overlong
+reported separately. Summary turns time out after 30 seconds and chooser turns after
+120 seconds; both use configured effort, brevity instructions, a 256 KiB stream cap and 16 KiB answer-text cap. Overlong
 summaries are cut with a visible marker; overlong chooser answers are rejected.
 These byte caps do not cap generation cost.

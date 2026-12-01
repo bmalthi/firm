@@ -19,15 +19,16 @@ On supported macOS with uv, Node, Xcode tools and Lima:
 
 ```sh
 uv sync --locked --all-packages
-uv run tools/check.py --required
-uv run tools/release_check.py --no-build
+uv run --locked tools/check.py --required
+uv run tools/release_check.py
 ```
 
 Run focused tests while changing a component, then this full batch after integration.
 `--required` fails when Node or the Swift toolchain is missing instead of skipping.
 The package check verifies one version and dependency pin, the four exact archives,
 packaged assets/license/notice, wheel metadata, wheels rebuilt from extracted source
-archives, and clean installed CLI/resource checks outside the checkout. The installed
+archives, and clean installed CLI/resource checks outside the checkout. The clean
+install environment resolves third-party dependencies from the index. The installed
 smoke also runs `firm init`, `firm check` and `firm analyze` on a disposable,
 provider-free firm with isolated home/configuration directories. It requires valid
 local state and skipped credential checks, records host-prerequisite failures

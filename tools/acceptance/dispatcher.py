@@ -6,12 +6,8 @@ an LLM capability test. Run only against a fresh disposable firm.
 """
 
 import argparse
-import json
 import time
 from pathlib import Path
-from types import SimpleNamespace
-
-from firm_sandbox import Config, RunSpec, Sandbox
 
 from firm_runtime.hosting import LocalServer
 from firm_runtime.mcp_http import build_http_app
@@ -19,6 +15,10 @@ from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import Store
 from firm_runtime.workspaces import sandbox_role_id
+from firm_sandbox import Config, RunSpec, Sandbox
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance import probe
+from tools.acceptance.verdict import Verdict, shut_down
 
 PROGRAM = r"""
 import json, os, time, urllib.request, urllib.error
@@ -70,33 +70,13 @@ print(json.dumps({'probe':'complete','uid':os.getuid()}),flush=True)
 """
 
 
-class ProbeProvider:
+class ProbeProvider(probe.ProbeProvider):
+    failure_category = "config"
+
     def __init__(self, founder, box):
         self.founder, self.box = founder, box
 
-    name = "probe"
-    model = "probe"
-
-    def validate_credentials(self):
-        return None
-
-    def build_summary_spec(self, request, layout):
-        raise NotImplementedError("probe only executes roles")
-
-    def parse_summary(self, logs, exit_code):
-        raise NotImplementedError("probe only executes roles")
-
-    def parse_usage(self, logs):
-        return None
-
-    def parse_tool_calls(self, logs):
-        return {}
-
-    def parse_subscription(self, logs):
-        return None
-
     def build_spec(self, request, *, layout):
-        self.request = request
         invocation = request.invocation
         role_id, run_id, mcp_url = request.role_id, request.run_id, request.mcp_url
         founder_layout = self.box.layout(sandbox_role_id(self.founder))
@@ -119,19 +99,6 @@ class ProbeProvider:
             secret_env={"FIRM_ACTIVATION_TOKEN": "activation-token"},
         )
 
-    def parse_result(self, logs, exit_code):
-        complete = any(
-            isinstance(row, dict) and row.get("probe") == "complete"
-            for line in logs.splitlines()
-            if line.startswith(b"{")
-            for row in [json.loads(line)]
-        )
-        return SimpleNamespace(
-            provider_session_id=None,
-            success=exit_code == 0 and complete,
-            error=None if complete else SimpleNamespace(kind="dispatcher_probe", category="config"),
-        )
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -139,8 +106,7 @@ def main():
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--keep-running", action="store_true")
     args = parser.parse_args()
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
     # This check builds its own runtime database under --evidence, and a file
     # server may only ever serve one. A firm that has already run rejects it.
     if box.file_server.database_identity() is not None:
@@ -149,6 +115,12 @@ def main():
             "directory whose file server is unbound (a fresh disposable firm, or a new "
             "--evidence run against a firm created for it)"
         )
+    scope = "deterministic programs through real dispatcher and authenticated MCP"
+    with Verdict(args.evidence, scope=scope) as record:
+        run_check(args, box, record)
+
+
+def run_check(args, box, record):
     runtime = Runtime(Store.scratch(args.evidence / "firm.sqlite3"))
     founder = runtime.lifecycle.initialize(
         "vm-dispatcher",
@@ -191,6 +163,7 @@ def main():
                                 "SELECT employee_id,address FROM roles WHERE employee_id!='owner'"
                             )
                         ]
+                    record.update(roles=roles, activations=rows)
                     terminal = [row for row in rows if row["state"] not in {"admitted", "running"}]
                     if len(terminal) >= 2:
                         break
@@ -210,33 +183,13 @@ def main():
                             "log_truncated": status.get("log_truncated"),
                         }
                     )
+                record["runs"] = results
                 assert len(results) == 2 and all(row["exit_code"] == 0 for row in results), results
                 assert len(roles) == 2, roles
-                (args.evidence / "result.json").write_text(
-                    json.dumps(
-                        {
-                            "passed": True,
-                            "roles": roles,
-                            "activations": rows,
-                            "runs": results,
-                            "scope": (
-                                "deterministic programs through real dispatcher "
-                                "and authenticated MCP"
-                            ),
-                        },
-                        indent=2,
-                    )
-                )
-                dispatcher.stop()
-                while runtime.status()["state"] != "stopped":
-                    dispatcher.tick()
-                    if time.monotonic() > deadline + 30:
-                        raise TimeoutError("Runtime drain did not finish")
-                    time.sleep(0.2)
-        print(json.dumps({"passed": True, "evidence": str(args.evidence)}))
+                probe.drain(runtime, dispatcher)
     finally:
         if not args.keep_running:
-            box.down(force=True)
+            shut_down(record, box, force=True)
 
 
 if __name__ == "__main__":

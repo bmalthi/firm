@@ -6,6 +6,7 @@ import tomllib
 from dataclasses import FrozenInstanceError
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime import accounts, levels, onboarding
 from firm_runtime.agy_provider import AgyProvider, native_model_id
@@ -19,8 +20,6 @@ from firm_runtime.provider_definitions import (
     effective_model,
     resolve_model,
 )
-from firm_runtime.runtime import Runtime
-from firm_runtime.store import Store
 from firm_runtime.telemetry import context_policy
 
 
@@ -68,8 +67,7 @@ def test_literal_defaults_reach_each_configuration_consumer(
     assert context_policy({**profile, "context_window": 123_456})[0] == 123_456
     assert context_policy({**profile, "context_window": None})[0] is None
     config["staffing"] = False
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", "Build.", config)
+    runtime = make_runtime(tmp_path, config, mandate="Build.")
     runtime.start()
     invocation = runtime.admit()
     with runtime.store.transaction() as db:
@@ -77,7 +75,7 @@ def test_literal_defaults_reach_each_configuration_consumer(
             db, "summary-defaults", caller_session_id=invocation.session_id
         )
         assert (reservation["model"], reservation["effort"]) == summary
-        settings = runtime.accounts.config(db)["llm"][provider]
+        settings = runtime.store.config(db)["llm"][provider]
         assert (settings["model"], settings["effort"]) == llm
     adapter = {"claude": ClaudeProvider, "codex": CodexProvider, "agy": AgyProvider}[provider]
     for effort in efforts:
@@ -184,8 +182,7 @@ def test_class_and_family_aliases_route_at_execution_boundaries(tmp_path):
         "summary": {"codex": {"model": "low", "effort": "medium"}},
         "llm": {"codex": {"model": "astra", "effort": "high"}},
     }
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", "Build.", config)
+    runtime = make_runtime(tmp_path, config, mandate="Build.")
     runtime.start()
     invocation = runtime.admit()
     runtime.mark_started(invocation.activation_id)
@@ -199,3 +196,19 @@ def test_class_and_family_aliases_route_at_execution_boundaries(tmp_path):
         assert reservation["model"] == "gpt-6.1-terra"
     llm = runtime.llm_service.start(invocation.token, "codex")
     assert llm["status"] == "granted" and llm["model"] == "gpt-6.2-astra"
+
+
+def test_guest_runner_copies_of_agy_definitions_match_the_host():
+    # The guest LLM CLI runner is stdlib-only and keeps its own xhigh rule and native
+    # tool list; given the host's resolved model they must not drift from the host's.
+    from firm_runtime.guest import agy_launch, guest_support, llm_cli
+
+    for model in ("gemini-4-hydrogen", "neon", "carbon", "high"):
+        granted = resolve_model("agy", model)
+        for effort in sorted(PROVIDER_DEFINITIONS["agy"].supported_efforts):
+            assert llm_cli._agy_native_model(granted, effort) == native_model_id(model, effort)
+            assert effective_model("agy", model, effort) == (
+                "gemini-4-carbon" if effort == "xhigh" else resolve_model("agy", model)
+            )
+    assert llm_cli.AGY_NATIVE_TOOLS is guest_support.AGY_NATIVE_TOOLS
+    assert agy_launch.NATIVE_TOOLS is guest_support.AGY_NATIVE_TOOLS

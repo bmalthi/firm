@@ -14,24 +14,25 @@ import subprocess
 import time
 from uuid import uuid4
 
-from acceptance_common import (
+from firm_sandbox import Config, Sandbox
+from firm_sandbox.firm_paths import FirmDirectory
+from firm_sandbox.resources import process_usage
+from tools.acceptance.mac.acceptance_common import (
     AWAIT_LEASE,
     BUILD_PROGRAM,
     STATION_COMMAND,
+    Verdict,
     acceptance_parser,
     acquire_station,
     await_output,
     close_out,
     fixture_preamble,
     lease_probe_fixture,
-    raise_failures,
     require_free_station,
     select_station,
     start_worker,
     station_after_release,
 )
-from firm_sandbox import Config, Sandbox
-from firm_sandbox.resources import process_usage
 
 ROLE = "xcode-builder"
 READY = "XCODE_ROLE_READY"
@@ -115,14 +116,16 @@ def main():
     parser.add_argument("--ios", default="", metavar="VERSION",
                         help="Boot this iOS runtime, as simctl reports it (26.0); default newest")
     args = parser.parse_args()
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
     args.station = select_station(box, args.station)
     role = f"{ROLE}-{args.station}"
+    with Verdict(args.evidence, role=role, probe="xcode-" + uuid4().hex[:12]) as report:
+        run_check(args, box, role, report)
+
+
+def run_check(args, box, role, report):
     run, lease = None, None
     acquire_started = False
-    report = {"passed": False, "role": role, "probe": "xcode-" + uuid4().hex[:12]}
-    failure = None
     try:
         require_free_station(box, args.station)
         run = start_worker(
@@ -163,15 +166,9 @@ def main():
         assert report["release"]["reclaim"]["completed"] and removed["home"] > 0, (
             report["release"]["reclaim"]
         )
-        report["passed"] = True
-    except BaseException as exc:
-        failure = exc
-        report["error"] = {"type": type(exc).__name__, "message": str(exc)}
     finally:
         close_out(box, args.evidence, report, station=args.station, role=role, run=run,
                   lease=lease, acquire_started=acquire_started)
-    raise_failures(failure, report, args.evidence)
-    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

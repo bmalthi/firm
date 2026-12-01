@@ -2,22 +2,17 @@ import hashlib
 from types import SimpleNamespace
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime.errors import FirmError
 from firm_runtime.lifecycle import FOUNDER_ID
 from firm_runtime.public_profiles import ingest_public_profiles
-from firm_runtime.runtime import Runtime
-from firm_runtime.store import Store
 from firm_runtime.workspaces import sandbox_role_id
 
 
 @pytest.fixture
 def system(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", "Build", {
-        "max_active": 2, "staffing": False, "founder_profile": "default",
-        "profiles": {"default": {}},
-    })
+    runtime = make_runtime(tmp_path, mandate="Build")
     records = {}
     files = SimpleNamespace(profiles=lambda: dict(records))
     return runtime, records, files, files, tmp_path / "unmounted-guest"
@@ -122,6 +117,26 @@ def test_retirement_during_guest_scan_preserves_last_profile(system):
     ingest_public_profiles(runtime.store, files=storage)
     with runtime.store.read() as db:
         assert runtime.store.role(db, analyst)["public_profile"] == "# Original analyst"
+
+
+def test_an_unchanged_scan_takes_no_write_transaction(system, monkeypatch):
+    runtime, records, _, storage, _ = system
+    records[sandbox_role_id(FOUNDER_ID)] = available("# Founder")
+    assert ingest_public_profiles(runtime.store, files=storage)["changed"] == 1
+    writes = []
+    transaction = runtime.store.transaction
+
+    def counted():
+        writes.append(True)
+        return transaction()
+
+    monkeypatch.setattr(runtime.store, "transaction", counted)
+    for _ in range(3):
+        assert ingest_public_profiles(runtime.store, files=storage)["changed"] == 0
+    assert writes == []
+    records[sandbox_role_id(FOUNDER_ID)] = available("# Founder, revised")
+    assert ingest_public_profiles(runtime.store, files=storage)["changed"] == 1
+    assert writes == [True]
 
 
 def test_profiles_require_explicit_guest_storage(system):

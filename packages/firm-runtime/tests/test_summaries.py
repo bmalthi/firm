@@ -6,20 +6,20 @@ import pytest
 from runtime_test_support import summary_snapshot
 
 from firm_runtime.codex_provider import CodexProvider
+from firm_runtime.schema import MAX_SUMMARY_CONCURRENCY
 from firm_runtime.store import Store
 from firm_runtime.summaries import (
-    MAX_CONTEXT_BYTES,
-    MAX_SUMMARY_CONCURRENCY,
     MAX_SUMMARY_PROMPT_BYTES,
     MAX_SUMMARY_TEXT_BYTES,
-    SandboxSummaryRunner,
     SummaryInputTooLarge,
     SummaryLaunch,
     SummaryOutput,
     SummaryService,
     SummaryTimedOut,
-    select_context,
 )
+from firm_runtime.summary_context import MAX_CONTEXT_BYTES, select_context
+from firm_runtime.summary_runner import SandboxSummaryRunner
+from firm_sandbox.sandbox import STOP_TIMEOUT
 
 
 def row(message_id, sequence, participants, body="body"):
@@ -115,6 +115,18 @@ class BlockingProvider:
         return "derived"
 
 
+def scratch(tmp_path):
+    return Store.scratch(tmp_path / "firm.sqlite3")
+
+
+def reserve(service):
+    """Durably reserve one summary run as ``summarize`` does, or None when refused."""
+    reserved = service._reserve_run(
+        summary_snapshot().input_bytes, service._summary_reservation(None), "summary", None
+    )
+    return None if isinstance(reserved, str) else reserved
+
+
 class FunctionRunner:
     """Adapt a test function to the production SummaryRunner contract."""
 
@@ -131,13 +143,10 @@ class FunctionRunner:
     def stop(self, handle):
         return True
 
-    def active_run_ids(self):
-        return set()
 
-
-def test_summary_service_returns_busy_without_queueing_beyond_its_concurrency():
+def test_summary_service_returns_busy_without_queueing_beyond_its_concurrency(tmp_path):
     provider = BlockingProvider()
-    service = SummaryService(FunctionRunner(provider))
+    service = SummaryService(FunctionRunner(provider), store=scratch(tmp_path))
     outputs = []
     threads = [
         threading.Thread(target=lambda: outputs.append(service.summarize(summary_snapshot())))
@@ -155,12 +164,14 @@ def test_summary_service_returns_busy_without_queueing_beyond_its_concurrency():
     assert [item["status"] for item in outputs] == ["summarized"] * MAX_SUMMARY_CONCURRENCY
 
 
-def test_summary_service_normalizes_timeout_without_retry():
+def test_summary_service_normalizes_timeout_without_retry(tmp_path):
     class TimeoutProvider:
         def summarize(self, prompt, *, timeout):
             raise SummaryTimedOut
 
-    result = SummaryService(FunctionRunner(TimeoutProvider())).summarize(summary_snapshot())
+    result = SummaryService(
+        FunctionRunner(TimeoutProvider()), store=scratch(tmp_path)
+    ).summarize(summary_snapshot())
     assert result["status"] == "unavailable"
     assert result["reason"] == "timeout"
 
@@ -168,28 +179,27 @@ def test_summary_service_normalizes_timeout_without_retry():
 def test_stateless_slot_reservations_survive_restart_and_quarantine_unconfirmed_runs(tmp_path):
     store = Store.scratch(tmp_path / "firm.sqlite3")
     service = SummaryService(store=store)
-    reservations = [service._reserve(summary_snapshot(), None) for _ in range(4)]
+    reservations = [reserve(service) for _ in range(4)]
     assert [value[1]["stateless_slot"] for value in reservations] == [0, 1, 2, 3]
-    assert service._reserve(summary_snapshot(), None) is None
+    assert reserve(service) is None
     restarted = SummaryService(store=Store.scratch(store.path))
-    assert restarted._reserve(summary_snapshot(), None) is None
+    assert reserve(restarted) is None
     # VM power-off kills processes but cannot prove persistent homes were erased.
     assert restarted.reconcile(set(), host_stopped=True) == 0
-    assert restarted._reserve(summary_snapshot(), None) is None
+    assert reserve(restarted) is None
     # A healthy inventory still containing the unresolved calls retains every slot.
     active = {value[0] for value in reservations}
     assert restarted.reconcile(active) == 0
-    assert restarted._reserve(summary_snapshot(), None) is None
+    assert reserve(restarted) is None
     active.remove(reservations[2][0])
     assert restarted.reconcile(active) == 1
-    assert restarted._reserve(summary_snapshot(), None)[1]["stateless_slot"] == 2
+    assert reserve(restarted)[1]["stateless_slot"] == 2
 
 
 @pytest.mark.parametrize("start_fails", [False, True])
 def test_provider_output_or_failed_start_keeps_slot_until_guest_cleanup(tmp_path, start_fails):
-    from firm_sandbox import Run, RunSpec
-
     from firm_runtime.summaries import summary_role_id
+    from firm_sandbox import Run, RunSpec, RunUnsettled
 
     class Sandbox:
         def start(self, spec):
@@ -204,7 +214,8 @@ def test_provider_output_or_failed_start_keeps_slot_until_guest_cleanup(tmp_path
         def status(self, run):
             return {"running": False, "unresolved": True, "exit_code": 0}
 
-        stop = status
+        def stop(self, run):
+            raise RunUnsettled("Role cleanup remains unresolved; restart or replace the VM")
 
         def retire(self, role_id):
             pytest.fail("a stateless slot must never be retired")
@@ -232,7 +243,7 @@ def test_provider_output_or_failed_start_keeps_slot_until_guest_cleanup(tmp_path
         assert runner._handles[box.run.run_id].run is None
     # A restarted host also reserves a different account while this slot is dirty.
     restarted = SummaryService(store=Store.scratch(store.path))
-    assert restarted._reserve(summary_snapshot(), None)[1]["stateless_slot"] == 1
+    assert reserve(restarted)[1]["stateless_slot"] == 1
     active = runner.reconcile(
         {box.run.run_id: (box.run, box.status(box.run))}, [record], now=0,
     )
@@ -242,7 +253,7 @@ def test_provider_output_or_failed_start_keeps_slot_until_guest_cleanup(tmp_path
         {box.run.run_id: (box.run, {"running": False, "unresolved": False})}, [record], now=0,
     )
     assert service.reconcile(active, candidate_ids={box.run.run_id}) == 1
-    assert service._reserve(summary_snapshot(), None)[1]["stateless_slot"] == 0
+    assert reserve(service)[1]["stateless_slot"] == 0
     with runner._lock:
         maintenance = tuple(runner._maintenance.values())
     for thread in maintenance:
@@ -268,7 +279,7 @@ def test_summary_service_persists_usage_and_latency(tmp_path):
 
 @pytest.mark.parametrize("kind", ["summary", "staffing"])
 @pytest.mark.parametrize("output_tokens", [None, 1_000_000])
-def test_isolated_turn_keeps_answer_regardless_of_reported_tokens(kind, output_tokens):
+def test_isolated_turn_keeps_answer_regardless_of_reported_tokens(tmp_path, kind, output_tokens):
     class Provider:
         def summarize(self, prompt, *, timeout):
             return SummaryOutput(
@@ -277,7 +288,9 @@ def test_isolated_turn_keeps_answer_regardless_of_reported_tokens(kind, output_t
                 usage={"output_tokens": output_tokens},
             )
 
-    result = SummaryService(FunctionRunner(Provider())).run_isolated("derive", kind=kind)
+    result = SummaryService(FunctionRunner(Provider()), store=scratch(tmp_path)).run_isolated(
+        "derive", kind=kind
+    )
     assert result["status"] == "completed"
     assert result["text"] == "é" * (MAX_SUMMARY_TEXT_BYTES // 2)
     assert "truncated" not in result
@@ -290,7 +303,7 @@ def test_isolated_turn_keeps_answer_regardless_of_reported_tokens(kind, output_t
 
 
 @pytest.mark.parametrize("output_tokens", [None, 1_000_000])
-def test_summary_cuts_overlong_text_at_utf8_boundary_with_marker(output_tokens):
+def test_summary_cuts_overlong_text_at_utf8_boundary_with_marker(tmp_path, output_tokens):
     original = "é界🙂" * 2000
 
     class Provider:
@@ -299,7 +312,9 @@ def test_summary_cuts_overlong_text_at_utf8_boundary_with_marker(output_tokens):
                 original, output_tokens=output_tokens, usage={"output_tokens": output_tokens}
             )
 
-    result = SummaryService(FunctionRunner(Provider())).run_isolated("derive")
+    result = SummaryService(FunctionRunner(Provider()), store=scratch(tmp_path)).run_isolated(
+        "derive"
+    )
     assert result["status"] == "completed"
     assert result["truncated"] is True
     kept, marker = result["text"].rsplit("\n", 1)
@@ -315,7 +330,7 @@ def test_summary_cuts_overlong_text_at_utf8_boundary_with_marker(output_tokens):
 
 @pytest.mark.parametrize("kind", ["staffing", "other"])
 @pytest.mark.parametrize("output_tokens", [None, 1_000_000])
-def test_isolated_turn_rejects_answer_over_text_byte_cap(kind, output_tokens):
+def test_isolated_turn_rejects_answer_over_text_byte_cap(tmp_path, kind, output_tokens):
     class Provider:
         def summarize(self, prompt, *, timeout):
             return SummaryOutput(
@@ -324,7 +339,9 @@ def test_isolated_turn_rejects_answer_over_text_byte_cap(kind, output_tokens):
                 usage={"output_tokens": output_tokens},
             )
 
-    result = SummaryService(FunctionRunner(Provider())).run_isolated("derive", kind=kind)
+    result = SummaryService(FunctionRunner(Provider()), store=scratch(tmp_path)).run_isolated(
+        "derive", kind=kind
+    )
     assert result["status"] == "unavailable"
     assert result["reason"] == "output_limit"
     if output_tokens is not None:
@@ -335,7 +352,7 @@ class Capacity:
     def __init__(self):
         self.ordinary_active = False
 
-    def reserve_summary(self, db, run_id):
+    def reserve_summary(self, db, run_id, *, caller_session_id=None):
         if (
             self.ordinary_active
             or db.execute(
@@ -365,9 +382,6 @@ class Runner:
     def stop(self, handle):
         self.stopped.append(handle)
         return self.confirm_stop
-
-    def active_run_ids(self):
-        return set()
 
 
 def test_isolated_runner_receives_no_tools_or_workspace_authority(tmp_path):
@@ -472,6 +486,7 @@ def test_oversized_input_is_rejected_before_reservation_even_when_slots_are_busy
             "input_limit"
         )
         assert service.run_isolated(prompt, max_input_bytes=max_input_bytes)["reason"] == "busy"
+        assert service.summarize(summary_snapshot())["reason"] == "busy"
     finally:
         for _ in range(MAX_SUMMARY_CONCURRENCY):
             service._slots.release()
@@ -553,8 +568,6 @@ def test_generated_isolated_run_ids_build_real_provider_specs(tmp_path, kind):
         start_url="http://firm/summary/start",
     )
 
-    with pytest.raises(ValueError, match="durable slot reservations"):
-        SummaryService(runner).run_isolated("bounded", kind=kind)
     result = SummaryService(runner, store=Store.scratch(tmp_path / "firm.sqlite3")).run_isolated(
         "bounded", kind=kind,
     )
@@ -603,7 +616,7 @@ def test_sandbox_summary_runner_enforces_input_boundary_and_no_authority_spec(ma
         def follow(self, handle):
             yield b"summary"
 
-        def stop(self, handle, timeout=0):
+        def stop(self, handle, timeout=STOP_TIMEOUT):  # Sandbox.stop's own bound
             self.running = False
             return {"running": False}
 
@@ -650,9 +663,8 @@ def test_reconcile_uses_the_dispatchers_own_inventory_status_without_asking_agai
     settle a still-active summary run from that same reading rather than asking
     the guest for it a second time.
     """
+    from firm_runtime import summary_runner
     from firm_sandbox import Run
-
-    from firm_runtime import summaries as summaries_module
 
     class Sandbox:
         def __init__(self):
@@ -665,7 +677,7 @@ def test_reconcile_uses_the_dispatchers_own_inventory_status_without_asking_agai
     sandbox = Sandbox()
     runner = SandboxSummaryRunner(sandbox, lambda request: None, lambda *args: None)
     run = Run("s-" + "a" * 32, "run-" + "a" * 32, "g" * 64)
-    handle = summaries_module._SummaryHandle(SummaryLaunch(run.run_id, "fixture", 30))
+    handle = summary_runner._SummaryHandle(SummaryLaunch(run.run_id, "fixture", 30))
     handle.launch_pending = False
     runner._handles[run.run_id] = handle
     maintenance = []
@@ -680,9 +692,8 @@ def test_reconcile_uses_the_dispatchers_own_inventory_status_without_asking_agai
 
 
 def test_completed_summary_backlog_retires_once_without_a_burst_or_delaying_stops():
-    from firm_sandbox import Run
-
     from firm_runtime.summaries import summary_role_id
+    from firm_sandbox import Run, RunUnsettled
 
     retiring, release, stopped = threading.Event(), threading.Event(), threading.Event()
     retired = []
@@ -695,7 +706,7 @@ def test_completed_summary_backlog_retires_once_without_a_burst_or_delaying_stop
 
         def stop(self, run):
             stopped.set()
-            return {"running": True}
+            raise RunUnsettled("Role is still running")
 
     runner = SandboxSummaryRunner(Sandbox(), lambda request: None, lambda *args: None)
     runs = [
@@ -732,7 +743,7 @@ def test_completed_summary_backlog_retires_once_without_a_burst_or_delaying_stop
 
 
 def test_failed_summary_retirement_retries_until_success():
-    from firm_sandbox import Run
+    from firm_sandbox import RequestRefused, Run
 
     run = Run("s-" + "a" * 32, "run-" + "a" * 32, "g" * 64)
     attempts = []
@@ -741,7 +752,7 @@ def test_failed_summary_retirement_retries_until_success():
         def retire(self, role_id):
             attempts.append(role_id)
             if len(attempts) == 1:
-                raise RuntimeError("file server retirement failed")
+                raise RequestRefused("file server retirement failed")
 
     runner = SandboxSummaryRunner(Sandbox(), lambda request: None, lambda *args: None)
     for now in range(3):
@@ -759,8 +770,9 @@ def test_failed_summary_retirement_retries_until_success():
 
 
 @pytest.mark.parametrize("kind", ["staffing", "summary"])
-def test_agy_thinking_keeps_answer_and_raw_usage(kind):
-    from test_agy_provider import encode, stream
+def test_agy_thinking_keeps_answer_and_raw_usage(tmp_path, kind):
+    from runtime_test_support import agy_stream as stream
+    from runtime_test_support import encode
 
     from firm_runtime.agy_provider import parse_summary
 
@@ -770,7 +782,7 @@ def test_agy_thinking_keeps_answer_and_raw_usage(kind):
                 encode(stream(usage={"output_tokens": 2294, "thinking_tokens": 2241})), 0
             )
 
-    result = SummaryService(FunctionRunner(Provider())).run_isolated(
+    result = SummaryService(FunctionRunner(Provider()), store=scratch(tmp_path)).run_isolated(
         "Synthetic choice", kind=kind
     )
     assert result["status"] == "completed"
@@ -778,3 +790,133 @@ def test_agy_thinking_keeps_answer_and_raw_usage(kind):
     assert result["output_tokens"] == 2294
     assert result["usage"]["output_tokens"] == 2294
     assert result["usage"]["reasoning_output_tokens"] == 2241
+
+
+def test_plain_string_runner_output_is_the_answer(tmp_path):
+    class PlainRunner(Runner):
+        def wait(self, handle, timeout):
+            return "derived as plain text"
+
+    store = Store.scratch(tmp_path / "firm.sqlite3")
+    result = SummaryService(PlainRunner(), store=store).run_isolated("bounded")
+    assert result == {"status": "completed", "text": "derived as plain text"}
+    with store.read() as db:
+        assert db.execute("SELECT state FROM summary_runs").fetchone()[0] == "summarized"
+
+
+class _Interrupted(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("failure", ["clock", "launch"])
+def test_slot_and_run_are_released_when_launch_setup_is_interrupted(
+    tmp_path, monkeypatch, failure
+):
+    from firm_runtime import summaries
+
+    reserved = []
+    store = Store.scratch(tmp_path / "firm.sqlite3")
+    clock = store.clock
+
+    def interrupting_clock():
+        if reserved:
+            raise _Interrupted
+        return clock()
+
+    def reserve(db, run_id):
+        if failure == "clock":
+            reserved.append(run_id)
+        return {}
+
+    store.clock = interrupting_clock
+    if failure == "launch":
+        monkeypatch.setattr(
+            summaries, "SummaryLaunch", lambda **_: (_ for _ in ()).throw(_Interrupted())
+        )
+    runner = Runner()
+    service = SummaryService(runner, store=store)
+    with pytest.raises(_Interrupted):
+        service.run_isolated("bounded", reserve=reserve)
+    assert all(service._slots.acquire(blocking=False) for _ in range(MAX_SUMMARY_CONCURRENCY))
+    for _ in range(MAX_SUMMARY_CONCURRENCY):
+        service._slots.release()
+    assert service.inflight() == set()
+    assert runner.requests == []
+
+
+def test_a_reservation_that_fails_to_commit_is_never_in_flight(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import contextmanager
+
+    store = Store.scratch(tmp_path / "firm.sqlite3")
+    original = store.transaction
+
+    @contextmanager
+    def failing_commit():
+        with original() as db:
+            yield db
+            raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(store, "transaction", failing_commit)
+    service = SummaryService(Runner(), store=store)
+    with pytest.raises(sqlite3.OperationalError):
+        service.run_isolated("bounded")
+    assert service.inflight() == set()
+    assert all(service._slots.acquire(blocking=False) for _ in range(MAX_SUMMARY_CONCURRENCY))
+    for _ in range(MAX_SUMMARY_CONCURRENCY):
+        service._slots.release()
+    monkeypatch.undo()
+    with store.read() as db:
+        assert db.execute("SELECT COUNT(*) FROM summary_runs").fetchone()[0] == 0
+
+
+def test_a_stop_racing_the_sandbox_launch_still_stops_and_retires_the_run():
+    from firm_sandbox import Run, RunSpec
+
+    starting, release, stopped = threading.Event(), threading.Event(), threading.Event()
+
+    class Sandbox:
+        def __init__(self):
+            self.stops, self.retired = [], []
+
+        def start(self, spec):
+            starting.set()
+            assert release.wait(5)
+            return Run(spec.role_id, spec.run_id, "a" * 64)
+
+        def follow(self, run):
+            yield b"never read"
+
+        def status(self, run):
+            return {"running": True}
+
+        def stop(self, run, timeout=STOP_TIMEOUT):  # Sandbox.stop's own bound
+            self.stops.append((run.run_id, timeout))
+            stopped.set()
+            return {"running": False}
+
+        def retire(self, role_id):
+            self.retired.append(role_id)
+
+    sandbox = Sandbox()
+    runner = SandboxSummaryRunner(
+        sandbox,
+        lambda request: RunSpec(role_id="summary", run_id=request.run_id, argv=("provider",)),
+        lambda *_: SummaryOutput("unused"),
+    )
+    handle = runner.start(SummaryLaunch("run-race", "bounded", 30))
+    assert starting.wait(2)
+    # The launch is still pending, so nothing is confirmed yet.
+    assert runner.stop(handle) is False
+    release.set()
+    assert stopped.wait(2)
+    with pytest.raises(SummaryTimedOut):
+        handle.result.result(timeout=2)
+    for _ in range(200):
+        if runner.stop(handle) and sandbox.retired:
+            break
+        threading.Event().wait(0.01)
+    assert runner.stop(handle) is True
+    # Asked within the sandbox's own bound, which the guest's settlement budget fits in.
+    assert sandbox.stops == [("run-race", STOP_TIMEOUT)]
+    assert sandbox.retired == ["summary"]

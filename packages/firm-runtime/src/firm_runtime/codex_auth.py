@@ -73,6 +73,8 @@ def decode(raw):
         if not isinstance(document, dict):
             raise ValueError
         return "codex-json", document
+    except ProviderSetupError:
+        raise
     except (UnicodeError, ValueError, AttributeError, TypeError):
         raise failure("credential_invalid") from None
 

@@ -1,11 +1,13 @@
+import io
 import json
 import os
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from firm_sandbox import Layout
+from runtime_test_support import sample_invocation as invocation
+from runtime_test_support import stage_stub_credential_mirror
 
-from firm_runtime import codex_launch
 from firm_runtime.codex_provider import (
     CodexProvider,
     parse_result,
@@ -13,61 +15,17 @@ from firm_runtime.codex_provider import (
     parse_tool_calls,
     parse_usage,
 )
-from firm_runtime.mcp_server import TOOL_DESCRIPTIONS
+from firm_runtime.guest import codex_launch, guest_support
+from firm_runtime.prompt_assembly import standing
 from firm_runtime.prompt_resources import prompt as resource_prompt
 from firm_runtime.provider_contract import (
     ProviderSetupError,
     RoleLaunchRequest,
     SubscriptionObservation,
 )
-from firm_runtime.provider_support import standing
-from firm_runtime.runtime import Invocation
 from firm_runtime.summaries import SummaryLaunch
-
-
-@pytest.fixture(autouse=True)
-def restore_launcher_umask():
-    # The guest launcher intentionally changes its process-wide mask. Calls
-    # made in this test process must not change later fixtures in other modules.
-    previous = os.umask(0o077)
-    os.umask(previous)
-    try:
-        yield
-    finally:
-        os.umask(previous)
-
-
-def invocation(*, context=None, token="activation-secret", session_id=None):
-    if context is not None:
-        context = {
-            "mandate": {"body": "Build the firm.", "author_id": "owner", "revision": 0},
-            **context,
-        }
-    return Invocation(
-        activation_id=str(uuid4()),
-        employee_id="founder",
-        token=token,
-        session_id=session_id or str(uuid4()),
-        context=context
-        or {
-            "employee_id": "founder",
-            "address": "founder",
-            "manager_id": "owner",
-            "mandate_revision": 0,
-            "mandate": {"revision": 0, "author_id": "owner", "body": "Build the firm."},
-            "birth": True,
-            "fresh_session": True,
-            "workspace_references": {
-                "private": "/home/agent", "scratch": "/home/agent/scratch",
-                "workspace": "/work",
-                "shared": "/shared",
-                "drive": "/drive",
-                "organization": "/org",
-            },
-            "execution_profiles": ["codex-heavy", "claude-heavy"],
-            "inbox": {"messages": [], "count": 0},
-        },
-    )
+from firm_runtime.tool_catalog import TOOL_DESCRIPTIONS
+from firm_sandbox import Layout
 
 
 def provider(tmp_path, *, auth=b'{"tokens":{"access_token":"host-secret"}}'):
@@ -145,6 +103,52 @@ def test_builds_fresh_sandbox_spec_without_exposing_credentials(tmp_path, config
     assert call.token not in prompt
 
 
+ISOLATION_FLAGS = (
+    "features.memories=false",
+    "features.plugins=false",
+    "features.skill_search=false",
+    "features.skip_host_skill_discovery=true",
+    "features.hooks=false",
+)
+
+
+def _config_pairs(command):
+    """The ``-c`` overrides given before the ``exec`` subcommand."""
+    head = command[: command.index("exec")]
+    return [head[index + 1] for index, item in enumerate(head) if item == "-c"]
+
+
+@pytest.mark.parametrize("session", [None, "11111111-1111-4111-8111-111111111111"])
+def test_role_command_isolates_host_memories_plugins_skills_and_hooks(tmp_path, session):
+    adapter = provider(tmp_path)
+    spec = adapter.build_spec(
+        RoleLaunchRequest(
+            invocation=invocation(),
+            role_id="r-example",
+            run_id="run-example",
+            mcp_url="http://firm.local:8421/mcp",
+            provider_session_id=session,
+            offered_tools=tuple(TOOL_DESCRIPTIONS),
+        ),
+        layout=Layout(),
+    )
+    overrides = _config_pairs(json.loads(spec.env["FIRM_CODEX_ARGV"]))
+    for flag in ISOLATION_FLAGS:
+        assert overrides.count(flag) == 1
+    # A role keeps its live web search; only summary turns disable it.
+    assert "tools.web_search=true" in overrides
+    summary = adapter.build_summary_spec(
+        SummaryLaunch(
+            run_id="s-" + "a" * 32, prompt="x", timeout=30, provider="codex",
+            model=adapter.model, effort="high", start_url="http://firm.local/summary/start",
+            start_token="t",
+        ),
+        Layout(),
+    )
+    summary_overrides = _config_pairs(json.loads(summary.env["FIRM_CODEX_ARGV"]))
+    assert set(ISOLATION_FLAGS) <= set(summary_overrides)
+
+
 def test_builds_summary_spec_without_role_authority_or_tools(tmp_path):
     adapter = provider(tmp_path)
     request = SummaryLaunch(
@@ -184,10 +188,10 @@ def test_builds_summary_spec_without_role_authority_or_tools(tmp_path):
 
 
 def test_summary_launcher_refuses_missing_or_denied_gate(monkeypatch):
-    assert codex_launch._begin_summary("", "token") is False
-    assert codex_launch._begin_summary("http://firm/summary/start", "") is False
+    assert codex_launch._begin_activation("", "token") is False
+    assert codex_launch._begin_activation("http://firm/summary/start", "") is False
     monkeypatch.setattr(codex_launch, "_prepare_home", lambda _session: None)
-    monkeypatch.setattr(codex_launch, "_begin_summary", lambda _url, _token: False)
+    monkeypatch.setattr(codex_launch, "_begin_activation", lambda _url, _token: False)
     launched = []
     monkeypatch.setattr(codex_launch, "_run", lambda *_args: launched.append(True) or 0)
     monkeypatch.setenv("FIRM_CODEX_ARGV", json.dumps(["codex", "exec"]))
@@ -504,6 +508,7 @@ def test_parse_result_requires_canonical_thread_and_terminal_event():
     assert incomplete.error.kind == "invalid_output"
 
 
+@pytest.mark.usefixtures("umask")  # Preparation sets the launcher's own umask.
 def test_launcher_keeps_only_session_tree_in_persistent_home(tmp_path, monkeypatch):
     runtime_session_id = str(uuid4())
     run_root = tmp_path / "run" / "firm"
@@ -548,14 +553,20 @@ def test_launcher_posts_empty_authenticated_gate_request(monkeypatch):
         def __exit__(self, *_):
             return None
 
-    def open_request(request, timeout):
-        seen["url"] = request.full_url
-        seen["data"] = request.data
-        seen["authorization"] = request.get_header("Authorization")
-        seen["timeout"] = timeout
-        return Response()
+        def read(self, _limit):
+            return b"{}"
 
-    monkeypatch.setattr(codex_launch.urllib.request, "urlopen", open_request)
+    class Opener:
+        def open(self, request, timeout):
+            seen["url"] = request.full_url
+            seen["data"] = request.data
+            seen["authorization"] = request.get_header("Authorization")
+            seen["timeout"] = timeout
+            return Response()
+
+    monkeypatch.setattr(
+        codex_launch.guest_support.urllib.request, "build_opener", lambda *_: Opener()
+    )
     assert codex_launch._begin_activation(
         "http://firm.local/activation/start", "activation-secret"
     )
@@ -732,7 +743,7 @@ def test_guest_rollout_model_identity_reaches_usage(tmp_path, capsys, invalid):
 
 
 def test_guest_rollout_projection_emits_only_structured_numeric_facts():
-    projected = codex_launch._usage_event(
+    projected = guest_support.codex_usage_event(
         {
             "type": "event_msg",
             "payload": {
@@ -755,7 +766,7 @@ def test_guest_rollout_projection_emits_only_structured_numeric_facts():
             "model_context_window": 1_000,
         },
     }
-    assert codex_launch._usage_event(
+    assert guest_support.codex_usage_event(
         {"type": "event_msg", "payload": {"type": "context_compacted"}}
     ) == {"type": "firm.telemetry", "provider": "codex", "native_compaction": True}
 
@@ -783,7 +794,7 @@ def test_codex_rollout_subscription_windows_are_projected_and_parsed():
             },
         },
     }
-    projected = codex_launch._usage_event(record)
+    projected = guest_support.codex_usage_event(record)
     assert projected == {
         "type": "firm.telemetry",
         "provider": "codex",
@@ -814,7 +825,7 @@ def test_codex_rollout_subscription_windows_are_projected_and_parsed():
 
 
 def test_codex_rate_limit_only_token_count_survives_null_usage_info():
-    projected = codex_launch._usage_event(
+    projected = guest_support.codex_usage_event(
         {
             "type": "event_msg",
             "payload": {
@@ -841,6 +852,25 @@ def test_codex_subscription_parser_ignores_missing_rate_limit_snapshots():
         json.dumps({"type": "firm.telemetry", "provider": "codex", "usage": {}})
     )
     assert reading is not None and reading.windows == ()
+
+
+@pytest.mark.parametrize(
+    "limit_id",
+    ["\ud800", "codex/primary", "x" * 65, "", 7],
+    ids=["surrogate", "slash", "long", "empty", "number"],
+)
+def test_codex_subscription_keeps_only_a_limit_id_the_guest_would_emit(limit_id):
+    line = json.dumps({
+        "type": "firm.telemetry",
+        "provider": "codex",
+        "usage": {},
+        "rate_limits": {
+            "limit_id": limit_id,
+            "primary": {"used_percent": 5, "resets_at": 2000},
+        },
+    })
+    (window,) = parse_subscription(line).windows
+    assert window["limit_id"] is None
 
 
 @pytest.mark.parametrize(
@@ -983,13 +1013,17 @@ def test_launcher_child_environment_uses_selected_credentials_for_both_paths(
     monkeypatch.setenv("FIRM_SUMMARY_START_URL", "http://firm/summary/start")
     monkeypatch.setenv("CODEX_HOME", "ambient-home")
     monkeypatch.setenv("FIRM_STATE_DIR", str(tmp_path))
+    credentials = stage_stub_credential_mirror(tmp_path / "credentials")
+    monkeypatch.setenv("FIRM_CREDENTIALS_DIR", str(credentials))
+    monkeypatch.setenv("FIRM_CREDENTIALS_URL", "http://firm/credentials")
     monkeypatch.setattr(codex_launch, "_prepare_home", lambda _: None)
     monkeypatch.setattr(codex_launch, "_begin_activation", lambda *_: True)
     seen = {}
 
-    def popen(command, *, env):
+    def popen(command, *, env, stdout):
+        assert stdout is codex_launch.subprocess.PIPE
         seen.update(env)
-        return SimpleNamespace(poll=lambda: 0, returncode=0)
+        return SimpleNamespace(poll=lambda: 0, returncode=0, stdout=io.BytesIO(b""))
 
     monkeypatch.setattr(codex_launch.subprocess, "Popen", popen)
     assert codex_launch.main() == 0
@@ -1018,3 +1052,152 @@ def test_codex_preserves_structured_error_before_generic_turn_failure():
     result = parse_result("\n".join(json.dumps(e) for e in events), 1)
     assert result.error.category == "auth"
     assert "private" not in repr(result)
+
+
+REFUSED_NOTICE = "workspace routing discovery unauthorized (401)"
+
+
+def _refused_stream(*tail):
+    # The first two lines are as a real `codex exec --json` emitted them with a refused
+    # login. The failure event's shape is inferred: the message text is recorded from run 04.
+    events = [
+        {"type": "thread.started", "thread_id": "01a22306-6056-77d1-b476-6322486ecfe5"},
+        {"type": "turn.started"},
+        *tail,
+    ]
+    return "\n".join(json.dumps(e) for e in events)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        [{"type": "turn.failed", "error": {"message": REFUSED_NOTICE}}],
+        [{"type": "error", "message": REFUSED_NOTICE}, {"type": "turn.failed", "error": {}}],
+        [
+            {"type": "error", "message": REFUSED_NOTICE},
+            {"type": "turn.failed", "error": {"message": REFUSED_NOTICE}},
+        ],
+    ],
+)
+def test_codex_terminal_login_refusal_is_an_auth_failure_without_the_text(tail):
+    result = parse_result(_refused_stream(*tail), 1)
+    assert not result.success
+    assert (result.error.category, result.error.code) == ("auth", "unauthorized")
+    assert REFUSED_NOTICE not in repr(result)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        [{"type": "turn.failed", "error": {"message": "turn timed out after 401 ms"}}],
+        [{"type": "turn.failed", "error": {"message": f"MCP server firm: {REFUSED_NOTICE}"}}],
+        [{"type": "turn.failed", "error": {"message": REFUSED_NOTICE + " again"}}],
+        [
+            {
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": REFUSED_NOTICE},
+            },
+            {"type": "turn.failed", "error": {"message": "boom"}},
+        ],
+    ],
+)
+def test_codex_other_failure_text_stays_unclassified(tail):
+    result = parse_result(_refused_stream(*tail), 1)
+    assert (result.error.category, result.error.code) == ("unknown", None)
+
+
+def test_codex_structured_code_wins_over_the_refusal_notice():
+    error = {"code": "usage_limit_reached", "message": REFUSED_NOTICE}
+    event = {"type": "turn.failed", "error": error}
+    assert parse_result(_refused_stream(event), 1).error.code == "usage_limit_reached"
+
+
+def test_codex_non_terminal_refusal_notice_does_not_fail_a_completed_turn():
+    tail = [
+        {"type": "error", "message": REFUSED_NOTICE},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "done"}},
+        {"type": "turn.completed"},
+    ]
+    assert parse_result(_refused_stream(*tail), 0).success
+
+
+def test_launcher_never_interleaves_native_lines_with_rollout_telemetry(
+    tmp_path, monkeypatch, capsys
+):
+    from types import SimpleNamespace
+
+    # Native lines far larger than PIPE_BUF, written while rollout telemetry is emitted.
+    native = [
+        {"type": "thread.started", "thread_id": str(uuid4())},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "n" * 20_000}},
+        {"type": "turn.completed", "usage": {"input_tokens": 1}},
+    ]
+    rollout = tmp_path / "rollout.jsonl"
+    record = {
+        "type": "event_msg",
+        "payload": {"type": "token_count", "info": {"last_token_usage": {"total_tokens": 7}}},
+    }
+    polls = iter([None, None, 0])
+
+    def popen(command, *, env, stdout):
+        rollout.write_text("\n".join([json.dumps(record)] * 50) + "\n")
+        stream = io.BytesIO(b"".join(json.dumps(e).encode() + b"\n" for e in native))
+        return SimpleNamespace(
+            poll=lambda: next(polls, 0), returncode=0, stdout=stream, send_signal=lambda _: None
+        )
+
+    monkeypatch.setattr(codex_launch.subprocess, "Popen", popen)
+    monkeypatch.setattr(codex_launch.time, "sleep", lambda _: None)
+    assert codex_launch._run_process(["codex", "exec"], tmp_path) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == len(native) + 50
+    events = [json.loads(line) for line in lines]
+    assert sum(event.get("type") == "firm.telemetry" for event in events) == 50
+    assert parse_result("\n".join(lines), 0).final_text == "n" * 20_000
+
+
+def test_summary_spec_resolves_model_aliases_like_role_specs(tmp_path):
+    request = SummaryLaunch(
+        "summary-" + uuid4().hex[:32], "derive this", 30, provider="codex", model="terra",
+        effort="medium", start_url="http://firm/summary/start", start_token="secret",
+    )
+    command = json.loads(provider(tmp_path).build_summary_spec(request, Layout()).env[
+        "FIRM_CODEX_ARGV"
+    ])
+    assert command[command.index("--model") + 1] == "gpt-6.1-terra"
+
+
+def test_launcher_setup_failure_is_local_and_opens_no_shared_hold():
+    result = parse_result(
+        json.dumps({"type": "firm.launch_failed", "kind": "launcher_setup"}), 71
+    )
+    assert result.error.kind == "launcher_setup"
+    assert result.error.category == "unknown"
+
+
+def test_launch_failure_after_a_changed_session_names_no_session():
+    result = parse_result("\n".join(json.dumps(event) for event in [
+        {"type": "thread.started", "thread_id": "11111111-1111-4111-8111-111111111111"},
+        {"type": "thread.started", "thread_id": "22222222-2222-4222-8222-222222222222"},
+        {"type": "firm.launch_failed", "kind": "launcher_setup"},
+    ]), 71)
+    assert result.error.kind == "launcher_setup"
+    assert result.provider_session_id is None
+
+
+def test_role_and_summary_specs_stage_the_guest_helper(tmp_path):
+    adapter = provider(tmp_path)
+    role = adapter.build_spec(
+        RoleLaunchRequest(
+            invocation=invocation(), role_id="r", run_id="run", mcp_url="http://firm/mcp",
+            provider_session_id=None, offered_tools=tuple(TOOL_DESCRIPTIONS),
+        ),
+        layout=Layout(),
+    )
+    summary = adapter.build_summary_spec(
+        SummaryLaunch("s-" + uuid4().hex, "x", 30, provider="codex",
+                      start_url="http://firm/summary/start", start_token="t"),
+        Layout(),
+    )
+    for spec in (role, summary):
+        assert spec.secrets["guest-support"] == Path(guest_support.__file__).read_bytes()

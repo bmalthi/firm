@@ -14,7 +14,7 @@ MAX_ORIENTATION_BYTES = 16 * 1024
 
 def _compact(store: Store, db: sqlite3.Connection, role: dict) -> dict:
     result = compact_role(store, db, role)
-    result["inspect"] = f'get_role(role="{role["employee_id"]}")'
+    result["inspect"] = f'get_role(role="{role["address"]}")'
     return result
 
 
@@ -60,8 +60,8 @@ def build_orientation(
             "top_level_roles": len(top_level),
         },
         "references": {
-            "inspect_known_role": 'get_role(role="<employee_id>")',
-            "organization_browse": 'org_tree(root="<current-address>", depth=2)',
+            "inspect_known_role": 'get_role(role="<role-address>")',
+            "organization_browse": 'org_tree(root="<role-address>", depth=2)',
             "responsibility_search": 'find_roles(query="<responsibility>")',
         },
     }
@@ -85,16 +85,14 @@ def build_orientation(
 
 
 def _last_supplied_orientation(db: sqlite3.Connection, employee_id: str) -> dict | None:
-    rows = db.execute(
-        "SELECT context_json FROM activations WHERE employee_id=? AND started_at IS NOT NULL "
-        "ORDER BY started_at DESC,created_at DESC",
+    row = db.execute(
+        "SELECT json_extract(context_json,'$.orientation') AS orientation FROM activations "
+        "WHERE employee_id=? AND started_at IS NOT NULL "
+        "AND json_extract(context_json,'$.orientation') IS NOT NULL "
+        "ORDER BY started_at DESC,created_at DESC LIMIT 1",
         (employee_id,),
-    )
-    for row in rows:
-        orientation = json.loads(row["context_json"]).get("orientation")
-        if orientation is not None:
-            return orientation
-    return None
+    ).fetchone()
+    return json.loads(row["orientation"]) if row is not None else None
 
 
 def orientation_for_admission(

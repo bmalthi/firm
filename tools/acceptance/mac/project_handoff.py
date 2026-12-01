@@ -17,16 +17,19 @@ import json
 import time
 from pathlib import Path
 
-from acceptance_common import (
+from firm_sandbox import Config, Organization, RunSpec, Sandbox
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance.mac.acceptance_common import (
+    Verdict,
     acceptance_parser,
     publish_lease,
     release_if_still_held,
     select_station,
     station_status,
     station_uid,
+    stop_role_runs,
     write_json,
 )
-from firm_sandbox import Config, Organization, RunSpec, Sandbox
 
 ROLE = "app-builder"
 METAL_PROBE = Path(__file__).resolve().parents[1] / "fixtures" / "metal_probe.m"
@@ -135,14 +138,14 @@ xcrun clang -fobjc-arc -framework Foundation -framework Metal metal_probe.m -o m
 def main():
     parser = acceptance_parser(__doc__)
     args = parser.parse_args()
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    firm = Sandbox(Config.load(args.root / "sandbox.toml"))
+    firm = Sandbox(Config.load(FirmDirectory(args.root)))
     args.station = select_station(firm, args.station)
     station_status(firm, args.station)
-    check(firm, args)
+    with Verdict(args.evidence, station=args.station) as report:
+        check(firm, args, report)
 
 
-def check(firm, args):
+def check(firm, args, report):
     role = f"{ROLE}-{args.station}"
     address = f"founder/{role}"
     organization = Organization(address)
@@ -256,15 +259,12 @@ def check(firm, args):
         released = firm.mac_release(lease["lease_id"])
         assert released["clean"] is True, released
         result["release"] = released
-        write_json(args.evidence / "result.json", result)
-        print(json.dumps(result))
+        report.update(result)
     finally:
         if client is not None:
-            client.close()
-        release_if_still_held(firm, lease)
-        for run in firm.runs():
-            if run.role_id == role and firm.status(run).get("running"):
-                firm.stop(run)
+            report.cleanup("helper disconnect", client.close)
+        report.cleanup("Mac release", release_if_still_held, firm, lease)
+        report.cleanup("role stop", stop_role_runs, firm, role)
 
 
 if __name__ == "__main__":

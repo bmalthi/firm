@@ -2,15 +2,17 @@
 
 The runtime keeps the record of granted hosts; the sandbox enforces them. Every owner
 decision writes the whole recorded set to the sandbox inside the write transaction that
-records it. The transaction is IMMEDIATE, so a second owner command or the host waits its
-turn instead of pushing a stale set, and a failed write rolls the decision back. A write
-that half applied before failing is undone by the next decision's write, which is always
-the record.
+records it, as that transaction's last statement. The transaction is IMMEDIATE, so a
+second owner command or the host waits its turn instead of pushing a stale set, and a
+failed write rolls the decision back. A write that half applied before failing is undone
+by the next decision's write, which is always the record.
 """
 
 import json
 import logging
 import re
+
+from firm_sandbox import SandboxError
 
 from .errors import FirmError
 from .requests import AskOwner, require_owner
@@ -20,13 +22,6 @@ LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 # Lower-case DNS names of two or more labels whose last label is not numeric, so an IP
 # literal, a port or a bare top-level wildcard never passes.
 HOST = re.compile(rf"(?:\*\.)?(?:{LABEL}\.)+(?!\d+$){LABEL}")
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS network_hosts (
-    host TEXT PRIMARY KEY,
-    source TEXT NOT NULL CHECK(source IN ('request','owner')),
-    granted_at REAL NOT NULL
-);
-"""
 
 
 def valid_host(host):
@@ -64,7 +59,7 @@ class NetworkHosts:
     def network_status(self):
         """The sandbox's live network view; raises when no sandbox is attached."""
         if self.sandbox is None:
-            raise RuntimeError("no sandbox is attached to this runtime")
+            raise FirmError("no sandbox is attached to this runtime")
         return self.sandbox.network_status()
 
     def configured_policy(self):
@@ -83,7 +78,7 @@ class NetworkHosts:
                 if entry["source"] != "granted"
             }
             return status.get("mode"), allowed
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        except SandboxError:
             LOGGER.warning("The sandbox's allowed hosts are unavailable; using grants only")
             return None, set()
 
@@ -158,11 +153,12 @@ class NetworkHosts:
 
     def _allow(self, db, host, source):
         hosts = {row["host"] for row in granted_hosts(db)} | {host}
-        self._apply(db, hosts)
         db.execute(
             "INSERT OR IGNORE INTO network_hosts VALUES(?,?,?)", (host, source, self.store.clock())
         )
         answered = self._answer(db, host, "granted")
+        # Last, so a failed database write never reaches the sandbox.
+        self._apply(db, hosts)
         return {"resource": host, "status": "granted", "answered": answered,
                 "granted_hosts": sorted(hosts)}
 
@@ -171,9 +167,9 @@ class NetworkHosts:
         with self.store.transaction() as db:
             self.runtime.requests.pending(db, row["request_id"])
             host = json.loads(row["payload_json"])["resource"]
+            answered = self._answer(db, host, "denied", note)
             # Removes the host from any machine where an earlier failed grant left it.
             self._apply(db, {item["host"] for item in granted_hosts(db)})
-            answered = self._answer(db, host, "denied", note)
         return {"request_id": row["request_id"], "resource": host, "status": "denied",
                 "answered": answered}
 
@@ -190,7 +186,7 @@ class NetworkHosts:
         return self.runtime.requests.answer(db, rows, status, note, decided_by="owner")
 
     def revoke(self, actor, host):
-        """Take a granted host away; requests that asked for it are withdrawn."""
+        """Take a granted host away; requests it alone admitted are withdrawn."""
         require_owner(actor)
         normalized = valid_host(host)
         with self.store.transaction() as db:
@@ -200,18 +196,23 @@ class NetworkHosts:
                     f"{host} is not a granted host; the baseline and sandbox.toml hosts are "
                     "changed in sandbox.toml"
                 )
-            self._apply(db, hosts - {normalized})
+            remaining = hosts - {normalized}
             db.execute("DELETE FROM network_hosts WHERE host=?", (normalized,))
-            withdrawn = self.runtime.requests.answer(
-                db,
-                db.execute(
+            # A request is withdrawn when it named this grant, or this grant covered it
+            # and no grant that remains still does.
+            affected = [
+                row
+                for row in db.execute(
                     "SELECT * FROM owner_requests WHERE kind=? "
-                    "AND status IN ('pending','granted') "
-                    "AND json_extract(payload_json,'$.resource')=?",
-                    (self.name, normalized),
-                ).fetchall(),
-                "withdrawn",
-                decided_by="owner",
+                    "AND status IN ('pending','granted') ORDER BY rowid",
+                    (self.name,),
+                ).fetchall()
+                if (resource := json.loads(row["payload_json"])["resource"]) == normalized
+                or (covered(resource, {normalized}) and not covered(resource, remaining))
+            ]
+            withdrawn = self.runtime.requests.answer(
+                db, affected, "withdrawn", decided_by="owner"
             )
+            self._apply(db, remaining)
         return {"resource": normalized, "status": "revoked", "withdrawn": withdrawn,
-                "granted_hosts": sorted(hosts - {normalized})}
+                "granted_hosts": sorted(remaining)}

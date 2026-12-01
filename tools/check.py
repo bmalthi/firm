@@ -7,6 +7,7 @@ import argparse
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,18 +28,55 @@ class Check:
     optional_probe: tuple[str, ...] | None = None
 
 
-def _commands() -> tuple[Check, ...]:
+ROOT = Path(__file__).resolve().parents[1]
+SWIFT_PROBE = ("xcrun", "--find", "swiftc")
+BROWSER_RUN = ("uv", "run", "--locked", "--offline", "--with", "playwright", "python")
+# Resolves Playwright from the uv cache and confirms the Chromium the check would launch exists.
+BROWSER_PROBE = (
+    "import os\n"
+    "from playwright.sync_api import sync_playwright\n"
+    "with sync_playwright() as playwright:\n"
+    "    path = os.environ.get('FIRM_ACCEPTANCE_CHROMIUM') or playwright.chromium.executable_path\n"
+    "    raise SystemExit(0 if os.path.isfile(path) else 1)\n"
+)
+
+
+def _station_helper_tests(root: Path) -> tuple[list[Path], list[Path]]:
+    tests = root / "station-helper" / "tests"
+    scripts = sorted(tests.glob("test-*.sh"))
+    if not scripts:
+        raise RuntimeError(f"No station-helper tests (test-*.sh) found in {tests}")
+    python_tests = sorted(
+        path
+        for path in tests.iterdir()
+        if path.name.startswith(("test_", "test-")) and path.suffix == ".py"
+    )
+    return scripts, python_tests
+
+
+def _commands(
+    root: Path | None = None,
+    *,
+    build_dir: Path | None = None,
+    browser: bool = False,
+    evidence_dir: Path | None = None,
+) -> tuple[Check, ...]:
+    root = ROOT if root is None else Path(root)
+    if build_dir is None:
+        build_dir = Path(tempfile.gettempdir()) / "firm-check-build"
+    if evidence_dir is None:
+        evidence_dir = Path(tempfile.gettempdir()) / "firm-check-console-browser"
     checks = [
-        Check("Ruff", ("uv", "run", "ruff", "check", ".")),
+        Check("Ruff", ("uv", "run", "--locked", "ruff", "check", ".")),
         Check(
             "Python package tests",
-            ("uv", "run", "pytest", "-q", "-m", "not integration"),
+            ("uv", "run", "--locked", "pytest", "-q", "-m", "not integration"),
         ),
         Check(
             "Developer tools tests",
-            ("uv", "run", "pytest", "-q", "tools/tests", "-m", "not integration"),
+            ("uv", "run", "--locked", "pytest", "-q", "tools/tests", "-m", "not integration"),
         ),
-        Check("Package builds", ("uv", "build", "--all-packages")),
+        Check("Package builds", ("uv", "build", "--all-packages", "--out-dir", str(build_dir))),
         Check(
             "Node console tests",
             ("node", "--test", "packages/firm-runtime/tests/web_console.test.mjs"),
@@ -46,44 +84,37 @@ def _commands() -> tuple[Check, ...]:
         ),
     ]
 
-    swift_scripts = (
-        "test-executable-code.sh",
-        "test-launch-policy.sh",
-        "test-held-input.sh",
-        "test-inspection-budget.sh",
-        "test-ledger.sh",
-        "test-peer-authentication.sh",
-        "test-process-identity.sh",
-        "test-request-framing.sh",
-        "test-request-values.sh",
-        "test-unix-socket.sh",
-    )
+    scripts, python_tests = _station_helper_tests(root)
     checks.extend(
         Check(
-            f"Swift {script.removeprefix('test-').removesuffix('.sh')}",
-            ("sh", f"station-helper/tests/{script}"),
+            f"Swift {script.name.removeprefix('test-').removesuffix('.sh')}",
+            ("sh", script.relative_to(root).as_posix()),
             optional_tool="xcrun",
-            optional_probe=("xcrun", "--find", "swiftc"),
+            optional_probe=SWIFT_PROBE,
         )
-        for script in swift_scripts
+        for script in scripts
     )
-    checks.append(
-        Check(
-            "Swift station-helper build",
-            (
-                "sh",
-                "-eu",
-                "-c",
-                "build_dir=$(mktemp -d \"${TMPDIR:-/tmp}/firm-station-helper-check.XXXXXX\"); "
-                "trap 'rm -rf \"$build_dir\"' EXIT; "
-                "FIRM_HELPER_SIGN_IDENTITY=- FIRM_HELPER_SIGN_KEYCHAIN= "
-                "FIRM_HELPER_BUILD_VERSION=1 "
-                "sh station-helper/build.sh \"$build_dir\" 501 502",
-            ),
-            optional_tool="xcrun",
-            optional_probe=("xcrun", "--find", "swiftc"),
+    if python_tests:
+        checks.append(
+            Check(
+                "Station-helper Python tests",
+                (
+                    "uv", "run", "--locked", "pytest", "-q", "-m", "not integration",
+                    *(path.relative_to(root).as_posix() for path in python_tests),
+                ),
+            )
         )
-    )
+    if browser:
+        checks.append(
+            Check(
+                "Console browser acceptance",
+                (
+                    *BROWSER_RUN, "-m", "tools.acceptance.console_browser",
+                    "--evidence", str(evidence_dir),
+                ),
+                optional_probe=(*BROWSER_RUN, "-c", BROWSER_PROBE),
+            )
+        )
     return tuple(checks)
 
 
@@ -160,11 +191,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--required", action="store_true",
-        help="Fail instead of skipping checks when Node or the Swift toolchain is unavailable",
+        help="Fail instead of skipping checks when Node, the Swift toolchain, or (with "
+        "--browser) offline Playwright and Chromium are unavailable",
+    )
+    parser.add_argument(
+        "--browser", action="store_true",
+        help="Also run the console browser acceptance check with offline Playwright",
     )
     args = parser.parse_args(argv)
-    root = Path(__file__).resolve().parents[1]
-    return run_checks(_commands(), root=root, required=args.required)
+    with (
+        tempfile.TemporaryDirectory(prefix="firm-check-build-") as build_dir,
+        tempfile.TemporaryDirectory(prefix="firm-check-console-") as console,
+    ):
+        # The browser check refuses an existing evidence directory, so it gets a new one.
+        checks = _commands(
+            ROOT, build_dir=Path(build_dir), browser=args.browser,
+            evidence_dir=Path(console) / "evidence",
+        )
+        return run_checks(checks, root=ROOT, required=args.required)
 
 
 if __name__ == "__main__":

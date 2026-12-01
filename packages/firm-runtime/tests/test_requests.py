@@ -10,8 +10,14 @@ from runtime_test_support import (
 )
 
 from firm_runtime.analysis import AnalysisReader
-from firm_runtime.errors import FirmError
-from firm_runtime.requests import MAX_REASON, AskOwner, record_github
+from firm_runtime.errors import AuthError, FirmError
+from firm_runtime.requests import (
+    MAX_KIND,
+    MAX_REASON,
+    MAX_RESOURCE,
+    AskOwner,
+    record_github,
+)
 from firm_runtime.store import OWNER
 
 
@@ -97,6 +103,23 @@ def test_an_unknown_kind_is_refused_without_a_request(tmp_path, clock):
     result = runtime.tools(founder.token).request_access("credential", "pypi.org", "Fetch", "ask")
     assert result == {"status": "refused", "reason": "access_kind_unknown"}
     assert rows(runtime, "SELECT * FROM owner_requests") == []
+
+
+def test_kind_and_resource_are_bounded_before_anything_is_recorded(tmp_path, clock):
+    runtime, founder = thing_firm(tmp_path, clock)
+    tools = runtime.tools(founder.token)
+    assert tools.request_access("k" * MAX_KIND, "widget", "Build it", "kind-at-limit") == {
+        "status": "refused",
+        "reason": "access_kind_unknown",
+    }
+    at_limit = tools.request_access("thing", "w" * MAX_RESOURCE, "Build it", "at-limit")
+    assert at_limit["status"] == "pending"
+    recorded = rows(runtime, "SELECT * FROM requests")
+    with pytest.raises(FirmError, match=f"kind must be at most {MAX_KIND} characters"):
+        tools.request_access("k" * (MAX_KIND + 1), "widget", "Build it", "kind-over")
+    with pytest.raises(FirmError, match=f"resource must be at most {MAX_RESOURCE} characters"):
+        tools.request_access("thing", "w" * (MAX_RESOURCE + 1), "Build it", "resource-over")
+    assert rows(runtime, "SELECT * FROM requests") == recorded
 
 
 def test_a_pending_answer_carries_a_cause_and_never_a_reason(tmp_path, clock):
@@ -239,6 +262,34 @@ def test_the_owner_is_nudged_about_mail_at_most_once_per_sender_per_ten_minutes(
     clock.now[0] += 601
     tools.send(["owner"], [], "Report 2", subject="Report 2")
     assert len(runtime.posted) == 2
+
+
+@pytest.mark.parametrize("ending", ["finish", "retire", "stop"])
+def test_a_request_asked_after_its_work_period_ends_records_nothing(
+    tmp_path, clock, monkeypatch, ending
+):
+    runtime, founder = request_firm(tmp_path, clock)
+    scout = hire_running(runtime, founder, "scout")
+    ask = runtime.hosts.ask
+
+    def slow_ask(actor, resource, purpose):
+        # The kind may consult the sandbox; the role's work period can end meanwhile.
+        if ending == "finish":
+            runtime.finish(scout.activation_id)
+        elif ending == "retire":
+            runtime.lifecycle.fire(
+                founder.employee_id, scout.employee_id, reason="Done", request_id="fire"
+            )
+        else:
+            runtime.stop(force=True)
+        return ask(actor, resource, purpose)
+
+    monkeypatch.setattr(runtime.hosts, "ask", slow_ask)
+    with pytest.raises(AuthError):
+        runtime.tools(scout.token).request_access("network_host", "pypi.org", "Install", "ask")
+    assert rows(runtime, "SELECT * FROM owner_requests") == []
+    assert rows(runtime, "SELECT * FROM requests WHERE operation='request_access'") == []
+    assert runtime.posted == []
 
 
 def test_the_owner_can_turn_notifications_off(tmp_path, clock):

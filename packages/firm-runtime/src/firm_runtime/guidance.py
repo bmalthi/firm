@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from functools import cache
 from importlib.resources import files
 
@@ -17,16 +18,17 @@ ORG_CHART_SCOPES = ("firm-leader", "team-leader")
 _ID = re.compile(r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$")
 _UNSET = object()
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS role_guidance (
-    employee_id TEXT PRIMARY KEY REFERENCES roles(employee_id),
-    state TEXT NOT NULL CHECK(state IN ('pending','chosen','defaulted','owner')),
-    revision INTEGER,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    retry_at REAL,
-    reason TEXT
-);
-"""
+# Shared with levels: both decisions retry and bound their reasons the same way.
+MAX_ATTEMPTS = 3
+RETRY_DELAY_SECONDS = 60.0
+MAX_CHOICE_REASON_CHARS = 1000
+TRUNCATION_MARKER = " [truncated]"
+
+
+def clip_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - len(TRUNCATION_MARKER))] + TRUNCATION_MARKER
 
 
 def record(db, employee_id: str) -> dict | None:
@@ -38,7 +40,7 @@ def record(db, employee_id: str) -> dict | None:
 
 @cache
 def catalog() -> list[dict]:
-    """Validate every packaged entry and body before returning the ordered catalog."""
+    """Validate every packaged entry and body once and return the ordered catalog."""
     directory = files("firm_runtime").joinpath("prompts", "guidance")
     try:
         entries = json.loads(directory.joinpath("catalog.json").read_text(encoding="utf-8"))
@@ -73,6 +75,8 @@ def catalog() -> list[dict]:
             raise FirmError(f"guidance {guide_id}: missing org-chart scope")
     expected = {"catalog.json", *(guide_id + ".md" for guide_id in seen)}
     for resource in directory.iterdir():
+        if resource.name.startswith("."):
+            continue  # Finder and editors leave dotfiles (.DS_Store) beside the bodies.
         if resource.name not in expected or not resource.is_file():
             raise FirmError(f"guidance {resource.name}: orphan body or unexpected resource")
     return entries
@@ -192,12 +196,23 @@ def _current(db, employee_id, request):
     return None
 
 
-def apply(runtime, employee_id, request, selection, reason, *, db=None) -> bool:
-    from .levels import _clip
+@dataclass(frozen=True)
+class DefaultedGuidance:
+    """A guidance decision that fell back: the role as it stands and the settled record."""
 
-    if db is None:
-        with runtime.store.transaction() as tx:
-            return apply(runtime, employee_id, request, selection, reason, db=tx)
+    role: dict
+    decision: dict
+
+    @property
+    def attempts(self) -> int:
+        return self.decision["attempts"]
+
+    @property
+    def reason(self) -> str:
+        return self.decision["reason"]
+
+
+def apply(runtime, employee_id, request, selection, reason, *, db) -> bool:
     current = _current(db, employee_id, request)
     if not current:
         return False
@@ -216,23 +231,18 @@ def apply(runtime, employee_id, request, selection, reason, *, db=None) -> bool:
         "guidance.chosen",
         employee_id,
         **selection,
-        reason=_clip(reason, 500),
+        reason=clip_text(reason, 500),
         attempts=request["attempts"] + 1,
     )
     return True
 
 
-def failed(
-    runtime, employee_id, request, reason, *, retry=True, notice=True, db=None
-) -> dict | None:
-    """Charge only the pending request captured before the call; return defaulted state."""
-    from .levels import MAX_ATTEMPTS, RETRY_DELAY_SECONDS, _clip
+def failed(runtime, employee_id, request, reason, *, retry=True, db) -> DefaultedGuidance | None:
+    """Charge only the pending request captured before the call; return defaulted state.
 
-    if db is None:
-        with runtime.store.transaction() as tx:
-            return failed(
-                runtime, employee_id, request, reason, retry=retry, notice=notice, db=tx
-            )
+    The caller sends the owner notice (``default_notice``), so one message can cover a
+    level and guidance that fell back together.
+    """
     current = _current(db, employee_id, request)
     if current is None:
         return None
@@ -258,30 +268,28 @@ def failed(
         "guidance.defaulted",
         employee_id,
         attempts=attempts,
-        reason=_clip(reason, 500),
+        reason=clip_text(reason, 500),
     )
-    settled = {
-        **role,
-        "state": "defaulted",
-        "attempts": attempts,
-        "reason": reason,
-    }
-    if notice:
-        default_notice(runtime, db, settled)
-    return settled
+    return DefaultedGuidance(
+        role, {**decision, "state": "defaulted", "attempts": attempts, "reason": reason}
+    )
 
 
-def default_notice(runtime, db, guide, level=None):
-    selection = describe(effective(db, guide, runtime.accounts.config(db), guide))
+def default_notice(runtime, db, guide: DefaultedGuidance, level: dict | None = None):
+    """One owner notice for a guidance fallback, and the level's when both fell back."""
+    selection = describe(effective(db, guide.role, runtime.store.config(db), guide.decision))
+    reason = guide.reason
+    if level and level["reason"] != guide.reason:
+        reason = f"level: {level['reason']}; guidance: {guide.reason}"
     runtime.messaging.notice(
         db,
         [OWNER],
         render(
             "notices",
             "level_and_guidance_default" if level else "guidance_default",
-            address=guide["address"],
-            attempts=guide["attempts"],
-            reason=guide["reason"],
+            address=guide.role["address"],
+            attempts=guide.attempts,
+            reason=reason,
             selection=selection,
             model_class=level["model_class"] if level else "",
             effort=level["effort"] if level else "",
@@ -292,7 +300,7 @@ def default_notice(runtime, db, guide, level=None):
 
 def reconcile(db, runtime) -> None:
     known = {e["id"] for e in catalog()}
-    config = runtime.accounts.config(db)
+    config = runtime.store.config(db)
     for row in db.execute("SELECT * FROM roles WHERE employment!='retired'").fetchall():
         role = dict(row)
         functions = json.loads(role["functional_guidance"])

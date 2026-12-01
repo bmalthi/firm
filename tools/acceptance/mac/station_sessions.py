@@ -9,6 +9,7 @@ finally paths restore the helper and release leases. Leaves both VMs running.
 """
 
 import json
+import re
 import shlex
 import subprocess
 import sys
@@ -18,31 +19,47 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from uuid import uuid4
 
-from acceptance_common import (
+from firm_sandbox import Config, RequestRefused, Sandbox, SandboxUnavailable
+from firm_sandbox.commands import mac_sudo_command
+from firm_sandbox.errors import STATION_BUSY
+from firm_sandbox.firm_paths import FirmDirectory
+from firm_sandbox.mac_enrollment import console_user
+from firm_sandbox.mac_vm import PYTHON
+from tools.acceptance.mac.acceptance_common import (
     Probe,
+    Verdict,
     acceptance_parser,
     select_station,
     station_holders,
     station_uid,
     write_json,
 )
-from firm_sandbox import Config, Sandbox
-from firm_sandbox.commands import mac_sudo_command
-from firm_sandbox.mac_enrollment import console_user
-from firm_sandbox.mac_station import StationBusy
-from firm_sandbox.mac_vm import PYTHON
+
+# The line the sandbox CLI writes for a refusal: ``refused: ...`` or ``refused [code]: ...``.
+REFUSAL = re.compile(r"^refused(?: \[(?P<code>[a-z_]+)\])?: ", re.MULTILINE)
 
 
 def cli(box, *arguments, timeout=600):
     started = time.monotonic()
     process = subprocess.run(
         [sys.executable, "-m", "firm_sandbox.cli", "--config",
-         str(box.config.root / "sandbox.toml"), *arguments],
+         str(FirmDirectory(box.config.root).config), *arguments],
         capture_output=True, text=True, timeout=timeout,
     )
     return {"arguments": arguments, "returncode": process.returncode,
             "stdout": process.stdout, "stderr": process.stderr,
             "seconds": round(time.monotonic() - started, 3)}
+
+
+def refused(answer, code=None):
+    """Whether the CLI refused, with ``code`` when one is named.
+
+    The CLI exits 1 with one ``refused [code]: ...`` line, wherever it falls among the
+    lines the process logged first; the message is the owner's to read and is never
+    what a check decides by.
+    """
+    refusal = REFUSAL.search(answer["stderr"]) if answer["returncode"] == 1 else None
+    return refusal is not None and (code is None or refusal["code"] == code)
 
 
 def ready(report, stations):
@@ -118,8 +135,9 @@ with open('/var/db/firm/lock', 'a') as machine:
             started = time.monotonic()
             result = {"held_seconds": hold, "budget_seconds": budget}
             try:
-                result["reply"] = box.mac._rpc("station-status", station=station, timeout=budget)
-            except TimeoutError as exc:
+                result["reply"] = box.mac._rpc("station-account", station=station, timeout=budget)
+            except SandboxUnavailable as exc:
+                # The guest answered busy, then the call's own deadline passed.
                 result["timeout"] = str(exc)
             result["seconds"] = time.monotonic() - started
             assert ("reply" in result) == succeeds, result
@@ -182,7 +200,7 @@ def failed_session(box, holders, station, report):
         assert json.loads(restored["stdout"])["ready"], restored
 
 
-def overlap(box, holders, selected, keeper, evidence):
+def overlap(box, holders, selected, keeper, evidence, report):
     """All four operations start at a barrier; lease contention is an expected outcome."""
     spare_dir = evidence / "overlap-worker"
     spare_dir.mkdir(mode=0o700)
@@ -190,13 +208,19 @@ def overlap(box, holders, selected, keeper, evidence):
     barrier = threading.Barrier(4)
     results = {}
 
+    def release_spare():
+        results["spare_release"] = box.mac_release(spare.lease["lease_id"])
+        assert results["spare_release"]["clean"], results["spare_release"]
+
     def call(action):
         barrier.wait(timeout=30)
         started = time.monotonic()
         try:
             answer = action()
             return {"result": answer, "seconds": time.monotonic() - started}
-        except StationBusy as exc:
+        except RequestRefused as exc:
+            if exc.code != STATION_BUSY:
+                raise
             return {"refused": str(exc), "seconds": time.monotonic() - started}
 
     def acquire():
@@ -220,7 +244,7 @@ def overlap(box, holders, selected, keeper, evidence):
         for name in ("reset", "up"):
             answer = results[name]["result"]
             if answer["returncode"]:
-                assert "already leased" in answer["stderr"], answer
+                assert refused(answer, STATION_BUSY), answer
             elif name == "reset":
                 assert json.loads(answer["stdout"])["ready"], answer
             else:
@@ -235,49 +259,30 @@ def overlap(box, holders, selected, keeper, evidence):
         if spare.lease is None:
             spare.lease = box.mac_acquire(spare.role, "after-overlap")
         results["work_after"] = work(box, spare)
-        body_failed = False
-    except BaseException:
-        body_failed = True
-        raise
     finally:
-        # Each on its own, the evidence written whatever failed, and a cleanup failure
-        # raised only when the body did not fail, so its failure is not replaced.
-        errors = []
-        for step in ("release", "log", "stop"):
-            try:
-                if step == "release" and spare.lease is not None:
-                    results["spare_release"] = box.mac_release(spare.lease["lease_id"])
-                    assert results["spare_release"]["clean"], results["spare_release"]
-                elif step == "log" and spare.run is not None:
-                    (spare_dir / "role.log").write_bytes(box.logs(spare.run))
-                elif step == "stop" and spare.run is not None:
-                    box.stop(spare.run)
-            except Exception as exc:
-                errors.append(f"{step}: {exc}")
-        results["cleanup_errors"] = errors
-        try:
-            write_json(spare_dir / "result.json", results)
-        except OSError as exc:
-            errors.append(f"evidence: {exc}")
-        if errors and not body_failed:
-            raise RuntimeError(f"Overlap worker cleanup failed: {errors}")
+        # Each step on its own, and the evidence written whatever failed.
+        if spare.lease is not None:
+            report.cleanup("overlap worker release", release_spare)
+        if spare.run is not None:
+            report.cleanup("overlap worker log",
+                           lambda: (spare_dir / "role.log").write_bytes(box.logs(spare.run)))
+            report.cleanup("overlap worker stop", box.stop, spare.run)
+        report.cleanup("overlap evidence", write_json, spare_dir / "overlap.json", results)
     return results
 
 
 def main():
     parser = acceptance_parser(__doc__)
     args = parser.parse_args()
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
     args.station = select_station(box, args.station)
     stations = box.mac.stations
     if len(stations) < 2:
         parser.error("Session checks need at least two stations")
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
-    report = {"passed": False, "station": args.station}
-    try:
+    with Verdict(args.evidence, station=args.station) as report:
         report["initial_up"] = box.up()
         ready(report["initial_up"]["mac"], stations)
-        with station_holders(box, args.evidence) as holders:
+        with station_holders(box, args.evidence, report) as holders:
             keeper = next(n for n in stations if n != args.station)
             holder = holders[keeper]
             before = work(box, holder)
@@ -329,9 +334,9 @@ while True:
                 answer = cli(box, operation)
                 refusals.append(answer)
                 assert answer["returncode"] != 0, answer
-                assert ("already leased" in answer["stderr"]
-                        or (operation == "mac-replace"
-                            and "Stop the firm" in answer["stderr"])), answer
+                # mac-replace refuses a running firm before it reaches the stations.
+                assert (refused(answer, STATION_BUSY)
+                        or (operation == "mac-replace" and refused(answer))), answer
                 assert box.mac._rpc("info")["boot"] == boot
                 work(box, holder)
             # An up on the running firm writes nothing outside the accounts, so it goes
@@ -346,9 +351,14 @@ while True:
             assert [row["station"] for row in mac["stations"]] == [args.station], mac
             assert box.mac._rpc("info")["boot"] == boot
             work(box, holder)
-            report["overlap"] = overlap(box, holders, args.station, keeper, args.evidence)
+            report["overlap"] = overlap(box, holders, args.station, keeper, args.evidence,
+                                        report)
             failed_session(box, holders, args.station, report)
             report["contention"] = contention(box, args.station)
+        if "cleanup_errors" in report:
+            # A holder's cleanup failed, so a station may still be held or dirty. The
+            # verdict is already false; the phases below would only run on that station.
+            raise RuntimeError("Station holder cleanup failed; the later phases were not run")
         previous = box.mac._rpc("info")["boot"]
         report["password_rotation"] = box.mac._rpc("rotate-control-password", timeout=240)
         assert report["password_rotation"]["rotated"], report["password_rotation"]
@@ -366,7 +376,7 @@ while True:
         previous = box.mac._rpc("info")["boot"]
         box.down()
         assert box.state() == "stopped"
-        box = Sandbox(Config.load(args.root / "sandbox.toml"))
+        box = Sandbox(Config.load(FirmDirectory(args.root)))
         report["cold_up"] = box.up()
         ready(report["cold_up"]["mac"], stations)
         assert box.mac._rpc("info")["boot"] != previous
@@ -374,15 +384,8 @@ while True:
         assert report["console_after_cold_boot"] == "firmvm", report
         boot_evidence = args.evidence / "cold-boot-leases"
         boot_evidence.mkdir(mode=0o700)
-        with station_holders(box, boot_evidence) as holders:
+        with station_holders(box, boot_evidence, report) as holders:
             report["work_after_cold_boot"] = {n: work(box, holder) for n, holder in holders.items()}
-        report["passed"] = True
-    except BaseException as exc:
-        report["error"] = {"type": type(exc).__name__, "message": str(exc)}
-        raise
-    finally:
-        write_json(args.evidence / "result.json", report)
-    print(json.dumps(report))
 
 
 if __name__ == "__main__":

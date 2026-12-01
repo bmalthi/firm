@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import stat
 import tempfile
-import time
 from contextlib import contextmanager
 from pathlib import Path
+
+from firm_sandbox import RequestRefused
+from firm_sandbox.host_paths import UnsafeDirectory, private_directory
+from firm_sandbox.locking import LockBusy, hold
 
 from .provider_contract import ProviderSetupError
 
@@ -68,6 +70,21 @@ def read_private_credential(path: Path, provider: str) -> bytes:
     return data
 
 
+def credential_directory(directory: Path) -> None:
+    """Firm's one policy for a directory that holds a credential: the host-wide
+    credentials directory, or the one beside an owner's own login file.
+
+    A missing directory is made owner-only. An existing one may be the owner's own, such
+    as a CLI's login directory, so others may read it; it is refused when it is a link
+    or others may write it, since they could then replace the credential. Raises
+    ``ProviderSetupError`` (``credential_directory_invalid``).
+    """
+    try:
+        private_directory(directory, others_may_read=True)
+    except (UnsafeDirectory, FileExistsError):
+        raise failure("credential_directory_invalid") from None
+
+
 class CredentialFile:
     """Storage mechanics with a provider-validated read for conflict comparisons."""
 
@@ -80,31 +97,19 @@ class CredentialFile:
 
     @contextmanager
     def locked(self):
-        flags = os.O_RDWR | os.O_CREAT | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+        """The credential's lock beside it, held while it is renewed or replaced."""
         try:
-            descriptor = os.open(str(self.path) + ".lock", flags, 0o600)
+            lock = hold(
+                self.path.parent, self.path.name + ".lock", timeout=30, others_may_read=True
+            )
+        except LockBusy:
+            raise failure("credential_lock_timeout", transient=True) from None
+        except RequestRefused:
+            raise failure("credential_lock_invalid") from None
         except OSError:
             raise failure("credential_lock_unavailable", transient=True) from None
-        try:
-            details = os.fstat(descriptor)
-            if (
-                not stat.S_ISREG(details.st_mode)
-                or details.st_uid != os.getuid()
-                or details.st_mode & 0o077
-            ):
-                raise failure("credential_lock_invalid")
-            deadline = time.monotonic() + 30
-            while True:
-                try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise failure("credential_lock_timeout", transient=True) from None
-                    time.sleep(0.05)
+        with lock:
             yield
-        finally:
-            os.close(descriptor)
 
     def replace(self, expected, document):
         """Check the current source immediately before atomic replacement.
@@ -133,8 +138,9 @@ class CredentialFile:
                 pass
 
     def save(self, raw):
-        """Save owner-supplied bytes under the same lock used for renewal."""
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        """Save owner-supplied bytes under the same lock used for renewal, in a directory
+        that follows ``credential_directory``."""
+        credential_directory(self.path.parent)
         with self.locked():
             descriptor, temporary = tempfile.mkstemp(prefix=".firm-auth-", dir=self.path.parent)
             try:

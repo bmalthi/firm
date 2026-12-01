@@ -41,11 +41,11 @@ to interpret the evidence are in the [runtime guide](../../docs/runtime.md#analy
 Focused checks:
 
 ```sh
-uv run pytest -q packages/firm-runtime/tests/test_analysis.py
+uv run pytest -q packages/firm-runtime/tests/test_analysis*.py
 ```
 
 ## Experimental AGY
 
-The experimental `agy` subscription provider uses CLI 1.5.11 and yields long turns
+The experimental `agy` subscription provider uses AGY CLI 1.5.11 and yields long turns
 before token expiry; see [setup and limits](../../docs/installation.md#experimental-agy-integration)
 and [runtime configuration](../../docs/runtime.md#experimental-agy-configuration).

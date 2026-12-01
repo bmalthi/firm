@@ -292,6 +292,9 @@ def test_tap_sequence_is_bounded_and_forwarded_as_plain_taps():
             [{"x": 1, "y": 2, "after_ms": 0}] * 65,
             [{"x": 1, "y": 2, "after_ms": 5001}],
             [{"x": 1, "y": 2, "after_ms": -1}],
+            # A delay is a strict integer: neither a boolean nor a fraction passes as one.
+            [{"x": 1, "y": 2, "after_ms": True}],
+            [{"x": 1, "y": 2, "after_ms": 1.5}],
             [{"x": 1, "y": 2}],
             [{"x": 1, "y": 2, "after_ms": 0, "button": "left"}],
         ):

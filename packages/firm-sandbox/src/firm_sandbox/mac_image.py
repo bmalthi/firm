@@ -9,9 +9,10 @@ Python stay code constants.
 
 ``build_base_image`` uses its own Lima home, separate from any firm, and copies only
 the recipe's applications into it; it downloads no simulator runtime. It owns a short
-trusted provisioning window (the guest has Lima's NAT network then) and publishes only
-the stopped Lima instance plus its ``image.json`` manifest. A dedicated firm cloned
-from it is enrolled with ``mac_enrollment``. ``apply_recipe`` then installs the
+trusted provisioning window (the guest has Lima's NAT network then) and publishes its
+whole build workspace: the stopped Lima home ``lima`` (instance, logs and cidata), the
+``base.yaml`` and ``setup.sh`` it was built from, and ``image.json``. A dedicated firm
+cloned from it is enrolled with ``mac_enrollment``. ``apply_recipe`` then installs the
 recipe's runtimes a running firm's Mac VM lacks, and ``seal_enrolled_image`` inspects
 that guest directly — runtimes, applications, Xcode, Homebrew — rather than carrying
 forward what the base image recorded, and publishes a stopped copy of its Mac VM.
@@ -37,11 +38,30 @@ from uuid import uuid4
 
 import yaml
 
-from .commands import Commands, lima_status, mac_sudo_command, parse_lima_list
-from .guest_control import lifecycle, private_directory, save
-from .host_paths import TEMP_PARENT, _move_durably, _owned_directory, remove_directory
+from .commands import CommandError, Commands, lima_status, mac_sudo_command, parse_lima_list
+from .errors import (
+    HOST_FAILURES,
+    NEEDS_RECOVERY,
+    RequestRefused,
+    SandboxError,
+    SandboxUnavailable,
+)
+from .guest_control import lifecycle, save
+from .guest_results import MAC_COMMANDS, decoded
+from .host_paths import (
+    TEMP_PARENT,
+    move_durably,
+    private_directory,
+    remove_directory,
+)
 from .mac_station import ASSETS, DIRTY_MARKER, station_locks
-from .mac_vm import CONTROL_USER, PYTHON
+from .mac_vm import (
+    CONTROL_USER,
+    PYTHON,
+    copy_image_file,
+    copy_private_file,
+    root_script,
+)
 from .release import image_identity
 
 INSTANCE = "base"
@@ -89,22 +109,17 @@ def _progress(message: str, *, command: str = "mac-image-build") -> None:
 
 
 def _empty_destination(destination: Path) -> Path:
-    """Create or validate the owner-only destination used for the image."""
+    """Create or validate the owner-only, empty destination used for the image.
+
+    An existing destination that is not owner-only is refused as it is
+    (``UnsafeDirectory``, a ``RequestRefused``, saying how to fix it), and so is one that
+    holds anything.
+    """
 
     destination = Path(destination)
-    if destination.is_symlink():
-        raise ValueError("image destination must not be a symlink")
-    if destination.exists() and not destination.is_dir():
-        raise ValueError("image destination must be a directory")
-    if not destination.exists():
-        destination.mkdir(mode=0o700)
-    else:
-        info = destination.stat()
-        if info.st_uid != os.getuid():
-            raise ValueError("image destination is not owner-controlled")
-        if any(destination.iterdir()):
-            raise ValueError("image destination must be empty")
-        destination.chmod(stat.S_IRWXU)
+    private_directory(destination)
+    if any(destination.iterdir()):
+        raise RequestRefused("image destination must be empty")
     return destination
 
 
@@ -256,15 +271,12 @@ class Recipe:
 
 
 def _runtime_listing(listing: bytes | str) -> list:
-    """Parse ``simctl list runtimes -j``'s raw text into its runtime dicts."""
+    """``simctl list runtimes -j``'s raw text as its list of runtimes, checked as it enters.
 
-    try:
-        runtimes = json.loads(listing)["runtimes"]
-    except (ValueError, KeyError, TypeError) as exc:
-        raise RuntimeError("simctl did not return a runtime listing") from exc
-    if not isinstance(runtimes, list):
-        raise RuntimeError("simctl did not return a runtime listing")
-    return runtimes
+    ``every_available_runtime`` reads each entry for what it is.
+    """
+
+    return decoded(MAC_COMMANDS, "simctl-runtimes", listing)["runtimes"]
 
 
 def _runtime_names(simulators: list[Simulator], defaults: dict[str, str]) -> str:
@@ -299,7 +311,7 @@ def _default_versions(vm, simulators: tuple[Simulator, ...]) -> dict[str, str]:
         )
         version = result.stdout.decode(errors="replace").strip()
         if not SIMULATOR_VERSION.fullmatch(version):
-            raise RuntimeError(f"Xcode did not report its {platform} SDK version")
+            raise SandboxUnavailable(f"Xcode did not report its {platform} SDK version")
         versions[platform] = version
     return versions
 
@@ -364,11 +376,9 @@ def _run(
     environment: dict[str, str],
     *,
     timeout: float = 1200,
-    input: bytes | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     result = subprocess.run(
         argv,
-        input=input,
         capture_output=True,
         env=environment,
         timeout=timeout,
@@ -376,7 +386,7 @@ def _run(
     )
     if result.returncode:
         detail = result.stderr.decode(errors="replace").strip()
-        raise RuntimeError(f"{argv[0]} failed ({result.returncode}): {detail}")
+        raise CommandError(f"{argv[0]} failed ({result.returncode}): {detail}")
     return result
 
 
@@ -460,7 +470,7 @@ def _write_setup(destination: Path, applications: tuple[Path, ...]) -> Path:
         "export UV_PYTHON_INSTALL_DIR=/usr/local/firm/python",
         "export UV_PYTHON_DOWNLOADS=automatic",
         "/usr/local/firm/bin/uv python install " + shlex.quote(PYTHON_VERSION),
-        "python_path=$(/usr/bin/find /usr/local/firm/python -type f -name python3.12 "
+        f"python_path=$(/usr/bin/find /usr/local/firm/python -type f -name python{PYTHON_VERSION} "
         "-perm -111 -print -quit)",
         '[ -n "$python_path" ]',
         f'/bin/ln -sfn "$python_path" {PYTHON}',
@@ -541,7 +551,7 @@ def _install_homebrew(environment: dict[str, str]) -> dict[str, str]:
     reported = _shell(environment, *as_control, brew, "--version", timeout=300)
     first = reported.stdout.decode(errors="replace").strip().splitlines()
     if not first or not first[0].startswith("Homebrew "):
-        raise RuntimeError("Homebrew did not report its version")
+        raise SandboxUnavailable("Homebrew did not report its version")
     version = first[0].removeprefix("Homebrew ").strip()
     _shell(
         environment,
@@ -555,16 +565,10 @@ def _install_homebrew(environment: dict[str, str]) -> dict[str, str]:
 
 def _confirm_stopped(environment: dict[str, str]) -> None:
     result = _run(["limactl", "list", "--json", INSTANCE], environment, timeout=120)
-    try:
-        records = parse_lima_list(result.stdout)
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise RuntimeError("limactl did not return valid JSON for the base VM") from exc
-    record = next(
-        (item for item in records if isinstance(item, dict) and item.get("name") == INSTANCE),
-        None,
-    )
+    records = parse_lima_list(result.stdout)
+    record = next((item for item in records if item.get("name") == INSTANCE), None)
     if record is None or lima_status(record) != "stopped":
-        raise RuntimeError("base VM was not confirmed stopped before publishing the image")
+        raise SandboxUnavailable("base VM was not confirmed stopped before publishing the image")
 
 
 def build_base_image(
@@ -576,7 +580,9 @@ def build_base_image(
     """Build using short Lima socket paths, then publish the stopped image.
 
     Any failure, including KeyboardInterrupt, stops and removes the build VM and
-    removes a destination directory this call created, so nothing partial remains.
+    removes a destination directory this call created, so nothing partial remains. The
+    failure is raised as itself, noting whether the build VM went or where its recovery
+    files remain.
     """
     destination = Path(destination).absolute()
     created_destination = not destination.exists() and not destination.is_symlink()
@@ -587,11 +593,11 @@ def build_base_image(
     uv_binary = _source_file(Path(uv_binary), label="uv binary")
     # /private/tmp is world-writable and WORKSPACE_PARENT a fixed name beneath it, so
     # it is validated before anything is created inside it, same as the Lima runtime.
-    _owned_directory(WORKSPACE_PARENT, private=True)
+    private_directory(WORKSPACE_PARENT)
     workspace = Path(tempfile.mkdtemp(prefix="image-", dir=WORKSPACE_PARENT))
     try:
         manifest = _build_base_image(workspace, recipe, uv_binary=uv_binary)
-        _move_durably(workspace, destination)
+        move_durably(workspace, destination)
     except BaseException as exc:
         if _discard_workspace(workspace):
             outcome = "its build VM was stopped and removed"
@@ -601,10 +607,11 @@ def build_base_image(
             outcome = f"recovery files remain at {workspace}"
         if created_destination and destination.is_dir() and not any(destination.iterdir()):
             destination.rmdir()
-        if not isinstance(exc, Exception):
+        if isinstance(exc, Exception):
+            exc.add_note(f"Image build failed; {outcome}")
+        else:
             _progress(f"interrupted; {outcome}")
-            raise
-        raise RuntimeError(f"Image build failed; {outcome}: {exc}") from exc
+        raise
     _progress(f"published {destination / 'image.json'}")
     return manifest
 
@@ -624,12 +631,12 @@ def _discard_workspace(workspace: Path) -> bool:
         for flag, timeout in (("--tty=false", 300), ("--force", 120)):
             try:
                 _run(["limactl", "stop", flag, INSTANCE], environment, timeout=timeout)
-            except Exception:
-                pass
+            except (SandboxError, *HOST_FAILURES):
+                pass  # Whether it stopped is what the listing confirms.
             try:
                 _confirm_stopped(environment)
                 break
-            except Exception:
+            except (SandboxError, *HOST_FAILURES):
                 continue
         else:
             return False
@@ -726,7 +733,7 @@ def _build_base_image(
     os_build_result = _shell(environment, "/usr/bin/sw_vers", "-buildVersion")
     os_build = os_build_result.stdout.decode(errors="replace").strip()
     if not os_build:
-        raise RuntimeError("guest did not report a macOS build")
+        raise SandboxUnavailable("guest did not report a macOS build")
     _progress("stopping base instance")
     _run(["limactl", "stop", "--tty=false", INSTANCE], environment)
     _progress("confirming stopped base instance")
@@ -742,7 +749,7 @@ def _build_base_image(
         "applications": list(app_names),
         "homebrew": homebrew,
     }
-    (destination / "image.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    save(destination / "image.json", manifest)
     _progress(f"published {destination / 'image.json'}")
     return manifest
 
@@ -763,9 +770,9 @@ def apply_recipe(vm, recipe: Recipe) -> dict[str, Any]:
     """
 
     if not vm.network.ready() or not vm._running():
-        raise RuntimeError("Start the isolated Mac VM before applying a recipe to it")
+        raise RequestRefused("Start the isolated Mac VM before applying a recipe to it")
     if vm.stations and len(vm.stations) != recipe.stations:
-        raise ValueError(
+        raise RequestRefused(
             f"The Mac has {len(vm.stations)} stations and the recipe names {recipe.stations}"
         )
     with station_locks(vm.firm_locks, vm.stations):
@@ -773,7 +780,7 @@ def apply_recipe(vm, recipe: Recipe) -> dict[str, Any]:
             os.path.lexists(vm.root / "stations" / str(number) / DIRTY_MARKER)
             for number in vm.stations
         ):
-            raise RuntimeError("A Mac station has unverified cleanup")
+            raise RequestRefused("A Mac station has unverified cleanup", code=NEEDS_RECOVERY)
         if not recipe.simulators:
             return {"installed": []}
         defaults = _default_versions(vm, recipe.simulators)
@@ -789,17 +796,19 @@ def apply_recipe(vm, recipe: Recipe) -> dict[str, Any]:
                     command="mac-image-apply",
                 )
                 arguments = [simulator.platform, *filter(None, [simulator.version])]
+                # Not root_script: the installer exits with xcodebuild's own status.
                 vm._shell(
                     "/bin/zsh",
                     "-c",
-                    mac_sudo_command(PYTHON, remote, *arguments),
+                    mac_sudo_command(PYTHON, "-I", remote, *arguments),
                     timeout=SIMULATOR_TIMEOUT,
                 )
         finally:
             vm._shell("/bin/rm", "-f", remote, check=False)
         still = missing_simulators(recipe.simulators, _guest_runtimes(vm, recipe), defaults)
         if still:
-            raise RuntimeError(
+            # The installer said it succeeded and the guest's own listing says otherwise.
+            raise SandboxUnavailable(
                 f"Installed, but the Mac still lacks the {_runtime_names(still, defaults)} "
                 "simulator runtime"
             )
@@ -828,9 +837,9 @@ def seal_enrolled_image(sandbox, destination: Path, recipe: Recipe):
     """
     vm = sandbox.mac
     if vm is None:
-        raise ValueError("The enrollment firm has no Mac")
+        raise RequestRefused("The enrollment firm has no Mac")
     if len(vm.stations) != recipe.stations:
-        raise ValueError(
+        raise RequestRefused(
             f"The Mac has {len(vm.stations)} stations and the recipe names {recipe.stations}"
         )
     # A clone of an enrolled image is a refresh: its accounts took their console turns
@@ -840,18 +849,20 @@ def seal_enrolled_image(sandbox, destination: Path, recipe: Recipe):
     if not vm.enrolled():
         progress = vm._state().get("enrollment_progress")
         if not isinstance(progress, dict) or progress.get("phase") != "complete":
-            raise RuntimeError("Finish every mac-prepare console turn before sealing")
+            raise RequestRefused("Finish every mac-prepare console turn before sealing")
     destination = Path(destination).absolute()
     if destination.exists() or destination.is_symlink():
-        raise ValueError("Choose a new image directory")
+        raise RequestRefused("Choose a new image directory")
     if destination == vm.root or vm.root in destination.parents:
         raise ValueError("The image must be outside the source VM directory")
     if not vm._running() or not vm.network.ready():
-        raise RuntimeError("Start the isolated enrollment VM for readiness checks before sealing")
+        raise RequestRefused(
+            "Start the isolated enrollment VM for readiness checks before sealing"
+        )
     # Every clone's Lima configuration carries the size its base was built with.
     disk = yaml.safe_load((vm.instance / "lima.yaml").read_text()).get("disk")
     if disk != f"{recipe.disk_gib}GiB":
-        raise RuntimeError(
+        raise RequestRefused(
             f"The Mac's disk is {disk} and the recipe names {recipe.disk_gib}GiB; "
             "build a new base for a different disk size"
         )
@@ -862,7 +873,9 @@ def seal_enrolled_image(sandbox, destination: Path, recipe: Recipe):
         for number in vm.stations:
             station = sandbox.mac_station(number)
             if os.path.lexists(station.root / DIRTY_MARKER):
-                raise RuntimeError(f"Mac station {number} has unverified cleanup")
+                raise RequestRefused(
+                    f"Mac station {number} has unverified cleanup", code=NEEDS_RECOVERY
+                )
             client = station.probe()
             try:
                 state = client.request("status")
@@ -872,7 +885,7 @@ def seal_enrolled_image(sandbox, destination: Path, recipe: Recipe):
                     or state.get("lease_bound") is not False
                     or state.get("environment") != "vm-session"
                 ):
-                    raise RuntimeError(
+                    raise RequestRefused(
                         f"Enroll and release Mac station {number} before sealing its image"
                     )
             finally:
@@ -884,31 +897,25 @@ def seal_enrolled_image(sandbox, destination: Path, recipe: Recipe):
             # listing below. Nothing starts one afterwards: apply takes the firm's
             # exclusive lifecycle lock as this does, the station lock above keeps leases
             # out, and the seal script holds the guest's install lock while it runs the
-            # station's own Homebrew.
-            vm._shell(
-                "/bin/zsh",
-                "-c",
-                mac_sudo_command(PYTHON, remote, "--no-install-running"),
-                timeout=60,
-            )
+            # station's own Homebrew. Its refusals, this one and every check below, are the
+            # owner's to act on (RequestRefused), never an outage.
+            root_script(vm, remote, "--no-install-running", timeout=60)
             # Read as the control account, and before the seal script changes anything.
             runtimes = _guest_runtimes(vm, recipe)
             defaults = _default_versions(vm, recipe.simulators)
             missing = missing_simulators(recipe.simulators, runtimes, defaults)
             if missing:
-                raise RuntimeError(
+                raise RequestRefused(
                     f"The Mac lacks the {_runtime_names(missing, defaults)} simulator "
                     "runtime; run mac-image-apply first"
                 )
-            seal_recipe = json.dumps(
-                {
-                    "applications": [app.name for app in recipe.applications],
-                    "stations": recipe.stations,
-                }
-            )
-            command = mac_sudo_command(PYTHON, remote, seal_recipe)
-            result = vm._shell("/bin/zsh", "-c", command, timeout=660)
-            checked = json.loads(result.stdout)
+            seal_recipe = {
+                "applications": [app.name for app in recipe.applications],
+                "stations": recipe.stations,
+            }
+            # The guest's report of itself, checked against what was asked of it.
+            output = root_script(vm, remote, json.dumps(seal_recipe), timeout=660)
+            checked = decoded(MAC_COMMANDS, "seal", output, seal_recipe)
         finally:
             vm._shell("/bin/rm", "-f", remote, check=False)
         sandbox.down()
@@ -933,20 +940,19 @@ def seal_enrolled_image(sandbox, destination: Path, recipe: Recipe):
             ):
                 source = vm.instance / name
                 _regular_source(source)
-                vm.commands.run(["/bin/cp", "-c", str(source), str(base / name)], timeout=600)
+                copy_image_file(vm.commands, source, base / name)
                 (base / name).chmod(0o600)
             for name in ("user", "user.pub"):
                 source = vm.home / "_config" / name
                 _regular_source(source)
-                shutil.copyfile(source, keys / name)
-                (keys / name).chmod(0o600)
+                copy_private_file(source, keys / name)
             # Confirm Lima can recognize the result as a stopped base before making
             # it eligible for MacVM._image_base and normal runtime cloning.
             commands = Commands({**vm.commands.env, "LIMA_HOME": str(home)})
             listing = commands.run([vm.lima, "list", "--json", INSTANCE])
             rows = parse_lima_list(listing.stdout)
             if len(rows) != 1 or lima_status(rows[0]) != "stopped":
-                raise RuntimeError("Sealed base did not report stopped")
+                raise SandboxUnavailable("Sealed base did not report stopped")
             manifest = {
                 **image_identity(),
                 "name": INSTANCE,
@@ -970,13 +976,13 @@ def seal_enrolled_image(sandbox, destination: Path, recipe: Recipe):
                 },
             }
             save(destination / "image.json", manifest)
-            return manifest
         except BaseException:
             remove_directory(destination.parent, destination.name)
             raise
+        return manifest
 
 
 def _regular_source(path):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-        raise ValueError("Image source assets must be owner-controlled regular files")
+        raise RequestRefused("Image source assets must be owner-controlled regular files")

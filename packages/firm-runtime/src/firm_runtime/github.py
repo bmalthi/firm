@@ -1,84 +1,25 @@
 """GitHub App access for roles: the host keeps the App key, guests get one-hour tokens."""
 
-import html
-import http.client
 import json
 import logging
-import os
 import re
-import secrets
-import stat
-import sys
-import tempfile
 import threading
-import time
-import urllib.error
-import urllib.request
-import webbrowser
-from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlsplit
-
-import jwt
-from cryptography.exceptions import UnsupportedAlgorithm
-from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
-from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from . import analysis_history
-from .accounts import CREDENTIALS_DIR
-from .errors import FirmError
+from .addresses import require_address
+from .errors import AuthError, FirmError
+from .github_app import LOGIN, PERMISSIONS, WEB, GitHubUnavailable, _call, _mint, _revoke
+from .guest import github_credential
 from .prompt_resources import render
 from .requests import AskOwner, GrantNow, Unrecorded, record_github
 from .store import OWNER
 
 LOGGER = logging.getLogger(__name__)
-API = "https://api.github.com"
-WEB = "https://github.com"
 REFRESH_MARGIN = 600
-MAX_RESPONSE_BYTES = 1024 * 1024
-MAX_KEY_BYTES = 64 * 1024
-REGISTRATION_TIMEOUT = 600
-INSTALLATION_POLL = 2
-PERMISSIONS = {
-    access: {"contents": access, "pull_requests": access, "issues": access}
-    for access in ("read", "write")
-}
-LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 REPOSITORY = re.compile(r"[A-Za-z0-9._-]{1,100}")
 CREATED_NAME = re.compile(r"[a-z0-9._-]{1,100}")
 MAX_PURPOSE = 300
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS github_app (
-    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-    app_id INTEGER NOT NULL,
-    organization TEXT NOT NULL,
-    installation_id INTEGER NOT NULL,
-    bot_login TEXT NOT NULL,
-    bot_user_id INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS github_repositories (
-    repository TEXT PRIMARY KEY,
-    employee_id TEXT NOT NULL REFERENCES roles(employee_id),
-    purpose TEXT NOT NULL,
-    created_at REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS github_grants (
-    repository TEXT NOT NULL,
-    address TEXT NOT NULL,
-    access TEXT NOT NULL CHECK(access IN ('read','write')),
-    source TEXT NOT NULL CHECK(source IN ('created','requested','owner')),
-    created_at REAL NOT NULL,
-    PRIMARY KEY(repository,address)
-);
--- An owner's standing refusal. The address covers its subtree; '' is every role.
-CREATE TABLE IF NOT EXISTS github_revocations (
-    repository TEXT NOT NULL,
-    address TEXT NOT NULL,
-    revoked_at REAL NOT NULL,
-    PRIMARY KEY(repository,address)
-);
-"""
 
 
 class GitHubRefused(Exception):
@@ -87,14 +28,6 @@ class GitHubRefused(Exception):
     def __init__(self, code):
         super().__init__(code)
         self.code = code
-
-
-class GitHubUnavailable(Exception):
-    """GitHub or the App key could not be used; the message never carries a token."""
-
-    def __init__(self, message, status=None):
-        super().__init__(message)
-        self.status = status
 
 
 class _Fresh(Exception):
@@ -106,8 +39,6 @@ def validate_github(config):
     github = config.get("github")
     if github is None:
         return
-    from .lifecycle import _require_address
-
     if not isinstance(github, dict) or set(github) - {
         "organization",
         "auto_create",
@@ -137,7 +68,7 @@ def validate_github(config):
             raise FirmError(f"github grant repo must be {organization}/<repository>")
         if not isinstance(grant["address"], str):
             raise FirmError("github grant address must be a role address")
-        _require_address(grant["address"])
+        require_address(grant["address"])
         if grant["access"] not in PERMISSIONS:
             raise FirmError("github grant access must be read or write")
 
@@ -164,325 +95,14 @@ def grants_for(github, address, requested=()):
     return granted
 
 
-def app_files(organization):
-    """The host-wide App key and its ID and slug for one organization."""
-    base = CREDENTIALS_DIR.expanduser() / f"github-{organization.lower()}"
-    return base.with_suffix(".pem"), base.with_suffix(".json")
-
-
-def saved_app(organization):
-    key, description = app_files(organization)
-    if not key.is_file() or not description.is_file():
-        return None
-    try:
-        app = json.loads(description.read_text())
-        if type(app["app_id"]) is not int or not isinstance(app["slug"], str):
-            raise TypeError
-    except (OSError, ValueError, KeyError, TypeError):
-        raise FirmError(f"{description} is not a saved GitHub App; delete it and the key") from None
-    return {"app_id": app["app_id"], "slug": app["slug"]}
-
-
-def read_key(path):
-    """The App key must be an owner-only regular file."""
-    try:
-        descriptor = os.open(Path(path).expanduser(), os.O_RDONLY | os.O_NOFOLLOW)
-    except OSError:
-        raise GitHubUnavailable("GitHub App private key is not readable") from None
-    try:
-        details = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(details.st_mode)
-            or details.st_uid != os.getuid()
-            or details.st_mode & 0o077
-        ):
-            raise GitHubUnavailable("GitHub App private key must be a private file")
-        with os.fdopen(os.dup(descriptor), "rb") as handle:
-            return handle.read(MAX_KEY_BYTES + 1)
-    finally:
-        os.close(descriptor)
-
-
-def _write_private(path, raw):
-    """Atomically write mode 0600 in a 0700 directory."""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=".firm-key-", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(raw)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, path)
-    finally:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
-
-
-def save_app(organization, app_id, slug, pem):
-    """Save a registered App; the key file is written first, so the description marks it saved."""
-    raw = pem.encode() if isinstance(pem, str) else pem
-    try:
-        if len(raw) > MAX_KEY_BYTES or not isinstance(
-            load_pem_private_key(raw, password=None), RSAPrivateKey
-        ):
-            raise ValueError
-    except (ValueError, TypeError, UnsupportedAlgorithm):
-        raise FirmError("GitHub returned an App key that is not an RSA key in PEM format") from None
-    key, description = app_files(organization)
-    _write_private(key, raw)
-    _write_private(description, json.dumps({"app_id": app_id, "slug": slug}).encode())
-
-
-def _app_jwt(organization, now):
-    app = saved_app(organization)
-    if app is None:
-        raise GitHubUnavailable(f"no GitHub App is saved for {organization}")
-    # GitHub accepts at most ten minutes of lifetime; backdating absorbs clock drift.
-    payload = {"iat": int(now) - 60, "exp": int(now) + 540, "iss": str(app["app_id"])}
-    key = read_key(app_files(organization)[0])
-    try:
-        return jwt.encode(payload, key, algorithm="RS256")
-    except (ValueError, TypeError, jwt.PyJWTError, UnsupportedAlgorithm):
-        raise GitHubUnavailable("GitHub App private key is not a usable RSA key") from None
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def _call(method, path, bearer=None, body=None):
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "Content-Type": "application/json",
-        "User-Agent": "firm-runtime",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-    if bearer is not None:
-        headers["Authorization"] = f"Bearer {bearer}"
-    request = urllib.request.Request(
-        API + path,
-        data=None if body is None else json.dumps(body).encode(),
-        method=method,
-        headers=headers,
-    )
-    # Paths name only public identifiers once a manifest code is redacted.
-    shown = "/app-manifests/<code>/conversions" if path.startswith("/app-manifests/") else path
-    try:
-        with urllib.request.build_opener(_NoRedirect).open(request, timeout=15) as response:
-            raw = response.read(MAX_RESPONSE_BYTES + 1)
-        if len(raw) > MAX_RESPONSE_BYTES:
-            raise ValueError
-        return json.loads(raw) if raw else None
-    except urllib.error.HTTPError as exc:
-        raise GitHubUnavailable(
-            f"GitHub answered {method} {shown} with {exc.code}", exc.code
-        ) from None
-    except (OSError, ValueError, http.client.HTTPException):
-        raise GitHubUnavailable(f"GitHub {method} {shown} failed") from None
-
-
-def _mint(organization, installation_id, repositories, permissions, now):
-    body = {"permissions": permissions}
-    if repositories is not None:
-        body["repositories"] = [repo.split("/", 1)[1] for repo in repositories]
-    result = _call(
-        "POST",
-        f"/app/installations/{installation_id}/access_tokens",
-        _app_jwt(organization, now),
-        body,
-    )
-    try:
-        token = result["token"]
-        expires_at = datetime.fromisoformat(result["expires_at"]).timestamp()
-        if not isinstance(token, str) or not token:
-            raise ValueError
-    except (KeyError, TypeError, ValueError):
-        raise GitHubUnavailable("GitHub returned an unusable installation token") from None
-    return token, expires_at
-
-
-def _revoke(token):
-    try:
-        _call("DELETE", "/installation/token", token)
-    except GitHubUnavailable:
-        LOGGER.warning("Could not revoke a GitHub installation token; it expires within an hour")
-
-
-def manifest(organization, redirect_url):
-    return {
-        "name": f"{organization}-roles",
-        "url": f"{WEB}/{organization}",
-        "hook_attributes": {"url": f"{WEB}/{organization}", "active": False},
-        "redirect_url": redirect_url,
-        "public": False,
-        "default_events": [],
-        "default_permissions": {
-            "administration": "write",
-            "contents": "write",
-            "pull_requests": "write",
-            "issues": "write",
-            "metadata": "read",
-        },
-    }
-
-
-def ensure_app(config, interactive):
-    """Register the organization's App from a manifest when this host has none saved."""
-    settings = config.get("github")
-    organization = settings.get("organization") if isinstance(settings, dict) else None
-    if not isinstance(organization, str) or not LOGIN.fullmatch(organization):
-        return
-    if saved_app(organization) is not None:
-        return
-    if not interactive:
+def _require_name_and_purpose(firm_id, name, purpose):
+    if not isinstance(name, str) or not name or not CREATED_NAME.fullmatch(f"{firm_id}-{name}"):
         raise FirmError(
-            f"no GitHub App is saved for {organization}; run this command in a terminal to "
-            "register one"
+            "name must use lower-case letters, digits, '-', '_' and '.', and the "
+            f"repository name {firm_id}-<name> at most 100 characters"
         )
-    register(organization)
-
-
-def register(
-    organization, *, open_browser=webbrowser.open, clock=time.monotonic, sleep=time.sleep
-):
-    """GitHub's manifest flow: two owner clicks in the browser, nothing copied by hand."""
-    state = secrets.token_urlsafe(32)
-    received = {}
-    arrived = threading.Event()
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-        def _page(self, status, text):
-            raw = f"<!doctype html><meta charset=utf-8><title>Firm</title>{text}".encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def do_GET(self):
-            url = urlsplit(self.path)
-            if url.path == "/":
-                action = f"{WEB}/organizations/{organization}/settings/apps/new?state={state}"
-                body = html.escape(json.dumps(manifest(organization, callback)), quote=True)
-                return self._page(
-                    200,
-                    f'<body onload="document.forms[0].submit()"><form method="post" '
-                    f'action="{html.escape(action, quote=True)}">'
-                    f'<input type="hidden" name="manifest" value="{body}">'
-                    '<button type="submit">Register the GitHub App</button></form>',
-                )
-            query = parse_qs(url.query)
-            code = query.get("code", [""])[0]
-            if (
-                url.path != "/callback"
-                or not secrets.compare_digest(query.get("state", [""])[0], state)
-                or not re.fullmatch(r"[A-Za-z0-9]{1,100}", code)
-            ):
-                return self._page(400, "<p>This is not the GitHub App registration.</p>")
-            received.setdefault("code", code)
-            arrived.set()
-            self._page(200, "<p>GitHub App created. Return to the terminal.</p>")
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    callback = f"http://127.0.0.1:{server.server_address[1]}/callback"
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        print(
-            f"Registering a GitHub App for {organization}. In the browser, choose "
-            "Create GitHub App, then install it on the organization.",
-            file=sys.stderr,
-        )
-        open_browser(f"http://127.0.0.1:{server.server_address[1]}/")
-        if not arrived.wait(REGISTRATION_TIMEOUT):
-            raise FirmError("the GitHub App was not created within ten minutes")
-    finally:
-        server.shutdown()
-        server.server_close()
-    try:
-        created = _call("POST", f"/app-manifests/{received['code']}/conversions")
-        app_id, slug, pem = created["id"], created["slug"], created["pem"]
-        if type(app_id) is not int or not isinstance(slug, str) or not isinstance(pem, str):
-            raise TypeError
-    except GitHubUnavailable as exc:
-        raise FirmError(f"GitHub did not create the App: {exc}") from None
-    except (KeyError, TypeError):
-        raise FirmError("GitHub returned an unexpected App description") from None
-    save_app(organization, app_id, slug, pem)
-    install = f"{WEB}/apps/{slug}/installations/new"
-    print(f"Install the App on {organization}: {install}", file=sys.stderr)
-    open_browser(install)
-    deadline = clock() + REGISTRATION_TIMEOUT
-    while True:
-        try:
-            _call("GET", f"/orgs/{organization}/installation", _app_jwt(organization, time.time()))
-            return
-        except GitHubUnavailable:
-            if clock() >= deadline:
-                raise FirmError(
-                    f"the GitHub App is not installed on {organization}; install it at "
-                    f"{install} and run the command again"
-                ) from None
-            sleep(INSTALLATION_POLL)
-
-
-def connect(github, now=None):
-    """Resolve the App's installation and bot identity and prove every grant is reachable.
-
-    Runs when the owner initializes or configures a firm, so a missing installation or an
-    ungranted repository is reported then rather than to a role mid-run.
-    """
-    now = time.time() if now is None else now
-    organization = github["organization"]
-    app = saved_app(organization)
-    if app is None:
-        raise FirmError(
-            f"no GitHub App is saved for {organization}; run firm init or firm configure in "
-            "a terminal to register one"
-        )
-    try:
-        token = _app_jwt(organization, now)
-        try:
-            installation = _call("GET", f"/orgs/{organization}/installation", token)["id"]
-        except GitHubUnavailable:
-            raise FirmError(
-                f"the GitHub App is not installed on {organization}; install it at "
-                f"{WEB}/apps/{app['slug']}/installations/new"
-            ) from None
-        bot_login = f"{app['slug']}[bot]"
-        # A public endpoint; GitHub accepts an App JWT only under /app.
-        bot = _call("GET", f"/users/{quote(bot_login)}")
-        if type(installation) is not int or type(bot["id"]) is not int:
-            raise TypeError
-    except (KeyError, TypeError):
-        raise FirmError("GitHub returned an unexpected App description") from None
-    except GitHubUnavailable as exc:
-        raise FirmError(f"GitHub App is not usable: {exc}") from None
-    repositories = sorted({grant["repo"].casefold() for grant in github["grants"]})
-    if repositories:
-        widest = "write" if any(g["access"] == "write" for g in github["grants"]) else "read"
-        try:
-            probe, _ = _mint(organization, installation, repositories, PERMISSIONS[widest], now)
-        except GitHubUnavailable:
-            raise FirmError(
-                "the GitHub App installation cannot reach every granted repository with "
-                f"{widest} access; add them under the installation's repository access and "
-                "check the App's contents, pull request and issue permissions"
-            ) from None
-        _revoke(probe)
-    return {
-        "app_id": app["app_id"],
-        "organization": organization,
-        "installation_id": installation,
-        "bot_login": bot_login,
-        "bot_user_id": bot["id"],
-    }
+    if not isinstance(purpose, str) or not purpose.strip() or len(purpose) > MAX_PURPOSE:
+        raise FirmError(f"purpose must contain 1–{MAX_PURPOSE} characters")
 
 
 def record_app(db, app):
@@ -544,7 +164,7 @@ class GitHubAccess:
         self.tokens = {}
 
     def _state(self, db):
-        github = json.loads(self.store.firm(db)["config_json"]).get("github")
+        github = self.store.config(db).get("github")
         app = db.execute("SELECT * FROM github_app").fetchone()
         return (github, dict(app)) if github and app else (None, None)
 
@@ -555,8 +175,6 @@ class GitHubAccess:
             address = self.store.role(db, employee_id)["address"]
         if github is None:
             return None
-        from . import github_credential
-
         email = f"{app['bot_user_id']}+{app['bot_login']}@users.noreply.github.com"
         env = {"FIRM_GITHUB_URL": token_url}
         for kind in ("AUTHOR", "COMMITTER"):
@@ -648,6 +266,7 @@ class GitHubAccess:
         """
         employee_id, activation_id = actor["employee_id"], actor["activation_id"]
         payload = {"name": name, "purpose": purpose}
+        live = self.runtime.require_live_activation
         with self.requesting:
             try:
                 with self.store.transaction() as db:
@@ -657,18 +276,24 @@ class GitHubAccess:
             except _Fresh:
                 pass
             with self.store.read() as db:
+                live(db, activation_id, employee_id)
                 github, app = self._state(db)
                 firm_id = self.store.firm(db)["firm_id"]
+            # Checked before any refusal, which is recorded with the whole payload.
+            _require_name_and_purpose(firm_id, name, purpose)
             try:
                 if github is None:
                     raise GitHubRefused("github_not_configured")
-                repository = self._create(github, app, firm_id, name, purpose)
+                repository = self._create(
+                    github, app, firm_id, name, purpose, actor=(activation_id, employee_id)
+                )
             except (GitHubRefused, GitHubUnavailable) as exc:
                 code = exc.code if isinstance(exc, GitHubRefused) else "github_unavailable"
                 if code in {"github_auto_create_off", "github_limit_reached"}:
                     # The name was validated before the policy refused it.
                     wanted = f"{github['organization']}/{firm_id}-{name}".casefold()
                     with self.store.transaction() as db:
+                        live(db, activation_id, employee_id)
                         return self.store.request(
                             db, employee_id, request_id, "create_repository", payload,
                             lambda: self.runtime.requests.ask_owner(
@@ -680,30 +305,35 @@ class GitHubAccess:
                 if code == "github_unavailable":
                     return result
                 with self.store.transaction() as db:
+                    live(db, activation_id, employee_id)
                     return self.store.request(
                         db, employee_id, request_id, "create_repository", payload,
                         lambda: result,
                     )
             with self.store.transaction() as db:
-                return self.store.request(
-                    db, employee_id, request_id, "create_repository", payload,
-                    lambda: self._grant(db, actor, repository, purpose, created=True),
-                )
+                try:
+                    live(db, activation_id, employee_id)
+                except AuthError as exc:
+                    # GitHub made it already: keep it the firm's, but give no one access.
+                    self._record_created(db, repository, employee_id, activation_id, purpose)
+                    stale = exc
+                else:
+                    return self.store.request(
+                        db, employee_id, request_id, "create_repository", payload,
+                        lambda: self._grant(db, actor, repository, purpose, created=True),
+                    )
+            raise stale
 
-    def _create(self, github, app, firm_id, name, purpose):
+    def _create(self, github, app, firm_id, name, purpose, *, actor):
+        """Check policy, then make the repository while ``actor`` (activation, employee)
+        is still live."""
         full = f"{firm_id}-{name}"
-        if not isinstance(name, str) or not name or not CREATED_NAME.fullmatch(full):
-            raise FirmError(
-                "name must use lower-case letters, digits, '-', '_' and '.', and the "
-                f"repository name {firm_id}-<name> at most 100 characters"
-            )
-        if not isinstance(purpose, str) or not purpose.strip() or len(purpose) > MAX_PURPOSE:
-            raise FirmError(f"purpose must contain 1–{MAX_PURPOSE} characters")
         if not github["auto_create"]:
             raise GitHubRefused("github_auto_create_off")
         organization = github["organization"]
         repository = f"{organization}/{full}".casefold()
         with self.store.read() as db:
+            self.runtime.require_live_activation(db, *actor)
             if db.execute(
                 "SELECT 1 FROM github_repositories WHERE repository=?", (repository,)
             ).fetchone():
@@ -753,19 +383,24 @@ class GitHubAccess:
             _revoke(token)
         return repository
 
+    def _record_created(self, db, repository, employee_id, activation_id, purpose):
+        """Record a repository GitHub made as the firm's; any role may then ask for it."""
+        now = self.store.clock()
+        db.execute(
+            "INSERT INTO github_repositories VALUES(?,?,?,?)",
+            (repository, employee_id, purpose, now),
+        )
+        analysis_history.record(
+            db, now, "github.repository_created", employee_id, activation_id,
+            repository=repository,
+        )
+
     def _give(self, db, employee_id, activation_id, repository, source, purpose=None):
         """Write access for a role at its address; ``purpose`` records a repository just created."""
         now = self.store.clock()
         address = self.store.role(db, employee_id)["address"]
         if purpose is not None:
-            db.execute(
-                "INSERT INTO github_repositories VALUES(?,?,?,?)",
-                (repository, employee_id, purpose, now),
-            )
-            analysis_history.record(
-                db, now, "github.repository_created", employee_id, activation_id,
-                repository=repository,
-            )
+            self._record_created(db, repository, employee_id, activation_id, purpose)
         db.execute(
             "INSERT INTO github_grants VALUES(?,?,'write',?,?) "
             "ON CONFLICT(repository,address) DO UPDATE SET access='write'",
@@ -907,15 +542,7 @@ class GitHubAccess:
                 else:
                     # The role was retired meanwhile; the firm still made the repository, so
                     # it is recorded as the firm's and any role can ask for it.
-                    now = self.store.clock()
-                    db.execute(
-                        "INSERT INTO github_repositories VALUES(?,?,?,?)",
-                        (repository, row["employee_id"], purpose, now),
-                    )
-                    analysis_history.record(
-                        db, now, "github.repository_created", row["employee_id"], None,
-                        repository=repository,
-                    )
+                    self._record_created(db, repository, row["employee_id"], None, purpose)
             if status != "pending":
                 raise FirmError(
                     f"created {repository}, but request {row['request_id']} is already "
@@ -993,16 +620,24 @@ class GitHubAccess:
                     "ON CONFLICT(repository,address) DO UPDATE SET access='write',source='owner'",
                     (repository, scope, now),
                 )
-            # Every open request whose role now holds the access it asked for.
-            satisfied = [
-                row
-                for row in self._open(db, repository)
-                if db.execute(
+            # Every open request whose role now holds the access it asked for. A repository
+            # the firm created is any unrevoked role's on asking, but issue() reads only
+            # grants, so a role that never held one is given it here.
+            created = db.execute(
+                "SELECT 1 FROM github_repositories WHERE repository=?", (repository,)
+            ).fetchone()
+            satisfied = []
+            for row in self._open(db, repository):
+                if repository in revoked_for(db, row["address"]):
+                    continue
+                if not db.execute(
                     "SELECT 1 FROM github_grants WHERE repository=? AND address=?",
                     (repository, row["address"]),
-                ).fetchone()
-                and repository not in revoked_for(db, row["address"])
-            ]
+                ).fetchone():
+                    if not created:
+                        continue
+                    self._give(db, row["employee_id"], None, repository, "owner")
+                satisfied.append(row)
             answered = self.runtime.requests.answer(db, satisfied, "granted", decided_by="owner")
         return {
             "resource": repository,

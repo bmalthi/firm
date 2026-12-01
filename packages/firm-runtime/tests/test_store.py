@@ -1,3 +1,5 @@
+import asyncio
+import contextvars
 import sqlite3
 
 import pytest
@@ -64,6 +66,61 @@ def test_nested_mutations_and_reads_share_outer_write_ownership(tmp_path, rollba
     ]
     with store.read() as db:
         assert value(db) == (1 if rollback else 3)
+
+
+def test_failed_nested_scope_rolls_back_only_its_own_writes(tmp_path):
+    store = Store.scratch(tmp_path / "firm.sqlite3")
+    with store.transaction() as outer:
+        outer.execute("UPDATE employee_sequence SET next_number=2")
+        with pytest.raises(ValueError):
+            with store.transaction() as nested:
+                nested.execute("UPDATE employee_sequence SET next_number=3")
+                with store.transaction() as deeper:
+                    deeper.execute("UPDATE employee_sequence SET next_number=4")
+                raise ValueError("inner failure")
+        assert value(outer) == 2
+        with store.transaction() as later:
+            later.execute("UPDATE employee_sequence SET next_number=5")
+    with store.read() as db:
+        assert value(db) == 5
+
+
+def test_context_copies_never_observe_each_others_scopes(tmp_path):
+    # asyncio.to_thread and anyio workers run in a copy of the caller's context.
+    store = Store.scratch(tmp_path / "firm.sqlite3")
+    with store.transaction() as outer:
+        outer_frame = store._connection.get()
+        copied = contextvars.copy_context()
+        nested = store.transaction()
+        assert copied.run(nested.__enter__) is outer
+        assert copied.run(store._connection.get).depth == 1
+        assert store._connection.get() is outer_frame and outer_frame.depth == 0
+        copied.run(nested.__exit__, None, None, None)
+        assert copied.run(store._connection.get) is outer_frame
+
+    def worker():
+        return store._connection.get()
+
+    async def main():
+        with store.read():
+            frame = store._connection.get()
+            assert await asyncio.to_thread(worker) is frame
+
+    asyncio.run(main())
+    assert store._connection.get() is None
+
+
+def secrets(store):
+    with store.read() as db:
+        return dict(db.execute("SELECT name,value FROM runtime_secrets").fetchall())
+
+
+def test_file_server_identity_is_fresh_for_a_new_store_and_stable_on_reopen(tmp_path):
+    store = Store.scratch(tmp_path / "firm.sqlite3")
+    first = secrets(store)
+    assert set(first) == {"file_server_identity"}
+    assert len(bytes.fromhex(first["file_server_identity"])) == 32
+    assert secrets(Store.scratch(store.path)) == first
 
 
 def test_write_scope_reserves_writer_before_first_mutation(tmp_path):

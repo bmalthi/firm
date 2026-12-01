@@ -21,7 +21,11 @@ Each folder is mostly flat:
 - `run_summary.md` — the product, the run's progression, what worked, and what
   remains limited, with instructions for trying the result and a screenshot where applicable.
 - `mandate.md` — the original request or identified historical contract; later owner messages can refine it.
-- `sandbox.toml` — a template for starting a new firm with that mandate.
+- `sandbox.toml` — a template for starting a new firm with that mandate; set its
+  firm `id`, and for the iOS examples its `[mac] image` path, before initialization.
+- `firm.toml` (Flashcards only) — the staffing and profile settings of the historical
+  run. Its model ID predates the current defaults; see
+  [runtime configuration](../docs/runtime.md) for supported providers and model aliases.
 - `run_details.zip` (all except the iOS game studio) — the delivered app/project, full transcripts, tests, reports,
   screenshots, and original archive README with build/run pointers.
 - `README.md` and, for visual apps, `preview.png` — the entry point and summary illustration.
@@ -62,4 +66,4 @@ sessions. Browser apps run locally by opening their `index.html` after extractio
 iOS projects require macOS, Xcode, and an installed simulator runtime.
 
 To start a new firm, use a folder's `mandate.md` and `sandbox.toml` with the setup
-instructions in the [repository README](../README.md).
+instructions in the [installation guide](../docs/installation.md).

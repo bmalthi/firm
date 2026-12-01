@@ -5,6 +5,12 @@ import Security
 /// The exact signed code present at a launch executable, independent of its later path.
 /// A caller must separately bind the PID to the process it launched; this type only
 /// verifies the live process's code signature and never grants authority by pathname.
+///
+/// The hash is the static code's default architecture slice: the helper's own, arm64 on
+/// Apple silicon. A universal application run under Rosetta executes its x86_64 slice,
+/// whose CodeDirectory hash differs, so a relocated translated process never matches and
+/// loses tool access: this fails closed. It matters only to an application that both
+/// runs translated and relocates its code, as production Chrome does natively.
 struct ExecutableCode {
   private let requirement: SecRequirement
 

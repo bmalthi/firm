@@ -5,12 +5,11 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime import claude_provider, codex_provider
 from firm_runtime.providers import Providers
-from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher
-from firm_runtime.store import Store
 
 
 def allowance(provider, *, empty=False):
@@ -67,10 +66,8 @@ def completed(provider):
 def observation_system(request, tmp_path):
     provider = request.param
     now = [1000]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize(
-        "test",
-        "Work",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 1,
             "staffing": False,
@@ -80,11 +77,12 @@ def observation_system(request, tmp_path):
             },
             "accounts": {"a": {"provider": provider, "auth_file": "/unused", "max_active": 1}},
         },
+        mandate="Work", clock=lambda: now[0],
     )
     return runtime, now, provider
 
 
-@pytest.mark.parametrize("path", ["role", "summary", "staffing", "llm"])
+@pytest.mark.parametrize("path", ["role", "summary", "staffing"])
 def test_observations_keep_exact_window_shapes_and_empty_replacement(observation_system, path):
     runtime, now, provider = observation_system
     parser = claude_provider if provider == "claude" else codex_provider
@@ -98,30 +96,11 @@ def test_observations_keep_exact_window_shapes_and_empty_replacement(observation
         row = {"activation_id": invocation.activation_id, "session_id": invocation.session_id}
         def consume(logs):
             return dispatcher._observe_usage(row, logs)
-    elif path in ("summary", "staffing"):
+    else:
         runner = Providers(runtime).summary_runner(None, mcp_url="http://localhost:8421/mcp")
         request = SimpleNamespace(provider=provider, account_id="a", kind=path)
         def consume(logs):
             return runner.parse_output(request, logs, 0)
-    else:
-        runtime.start()
-        invocation = runtime.admit()
-        runtime.mark_started(invocation.activation_id)
-        counter = [0]
-
-        def consume(logs):
-            counter[0] += 1
-            tok = f"llm-sub-{counter[0]}"
-            with runtime.store.transaction() as db:
-                t = now[0]
-                db.execute(
-                    "INSERT INTO summary_runs(run_id,started_at,state,input_bytes,account_id,"
-                    "provider,model,deadline,token_hash,provider_started_at,kind,"
-                    "caller_activation_id) VALUES(?,?,'running',0,'a',?,'test',?,?,?,'llm',?)",
-                    (f"r-{counter[0]}", t, provider, t + 60,
-                     hashlib.sha256(tok.encode()).hexdigest(), t, invocation.activation_id),
-                )
-            return runtime.llm_service.finish(tok, exit_code=0, logs=logs)
     logs = allowance(provider) + b"\n" + completed(provider)
     consume(logs)
     expected = (
@@ -156,8 +135,22 @@ def test_observations_keep_exact_window_shapes_and_empty_replacement(observation
         assert db.execute("SELECT COUNT(*) FROM account_observations").fetchone()[0] == 0
 
 
+def refusal(provider, code):
+    """A failed turn carrying a far-future reset, as a guest could forge one."""
+    detail = {"code": code, "resets_at": 32503680000}
+    if provider == "claude":
+        events = [{"type": "result", "subtype": "error", "is_error": True, "error": detail,
+                   "session_id": "11111111-1111-4111-8111-111111111111"}]
+    else:
+        events = [{"type": "turn.failed", "error": detail}]
+    return "\n".join(json.dumps(event) for event in events).encode()
+
+
+@pytest.mark.parametrize("outcome", ["completed", "cancelled", "quota", "auth", "config"])
 @pytest.mark.parametrize("event", [False, True])
-def test_cancelled_llm_run_never_creates_subscription_evidence(observation_system, event):
+def test_guest_llm_finish_never_creates_shared_evidence(observation_system, event, outcome):
+    # The guest holds the run token and writes its own logs: /llm/finish settles only
+    # that run, never an allowance reading, account hold or owner notice.
     runtime, now, provider = observation_system
     runtime.start()
     invocation = runtime.admit()
@@ -167,12 +160,30 @@ def test_cancelled_llm_run_never_creates_subscription_evidence(observation_syste
         db.execute(
             "INSERT INTO summary_runs(run_id,started_at,state,input_bytes,account_id,provider,"
             "model,deadline,token_hash,provider_started_at,kind,caller_activation_id) "
-            "VALUES('r-cancel',?,'running',0,'a',?,'test',?,?,?,'llm',?)",
-            (t, provider, t + 60, hashlib.sha256(b"tok-cancel").hexdigest(), t,
+            "VALUES('r-guest',?,'running',0,'a',?,'test',?,?,?,'llm',?)",
+            (t, provider, t + 60, hashlib.sha256(b"tok-guest").hexdigest(), t,
              invocation.activation_id),
         )
-    logs = (allowance(provider) + b"\n" if event else b"") + completed(provider)
-    runtime.llm_service.finish("tok-cancel", exit_code=0, logs=logs, reason="cancelled")
+        messages = db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+    codes = {"quota": "usage_limit_reached", "auth": "authentication_failed",
+             "config": "invalid_model"}
+    terminal = refusal(provider, codes[outcome]) if outcome in codes else completed(provider)
+    logs = (allowance(provider) + b"\n" if event else b"") + terminal
+    result = runtime.llm_service.finish(
+        "tok-guest", exit_code=0 if outcome == "completed" else 1, logs=logs,
+        reason="cancelled" if outcome == "cancelled" else None,
+    )
+    expected = {
+        "completed": None,
+        "cancelled": "cancelled",
+        "config": "configuration",
+        "auth": "authentication",
+    }.get(outcome, "provider_failure")
+    assert result["reason"] == expected
     with runtime.store.read() as db:
         assert runtime.accounts.subscription_reading(db, "a") is None
         assert db.execute("SELECT COUNT(*) FROM execution_incidents").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == messages
+        assert db.execute(
+            "SELECT state FROM summary_runs WHERE run_id='r-guest'"
+        ).fetchone()[0] == ("summarized" if outcome == "completed" else "unavailable")

@@ -1,10 +1,8 @@
 
 import pytest
-from firm_sandbox import Config, Layout
-from firm_sandbox.file_server import FileServer, local_runner
+from runtime_test_support import make_runtime
 
 from firm_runtime.errors import FirmError
-from firm_runtime.runtime import Runtime
 from firm_runtime.store import Store
 from firm_runtime.workspaces import (
     ensure_runtime_role,
@@ -14,6 +12,10 @@ from firm_runtime.workspaces import (
     sandbox_role_id,
     workspace_path,
 )
+from firm_sandbox import Config, Layout
+from firm_sandbox.file_server import FileServer
+from firm_sandbox.firm_paths import config_file
+from tools.test_support.linux_stand_in import local_runner
 
 
 def file_server(root):
@@ -34,16 +36,15 @@ def work(files, employee_id):
 def firm(tmp_path):
     tmp_path.chmod(0o700)
     files = file_server(tmp_path)
-    runtime = Runtime(Store.scratch(tmp_path / ".state/runtime.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test",
-        "Build",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 8,
             "staffing": False,
             "founder_profile": "default",
             "profiles": {"default": {}},
         },
+        mandate="Build", store=Store.scratch(tmp_path / ".state/runtime.sqlite3"),
     )
     runtime.discovery.files = files
     provision_runtime_role(runtime.store, tmp_path, "founder", files=files)
@@ -185,29 +186,48 @@ def test_workspace_ownership_cannot_be_adopted_by_a_different_runtime_database(f
     employee = hire(runtime, "founder", "analyst")
     original = work(runtime.discovery.files, employee)
     (original / "retained.md").write_text("belongs to original firm")
-    other = Runtime(Store.scratch(tmp_path / "different/runtime.sqlite3"))
-    other.lifecycle.initialize(
-        "other",
-        "Other work",
+    other = make_runtime(
+        tmp_path,
         {
             "max_active": 1,
             "staffing": False,
             "founder_profile": "default",
             "profiles": {"default": {}},
         },
+        name="other", mandate="Other work",
+        store=Store.scratch(tmp_path / "different/runtime.sqlite3"),
     )
     with pytest.raises(FirmError, match="different runtime database"):
         provision_runtime_role(other.store, root, "founder", files=runtime.discovery.files)
     assert (original / "retained.md").read_text() == "belongs to original firm"
 
 
+def test_a_refused_lock_directory_fails_provisioning_as_a_firm_error(firm):
+    """The directory owner's refusal is one of the sandbox's named errors, so the runtime
+    reports it as it reports any other refused file server request."""
+    runtime, root = firm
+    (root / "locks").chmod(0o755)
+    try:
+        with pytest.raises(FirmError, match="workspace provisioning failed: Unsafe host"):
+            hire(runtime, "founder", "engineering")
+    finally:
+        (root / "locks").chmod(0o700)
+
+
 def test_sandbox_config_loads_the_bound_firm_or_refuses_as_a_firm_error(tmp_path):
     with pytest.raises(FirmError, match="unreadable sandbox configuration"):
         sandbox_config(tmp_path)
-    (tmp_path / "sandbox.toml").write_text('[firm]\nid = "demo"\n')
+    config_file(tmp_path).write_text('[firm]\nid = "demo"\n')
     assert sandbox_config(tmp_path).firm_id == "demo"
-    (tmp_path / "sandbox.toml").write_text("[firm]\ncpus = 0\n")
+    config_file(tmp_path).write_text("[firm]\ncpus = 0\n")
     with pytest.raises(FirmError, match="unreadable sandbox configuration"):
         sandbox_config(tmp_path)
     with pytest.raises(FirmError, match="absolute"):
         sandbox_config("relative/firm")
+    # A firm directory open to others is the directory's refusal, reported the same way.
+    tmp_path.chmod(0o755)
+    try:
+        with pytest.raises(FirmError, match="must be a real, private, owner-only directory"):
+            sandbox_config(tmp_path)
+    finally:
+        tmp_path.chmod(0o700)

@@ -5,31 +5,42 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import re
 import sqlite3
 from collections.abc import Callable
 from copy import deepcopy
 from typing import Any
 
 from firm_sandbox import Layout
+from firm_sandbox.firm_paths import firm_identifier
 
-from . import analysis_history, guidance
+from . import analysis_history, github, github_app, guidance
+from .accounts import validate_accounts
+from .addresses import require_address, require_slug
 from .appointments import Appointments, validate_periods
 from .discovery import identity
 from .errors import ConfigurationError, FirmError
+from .github import validate_github
 from .levels import founder_execution, hire_execution, validate_staffing, with_staffing_defaults
 from .levels import register as register_level
+from .notify import validate_owner
 from .prompt_resources import render
+from .reminders import cancel_for_role
 from .requests import withdraw_role
 from .store import CONTROL_PRIORITY, OPERATIONS, OWNER, Store, encoded
-from .workspaces import sandbox_role_id
+from .telemetry import validate_context_policy
+from .workspaces import grants_for, sandbox_role_id
 
 FOUNDER_ID = "founder"
 MAX_REASON_BYTES = 8 * 1024
-MAX_ROLE_DEPTH = 16
-MAX_ADDRESS_CHARS = 1024
-ROLE_SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-FIRM_ID = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*")
+MAX_MANDATE_BYTES = 128 * 1024
+
+
+def require_firm_id(firm_id) -> str:
+    """``firm_id`` if it is one under the sandbox's firm ID grammar, else a FirmError."""
+    try:
+        return firm_identifier(firm_id)
+    except ValueError:
+        raise FirmError(f"invalid firm_id: {firm_id!r}") from None
 
 
 class Lifecycle:
@@ -39,13 +50,10 @@ class Lifecycle:
         self,
         store: Store,
         messaging: Any,
-        *,
-        id_factory: Callable[[], str] | None = None,
     ) -> None:
         self.store = store
         self.appointments = Appointments(store, messaging)
         self.messaging = messaging
-        self._id_factory = id_factory
         self.provision_role: Callable[[str], None] | None = None
         # The execution host replaces this with its sandbox's per-role layout on entry;
         # offline previews use the same pure function.
@@ -55,8 +63,7 @@ class Lifecycle:
 
     def initialize(self, firm_id: str, mandate: str, config: dict) -> dict:
         """Create a stopped firm and its one founder birth opportunity."""
-        if not isinstance(firm_id, str) or len(firm_id) > 64 or FIRM_ID.fullmatch(firm_id) is None:
-            raise FirmError(f"invalid firm_id: {firm_id!r}")
+        require_firm_id(firm_id)
         _require_mandate(mandate)
         normalized_config = validate_config(config)
         config_json = encoded(normalized_config)
@@ -65,9 +72,7 @@ class Lifecycle:
             with self.store.read() as db:
                 initialized = db.execute("SELECT 1 FROM firm").fetchone() is not None
             if not initialized:
-                from . import github
-
-                app = github.connect(normalized_config["github"])
+                app = github_app.connect(normalized_config["github"])
 
         with self.store.transaction() as db:
             existing = db.execute("SELECT * FROM firm WHERE singleton=1").fetchone()
@@ -91,33 +96,13 @@ class Lifecycle:
                 (firm_id, config_json, mandate, now),
             )
             founder_profile, founder_effort = founder_execution(normalized_config)
-            db.execute(
-                """INSERT INTO roles(
-                       employee_id,address,manager_id,identity,public_profile,employment,
-                       execution_profile,effort,recovery_episode,created_at
-                   ) VALUES(?,?,?,?,?,'active',?,?,?,?)""",
-                (
-                    FOUNDER_ID,
-                    "founder",
-                    OWNER,
-                    "founder",
-                    "",
-                    founder_profile,
-                    founder_effort,
-                    f"{FOUNDER_ID}:1",
-                    now,
-                ),
+            _insert_role(
+                db, FOUNDER_ID, "founder", OWNER, "founder", founder_profile, founder_effort, now
             )
-            db.execute(
-                "INSERT INTO mandates(employee_id,revision,author_id,body,reason,created_at) "
-                "VALUES(?,0,?,?,?,?)",
-                (FOUNDER_ID, OWNER, mandate, "Initial owner mandate", now),
-            )
+            _insert_first_mandate(db, FOUNDER_ID, OWNER, mandate, "Initial owner mandate", now)
             if normalized_config.get("staffing"):
                 guidance.register(db, FOUNDER_ID)
             if app is not None:
-                from . import github
-
                 github.record_app(db, app)
             self.store.request_execution(
                 db,
@@ -147,7 +132,7 @@ class Lifecycle:
         """Durably hire one direct report and queue its first work period."""
         if temporary_periods is not None:
             validate_periods(temporary_periods)
-        _require_slug(slug, "role slug")
+        require_slug(slug, "role slug")
         if slug == "work":
             raise FirmError("role slug is reserved for workspace structure")
         _require_mandate(mandate)
@@ -166,9 +151,9 @@ class Lifecycle:
             if actor_id in {OWNER, OPERATIONS}:
                 raise FirmError("only an active employee may hire a direct report")
             actor = self.store.require_actor(db, actor_id)
-            config = json.loads(self.store.firm(db)["config_json"])
+            config = self.store.config(db)
             address = f"{actor['address']}/{slug}"
-            _require_address(address)
+            require_address(address)
 
             def create() -> dict:
                 if execution_profile is None:
@@ -183,36 +168,16 @@ class Lifecycle:
                 ).fetchone()
                 if occupied is not None:
                     raise FirmError("role address is already in use")
-                employee_id = (
-                    self._id_factory() if self._id_factory else self.store.allocate_employee_id(db)
-                )
-                if not isinstance(employee_id, str) or not employee_id:
-                    raise RuntimeError("employee ID factory returned an invalid ID")
+                employee_id = self.store.allocate_employee_id(db)
                 now = self.store.clock()
                 try:
-                    db.execute(
-                        """INSERT INTO roles(
-                               employee_id,address,manager_id,identity,public_profile,employment,
-                               execution_profile,effort,recovery_episode,created_at
-                           ) VALUES(?,?,?,?,?,'active',?,?,?,?)""",
-                        (
-                            employee_id,
-                            address,
-                            actor_id,
-                            address,
-                            "",
-                            selected_profile,
-                            effort,
-                            f"{employee_id}:1",
-                            now,
-                        ),
+                    _insert_role(
+                        db, employee_id, address, actor_id, address, selected_profile, effort, now
                     )
                 except sqlite3.IntegrityError as exc:
                     raise FirmError("employee identity or role address is already in use") from exc
-                db.execute(
-                    "INSERT INTO mandates(employee_id,revision,author_id,body,reason,created_at) "
-                    "VALUES(?,0,?,?,?,?)",
-                    (employee_id, actor_id, mandate, "Initial delegated mandate", now),
+                _insert_first_mandate(
+                    db, employee_id, actor_id, mandate, "Initial delegated mandate", now
                 )
                 if config.get("staffing"):
                     guidance.register(db, employee_id)
@@ -234,56 +199,66 @@ class Lifecycle:
                     # The chooser decides the level before the first work period.
                     register_level(db, employee_id, now)
                 role = self.store.role(db, employee_id)
-                from .workspaces import grants_for
-
                 analysis_history.role_changed(db, now, None, employee_id)
-
-                access = grants_for(
-                    self.store, employee_id, self.layout_for(employee_id)
-                ).references
-                return {
-                    **self._role_view(db, role, include_execution=True, include_public_text=False),
-                    "status": "pending",
-                    "appointment": self.appointments.terms(db, employee_id),
-                    "access_on_activation": access,
-                    "related_actions": ["send", "revise_mandate", "fire"]
-                    + (["renew_temporary", "promote"] if temporary_periods is not None else []),
-                }
+                return self._hire_result(db, role, temporary_periods)
 
             return self.store.request(db, actor_id, request_id, "hire", payload, create)
+
+    def _hire_result(self, db: sqlite3.Connection, role: dict, temporary_periods) -> dict:
+        """The new hire's view, appointment terms and the access its first period gets."""
+        employee_id = role["employee_id"]
+        access = grants_for(
+            self.store, employee_id, self.layout_for(employee_id)
+        ).references
+        return {
+            **self._role_view(db, role, include_execution=True, include_public_text=False),
+            "status": "pending",
+            "appointment": self.appointments.terms(db, employee_id),
+            "access_on_activation": access,
+            "related_actions": ["send", "revise_mandate", "fire"]
+            + (["renew_temporary", "promote"] if temporary_periods is not None else []),
+        }
 
     def revise_mandate(
         self,
         actor_id: str,
-        employee_id: str,
+        employee_id: str | None,
         expected_revision: int,
         mandate: str,
         *,
+        address: str | None = None,
         reason: str = "",
         request_id: str,
     ) -> dict:
         """Append an authorized mandate revision with optimistic concurrency."""
+        if (address is None) == (employee_id is None):
+            raise FirmError("supply exactly one of address or employee_id")
         _require_revision(expected_revision)
         _require_mandate(mandate)
         _require_reason(reason, required=False)
         payload = {
-            "employee_id": employee_id,
+            **({"role": address} if address is not None else {"employee_id": employee_id}),
             "expected_revision": expected_revision,
             "mandate": mandate,
             "reason": reason,
         }
         with self.store.transaction() as db:
             self.store.require_actor(db, actor_id)
-            target = self.store.role(db, employee_id)
-            if target["employment"] == "retired":
-                raise FirmError("cannot revise a retired employee's mandate")
-            owner_revision = actor_id == OWNER and employee_id == FOUNDER_ID
-            manager_revision = target["manager_id"] == actor_id and actor_id != OWNER
-            if not owner_revision and not manager_revision:
-                raise FirmError("only the direct manager may revise this mandate")
 
             def revise() -> dict:
-                current = _mandate(db, employee_id)
+                target = (
+                    self.store.current_role(db, address)
+                    if address is not None
+                    else self.store.role(db, employee_id)
+                )
+                target_id = target["employee_id"]
+                if target["employment"] == "retired":
+                    raise FirmError("cannot revise a retired employee's mandate")
+                owner_revision = actor_id == OWNER and target_id == FOUNDER_ID
+                manager_revision = target["manager_id"] == actor_id and actor_id != OWNER
+                if not owner_revision and not manager_revision:
+                    raise FirmError("only the direct manager may revise this mandate")
+                current = _mandate(db, target_id)
                 if current["revision"] != expected_revision:
                     raise FirmError(
                         "mandate revision conflict: "
@@ -293,11 +268,11 @@ class Lifecycle:
                 db.execute(
                     "INSERT INTO mandates(employee_id,revision,author_id,body,reason,created_at) "
                     "VALUES(?,?,?,?,?,?)",
-                    (employee_id, revision, actor_id, mandate, reason, self.store.clock()),
+                    (target_id, revision, actor_id, mandate, reason, self.store.clock()),
                 )
-                if json.loads(self.store.firm(db)["config_json"]).get("staffing"):
-                    guidance.request_reassessment(db, employee_id, revision)
-                role = self.store.role(db, employee_id)
+                if self.store.config(db).get("staffing"):
+                    guidance.request_reassessment(db, target_id, revision)
+                role = self.store.role(db, target_id)
                 result = {
                     **self._role_view(db, role, include_public_text=False),
                     "status": "updated",
@@ -308,7 +283,7 @@ class Lifecycle:
                     )
                     self.messaging.notice(
                         db,
-                        [employee_id],
+                        [target_id],
                         render(
                             "notices",
                             "owner_mandate_revision_body",
@@ -334,23 +309,38 @@ class Lifecycle:
     def fire(
         self,
         actor_id: str,
-        employee_id: str,
+        employee_id: str | None = None,
         *,
+        address: str | None = None,
         reason: str,
         request_id: str,
     ) -> dict:
-        """Retire one direct report while preserving its execution and drive workspace."""
+        """Retire one direct report while preserving its execution and drive workspace.
+
+        Retirement stops new admissions and stops a work period already running, as the
+        owner's stop-role does; pending reminders and requests end now.
+        """
+        if (address is None) == (employee_id is None):
+            raise FirmError("supply exactly one of address or employee_id")
         _require_reason(reason, required=True)
-        payload = {"employee_id": employee_id, "reason": reason}
+        payload = {
+            **({"role": address} if address is not None else {"employee_id": employee_id}),
+            "reason": reason,
+        }
         with self.store.transaction() as db:
             self.store.require_actor(db, actor_id)
-            target = self.store.role(db, employee_id)
-            if employee_id == FOUNDER_ID:
-                raise FirmError("the founder cannot be fired")
-            if target["manager_id"] != actor_id:
-                raise FirmError("only the direct manager may fire this employee")
 
             def retire() -> dict:
+                target = (
+                    self.store.current_role(db, address)
+                    if address is not None
+                    else self.store.role(db, employee_id)
+                )
+                target_id = target["employee_id"]
+                if target_id == FOUNDER_ID:
+                    raise FirmError("the founder cannot be fired")
+                if target["manager_id"] != actor_id:
+                    raise FirmError("only the direct manager may fire this employee")
                 if target["employment"] != "retired":
                     descendant = db.execute(
                         """WITH RECURSIVE descendants(employee_id,employment) AS (
@@ -361,20 +351,37 @@ class Lifecycle:
                            )
                            SELECT employee_id FROM descendants
                            WHERE employment!='retired' LIMIT 1""",
-                        (employee_id,),
+                        (target_id,),
                     ).fetchone()
                     if descendant is not None:
                         raise FirmError("cannot fire an employee with live descendants")
                     db.execute(
                         "UPDATE roles SET employment='retired',hold_reason=NULL,retry_at=NULL "
                         "WHERE employee_id=?",
-                        (employee_id,),
+                        (target_id,),
                     )
-                    db.execute("DELETE FROM execution_requests WHERE employee_id=?", (employee_id,))
-                    self.messaging.retire(db, employee_id)
-                    withdraw_role(db, self.store.clock(), employee_id)
-                    analysis_history.role_changed(db, self.store.clock(), target, employee_id)
-                role = self.store.role(db, employee_id)
+                    # A retired role has no Firm tools or credential refresh, so its open
+                    # run is stopped the way stop-role stops one; the dispatcher ends it.
+                    for (activation_id,) in db.execute(
+                        "SELECT activation_id FROM activations WHERE employee_id=? "
+                        "AND state IN ('admitted','running')",
+                        (target_id,),
+                    ).fetchall():
+                        db.execute(
+                            "UPDATE activations SET token_hash=NULL WHERE activation_id=?",
+                            (activation_id,),
+                        )
+                        db.execute(
+                            "UPDATE sandbox_runs SET stop_cause='owner_stop' "
+                            "WHERE activation_id=? AND stop_cause IS NULL",
+                            (activation_id,),
+                        )
+                    db.execute("DELETE FROM execution_requests WHERE employee_id=?", (target_id,))
+                    cancel_for_role(db, target_id, self.store.clock())
+                    self.messaging.retire(db, target_id)
+                    withdraw_role(db, self.store.clock(), target_id)
+                    analysis_history.role_changed(db, self.store.clock(), target, target_id)
+                role = self.store.role(db, target_id)
                 return {
                     "employee_id": role["employee_id"],
                     "address": role["address"],
@@ -461,8 +468,6 @@ def validate_config(config: dict) -> dict:
         )
     ):
         raise FirmError("config.retry_delays must contain exactly three positive finite delays")
-    from .telemetry import validate_context_policy
-
     for name, profile in profiles.items():
         if not isinstance(profile, dict):
             raise FirmError(f"invalid execution profile {name}")
@@ -470,10 +475,6 @@ def validate_config(config: dict) -> dict:
         if provider is not None and not isinstance(provider, str):
             raise FirmError(f"invalid execution profile provider for {name}")
         validate_context_policy(profile, name)
-    from .accounts import validate_accounts
-    from .github import validate_github
-    from .notify import validate_owner
-
     validate_accounts(config)
     validate_github(config)
     validate_owner(config)
@@ -492,6 +493,47 @@ def _firm_view(firm: dict) -> dict:
     }
 
 
+def _insert_role(
+    db: sqlite3.Connection,
+    employee_id: str,
+    address: str,
+    manager_id: str,
+    role_identity: str,
+    profile: str,
+    effort: str | None,
+    now: float,
+) -> None:
+    """Insert an active role with no public profile, in its first recovery episode."""
+    db.execute(
+        """INSERT INTO roles(
+               employee_id,address,manager_id,identity,public_profile,employment,
+               execution_profile,effort,recovery_episode,created_at
+           ) VALUES(?,?,?,?,?,'active',?,?,?,?)""",
+        (
+            employee_id,
+            address,
+            manager_id,
+            role_identity,
+            "",
+            profile,
+            effort,
+            f"{employee_id}:1",
+            now,
+        ),
+    )
+
+
+def _insert_first_mandate(
+    db: sqlite3.Connection, employee_id: str, author_id: str, body: str, reason: str, now: float
+) -> None:
+    """Insert a role's revision-0 mandate."""
+    db.execute(
+        "INSERT INTO mandates(employee_id,revision,author_id,body,reason,created_at) "
+        "VALUES(?,0,?,?,?,?)",
+        (employee_id, author_id, body, reason, now),
+    )
+
+
 def _mandate(db: sqlite3.Connection, employee_id: str) -> dict:
     row = db.execute(
         "SELECT revision,author_id,body,reason FROM mandates "
@@ -503,24 +545,11 @@ def _mandate(db: sqlite3.Connection, employee_id: str) -> dict:
     return dict(row)
 
 
-def _require_slug(value: str, label: str) -> None:
-    if not isinstance(value, str) or ROLE_SLUG.fullmatch(value) is None:
-        raise FirmError(f"invalid {label}: {value!r}")
-
-
-def _require_address(address: str) -> None:
-    parts = address.split("/")
-    if (
-        len(address) > MAX_ADDRESS_CHARS
-        or len(parts) > MAX_ROLE_DEPTH
-        or any(ROLE_SLUG.fullmatch(part) is None for part in parts)
-    ):
-        raise FirmError(f"invalid role address: {address!r}")
-
-
 def _require_mandate(mandate: str) -> None:
     if not isinstance(mandate, str) or not mandate.strip():
         raise FirmError("mandate must be a non-empty string")
+    if len(mandate.encode()) > MAX_MANDATE_BYTES:
+        raise FirmError(f"mandate must be at most {MAX_MANDATE_BYTES // 1024} KiB")
 
 
 def _require_revision(revision: int) -> None:

@@ -1,10 +1,6 @@
 import Darwin
 import Foundation
 
-enum HelperError: Error {
-  case invalid(String), unavailable(String), operation(String)
-}
-
 func expectFailure(_ action: () throws -> Void) {
   do { try action(); fatalError("expected refusal") } catch {}
 }
@@ -27,6 +23,25 @@ func rawSocket(_ path: String, listening: Bool) -> Int32 {
   }
   precondition(result == 0)
   if listening { precondition(listen(fd, 2) == 0) }
+  return fd
+}
+
+/// A nonblocking connection to `path`, or -1 when the listener refuses it.
+func connectClient(_ path: String) -> Int32 {
+  let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+  precondition(fd >= 0 && fcntl(fd, F_SETFL, O_NONBLOCK) == 0)
+  var address = sockaddr_un()
+  address.sun_family = sa_family_t(AF_UNIX)
+  withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: Array(path.utf8) + [0]) }
+  let result = withUnsafePointer(to: &address) {
+    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+      connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+    }
+  }
+  guard result == 0 else {
+    close(fd)
+    return -1
+  }
   return fd
 }
 
@@ -57,6 +72,28 @@ func rawSocket(_ path: String, listening: Bool) -> Int32 {
     // POSIX APIs truncate at NUL; reject before creating or unlinking the prefix.
     expectFailure { _ = try UnixSocketListener(path: path + "\0ignored", station: getuid()) }
     expectFailure { _ = try UnixSocketListener(path: root + "\0ignored/socket", station: getuid()) }
+    precondition(pathIdentity(path) == nil)
+
+    // Only a plainly written path names the parent the helper opens and the name it binds.
+    let rootName = URL(fileURLWithPath: root).lastPathComponent
+    for unplain in [
+      root + "//station.sock", root + "/./station.sock",
+      root + "/../" + rootName + "/station.sock", path + "/", "relative/station.sock", "/",
+    ] {
+      expectFailure { _ = try UnixSocketListener(path: unplain, station: getuid()) }
+    }
+    precondition(pathIdentity(path) == nil)
+
+    // A system link above the parent, as /tmp is for /private/tmp and /var for
+    // /private/var, is still accepted. Pending connections queue while one is served.
+    var throughLink: UnixSocketListener? = try UnixSocketListener(
+      path: "/tmp/" + rootName + "/station.sock", station: getuid())
+    precondition(pathIdentity(path) != nil)
+    let waiting = (0..<10).map { _ in connectClient(path) }
+    precondition(waiting.allSatisfy { $0 >= 0 }, "the listen backlog refused waiting clients")
+    for client in waiting { close(client) }
+    withExtendedLifetime(throughLink) {}
+    throughLink = nil
     precondition(pathIdentity(path) == nil)
 
     // A live socket owned by a process outside our lock must also survive.

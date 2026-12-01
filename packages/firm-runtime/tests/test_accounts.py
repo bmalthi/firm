@@ -4,12 +4,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime import accounts, owner
-from firm_runtime.errors import FirmError
+from firm_runtime.errors import AuthError, FirmError, InvalidLlmTokenError
 from firm_runtime.prompt_resources import render
-from firm_runtime.runtime import Runtime
-from firm_runtime.store import ORDINARY_PRIORITY, OWNER, Store
+from firm_runtime.store import ORDINARY_PRIORITY, OWNER
 
 
 def configuration():
@@ -43,9 +43,7 @@ def configuration():
 @pytest.fixture
 def system(tmp_path):
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize("test", "Build useful things.", configuration())
-    runtime.start()
+    runtime = make_runtime(tmp_path, configuration(), clock=lambda: now[0], start=True)
     return runtime, now
 
 
@@ -133,9 +131,8 @@ def test_hold_stores_code_and_status_carries_recovery(system, code, repair):
     assert row["login_command"] == "firm login a --provider codex --auth-file /missing/a"
 
 
-def test_login_command_omits_auth_file_for_the_default_path(system, monkeypatch):
+def test_login_command_omits_auth_file_for_the_default_path(system):
     runtime, _ = system
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", Path("~/creds"))
     config = configuration()
     del config["accounts"]["c"]["auth_file"]
     runtime.owner.configure(OWNER, config)
@@ -327,10 +324,7 @@ def test_a_pinned_role_is_load_the_choosers_balance_around_and_nothing_more(tmp_
     sessions leave no trace, so a founder that has cycled many times does not push
     later choosers anywhere."""
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize(
-        "test", "Build useful things.", pinned_and_choosing_configuration()
-    )
+    runtime = make_runtime(tmp_path, pinned_and_choosing_configuration(), clock=lambda: now[0])
     runtime.start()
     for index in range(3):
         founder = start(runtime)
@@ -352,10 +346,7 @@ def test_a_pinned_role_is_load_the_choosers_balance_around_and_nothing_more(tmp_
 
 def test_low_quota_ranks_last_but_a_sole_option_runs_to_empty(tmp_path):
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize(
-        "test", "Build useful things.", pinned_and_choosing_configuration()
-    )
+    runtime = make_runtime(tmp_path, pinned_and_choosing_configuration(), clock=lambda: now[0])
     runtime.start()
     observe(runtime, now, "a", 0.01)
     founder = start(runtime)
@@ -412,7 +403,7 @@ def test_stale_subscription_threshold_does_not_create_a_hold(system):
                 now[0] - accounts.SUBSCRIPTION_READING_FRESH_SECONDS - 1,
             ),
         )
-        account = runtime.accounts.config(db)["accounts"]["a"]
+        account = runtime.store.config(db)["accounts"]["a"]
         assert runtime.accounts._refresh_quota_threshold(db, "a", account) is None
     assert runtime.accounts.status()["incidents"] == []
 
@@ -435,7 +426,7 @@ def test_subscription_admission_freshness_boundary_and_codex_account_hold(system
             "INSERT INTO subscription_readings VALUES(?,?,?)",
             ("a", json.dumps([window]), now[0] - age),
         )
-        account = runtime.accounts.config(db)["accounts"]["a"]
+        account = runtime.store.config(db)["accounts"]["a"]
         incident = runtime.accounts._refresh_quota_threshold(db, "a", account)
         assert bool(incident) is held
         if held:
@@ -462,6 +453,25 @@ def test_empty_subscription_clears_reading_and_preserves_existing_timed_hold(sys
         assert incident["kind"] == "quota" and incident["until_at"] == 1200
     now[0] = 1200
     assert runtime.accounts.status()["incidents"] == []
+
+
+def test_far_future_subscription_reset_is_capped_like_retry_after(system):
+    runtime, now = system
+    config = configuration()
+    config["accounts"]["a"]["stop_admitting_at"] = 0.8
+    runtime.owner.configure(OWNER, config)
+    window = {"window": "five_hour", "used_percent": 99, "resets_at": 253402300799.0}
+    with runtime.store.transaction() as db:
+        db.execute(
+            "INSERT INTO subscription_readings VALUES(?,?,?)",
+            ("a", json.dumps([window]), now[0]),
+        )
+        account = runtime.store.config(db)["accounts"]["a"]
+        cap = now[0] + accounts.MAX_RETRY_AFTER_SECONDS
+        assert runtime.accounts._crossed_threshold_reset(db, "a", account) == cap
+        runtime.accounts._refresh_quota_threshold(db, "a", account)
+        incident = runtime.accounts._incident(db, "account", "a")
+        assert incident["kind"] == "quota" and incident["until_at"] == cap
 
 
 def test_new_crossed_window_extends_a_timed_quota_hold(system):
@@ -534,8 +544,7 @@ def one_provider_configuration(a_slots):
 
 def test_retained_conversations_outlive_a_lowered_limit_and_fresh_work_goes_elsewhere(tmp_path):
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize("test", "Build useful things.", one_provider_configuration(1))
+    runtime = make_runtime(tmp_path, one_provider_configuration(1), clock=lambda: now[0])
     runtime.start()
     founder = start(runtime)
     assert binding(runtime, founder)["account_id"] == "a"
@@ -615,6 +624,27 @@ def test_retained_quota_wait_deduplicates_notices_and_expires(system):
     assert second.session_id == first.session_id
     assert role(runtime)["attempt_count"] == 1
     assert runtime.accounts.status()["incidents"] == []
+
+
+@pytest.mark.parametrize("wait", ["retry_after_zero", "past_reset"])
+def test_a_quota_wait_already_over_opens_one_owner_cleared_hold(system, wait):
+    runtime, now = system
+    first = start(runtime)
+    # The dispatcher turns retry_after:0 into "now" and passes resets_at:5 through.
+    retry_after = now[0] if wait == "retry_after_zero" else 5
+    runtime.finish(first.activation_id, "failed", category="quota", retry_after=retry_after)
+    with runtime.store.read() as db:
+        messages = db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+    for _ in range(3):
+        assert runtime.admit() is None
+        now[0] += 20
+    with runtime.store.read() as db:
+        incidents = [
+            (row["scope"], row["dependency"], row["kind"], row["until_at"], row["resolved_at"])
+            for row in db.execute("SELECT * FROM execution_incidents")
+        ]
+        assert db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == messages
+    assert incidents == [("account", "a", "quota", None, None)]
 
 
 @pytest.mark.parametrize("category,scope", [("auth", "account"), ("config", "profile")])
@@ -704,10 +734,7 @@ def two_profiles_one_account_configuration():
 
 def test_model_quota_refusal_pauses_only_the_profile_and_spends_no_attempt(tmp_path):
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize(
-        "test", "Build useful things.", two_profiles_one_account_configuration()
-    )
+    runtime = make_runtime(tmp_path, two_profiles_one_account_configuration(), clock=lambda: now[0])
     runtime.start()
     founder = start(runtime)
     assert binding(runtime, founder)["profile"] == "first"
@@ -748,9 +775,8 @@ def agy_two_profiles(model, effort):
 
 def model_quota_system(tmp_path, effort=None, config=None):
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize(
-        "test", "Build useful things.", config or two_profiles_one_account_configuration()
+    runtime = make_runtime(
+        tmp_path, config or two_profiles_one_account_configuration(), clock=lambda: now[0],
     )
     runtime.start()
     if effort:
@@ -946,6 +972,116 @@ def test_immediate_retry_does_not_clear_dependency_holds(system, kind):
     assert incident in {item["incident_id"] for item in runtime.accounts.status()["incidents"]}
 
 
+def test_invalid_llm_token_error_is_an_auth_error():
+    assert issubclass(AuthError, FirmError)
+    assert issubclass(InvalidLlmTokenError, AuthError)
+    assert issubclass(InvalidLlmTokenError, FirmError)
+
+
+BLOCKING_TABLES = (
+    "execution_incidents",
+    "incident_roles",
+    "role_dependencies",
+    "execution_bindings",
+    "messages",
+)
+
+
+def blocking_rows(runtime):
+    with runtime.store.read() as db:
+        return {
+            table: [tuple(row) for row in db.execute(f"SELECT * FROM {table}")]
+            for table in BLOCKING_TABLES
+        }
+
+
+def role_blocked(runtime, employee="founder"):
+    """Ask inside a read snapshot, which refuses any write."""
+    with runtime.store.read() as db:
+        return runtime.accounts.is_role_blocked(db, runtime.store.role(db, employee))
+
+
+def select_blocks(runtime, employee="founder"):
+    with runtime.store.transaction() as db:
+        return runtime.accounts.select(db, runtime.store.role(db, employee)) is None
+
+
+def test_is_role_blocked_reads_fresh_routes_without_writing(system):
+    runtime, now = system
+    assert role_blocked(runtime) is False
+    runtime.accounts.pause(OWNER, "account", "a", "quota", now[0] + 10)
+    runtime.accounts.pause(OWNER, "account", "b", "auth")
+    assert role_blocked(runtime) is False  # the alternate profile still has a route
+    runtime.accounts.pause(OWNER, "profile", "alternate", "outage", now[0] + 10)
+    before = blocking_rows(runtime)
+    assert role_blocked(runtime) is True
+    assert blocking_rows(runtime) == before
+    assert select_blocks(runtime) is True
+    now[0] += 10
+    before = blocking_rows(runtime)
+    # Expired holds no longer block, yet only admission records their expiry.
+    assert role_blocked(runtime) is False
+    assert blocking_rows(runtime) == before
+    assert select_blocks(runtime) is False
+
+
+def test_is_role_blocked_matches_select_for_retained_and_removed_accounts(system):
+    runtime, _ = system
+    invocation = start(runtime)
+    runtime.finish(invocation.activation_id)
+    incident = runtime.accounts.pause(OWNER, "account", "a", "outage")["incident_id"]
+    before = blocking_rows(runtime)
+    # The retained conversation waits on its own account though "b" is free.
+    assert role_blocked(runtime) is True
+    assert blocking_rows(runtime) == before
+    assert select_blocks(runtime) is True
+    runtime.accounts.clear(OWNER, incident)
+    assert role_blocked(runtime) is False
+    config = configuration()
+    del config["accounts"]["a"]
+    config["profiles"]["primary"]["accounts"] = ["b"]
+    runtime.owner.configure(OWNER, config)
+    before = blocking_rows(runtime)
+    assert role_blocked(runtime) is True
+    assert blocking_rows(runtime) == before  # admission would open and pin a config hold
+    assert select_blocks(runtime) is True
+    assert [(i["dependency"], i["kind"]) for i in runtime.accounts.status()["incidents"]] == [
+        ("a", "config")
+    ]
+    assert role_blocked(runtime) is True  # the pinned hold blocks by itself
+
+
+def test_is_role_blocked_counts_a_crossed_threshold_before_its_hold_exists(system):
+    runtime, now = system
+    runtime.accounts.record_subscription(
+        "c", [{"window": "five_hour", "used_percent": 90, "resets_at": now[0] + 100}]
+    )
+    config = configuration()
+    for account in config["accounts"].values():
+        account["stop_admitting_at"] = 0.8
+    runtime.owner.configure(OWNER, config)
+    runtime.accounts.pause(OWNER, "account", "a", "auth")
+    runtime.accounts.pause(OWNER, "account", "b", "auth")
+    before = blocking_rows(runtime)
+    assert role_blocked(runtime) is True
+    assert blocking_rows(runtime) == before
+    assert select_blocks(runtime) is True
+    assert {i["dependency"]: i["kind"] for i in runtime.accounts.status()["incidents"]} == {
+        "a": "auth",
+        "b": "auth",
+        "c": "quota",
+    }
+
+
+def test_is_role_blocked_is_false_without_named_accounts(tmp_path):
+    runtime = make_runtime(
+        tmp_path,
+        {"max_active": 2, "staffing": False, "founder_profile": "default",
+         "profiles": {"default": {}}},
+    )
+    assert role_blocked(runtime) is False
+
+
 @pytest.mark.parametrize("code,remedy", [
     ("oauth_org_not_allowed", "organization does not allow subscription access"),
     ("account_on_hold", "provider has put this account on hold"),
@@ -1062,17 +1198,17 @@ def test_configuration_accepts_context_policy_and_rejects_mismatched_accounts(sy
         runtime.owner.configure(OWNER, config)
 
 
-def test_accounts_without_auth_file_record_the_default_credentials_path(system, monkeypatch):
+def test_accounts_without_auth_file_record_the_default_credentials_path(system):
     runtime, _ = system
-    monkeypatch.setattr(accounts, "CREDENTIALS_DIR", Path("~/creds"))
     config = configuration()
     del config["accounts"]["c"]["auth_file"]
     supplied = copy.deepcopy(config)
     runtime.owner.configure(OWNER, config)
     assert config == supplied
     with runtime.store.read() as db:
-        stored = runtime.accounts.config(db)["accounts"]
-    assert stored["c"]["auth_file"] == str(Path.home() / "creds" / "c.json")
+        stored = runtime.store.config(db)["accounts"]
+    default = Path.home() / ".config" / "firm-runtime" / "credentials" / "c.json"
+    assert stored["c"]["auth_file"] == str(default)
     assert stored["a"]["auth_file"] == "/missing/a"
     config = configuration()
     config["accounts"]["../c"] = config["accounts"].pop("c")
@@ -1100,7 +1236,7 @@ def test_invalid_reconfiguration_is_rejected_before_github_setup(system, monkeyp
     config["founder_profile"] = "alternate"
     del config["profiles"]["primary"]
     called = []
-    monkeypatch.setattr(owner.github, "connect", lambda settings: called.append(settings))
+    monkeypatch.setattr(owner.github_app, "connect",lambda settings: called.append(settings))
 
     with pytest.raises(FirmError, match="retain current roles"):
         runtime.owner.configure(OWNER, config)
@@ -1292,3 +1428,28 @@ def test_role_dependency_is_deleted_on_expiry_and_supersession(system):
             "SELECT 1 FROM role_dependencies WHERE incident_id=?", (held,)
         ).fetchone()
     assert first.employee_id == "founder"
+
+
+def test_fresh_selection_reads_one_clock_for_holds_and_eligibility(tmp_path):
+    # Every clock read advances time, so holds that expire mid-selection would make the
+    # load pass and the eligibility pass disagree about the codex accounts.
+    now, ticking = [1000.0], [False]
+
+    def clock():
+        if ticking[0]:
+            now[0] += 1.0
+        return now[0]
+
+    runtime = make_runtime(tmp_path, configuration(), clock=clock)
+    runtime.start()
+    with runtime.store.transaction() as db:
+        for account_id in ("a", "b"):
+            runtime.accounts.hold(db, "account", account_id, "quota", until=now[0] + 3.5)
+    founder = role(runtime)
+    with runtime.store.transaction() as db:
+        ticking[0] = True
+        try:
+            selected = runtime.accounts.select(db, founder)
+        finally:
+            ticking[0] = False
+    assert (selected["profile"], selected["account_id"]) == ("alternate", "c")

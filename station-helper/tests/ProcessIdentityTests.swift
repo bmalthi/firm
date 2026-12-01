@@ -61,8 +61,96 @@ func verifyRealExecIdentity() throws {
   }
 }
 
+/// A live process whose executable path cannot be resolved is still that kernel process:
+/// cleanup must keep finding it, but it runs no bundle's executable. Unlinking the file
+/// would show this only briefly, since macOS soon kills a signed process whose file is
+/// gone, so the test hides the path by revoking search on its directory instead.
+func verifyUnresolvableExecutableIdentity(in directory: URL) throws {
+  let hidden = directory.appendingPathComponent("hidden")
+  try FileManager.default.createDirectory(at: hidden, withIntermediateDirectories: false)
+  let copy = hidden.appendingPathComponent("copy")
+  try FileManager.default.copyItem(
+    at: URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath(), to: copy)
+  let child = Process()
+  child.executableURL = copy
+  child.arguments = ["pause"]
+  try child.run()
+  defer {
+    _ = chmod(hidden.path, 0o755)
+    if child.isRunning { child.terminate() }
+    child.waitUntilExit()
+  }
+  let resolved = try resolvedPath(copy.path)
+  guard let before = waitForIdentity(child.processIdentifier, matching: {
+    $0.executable == resolved
+  }) else {
+    throw IdentityTestFailure(description: "could not observe the copied executable")
+  }
+  guard chmod(hidden.path, 0) == 0 else {
+    throw IdentityTestFailure(description: "cannot hide the executable's directory")
+  }
+  guard let after = waitForIdentity(child.processIdentifier, matching: { $0.executable == nil })
+  else {
+    throw IdentityTestFailure(description: "an unresolvable executable hid its live process")
+  }
+  guard after.isSameProcess(as: before) else {
+    throw IdentityTestFailure(description: "hiding the path changed the kernel identity")
+  }
+  guard try ProcessIdentity.all(uid: getuid()).contains(where: { $0.isSameProcess(as: before) })
+  else {
+    throw IdentityTestFailure(description: "process listing hid the live process")
+  }
+  guard !isBundleExecutable(after.executable, in: hidden.path),
+    !after.isAuthorizedBundleProcess(as: before, executableDirectory: hidden.path)
+  else {
+    throw IdentityTestFailure(description: "an unresolvable executable kept bundle authority")
+  }
+  _ = chmod(hidden.path, 0o755)
+  child.terminate()
+  child.waitUntilExit()
+  guard ProcessIdentity.read(child.processIdentifier) == nil else {
+    throw IdentityTestFailure(description: "an exited process still has an identity")
+  }
+}
+
+/// An exited child its parent has not reaped still answers process queries, but it is
+/// not running: it has no identity, as an exited process has none.
+func verifyZombieHasNoIdentity() throws {
+  var pid: pid_t = 0
+  let argv: [UnsafeMutablePointer<CChar>?] = [strdup("/usr/bin/true"), nil]
+  defer { for argument in argv { free(argument) } }
+  guard posix_spawn(&pid, "/usr/bin/true", nil, nil, argv, nil) == 0 else {
+    throw IdentityTestFailure(description: "cannot spawn /usr/bin/true")
+  }
+  defer { var status: Int32 = 0; _ = waitpid(pid, &status, 0) }
+  var info = proc_bsdinfo()
+  let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+  let clock = ContinuousClock()
+  let deadline = clock.now + .seconds(2)
+  while proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_status != 5 {
+    guard clock.now < deadline else {
+      throw IdentityTestFailure(description: "spawned child never became a zombie")
+    }
+    usleep(1_000)
+  }
+  guard ProcessIdentity.read(pid) == nil else {
+    throw IdentityTestFailure(description: "an unreaped zombie still has an identity")
+  }
+}
+
+func resolvedPath(_ path: String) throws -> String {
+  guard let resolved = realpath(path, nil) else {
+    throw IdentityTestFailure(description: "cannot resolve \(path)")
+  }
+  defer { free(resolved) }
+  return String(cString: resolved)
+}
+
 @main enum Tests {
   static func main() throws {
+    if CommandLine.arguments.dropFirst().first == "pause" {
+      while true { pause() }
+    }
     guard let own = ProcessIdentity.read(getpid()) else { fatalError("cannot inspect self") }
     assert(own.uid == getuid() && own.pid == getpid())
     assert(own.startSeconds > 0 && own.startMicroseconds < 1_000_000)
@@ -164,6 +252,8 @@ func verifyRealExecIdentity() throws {
     child.terminate()
     child.waitUntilExit()
     assert(ProcessIdentity.read(child.processIdentifier) == nil)
+    try verifyUnresolvableExecutableIdentity(in: directory)
+    try verifyZombieHasNoIdentity()
     print("Process identity tests passed")
   }
 }

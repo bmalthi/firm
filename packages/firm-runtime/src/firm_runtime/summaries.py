@@ -14,24 +14,20 @@ import secrets
 import subprocess
 import threading
 import time
-from concurrent.futures import Future
-from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from dataclasses import dataclass
 from typing import Any, Protocol
 from uuid import uuid4
 
 from . import analysis_history
-from .errors import FirmError
-from .store import encoded
+from .errors import AuthError
+from .provider_contract import model_name
+from .schema import MAX_SUMMARY_CONCURRENCY
+from .summary_context import MAX_CONTEXT_BYTES, ContextSnapshot
 
-MAX_CONTEXT_MESSAGES = 50
-MAX_CONTEXT_BYTES = 64 * 1024
 SUMMARY_TIMEOUT_SECONDS = 30.0
-MAX_SUMMARY_CONCURRENCY = 4
 MAX_SUMMARY_TEXT_BYTES = 16 * 1024
 SUMMARY_TRUNCATION_MARKER = "[THIS SUMMARY WAS CUT OFF at 16 KiB; the rest was not delivered.]"
 MAX_SUMMARY_PROMPT_BYTES = MAX_CONTEXT_BYTES + 4 * 1024
-MAX_SUMMARY_LOG_BYTES = 256 * 1024
 PROVIDER_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 
@@ -55,44 +51,6 @@ def check_prompt_size(prompt: str, max_input_bytes: int) -> int:
             f"prompt is {size} UTF-8 bytes; the input limit is {max_input_bytes} bytes"
         )
     return size
-
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS summary_runs (
-    run_id TEXT PRIMARY KEY,
-    started_at REAL NOT NULL,
-    finished_at REAL,
-    state TEXT NOT NULL CHECK(state IN ('running','summarized','unavailable')),
-    input_bytes INTEGER NOT NULL,
-    output_tokens INTEGER,
-    latency_ms INTEGER,
-    reason TEXT,
-    account_id TEXT,
-    profile TEXT,
-    provider TEXT,
-    model TEXT,
-    deadline REAL,
-    input_tokens INTEGER,
-    cached_input_tokens INTEGER,
-    output_token_usage INTEGER,
-    reasoning_output_tokens INTEGER,
-    provider_context_window INTEGER,
-    native_compactions INTEGER,
-    resolved_model TEXT,
-    token_hash TEXT UNIQUE,
-    provider_started_at REAL,
-    lease_until REAL,
-    kind TEXT NOT NULL DEFAULT 'summary',
-    caller_activation_id TEXT REFERENCES activations(activation_id),
-    stateless_slot INTEGER CHECK(stateless_slot >= 0 AND stateless_slot < 4)
-);
-CREATE INDEX IF NOT EXISTS summary_runs_by_account
-    ON summary_runs(account_id, state);
-CREATE INDEX IF NOT EXISTS llm_runs_by_caller
-    ON summary_runs(caller_activation_id, state) WHERE kind='llm';
-CREATE UNIQUE INDEX IF NOT EXISTS active_stateless_slots
-    ON summary_runs(stateless_slot) WHERE state='running' AND stateless_slot IS NOT NULL;
-"""
 
 
 @dataclass(frozen=True)
@@ -133,243 +91,6 @@ class SummaryRunner(Protocol):
         """Stop and return True only after the process is confirmed exited."""
         ...
 
-    def active_run_ids(self) -> set[str]: ...
-
-
-@dataclass
-class _SummaryHandle:
-    request: SummaryLaunch
-    result: Future = field(default_factory=Future)
-    cancel: threading.Event = field(default_factory=threading.Event)
-    run: Any = None
-    launch_pending: bool = True
-    exit_confirmed: bool = False
-
-
-class SandboxSummaryRunner:
-    """Bound the caller's wait while retaining unresolved external execution.
-
-    Container creation and log streaming can block independently of provider work.
-    Each admitted summary gets one sandbox thread. A timeout cancels it without
-    pretending that its container exited. The dispatcher reconciles the same run
-    IDs and retains pending launches through host shutdown.
-    """
-
-    def __init__(self, sandbox, build_spec, parse_output, *, start_allowed=None, start_url=None):
-        self.sandbox = sandbox
-        self.build_spec = build_spec
-        self.parse_output = parse_output
-        self.start_allowed = start_allowed
-        self.start_url = start_url
-        self._handles: dict[str, _SummaryHandle] = {}
-        self._maintenance: dict[tuple[str, str], threading.Thread] = {}
-        self._retired: set[str] = set()
-        self._lock = threading.RLock()
-
-    def start(self, request: SummaryLaunch):
-        if request.tools_enabled or request.workspace_grants or request.mcp_url is not None:
-            raise ValueError("summary runs cannot receive tools, workspaces, or MCP authority")
-        check_prompt_size(request.prompt, request.max_input_bytes)
-        handle = _SummaryHandle(replace(request, start_url=self.start_url))
-        with self._lock:
-            self._handles[request.run_id] = handle
-            threading.Thread(
-                target=self._execute, args=(handle,), daemon=True, name="firm-summary"
-            ).start()
-        return handle
-
-    def _execute(self, handle):
-        attempted = False
-        try:
-            request = handle.request
-            if handle.cancel.is_set() or (
-                self.start_allowed is not None and not self.start_allowed()
-            ):
-                raise SummaryUnavailable("summary admission is closed")
-            spec = self.build_spec(request)
-            if request.stateless_slot is not None and (
-                not spec.stateless
-                or spec.role_id != summary_role_id(request.run_id, request.stateless_slot)
-            ):
-                raise ValueError("summary RunSpec must use its reserved stateless slot")
-            if spec.organization is not None:
-                raise ValueError("summary RunSpec cannot grant organization authority")
-            if "FIRM_ACTIVATION_TOKEN" in spec.env or "FIRM_ACTIVATION_TOKEN" in spec.secret_env:
-                raise ValueError("summary RunSpec cannot receive activation authority")
-            if handle.cancel.is_set():
-                raise SummaryTimedOut
-            attempted = True
-            try:
-                handle.run = self.sandbox.start(spec)
-            finally:
-                with self._lock:
-                    handle.launch_pending = False
-            if handle.cancel.is_set():
-                raise SummaryTimedOut
-            logs = bytearray()
-            stream = self.sandbox.follow(handle.run)
-            try:
-                for chunk in stream:
-                    if handle.cancel.is_set():
-                        raise SummaryTimedOut
-                    if len(logs) + len(chunk) > MAX_SUMMARY_LOG_BYTES:
-                        raise SummaryUnavailable("output_limit")
-                    logs.extend(chunk)
-            finally:
-                stream.close()
-            status = self.sandbox.status(handle.run)
-            if status["running"] or status.get("unresolved"):
-                raise SummaryUnavailable("provider_exit_unconfirmed")
-            handle.exit_confirmed = True
-            output = self.parse_output(request, bytes(logs), status["exit_code"])
-            handle.result.set_result(output)
-        except BaseException as exc:
-            if not attempted:
-                handle.exit_confirmed = True
-            handle.result.set_exception(exc)
-        finally:
-            with self._lock:
-                handle.launch_pending = False
-            if handle.run is not None:
-                if handle.exit_confirmed:
-                    self._maintain("retire", handle.run)
-                else:
-                    self.stop(handle)
-
-    def _maintain(self, action, run):
-        """Keep cancellation/cleanup off the request and host-power-off paths."""
-        if action == "retire" and run.role_id.startswith("s-slot-"):
-            # The guest wipes before publishing resolved exit. The account remains
-            # reusable; retiring it could race the next call using the same slot.
-            return
-        key = (action, run.run_id)
-        with self._lock:
-            if key in self._maintenance:
-                return
-            # Completed journals remain in inventory for a week. Retire each only
-            # once per host, and drain a restart's backlog one at a time; the next
-            # reconciliation retries anything deferred or failed. Stops are independent.
-            if action == "retire" and (
-                run.run_id in self._retired
-                or any(pending == "retire" for pending, _ in self._maintenance)
-            ):
-                return
-
-            def perform():
-                try:
-                    if action == "stop":
-                        status = self.sandbox.stop(run)
-                        if not status["running"] and not status.get("unresolved"):
-                            with self._lock:
-                                handle = self._handles.get(run.run_id)
-                                if handle:
-                                    handle.exit_confirmed = True
-                            if handle is None or (
-                                not handle.launch_pending and handle.result.done()
-                            ):
-                                self._maintain("retire", run)
-                    else:
-                        self.sandbox.retire(run.role_id)
-                        with self._lock:
-                            self._retired.add(run.run_id)
-                except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
-                    # A later healthy inventory retries incomplete cleanup.
-                    pass
-                finally:
-                    with self._lock:
-                        self._maintenance.pop(key, None)
-
-            thread = threading.Thread(target=perform, daemon=True, name=f"summary-{action}")
-            self._maintenance[key] = thread
-            thread.start()
-
-    def wait(self, handle, timeout: float):
-        try:
-            return handle.result.result(timeout=timeout)
-        except (TimeoutError, subprocess.TimeoutExpired) as exc:
-            raise SummaryTimedOut from exc
-
-    def stop(self, handle) -> bool:
-        handle.cancel.set()
-        if handle.run is not None and not handle.exit_confirmed:
-            self._maintain("stop", handle.run)
-        return handle.exit_confirmed and not handle.launch_pending
-
-    def cancel_all(self):
-        with self._lock:
-            handles = tuple(self._handles.values())
-        for handle in handles:
-            self.stop(handle)
-
-    def close(self):
-        self.cancel_all()
-        with self._lock:
-            pending = [handle for handle in self._handles.values() if handle.launch_pending]
-        for handle in pending:
-            try:
-                handle.result.result()
-            except BaseException:
-                pass
-
-    def pending_launches(self) -> set[str]:
-        with self._lock:
-            return {key for key, value in self._handles.items() if value.launch_pending}
-
-    def confirm_host_stop(self, *, exclude=frozenset()) -> set[str]:
-        """Host-off proves process death, but pooled homes still need guest cleanup."""
-        with self._lock:
-            pending = self.pending_launches() | set(exclude)
-            for key, handle in self._handles.items():
-                handle.cancel.set()
-                if key not in pending and handle.request.stateless_slot is None:
-                    handle.exit_confirmed = True
-            return pending
-
-    def reconcile(
-        self, inventory, records, *, now: float, stopping=False, protected=()
-    ) -> set[str]:
-        """``inventory`` carries each run's status from the same healthy fetch the
-        dispatcher already reconciled against, so absence from it is already
-        confirmed and no per-run status call is needed to double-check it.
-        """
-        active = self.pending_launches()
-        for row in records:
-            entry = inventory.get(row["run_id"])
-            if entry is None:
-                with self._lock:
-                    handle = self._handles.get(row["run_id"])
-                    if (
-                        handle
-                        and handle.result.done()
-                        and not handle.launch_pending
-                        and row["run_id"] not in protected
-                    ):
-                        handle.exit_confirmed = True
-                continue
-            run, status = entry
-            if run.role_id != summary_role_id(row["run_id"], row["stateless_slot"]):
-                raise FirmError("summary sandbox identity does not match its reservation")
-            if status["running"] or status.get("unresolved"):
-                active.add(run.run_id)
-                with self._lock:
-                    handle = self._handles.get(run.run_id)
-                if (status.get("unresolved") or stopping or row["deadline"] <= now
-                        or handle is None or handle.cancel.is_set()):
-                    self._maintain("stop", run)
-            else:
-                with self._lock:
-                    handle = self._handles.get(run.run_id)
-                    if handle:
-                        handle.exit_confirmed = True
-                # The collector still needs logs until its result is ready.
-                if handle is None or handle.result.done():
-                    self._maintain("retire", run)
-        with self._lock:
-            for key, handle in tuple(self._handles.items()):
-                if key not in active and handle.result.done() and handle.exit_confirmed:
-                    del self._handles[key]
-        return active
-
 
 class SummaryCapacity(Protocol):
     """Durably reserve one configured provider account for a summary run."""
@@ -395,144 +116,6 @@ class SummaryOutput:
     error: str | None = None
 
 
-@dataclass(frozen=True)
-class ContextSnapshot:
-    conversation_id: str
-    messages: tuple[dict[str, Any], ...]
-    source_message_ids: tuple[str, ...]
-    omissions: tuple[dict[str, str], ...]
-    input_bytes: int
-    matching_count: int
-
-    def prompt(self) -> str:
-        """Render bounded source data; the provider supplies standing task instructions."""
-        sources = "\n".join(encoded(message) for message in self.messages)
-        return "SOURCE ENVELOPES (chronological JSON):\n" + sources + "\n"
-
-
-def utc_iso(seconds: float) -> str:
-    """An epoch time as ISO-8601 UTC with second precision, e.g. 2026-09-16T17:24:43Z."""
-    return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _model_facing(envelope: dict[str, Any]) -> dict[str, Any]:
-    """Present stored epoch seconds as dates a model reads correctly.
-
-    Models misread raw epoch floats (1789604683.1 became the year 2789). Stored
-    values and ordering stay epoch floats; only the rendered source changes, and
-    it changes before any byte measurement.
-    """
-    created = envelope.get("created_at")
-    if isinstance(created, (int, float)) and not isinstance(created, bool):
-        return {**envelope, "created_at": utc_iso(created)}
-    return envelope
-
-
-def _encoded_size(value: Any) -> int:
-    return len(encoded(value).encode("utf-8"))
-
-
-def _bounded_envelope(envelope: dict[str, Any], limit: int) -> tuple[dict[str, Any], bool]:
-    """Fit one envelope, preserving its identity and explicitly marking loss."""
-    if _encoded_size(envelope) <= limit:
-        return envelope, False
-    if limit <= 0:
-        return {"message_id": envelope["message_id"], "omitted": "source envelope"}, True
-
-    # The body is the only unstructured, potentially large field.  Binary
-    # search avoids cutting UTF-8 and leaves all attribution metadata intact.
-    candidate = dict(envelope)
-    body = str(candidate.pop("body", ""))
-    candidate["body"] = ""
-    candidate["body_omitted"] = True
-    if _encoded_size(candidate) > limit:
-        minimal = {"message_id": envelope["message_id"], "omitted": "source envelope"}
-        return minimal, True
-    low, high, best = 0, len(body), ""
-    while low <= high:
-        middle = (low + high) // 2
-        candidate["body"] = body[:middle]
-        if _encoded_size(candidate) <= limit:
-            best = candidate["body"]
-            low = middle + 1
-        else:
-            high = middle - 1
-    candidate["body"] = best
-    return candidate, True
-
-
-def select_context(
-    rows: list[dict[str, Any]],
-    conversation_id: str,
-    *,
-    envelope,
-    matching_count: int | None = None,
-) -> ContextSnapshot:
-    """Take rows in the caller's priority order while they fit; return them chronologically.
-
-    The caller orders rows newest first within the conversation asked about, then the
-    conversations it continues, so the budget serves the conversation itself before its
-    history. The first row is the one an excerpt may be made of.
-    """
-    matching = list(rows)
-    selected: list[dict[str, Any]] = []
-    omissions: list[dict[str, str]] = []
-    used = 0
-    for index, row in enumerate(matching):
-        if index >= MAX_CONTEXT_MESSAGES:
-            omissions.append({"message_id": row["message_id"], "reason": "message_count_limit"})
-            continue
-        item = _model_facing(envelope(row))
-        # JSON-lines rendering has one newline between envelopes.  Reserve it
-        # during selection so the prompt's measured source bytes stay bounded.
-        remaining = MAX_CONTEXT_BYTES - used - (1 if selected else 0)
-        if remaining <= 0:
-            omissions.append({"message_id": row["message_id"], "reason": "source_byte_limit"})
-            omissions.extend(
-                {"message_id": older["message_id"], "reason": "source_byte_limit"}
-                for older in matching[index + 1 :]
-            )
-            break
-        if index == 0:
-            bounded, truncated = _bounded_envelope(item, remaining)
-        else:
-            # Preserve complete older envelopes. Once the newest envelope fits,
-            # an older envelope that does not fit is an omission, never a silent
-            # excerpt that could displace attribution fields.
-            bounded, truncated = item, False
-        size = _encoded_size(bounded)
-        if size > remaining:
-            omissions.append({"message_id": row["message_id"], "reason": "source_byte_limit"})
-            omissions.extend(
-                {"message_id": older["message_id"], "reason": "source_byte_limit"}
-                for older in matching[index + 1 :]
-            )
-            break
-        selected.append(bounded)
-        used += size + (1 if len(selected) > 1 else 0)
-        if truncated:
-            omissions.append(
-                {"message_id": row["message_id"], "reason": "source_envelope_truncated"}
-            )
-        # A bounded excerpt of the newest message is the required fallback;
-        # older messages cannot displace it.
-        if truncated:
-            for older in matching[index + 1 :]:
-                omissions.append({"message_id": older["message_id"], "reason": "source_byte_limit"})
-            break
-    order = {row["message_id"]: (row["sequence"], row["message_id"]) for row in matching}
-    selected.sort(key=lambda item: order[item["message_id"]])
-    selected_ids = tuple(item["message_id"] for item in selected)
-    return ContextSnapshot(
-        conversation_id=conversation_id,
-        messages=tuple(selected),
-        source_message_ids=selected_ids,
-        omissions=tuple(omissions),
-        input_bytes=used,
-        matching_count=len(matching) if matching_count is None else matching_count,
-    )
-
-
 class SummaryService:
     """Run at most MAX_SUMMARY_CONCURRENCY independent, non-retried summary turns."""
 
@@ -540,7 +123,7 @@ class SummaryService:
         self,
         provider: SummaryRunner | None = None,
         *,
-        store=None,
+        store,
         capacity: SummaryCapacity | None = None,
     ):
         self.provider = provider
@@ -549,50 +132,23 @@ class SummaryService:
         self._slots = threading.BoundedSemaphore(MAX_SUMMARY_CONCURRENCY)
         self._launch_lock = threading.RLock()
         self._accepting = True
-        self._active: dict[str, Any] = {}
         self._inflight: set[str] = set()
 
     def open(self) -> None:
         with self._launch_lock:
             self._accepting = True
 
-    def close(self, *, force: bool = False) -> bool:
-        """Close admission, optionally stop active runs with confirmed exits."""
+    def close(self) -> None:
+        """Close admission to new isolated runs; runs already started finish on their own."""
         with self._launch_lock:
             self._accepting = False
-            active = tuple(self._active.values())
-        if not force:
-            return True
-        confirmed = True
-        for handle in active:
-            try:
-                if not self.provider.stop(handle):  # type: ignore[union-attr]
-                    confirmed = False
-            except (OSError, RuntimeError, TimeoutError, subprocess.TimeoutExpired):
-                confirmed = False
-        return confirmed
 
     def _summary_reservation(self, caller_session_id: str | None):
         """The bound-account reservation for a summary; None keeps provider-free callers usable."""
         if self.capacity is None:
             return None
-        if caller_session_id is None:
-            # Keep provider-free callers and old injected test capacities usable.
-            # Production context calls always carry the authenticated activation
-            # session and therefore take the bound-account path.
-            return lambda db, run_id: self.capacity.reserve_summary(db, run_id)
         return lambda db, run_id: self.capacity.reserve_summary(
             db, run_id, caller_session_id=caller_session_id
-        )
-
-    def _reserve(
-        self, snapshot: ContextSnapshot, caller_session_id: str | None
-    ) -> tuple[str, dict[str, Any]] | None:
-        return self._reserve_run(
-            snapshot.input_bytes,
-            self._summary_reservation(caller_session_id),
-            "summary",
-            caller_session_id,
         )
 
     def _reserve_run(
@@ -602,14 +158,10 @@ class SummaryService:
         kind: str,
         caller_session_id: str | None,
         timeout: float = SUMMARY_TIMEOUT_SECONDS,
-    ) -> tuple[str, dict[str, Any]] | None:
+    ) -> tuple[str, dict[str, Any]] | str:
+        """Durably reserve a run, or return ``"busy"`` when slots or capacity refuse."""
         run_id = "run-" + uuid4().hex
         start_token = secrets.token_urlsafe(32)
-        if self.store is None:
-            if isinstance(self.provider, SandboxSummaryRunner):
-                raise ValueError("sandbox summaries require durable slot reservations")
-            self._inflight.add(run_id)
-            return run_id, {"start_token": start_token}
         now = self.store.clock()
         with self.store.transaction() as db:
             occupied = {row[0] for row in db.execute(
@@ -617,11 +169,11 @@ class SummaryService:
             )}
             available = sorted(set(range(MAX_SUMMARY_CONCURRENCY)) - occupied)
             if not available:
-                return None
+                return "busy"
             stateless_slot = available[0]
             reservation = {} if reserve is None else reserve(db, run_id)
             if reservation is None:
-                return None
+                return "busy"
             db.execute(
                 "INSERT INTO summary_runs(run_id,started_at,state,input_bytes,account_id,profile,"
                 "provider,model,deadline,token_hash,kind,stateless_slot) "
@@ -642,13 +194,63 @@ class SummaryService:
                 ),
             )
             analysis_history.summary_bound(db, now, run_id, caller_session_id, reservation)
+        # Only a committed reservation is in flight; reconciliation shares this lock.
+        with self._launch_lock:
             self._inflight.add(run_id)
         return run_id, {**reservation, "start_token": start_token, "stateless_slot": stateless_slot}
 
+    def resolve_credential_account(self, runtime, token: str) -> tuple[str, str, str]:
+        """The (account, provider, auth file) a live caller's credential token is bound to.
+
+        A running role activation answers with its execution binding; a started,
+        unexpired summary or LLM CLI run answers with its reserved account, an LLM
+        run only while its parent activation is still live. Anything else is an
+        ``AuthError``.
+        """
+        with self.store.read() as db:
+            try:
+                activation = runtime._authenticate(db, token)
+            except AuthError:
+                activation = None
+            binding = activation and runtime.accounts.binding(db, activation["session_id"])
+            if binding:
+                account_id, provider = binding["account_id"], binding["provider"]
+            else:
+                account_id, provider = self._credential_run(db, token)
+            account = runtime.store.config(db).get("accounts", {}).get(account_id)
+            if not account or account["provider"] != provider:
+                raise AuthError("account binding changed")
+        return account_id, provider, account["auth_file"]
+
+    def _credential_run(self, db, token: str) -> tuple[str, str]:
+        now = self.store.clock()
+        run = db.execute(
+            "SELECT account_id,provider,kind,caller_activation_id FROM summary_runs "
+            "WHERE token_hash=? AND state='running' AND provider_started_at IS NOT NULL "
+            "AND deadline>? AND (lease_until IS NULL OR lease_until>?)",
+            (hashlib.sha256(token.encode()).hexdigest(), now, now),
+        ).fetchone()
+        if run is None or self.store.firm(db)["state"] not in {"running", "draining"}:
+            raise AuthError("invalid credential token")
+        if run["kind"] == "llm":
+            parent = db.execute(
+                "SELECT a.state,s.stop_cause,s.deadline FROM activations a "
+                "LEFT JOIN sandbox_runs s USING(activation_id) WHERE a.activation_id=?",
+                (run["caller_activation_id"],),
+            ).fetchone()
+            if (
+                not parent
+                or parent["state"] != "running"
+                or parent["stop_cause"] is not None
+                or (parent["deadline"] is not None and parent["deadline"] <= now)
+            ):
+                raise AuthError("LLM CLI parent is no longer live")
+        return run["account_id"], run["provider"]
+
     def begin_execution(self, token: str) -> dict:
         """One-use launch permission; this token grants no role or MCP access."""
-        if self.store is None or not isinstance(token, str) or not 1 <= len(token) <= 256:
-            raise FirmError("invalid summary launch token")
+        if not isinstance(token, str) or not 1 <= len(token) <= 256:
+            raise AuthError("invalid summary launch token")
         digest = hashlib.sha256(token.encode()).hexdigest()
         with self._launch_lock, self.store.transaction() as db:
             row = db.execute("SELECT * FROM summary_runs WHERE token_hash=?", (digest,)).fetchone()
@@ -661,15 +263,13 @@ class SummaryService:
                 or row["provider_started_at"] is not None
                 or self.store.firm(db)["state"] != "running"
             ):
-                raise FirmError("summary launch is no longer admitted")
+                raise AuthError("summary launch is no longer admitted")
             db.execute(
                 "UPDATE summary_runs SET provider_started_at=? WHERE run_id=?", (now, row["run_id"])
             )
             return {"run_id": row["run_id"], "state": "running"}
 
     def _finish(self, run_id: str, result: dict[str, Any], started: float) -> None:
-        if self.store is None:
-            return
         now = self.store.clock()
         usage = self._safe_usage(result.get("usage"))
         with self.store.transaction() as db:
@@ -702,8 +302,6 @@ class SummaryService:
 
     def reconcile(self, active_run_ids: set[str], *, host_stopped=False, candidate_ids=None) -> int:
         """Release durable summary slots only for runs absent from live inventory."""
-        if self.store is None:
-            return 0
         if not isinstance(active_run_ids, set) or any(
             not isinstance(run_id, str) or not run_id for run_id in active_run_ids
         ):
@@ -751,8 +349,7 @@ class SummaryService:
             "source",
         }
         result = {}
-        model = usage.get("resolved_model")
-        if isinstance(model, str) and model.strip():
+        if model := model_name(usage.get("resolved_model")):
             result["resolved_model"] = model
         for key in allowed:
             value = usage.get(key)
@@ -764,7 +361,6 @@ class SummaryService:
 
     def _isolated_output(self, request: SummaryLaunch) -> tuple[str | SummaryOutput, str | None]:
         """Run a strict runner and return output plus a terminal failure reason."""
-        run_id = request.run_id
         handle = None
         deadline = time.monotonic() + request.timeout
 
@@ -781,7 +377,6 @@ class SummaryService:
                 if not self._accepting:
                     raise SummaryUnavailable("summary host is not accepting new work")
                 handle = self.provider.start(request)
-                self._active[run_id] = handle
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise SummaryTimedOut
@@ -810,10 +405,6 @@ class SummaryService:
             if confirmed_stop():
                 return "", "provider_error"
             return "", "provider_exit_unconfirmed"
-        finally:
-            if handle is not None:
-                with self._launch_lock:
-                    self._active.pop(run_id, None)
 
     def run_isolated(
         self,
@@ -843,104 +434,106 @@ class SummaryService:
             return {"status": "unavailable", "reason": "provider_unavailable"}
         if not self._slots.acquire(blocking=False):
             return {"status": "unavailable", "reason": "busy"}
-        if input_bytes is None:
-            input_bytes = prompt_bytes
+        run_id = None
         try:
             with self._launch_lock:
                 reserved = (
                     self._reserve_run(
-                        input_bytes, reserve, kind, caller_session_id, run_timeout
+                        prompt_bytes if input_bytes is None else input_bytes,
+                        reserve,
+                        kind,
+                        caller_session_id,
+                        run_timeout,
                     )
                     if self._accepting
-                    else None
+                    else "busy"
                 )
-        except Exception:
+            if isinstance(reserved, str):
+                return {"status": "unavailable", "reason": reserved}
+            run_id, reservation = reserved
+            started = self.store.clock()
+            request = SummaryLaunch(
+                run_id=run_id,
+                prompt=prompt,
+                timeout=run_timeout,
+                account_id=reservation.get("account_id"),
+                profile=reservation.get("profile"),
+                provider=reservation.get("provider"),
+                model=reservation.get("model"),
+                effort=reservation.get("effort"),
+                start_token=reservation.get("start_token"),
+                kind=kind,
+                instructions=instructions,
+                max_input_bytes=max_input_bytes,
+                stateless_slot=reservation.get("stateless_slot"),
+            )
+            return self._settle(request, started)
+        finally:
+            if run_id is not None:
+                with self._launch_lock:
+                    self._inflight.discard(run_id)
             self._slots.release()
-            raise
-        if reserved is None:
-            self._slots.release()
-            return {"status": "unavailable", "reason": "busy"}
-        run_id, reservation = reserved
-        started = self.store.clock() if self.store is not None else 0.0
-        request = SummaryLaunch(
-            run_id=run_id,
-            prompt=prompt,
-            timeout=run_timeout,
-            account_id=reservation.get("account_id"),
-            profile=reservation.get("profile"),
-            provider=reservation.get("provider"),
-            model=reservation.get("model"),
-            effort=reservation.get("effort"),
-            start_token=reservation.get("start_token"),
-            kind=kind,
-            instructions=instructions,
-            max_input_bytes=max_input_bytes,
-            stateless_slot=reservation.get("stateless_slot"),
-        )
-        try:
-            try:
-                output, terminal_reason = self._isolated_output(request)
-            except SummaryTimedOut:
-                terminal_reason = "timeout"
-                output = ""
-            if terminal_reason is not None:
-                result = {"status": "unavailable", "reason": terminal_reason}
-                if terminal_reason.endswith("unconfirmed"):
-                    if self.store is not None:
-                        with self.store.transaction() as db:
-                            db.execute(
-                                "UPDATE summary_runs SET reason=?,latency_ms=? WHERE run_id=?",
-                                (
-                                    terminal_reason,
-                                    max(0, round((self.store.clock() - started) * 1000)),
-                                    run_id,
-                                ),
-                            )
-                    return result
-                self._finish(run_id, result, started)
-                return result
-            if isinstance(output, SummaryOutput):
-                text, output_tokens, usage = output.text, output.output_tokens, output.usage
-            else:
-                text, output_tokens, usage = "", None, None
-            safe_usage = self._safe_usage(usage)
 
-            def unavailable(reason: str) -> dict[str, Any]:
-                result = {"status": "unavailable", "reason": reason}
-                if safe_usage is not None:
-                    result["usage"] = safe_usage
-                self._finish(run_id, result, started)
+    def _settle(self, request: SummaryLaunch, started: float) -> dict[str, Any]:
+        """Run a reserved launch and record its outcome against the reservation."""
+        run_id = request.run_id
+        output, terminal_reason = self._isolated_output(request)
+        if terminal_reason is not None:
+            result = {"status": "unavailable", "reason": terminal_reason}
+            if terminal_reason.endswith("unconfirmed"):
+                # The run keeps its durable slot until inventory confirms the exit.
+                with self.store.transaction() as db:
+                    db.execute(
+                        "UPDATE summary_runs SET reason=?,latency_ms=? WHERE run_id=?",
+                        (
+                            terminal_reason,
+                            max(0, round((self.store.clock() - started) * 1000)),
+                            run_id,
+                        ),
+                    )
                 return result
+            self._finish(run_id, result, started)
+            return result
+        if isinstance(output, str):
+            output = SummaryOutput(output)
+        if isinstance(output, SummaryOutput):
+            text, output_tokens, usage = output.text, output.output_tokens, output.usage
+        else:
+            text, output_tokens, usage = "", None, None
+        safe_usage = self._safe_usage(usage)
 
-            if isinstance(output, SummaryOutput) and output.error:
-                # Keep the provider's short failure kind (process_exit, result_error,
-                # ...) so the run record says why; anything else is provider_error.
-                error = output.error
-                known = isinstance(error, str) and PROVIDER_REASON.fullmatch(error)
-                return unavailable(error if known else "provider_error")
-            if not isinstance(text, str) or not text.strip():
-                return unavailable("empty_summary")
-            raw = text.encode("utf-8")
-            truncated = len(raw) > MAX_SUMMARY_TEXT_BYTES
-            if truncated:
-                if kind != "summary":
-                    return unavailable("output_limit")
-                suffix = "\n" + SUMMARY_TRUNCATION_MARKER
-                kept_bytes = MAX_SUMMARY_TEXT_BYTES - len(suffix.encode("utf-8"))
-                text = raw[:kept_bytes].decode("utf-8", errors="ignore") + suffix
-            result = {"status": "completed", "text": text}
-            if truncated:
-                result["truncated"] = True
-            if output_tokens is not None:
-                result["output_tokens"] = output_tokens
+        def unavailable(reason: str) -> dict[str, Any]:
+            result = {"status": "unavailable", "reason": reason}
             if safe_usage is not None:
                 result["usage"] = safe_usage
             self._finish(run_id, result, started)
             return result
-        finally:
-            with self._launch_lock:
-                self._inflight.discard(run_id)
-            self._slots.release()
+
+        if isinstance(output, SummaryOutput) and output.error:
+            # Keep the provider's short failure kind (process_exit, result_error,
+            # ...) so the run record says why; anything else is provider_error.
+            error = output.error
+            known = isinstance(error, str) and PROVIDER_REASON.fullmatch(error)
+            return unavailable(error if known else "provider_error")
+        if not isinstance(text, str) or not text.strip():
+            return unavailable("empty_summary")
+        raw = text.encode("utf-8")
+        truncated = len(raw) > MAX_SUMMARY_TEXT_BYTES
+        if truncated:
+            if request.kind != "summary":
+                return unavailable("output_limit")
+            suffix = "\n" + SUMMARY_TRUNCATION_MARKER
+            kept_bytes = MAX_SUMMARY_TEXT_BYTES - len(suffix.encode("utf-8"))
+            text = raw[:kept_bytes].decode("utf-8", errors="ignore") + suffix
+        result = {"status": "completed", "text": text}
+        if truncated:
+            result["truncated"] = True
+        if output_tokens is not None:
+            result["output_tokens"] = output_tokens
+        if safe_usage is not None:
+            result["usage"] = safe_usage
+        self._finish(run_id, result, started)
+        return result
 
     def summarize(
         self, snapshot: ContextSnapshot, *, caller_session_id: str | None = None

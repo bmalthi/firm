@@ -5,19 +5,36 @@ members = ["packages/firm-runtime", "packages/firm-sandbox"]
 firm-runtime = { workspace = true }
 
 [dependency-groups]
-dev = ["firm-runtime", "pytest>=9,<10", "ruff>=0.16,<1"]
+dev = ["firm-runtime", "httpx", "pytest>=9,<10", "ruff>=0.16,<1"]
 
 [tool.pytest.ini_options]
 testpaths = ["packages/firm-runtime/tests", "packages/firm-sandbox/tests"]
+# Every suite imports its process isolation and VM stand-ins from `tools.test_support`.
+pythonpath = ["."]
 markers = [
     "integration: requires a dedicated VM and built image",
     "darwin: requires macOS filesystem or process facilities",
+    "slow: long-running synthetic scale benchmark or stress test",
+]
+filterwarnings = [
+    "error",
+    # Starlette 1.6's test client prefers httpx2, which is not locked.
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated:UserWarning",
+    "ignore:The anyio.abc.BlockingPortal alias is deprecated:DeprecationWarning",
 ]
 
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-src = ["packages/firm-runtime/src"]
+# The repository root holds `tools`, whose acceptance checks run as `python -m tools...`.
+src = [".", "packages/firm-runtime/src", "packages/firm-sandbox/src"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B"]
+# PLC0415: a function-level import in package source needs a reason beside it.
+select = ["E", "F", "I", "UP", "B", "PLC0415"]
+
+[tool.ruff.lint.per-file-ignores]
+"packages/*/tests/**" = ["PLC0415"]
+"tools/**" = ["PLC0415"]
+# Standalone scripts copied onto the Mac station, not modules of the package.
+"packages/firm-sandbox/src/firm_sandbox/assets/**" = ["PLC0415"]

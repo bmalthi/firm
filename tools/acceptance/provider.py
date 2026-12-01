@@ -7,15 +7,12 @@ Evidence contains outcome metadata and a public test artifact, never credentials
 import argparse
 import json
 import os
-import sys
 import time
 import tomllib
 import uuid
 from dataclasses import replace
 from functools import wraps
 from pathlib import Path
-
-from firm_sandbox import Config, Organization, RunSpec, Sandbox
 
 from firm_runtime import mcp_http
 from firm_runtime.agy_provider import parse_result as agy_result
@@ -26,15 +23,18 @@ from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 from firm_runtime.store import Store
 from firm_runtime.workspaces import sandbox_role_id
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from provider_checks.acceptance_common import (  # noqa: E402
+from firm_sandbox import Config, Organization, RunSpec, Sandbox
+from firm_sandbox.firm_paths import FirmDirectory
+from tools.acceptance import probe
+from tools.acceptance.provider_checks.acceptance_common import (
     PROVIDERS,
     agy_output_evidence,
     capture_agy_launches,
     native_id_from_output,
+    preflight,
     selected_profile,
 )
+from tools.acceptance.verdict import Verdict, shut_down
 
 MANDATE = """Perform this bounded runtime validation and then wait. Call the peek role
 MCP tool. Use your shell to write provider-validation.txt in your workspace
@@ -240,13 +240,21 @@ def main():
     os.umask(0o077)
     if args.resume and not (args.evidence / "firm.sqlite3").is_file():
         parser.error("--resume requires the original evidence database")
-    args.evidence.mkdir(mode=0o700, parents=True, exist_ok=args.resume)
+    nonce_path = args.evidence / "recall-nonce.txt"
+    if profile["provider"] == "agy" and args.resume and not nonce_path.is_file():
+        parser.error("--resume requires the original synthetic recall nonce")
+    preflight(config)
+    box = Sandbox(Config.load(FirmDirectory(args.root)))
+    with Verdict(args.evidence, exist_ok=args.resume,
+                 provider=profile["provider"], model=profile["model"]) as result:
+        run_check(args, profile, config, box, result)
+
+
+def run_check(args, profile, config, box, result):
     nonce = None
     if profile["provider"] == "agy":
         nonce_path = args.evidence / "recall-nonce.txt"
         if args.resume:
-            if not nonce_path.is_file():
-                parser.error("--resume requires the original synthetic recall nonce")
             nonce = nonce_path.read_text().strip()
         else:
             nonce = uuid.uuid4().hex
@@ -272,10 +280,6 @@ def main():
             offset = max(0, (role["retry_at"] or 0) - time.time()) + 1
         runtime.store.clock = lambda: time.time() + offset
     providers = Providers(runtime)
-    preflight = providers.preflight()
-    if preflight["failures"]:
-        raise RuntimeError(f"Provider preflight failed: {preflight['failures']}")
-    box = Sandbox(Config.load(args.root / "sandbox.toml"))
     if nonce is not None and not args.resume:
         seed_recall_nonce(box, nonce)
     elif args.catalog_only and args.resume:
@@ -328,7 +332,7 @@ def main():
                     assert box.wait(check, timeout=120)["exit_code"] == 0, box.logs(check)
                     content = box.logs(check)
                     assert content == b"VM_PROVIDER_OK\n", "Public provider artifact did not match"
-                result = {
+                checked = {
                     "passed": True,
                     "provider": profile["provider"],
                     "model": profile["model"],
@@ -343,28 +347,28 @@ def main():
                         (current["session_id"],),
                     ).fetchone()
                 if args.resume and profile["provider"] == "agy":
-                    result["resume"] = {
+                    checked["resume"] = {
                         "runtime_session_retained": current["session_id"] == expected_session,
                         "native_session_retained": bool(native) and
                         native["native_session_id"] == expected_native,
                         "state_recalled": bool(launches) and all(
                             outputs.get(key, ({},))[0].get("recall_matches") for key in launches),
                     }
-                    result["passed"] = all(result["resume"].values())
+                    checked["passed"] = all(checked["resume"].values())
                 if profile["provider"] == "agy":
-                    result["launches"] = launches
-                    result["server_tools"] = server_tools
-                    result["server_catalog"] = server_catalog
-                    result["outputs"] = {key: value[0] for key, value in outputs.items()
-                                         if key in launches}
+                    checked["launches"] = launches
+                    checked["server_tools"] = server_tools
+                    checked["server_catalog"] = server_catalog
+                    checked["outputs"] = {key: value[0] for key, value in outputs.items()
+                                          if key in launches}
                     catalog_seen = any(
                         item["activation_id"] == rows[0]["activation_id"]
                         and item["tool_count"] > 0 for item in server_catalog
                     )
-                    result["passed"] = result["passed"] and catalog_seen and bool(launches)
+                    checked["passed"] = checked["passed"] and catalog_seen and bool(launches)
                     if not args.catalog_only:
-                        result["passed"] = result["passed"] and bool(server_tools)
-                    result["passed"] = result["passed"] and all(
+                        checked["passed"] = checked["passed"] and bool(server_tools)
+                    checked["passed"] = checked["passed"] and all(
                         launch["passed"] and key in outputs and outputs[key][0]["success"]
                         and outputs[key][0]["model_matches"]
                         and (not outputs[key][0]["tool_steps"] if args.catalog_only
@@ -372,25 +376,14 @@ def main():
                         and bool(native) and outputs[key][1] == native["native_session_id"]
                         for key, launch in launches.items()
                     )
-                (args.evidence / "result.json").write_text(json.dumps(result, indent=2))
-                dispatcher.stop()
-                while runtime.status()["state"] != "stopped":
-                    dispatcher.tick()
-                    if time.monotonic() > deadline + 30:
-                        raise TimeoutError("Runtime drain did not settle")
-                    time.sleep(0.2)
-        print(json.dumps(result))
-        if not result["passed"]:
-            raise SystemExit(1)
+                passed = checked.pop("passed")
+                result.update(checked)
+                probe.drain(runtime, dispatcher)
+                assert passed, "The provider evidence did not pass; inspect result.json"
     finally:
         mcp_http.FastMCP = original_server
-        try:
-            # Request graceful shutdown if dispatcher drain has not already
-            # powered off the VM. Resume relies on durable guest state.
-            box.down(force=profile["provider"] != "agy")
-        except Exception:
-            box.down(force=True)
-            raise
+        # Graceful for AGY: resume relies on durable guest state.
+        shut_down(result, box, force=profile["provider"] != "agy")
 
 
 if __name__ == "__main__":

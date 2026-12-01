@@ -36,7 +36,7 @@ Neither the hiring manager nor the new employee chooses or sees model names (`[s
 | **Model Class** | `low`, `medium`, `high` | **Codex:** `gpt-6.1-terra` / `gpt-6.2-sol` / `gpt-6.2-astra`<br>**Claude:** `sonnet` / `opus` / `fable`<br>**AGY:** `gemini-4-hydrogen` / `gemini-4-neon` / `gemini-4-neon` (`xhigh` → `gemini-4-carbon-high`) |
 | **Effort** | `low`, `medium`, `high`, `xhigh` | Passed to the provider CLI for reasoning depth. |
 
-* **Non-blocking registration:** `hire` registers the role immediately on the fallback level (`medium` class, `high` effort) with state `pending`. Admission skips roles while `pending`, and the dispatcher runs the chooser turn before admitting work. After 3 failed assessments (or an oversized >256 KiB prompt on the first try), the role defaults to `medium`/`high` and Operations notifies the owner.
+* **Non-blocking registration:** `hire` registers the role immediately on the fallback level (`medium` class, `high` effort) with state `pending`. Admission skips roles while `pending`, and the dispatcher runs the chooser turn before admitting work. At most four chooser assessments run concurrently; additional simultaneous hires stay `pending` uncharged until an in-flight assessment finishes. Slot or account refusals (`"busy"`) and turn failures count toward the 3 attempts; after 3 failed assessments (or an oversized >256 KiB prompt on the first try), the role defaults to `medium`/`high` and Operations notifies the owner.
 * **Owner override:** The owner can override any role's model/effort at any time via `firm route`.
 
 ### Key Design Trade-offs: Hiring & Staffing
@@ -58,6 +58,58 @@ The mandate is the single authoritative delegation document managed through MCP:
 | **Birth or fresh context** | Full current mandate, standing workplace instructions, and continuation notes (if post-handoff). |
 | **Resume retained context** | New wake inputs plus any mandate revision not yet delivered to this session. |
 | **Revision while running** | Running work is never interrupted; the revised mandate is delivered before the next work period. |
+
+---
+
+## Module layers
+
+`firm_runtime` is a flat package plus one subpackage, `guest/`. Its modules fall into
+these layers, lowest first; a module imports only from its own layer or the ones below.
+
+1. **Foundations:** `errors`, `schema` (the database DDL), `store`, `prompt_resources`,
+   `addresses`, `tool_catalog`, `role_output`, `provider_contract`, `provider_definitions`,
+   `response_limits`, `disk_policy`, `execution_activity`, `scheduling`, `analysis_history`
+   (the event log), `notify`, `hosting`, `loopback` (the host's HTTP to its own servers:
+   no proxy, no redirect).
+2. **Guest payload:** `guest/` (`guest_support`, `credential_mirror`, `github_credential`,
+   `llm_cli`, `agy_launch`, `claude_launch`, `codex_launch`). The host copies these files
+   into the VM; they import only the standard library and `guest_support`, which holds
+   `call_host`, the guest's one client for calls to the host's gateway (no proxy, no
+   redirect). `guest_support` in turn reads JSON only through the sandbox package's
+   `strict_json`, the one decoder and emitter of untrusted JSON (`json_value`,
+   `json_prefix`, `json_objects`, `json_text` and the typed accessors) that both packages
+   and the guest share. `guest.support_files()` names the two helpers; every spec that
+   stages a guest script stages them beside it, and the guest loads each by path.
+3. **Credentials:** `remote_http` (the host's HTTP to other services, GitHub and OAuth
+   included: the owner's proxy settings, no redirect, two named errors), then
+   `credential_files`, then `claude_auth`, `codex_auth`, `agy_auth`, then `oauth_auth`,
+   then `credential_store`.
+4. **Domain services:** `workspaces`, `discovery`, `appointments`, `guidance`,
+   `prompt_assembly`, `requests`, `telemetry`, `summary_context`, `summaries`,
+   `summary_runner`, `inbox_context`, `accounts`, `github_app`, `hosts`, `reminders`,
+   `levels`, `messaging`, `mac_lease`, `github`, `public_profiles`, `lifecycle`,
+   `orientation`, `owner`.
+5. **Provider adapters:** `provider_support`, then `claude_provider`, `codex_provider`,
+   `agy_provider`; `subscription_http` and the `*_subscription` modules; then
+   `provider_registry` and `provider_subscription`; then `llm_service` and
+   `quota_observer`.
+6. **Read-only reporting:** `analysis_common`, `analysis_activity`, `analysis_infra`,
+   `analysis_mail`, `analysis_readiness`, `analysis`. They read the database and never
+   import `runtime`.
+7. **Composition root:** `tools`, the role tool facade, and `runtime`, whose `Runtime`
+   builds the domain services and a `RoleTools` for each activation token.
+8. **Interfaces over the runtime:** `mcp_server` and `mcp_http` (role tools); the
+   `console_*` modules and `console` (owner console); `fleet` and `export`.
+9. **Host process:** `providers`, `prompt_records`, `sandbox_dispatcher`,
+   `analysis_observer`, and `foreground`, the process's own composition root.
+10. **Entry points:** `setup_check`, `onboarding`, `guided_start`, and `cli` (`firm`).
+
+`packages/firm-runtime/tests/test_layering.py` guards the parts that can be checked from
+source: the import graph, function-level imports included, has no cycle; the `guest/`
+modules import only the standard library and `guest_support`, which alone imports
+`strict_json`, itself standard library only; and the runtime imports only the sandbox
+package's declared surface. The layer order itself is a reading aid,
+not a test.
 
 ---
 
@@ -111,7 +163,7 @@ Runtime telemetry is never dumped into agent workspaces. Instead, roles maintain
 3. **`playbooks/`** (with `playbooks/index.md`) — Reusable procedures and lessons learned.
 
 ### Firing and Retirement
-Firing (`fire`) is direct-report only and refuses if the employee still has live descendants. It stops new admissions, cancels pending reminders, withdraws pending owner requests, and marks pending inbound mail undeliverable—while keeping all workspace files intact (downgraded to read-only `rx` for the reporting line).
+Firing (`fire`) is direct-report only and refuses if the employee still has live descendants. It stops new admissions, stops a work period already running (as the owner's stop-role does: the next dispatcher tick ends it as `interrupted`/`owner_stop`, frees its slot, and does not wake the role), cancels pending reminders, withdraws pending owner requests, and marks pending inbound mail undeliverable—while keeping all workspace files intact (downgraded to read-only `rx` for the reporting line).
 
 After sandbox reconciliation while the firm is running, the dispatcher disposes of scratch and scoped Docker state for idle fired roles, then retires their guest and file-server identities; a failure is retried after fifteen minutes. Drive workspaces, tagged images, volumes and the rest of the home remain.
 
@@ -132,7 +184,7 @@ Scheduling is a deterministic SQLite projection (`scheduling_opportunities`) com
 | **Ordinary** | `0` | Colleague mail, due reminders, and `handoff(next="continue")`. |
 
 * **Oldest-ready wins within a priority class:** Multiple pending triggers for the same role coalesce into a single activation at the role's highest due priority.
-* **Per-message action targets:** Every message states, for each recipient, whether it asks them to act (`to_action`, `action`) or is FYI (`to_fyi`). Queued recipients persist `action_required`; only designated role deliveries get `scheduling_ready_at`. Operations notices retain explicit internal wake control.
+* **Per-message action targets:** Every message states, for each recipient, whether it asks them to act (`action`) or is FYI (`fyi`). Queued recipients persist `action_required`; only designated role deliveries get `scheduling_ready_at`. Operations notices retain explicit internal wake control.
 * **No recurring wake from ignored mail:** Admission clears `scheduling_ready_at` on due deliveries when the work period starts. If a role leaves a message unread in its inbox without reading or dismissing it, that old message will **not** endlessly re-wake the role after completion.
 * **Reminders:** Roles can schedule future wakes with `set_reminder(due_at, note, request_id)` (up to 100 pending reminders per role). When due, a reminder becomes an ordinary Operations message and wake.
 
@@ -176,7 +228,7 @@ Named `[profiles.<name>]` configure provider (`codex`, `claude`, or experimental
 
 `provider_definitions.py` owns immutable configured defaults, supported efforts, soft context windows, and service constraints. It imports no runtime implementations. `provider_registry.py` lazily selects the built-in constructor and stateless parsers; metadata consumers use definitions directly.
 
-The `ExecutionProvider` protocol separates role launches from tool-free summary/staffing turns. Every role adapter receives a `RoleLaunchRequest` with its invocation, sandbox identities, MCP URL, retained native session ID, and offered Firm tool catalog. Codex restricts Firm discovery with `enabled_tools`; Claude excludes the complement of the authoritative Firm catalog through `--disallowedTools`, preserving ordinary native tools and existing delegation restrictions. AGY 1.5.3 uses [`enabledTools`](https://antigravity.google/docs/mcp#mcp-configuration-properties) for exposure and eagerly registers each offered schema; empty catalogs are explicitly unsupported because native empty-allowlist behavior has not been verified. Each adapter rejects malformed or unknown tool names. Server authorization remains enforced independently of client discovery.
+The `ExecutionProvider` protocol separates role launches from tool-free summary/staffing turns. Every role adapter receives a `RoleLaunchRequest` with its invocation, sandbox identities, MCP URL, retained native session ID, and offered Firm tool catalog. Codex restricts Firm discovery with `enabled_tools`; Claude excludes the complement of the authoritative Firm catalog through `--disallowedTools`, preserving ordinary native tools and existing delegation restrictions. AGY CLI 1.5.11 uses [`enabledTools`](https://antigravity.google/docs/mcp#mcp-configuration-properties) for exposure and eagerly registers each offered schema; empty catalogs are explicitly unsupported because native empty-allowlist behavior has not been verified. Each adapter rejects malformed or unknown tool names. Server authorization remains enforced independently of client discovery.
 
 Native Firm MCP calls use the fixed 120-second transport timeout (`MCP_TIMEOUT_SECONDS` in `provider_support.py`). Codex writes `tool_timeout_sec`, AGY writes integer `timeoutSeconds`, and Claude writes per-server integer milliseconds in `timeout`, which also raises its HTTP idle timeout for a silent call. Claude role launches disable automatic MCP backgrounding so MCP tool results remain synchronous. Claude and Codex MCP startup settings are unchanged; AGY's native `timeoutSeconds` also controls connection and discovery.
 
@@ -193,7 +245,7 @@ Active roles parse results through their model-bound adapter instance, preservin
 
 ### Context Policy
 
-`context_window` is a soft runtime token allowance (default `500,000` for Claude, `256,000` for Codex):
+`context_window` is a soft runtime token allowance (default `500,000` for Claude and AGY, `256,000` for Codex):
 * **Advisory (60% of window):** Surfaces a gentle context-usage note on tool responses.
 * **Handoff Gate (`context_window - handoff_reserve`, default reserve `10,000` tokens):** Blocks `read` so no new message bodies enter context and returns the handoff checklist, while leaving `peek`, `reply`, `send`, `dismiss`, `clear`, file saving, and `handoff()` open so the role can finish cleanly without being killed mid-thought.
 
@@ -205,12 +257,12 @@ Active roles parse results through their model-bound adapter instance, preservin
 
 ## Guest LLM CLIs
 
-Roles can invoke host-brokered non-interactive `claude` (`-p`), `codex` (`exec`), and `agy` (`-p`) CLIs directly from Linux shell scripts via shims installed on `PATH` (`<state_dir>/bin/{claude,codex,agy}` -> `llm_cli.py`) backed by `LlmService` (`llm_service.py`) over `/llm/start`, `/llm/heartbeat`, `/llm/finish`, and lease-gated `/credentials`:
-* **No Firm authority or secret bleed:** Guest CLI shims scrub `FIRM_*`, `GH_TOKEN`, `GITHUB_TOKEN`, and raw API key env vars, inject `FIRM_LLM_CHILD=1` (preventing nested CLI recursion), pass no Firm MCP configuration, and stage short-lived credentials transiently under `<state_dir>/llm/<run_id>/<provider>` on `/run` tmpfs (deleted in `finally:`).
+Roles can invoke host-brokered non-interactive `claude` (`-p`), `codex` (`exec`), and `agy` (`-p`) CLIs directly from Linux shell scripts via shims installed on `PATH` (`<state_dir>/bin/{claude,codex,agy}` -> `guest/llm_cli.py`) backed by `LlmService` (`llm_service.py`) over `/llm/start`, `/llm/heartbeat`, `/llm/finish`, and lease-gated `/credentials`:
+* **No Firm authority or secret bleed by accident:** Guest CLI shims scrub `FIRM_*`, `GH_TOKEN`, `GITHUB_TOKEN`, and raw API key env vars, set `FIRM_LLM_CHILD=1` (so a nested shim call refuses to start), pass no Firm MCP configuration, and stage the issued credentials transiently under `<state_dir>/llm/<run_id>/<provider>` on `/run` tmpfs (deleted in `finally:`). These are cooperative guardrails, not a boundary: the shim runs as the role's own account, so the role can run the provider binaries itself, unset `FIRM_LLM_CHILD`, or call `/llm/start` with its activation token. Refresh tokens never leave the host, but a Claude setup token or Codex API key is issued as it is and does not expire with the call.
 * **Cross-provider routing & slot borrowing:** Roles may invoke any configured CLI provider regardless of the role's own provider. At most one active CLI call on the caller's own bound account borrows the waiting caller's slot; additional concurrent calls (`max_concurrent = 2`) or calls to other accounts require a free account slot.
 * **Session persistence & output:** Conversations persist across calls and work periods under `<private_home>/.firm/cli/<provider>`. Shims write only the final answer to `stdout` and emit session IDs (`firm: session <id>`) and waiting-mail/control cues on `stderr`.
 * **Defaults:** Uses `[llm.codex]` (`gpt-6.2-sol`, `medium`), `[llm.claude]` (`opus`, `medium`), or `[llm.agy]` (`gemini-4-neon`, `medium`), as defined in `provider_definitions.py`.
-* **Why host-brokered CLIs instead of provider-native subagents?** Provider-native subagents can inherit parent instructions and Firm MCP authority. Brokering CLI runs through the host runtime lets Firm enforce slot accounting, ephemeral credential leases, recursion prevention, model/MCP pinning, and clean stdout/stderr separation. Native tool behavior remains provider-specific.
+* **Why host-brokered CLIs instead of provider-native subagents?** Provider-native subagents can inherit parent instructions and Firm MCP authority. Brokering CLI runs through the host runtime gives them no Firm MCP authority and keeps the account choice on the host. The host enforces admission (an active role in a live work period), the per-role `max_concurrent` bound, account holds and free slots, which account's credential is issued, and renewal only while the run is live; it records the usage the guest reports. Model and MCP pinning, recursion prevention, the call timeout as a process kill, and the stdout/stderr separation are the shim's, in the role's own account. Native tool behavior remains provider-specific.
 
 ---
 
@@ -240,7 +292,7 @@ Roles discover who owns what using three read-only, deterministic tools:
 2. **`get_role(role, section="all" | "profile" | "mandate", cursor=...)`** — Returns exact role metadata, direct-report count, `profile.md`, current mandate, and workspace path (if in the caller's reporting line).
 3. **`org_tree(root=None, depth=2, max_nodes=50, cursor=...)`** — Breadcrumb chain and depth-first hierarchy (defaults to the firm's root when `root` is omitted).
 
-* **Signed stateless pagination:** Cursors are HMAC-signed digests of the underlying source text (`d1`, `d2` handles per activation). If a mandate or profile changes mid-browse, pagination restarts cleanly rather than serving a torn view.
+* **Snapshot-checked pagination:** Continuation handles (`d1`, `d2`, …) are stored per activation in SQLite (`discovery_continuations`) and point to base64url-encoded cursors carrying unsigned SHA-256 digests of the underlying view. If a mandate, profile, or org tree changes mid-browse, the tool refuses the stale handle and tells the caller to restart from page one rather than serving a torn view.
 * **Delta orientation:** Fresh sessions receive a bounded neighborhood snapshot (manager, direct reports, and top-level roles). On later wakes, the snapshot is re-sent only when the neighborhood changed.
 
 ---
@@ -277,7 +329,7 @@ When a role calls a tool that hits an owner-controlled gate, the tool opens a pe
 | Command | Behavior |
 | :--- | :--- |
 | `firm init <dir>` | Validate mandate and `firm.toml`, and create the stopped firm with its `founder`. |
-| `firm start [<dir>]` | Without `<dir>`: interactive setup wizard. With `<dir>`: launch or reconnect to the detached local host and open the Owner Console (`--foreground` attaches to terminal). |
+| `firm start [<dir>]` | Without `<dir>`: interactive setup wizard. With `<dir>`: launch or reconnect to the detached local host and open the Owner Console (`--foreground` attaches to terminal). Reconnecting to the host of a stopped firm records the owner's durable start request, the one the console's Resume records. Every host start, its launch start included, answers that request in the transaction that opens it, so a stop before then cancels it. |
 | `firm stop <dir> [--force]` | **Soft drain** (default): close admission, ask active roles to save a `handoff`, then shut down VMs. **`--force`**: terminate active runs immediately and shut down VMs. |
 | `firm status` / `firm analyze` | Read-only state summary or windowed JSON telemetry (`overview`, `inbox`, `readiness`, `timeline`, `usage`, `conversations`, `mac`, `resources`, `network`; omit `--section` for all sections). Works offline without booting VMs. |
 | `firm export` / `firm discard-vms` | Stream the database, host logs, and Linux `/srv/firm` drive into `<dir>/export/` (verified by SHA-256 `manifest.json`). `discard-vms` exports with role homes and deletes the VM disk images while keeping the firm inspectable via `firm analyze`. |

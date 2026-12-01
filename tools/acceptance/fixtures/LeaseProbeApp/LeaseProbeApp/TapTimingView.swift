@@ -7,13 +7,16 @@ import UIKit
 /// sequence reaches `touchesBegan` through the app's own responder chain, which is what
 /// a check posting taps at the simulated device's screen needs to know.
 final class TapRecordingView: UIView {
-    var onTouchDown: ((TimeInterval, TimeInterval) -> Void)?
+    var onTouchDown: ((TimeInterval, TimeInterval, TimeInterval) -> Void)?
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
+        // Two monotonic times on one clock: when the device registered the touch, and
+        // when this handler ran. A busy main thread delays the second and not the first.
+        let handled = ProcessInfo.processInfo.systemUptime
         onTouchDown?(
-            Date().timeIntervalSince1970,
-            ProcessInfo.processInfo.systemUptime)
+            Date().timeIntervalSince1970, handled,
+            touches.map(\.timestamp).min() ?? handled)
     }
 }
 
@@ -27,18 +30,20 @@ final class TapTimingController: UIViewController {
         let count: Int
         let epochMilliseconds: [Int]
         let uptimeMilliseconds: [Int]
+        let touchMilliseconds: [Int]
     }
 
     private let count = UILabel()
     private let writeQueue = DispatchQueue(label: "firm.tap-timing.write")
     private var epochMilliseconds: [Int] = []
     private var uptimeMilliseconds: [Int] = []
+    private var touchMilliseconds: [Int] = []
     private var writeError: String?
 
     override func loadView() {
         let surface = TapRecordingView()
-        surface.onTouchDown = { [weak self] epoch, uptime in
-            self?.record(epoch: epoch, uptime: uptime)
+        surface.onTouchDown = { [weak self] epoch, uptime, touched in
+            self?.record(epoch: epoch, uptime: uptime, touched: touched)
         }
         view = surface
     }
@@ -70,13 +75,15 @@ final class TapTimingController: UIViewController {
             .appendingPathComponent(Self.fileName)
     }
 
-    private func record(epoch: TimeInterval, uptime: TimeInterval) {
+    private func record(epoch: TimeInterval, uptime: TimeInterval, touched: TimeInterval) {
         epochMilliseconds.append(Int((epoch * 1000).rounded()))
         uptimeMilliseconds.append(Int((uptime * 1000).rounded()))
+        touchMilliseconds.append(Int((touched * 1000).rounded()))
         let snapshot = TapDocument(
             count: epochMilliseconds.count,
             epochMilliseconds: epochMilliseconds,
-            uptimeMilliseconds: uptimeMilliseconds)
+            uptimeMilliseconds: uptimeMilliseconds,
+            touchMilliseconds: touchMilliseconds)
         enqueueWrite(snapshot)
         publish()
     }
@@ -97,6 +104,7 @@ final class TapTimingController: UIViewController {
                     "count": snapshot.count,
                     "epoch_ms": snapshot.epochMilliseconds,
                     "uptime_ms": snapshot.uptimeMilliseconds,
+                    "touch_uptime_ms": snapshot.touchMilliseconds,
                 ]
                 let data = try JSONSerialization.data(
                     withJSONObject: document, options: [.sortedKeys])
