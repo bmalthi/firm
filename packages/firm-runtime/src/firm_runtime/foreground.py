@@ -3,6 +3,7 @@
 import json
 import os
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -33,7 +34,9 @@ from .loopback import open_loopback
 from .mcp_http import build_http_app
 from .notify import OwnerNotifier
 from .providers import Providers
-from .sandbox_dispatcher import SandboxDispatcher, StartFailed, StopFailed, TickFailed
+from .runtime import Runtime
+from .sandbox_dispatcher import HostStepFailed, SandboxDispatcher
+from .store import Store
 
 HOST_RECORD = "owner-host.json"
 HOST_LOG = "owner-host.log"
@@ -112,19 +115,21 @@ class BoundedHostLog:
 
 
 class HostControl:
-    """Thread-safe lifecycle requests made by the authenticated local console."""
+    """The authenticated local console's handle on this host's loop.
+
+    A start is the runtime's durable request (``Runtime.request_start``), which the loop
+    reads every pass whoever made it; ``wake`` only spares the console's request the wait
+    for the next pass. Closing the host is this process's own decision, so it lives here.
+    """
 
     def __init__(self, stop):
         self._stop = stop
         self._lock = threading.Lock()
         self._wakeup = threading.Event()
-        self._start = False
         self._close = False
         self._startup_error = None
 
-    def request_start(self):
-        with self._lock:
-            self._start = True
+    def wake(self):
         self._wakeup.set()
 
     def set_startup_error(self, message):
@@ -145,16 +150,14 @@ class HostControl:
         self._wakeup.set()
 
     def consume(self, timeout=1.0):
+        """Wait up to ``timeout`` for a wakeup; whether the owner asked to close the host."""
         self._wakeup.wait(timeout)
         self._wakeup.clear()
         with self._lock:
-            start, close = self._start, self._close
-            self._start = self._close = False
-        return start, close
+            close, self._close = self._close, False
+        return close
 
     def stop(self, force=False):
-        with self._lock:
-            self._start = False
         return self._stop(force=force)
 
 
@@ -266,7 +269,9 @@ def console_announcement(port: int, key: str) -> str:
 class _HostLoop:
     """The foreground host's lifecycle state and the passes of its loop."""
 
-    def __init__(self, runtime, sandbox, dispatcher, observer, host_control, wait_for_resume):
+    def __init__(
+        self, runtime, sandbox, dispatcher, observer, host_control, wait_for_resume,
+    ):
         self.runtime = runtime
         self.sandbox = sandbox
         self.dispatcher = dispatcher
@@ -276,7 +281,6 @@ class _HostLoop:
         self.shutdown = False
         self.signal_drain_applied = False
         self.drive_announced = False
-        self.start_pending = False
         self.startup_failure = None
         self.last_error = None
 
@@ -286,9 +290,8 @@ class _HostLoop:
         self.shutdown = True
 
     def apply_signal_request(self):
-        """Drain once after a signal, dropping any pending start."""
+        """Drain once after a signal; the stop cancels a start request not yet taken."""
         if self.shutdown and not self.signal_drain_applied:
-            self.start_pending = False
             self.dispatcher.stop()
             self.signal_drain_applied = True
             print(
@@ -310,36 +313,49 @@ class _HostLoop:
         print(drive_announcement(access), flush=True)
 
     def run(self):
-        """Run passes until the firm is stopped and the host should close."""
-        self.start_pending = self.runtime.status()["state"] not in {"draining", "stopping"}
+        """Run passes until the firm is stopped and the host should close.
+
+        A launching host asks for its own first start, unless it is resuming a stop, so
+        that start is the same durable request a later one is and a stop cancels it alike.
+        """
+        if self.runtime.status()["state"] not in {"draining", "stopping"}:
+            self.runtime.request_start(launching=True)
         self.last_error = None
         while True:
-            firm_state = self.runtime.status()["state"]
-            infrastructure_state = None
-            if self.startup_failure:
-                infrastructure_state = self._infrastructure_state()
-            waited, close = self._wait_for_owner(firm_state, infrastructure_state)
-            if close:
-                print("The owner closed the Firm host.", flush=True)
-                return
-            self._retry_failed_start_shutdown(firm_state, infrastructure_state)
-            self._step()
-            # Resource history is independent of the tick's outcome: a failing
-            # tick is exactly when the machines' counters are worth having.
-            self.observer.resources()
-            # A local or external drain has finished; release the host's ports.
-            if self.runtime.status()["state"] == "stopped" and not self.start_pending:
-                if self.shutdown:
-                    print(
-                        "The Firm is stopped; closing the host after the signal.",
-                        flush=True,
-                    )
+            try:
+                firm_state = self.runtime.status()["state"]
+                infrastructure_state = None
+                if self.startup_failure:
+                    infrastructure_state = self._infrastructure_state()
+                waited, close = self._wait_for_owner(firm_state, infrastructure_state)
+                if close:
+                    print("The owner closed the Firm host.", flush=True)
                     return
-                if not self.wait_for_resume:
-                    print("The firm is stopped; closing the host.", flush=True)
-                    return
-                if waited:
-                    continue  # consume() already paced this pass.
+                self._retry_failed_start_shutdown(firm_state, infrastructure_state)
+                self._step()
+                # Resource history is independent of the tick's outcome: a failing
+                # tick is exactly when the machines' counters are worth having.
+                self.observer.resources()
+                # A local or external drain has finished; release the host's ports.
+                if (
+                    self.runtime.status()["state"] == "stopped"
+                    and not self.runtime.start_requested()
+                ):
+                    if self.shutdown:
+                        print(
+                            "The Firm is stopped; closing the host after the signal.",
+                            flush=True,
+                        )
+                        return
+                    if not self.wait_for_resume:
+                        print("The firm is stopped; closing the host.", flush=True)
+                        return
+                    if waited:
+                        continue  # consume() already paced this pass.
+            except (FirmError, sqlite3.Error) as exc:
+                if isinstance(exc, HostStepFailed):
+                    raise  # Non-persistent startup failure re-raised from _step().
+                self._report_tick_error(HostStepFailed.of(exc))
             time.sleep(1)
 
     def _infrastructure_state(self):
@@ -352,28 +368,25 @@ class _HostLoop:
         return host["infrastructure_state"] if host is not None else "stopped"
 
     def _wait_for_owner(self, firm_state, infrastructure_state):
-        """Wait for the console's resume or close while a resumable host is stopped.
+        """Wait for the owner's start request or close while a resumable host is stopped.
 
-        Returns whether this pass waited and whether the owner closed the host.
+        The start request is durable, so one made by ``firm start`` in another process is
+        answered as the console's is, on the next pass. Returns whether this pass waited
+        and whether the owner closed the host.
         """
         if (
             self.wait_for_resume
-            and not self.start_pending
             and not self.shutdown
             and firm_state == "stopped"
             and (not self.startup_failure or infrastructure_state == "stopped")
+            and not self.runtime.start_requested()
         ):
             if self.startup_failure:
                 self.host_control.set_startup_error(
                     f"{self.startup_failure}. VM shutdown is confirmed; correct the "
                     "cause, then retry."
                 )
-            resume, close = self.host_control.consume()
-            if close:
-                return True, True
-            if resume:
-                self.start_pending = True
-            return True, False
+            return True, self.host_control.consume()
         return False, False
 
     def _retry_failed_start_shutdown(self, firm_state, infrastructure_state):
@@ -387,7 +400,7 @@ class _HostLoop:
         ):
             try:
                 self.dispatcher.stop(force=True)
-            except StopFailed as stop_error:
+            except HostStepFailed as stop_error:
                 self.host_control.set_startup_error(
                     f"{self.startup_failure}. The host could not close admission: "
                     f"{stop_error}. VM shutdown is not confirmed, so retry "
@@ -397,23 +410,22 @@ class _HostLoop:
     def _step(self):
         """Apply a signal, start if asked, then tick the dispatcher and sample once.
 
-        Each step fails with its one named failure whatever went wrong in it: a start
-        is ``StartFailed``, a signal's drain ``StopFailed`` and a tick ``TickFailed``.
-        Each is reported and retried, so no failure of one pass ends the host while
-        the firm's VMs run.
+        Each step raises ``HostStepFailed`` whatever went wrong in it, which is reported
+        and retried so no failure of one pass ends the host while the firm's VMs run.
         """
-        starting = self.start_pending
+        starting = False
         try:
             self.apply_signal_request()
-            if self.start_pending:
-                self.start_pending = False
-                self.dispatcher.start()
-                self.startup_failure = None
-                self.host_control.clear_startup_error()
+            if self.runtime.start_requested():
+                starting = True
+                started = self.dispatcher.start(answering=True)
                 starting = False
-                self.announce_drive()
+                if started is not None:
+                    self.startup_failure = None
+                    self.host_control.clear_startup_error()
+                    self.announce_drive()
             self.apply_signal_request()
-        except (StartFailed, StopFailed) as exc:
+        except HostStepFailed as exc:
             if starting and not self.shutdown:
                 if not self.wait_for_resume:
                     raise  # Non-persistent serve reports to its caller.
@@ -423,7 +435,7 @@ class _HostLoop:
             return
         try:
             self.dispatcher.tick()
-        except TickFailed as exc:
+        except HostStepFailed as exc:
             self._report_tick_error(exc)
             return
         self.observer.sample()
@@ -440,17 +452,23 @@ class _HostLoop:
         print(status_message, flush=True)
         try:
             self.dispatcher.stop(force=True)
-        except StopFailed as stop_error:
+        except HostStepFailed as stop_error:
             self.host_control.set_startup_error(
                 f"{self.startup_failure}. The shutdown request failed: "
                 f"{stop_error}. Resume remains disabled until VM "
                 "shutdown is confirmed."
             )
 
+    def _firm_stopped(self) -> bool:
+        try:
+            return self.runtime.status()["state"] == "stopped"
+        except (FirmError, sqlite3.Error):
+            return False
+
     def _report_tick_error(self, exc):
         """Print a changed tick error, and keep retry disabled while shutdown is unconfirmed."""
         message = f"Execution host: {exc}"
-        if self.startup_failure and self.runtime.status()["state"] != "stopped":
+        if self.startup_failure and not self._firm_stopped():
             self.host_control.set_startup_error(
                 f"{self.startup_failure}. VM shutdown is not yet confirmed: "
                 f"{exc}. Resume remains disabled."
@@ -535,7 +553,7 @@ def serve(
                     },
                 )
                 loop = _HostLoop(
-                    runtime, sandbox, dispatcher, observer, host_control, wait_for_resume
+                    runtime, sandbox, dispatcher, observer, host_control, wait_for_resume,
                 )
                 previous = {
                     sig: signal.signal(sig, loop.interrupt)
@@ -635,10 +653,19 @@ def launch_local_host(
     timeout=DEFAULT_IDLE_TIMEOUT,
     open_browser=True,
 ) -> dict:
-    """Start one detached host or reconnect to its still-live local console."""
+    """Start one detached host, or reconnect to the live one and ask it to start the firm.
+
+    A new host starts the firm itself. A live host keeps serving its console after the
+    firm stops, so reconnecting makes the owner's start request (``request`` is
+    ``"start"``), the same one the console's Resume makes, and returns once it is
+    recorded. When the request is refused, a stop still draining or a failed start's
+    VM shutdown unconfirmed, the refusal names the console, where the owner sees why
+    and can force the stop; the browser is not opened.
+    """
     firm = FirmDirectory(directory, create=True)
     durable = firm.durable
     record = durable / HOST_RECORD
+    request = refusal = None
     # One launcher at a time finds the live host or starts the one host.
     with locked(firm.locks, LAUNCH_LOCK):
         existing = _read_host_record(record)
@@ -657,6 +684,12 @@ def launch_local_host(
                     console_port=console_port,
                     timeout=timeout,
                 )
+        if reused:
+            try:
+                if Runtime(Store(firm)).request_start()["status"] == "requested":
+                    request = "start"
+            except FirmError as exc:
+                refusal = exc
         pid, actual_mcp, actual_console = (
             existing["pid"],
             existing["mcp_port"],
@@ -673,7 +706,13 @@ def launch_local_host(
         "url": url,
         "unlock_url": f"{url}unlock/{key}",
         "reused": reused,
+        "request": request,
     }
+    if refusal is not None:
+        raise FirmError(
+            f"The firm was not started: {refusal}. Its host is running; open its console "
+            f"to see why or to force the stop: {result['unlock_url']}"
+        ) from refusal
     if open_browser:
         webbrowser.open(result["unlock_url"])
     return result

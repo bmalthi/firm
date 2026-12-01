@@ -138,4 +138,4 @@ def test_probe_parse_result_skips_lines_that_are_not_json():
     logs = b'{not json\n{"probe": "other"}\n{\xff}\n{"probe": "llm_cli"}\n'
     assert probe.parse_result(logs, 0).success
     failed = probe.parse_result(b"{truncated\n", 0)
-    assert not failed.success and failed.error.kind == "llm_cli_probe"
+    assert not failed.success and failed.error.kind == "invalid_output"

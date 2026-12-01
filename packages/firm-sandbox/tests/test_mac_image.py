@@ -1161,28 +1161,13 @@ def test_sealed_image_is_stopped_cloneable_and_excludes_host_state(tmp_path, sta
     assert '"stations": 2' in sealed[2]
 
 
-def test_seal_runs_root_python_isolated_and_then_forgets_the_console_passwords(
-    tmp_path, station
-):
+def test_seal_runs_root_python_isolated(tmp_path, station):
     vm = FakeVM(tmp_path / "source")
-    credentials = vm.root / "enrollment-credentials.txt"
-    credentials.write_text("Administrator password: 12345678\n")
     image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", RECIPE)
     root_python = [call[2] for call in vm.calls if call[0] == "/bin/zsh"]
     assert len(root_python) == 2
     assert all(" /usr/local/firm/bin/python3 -I /Users/firmvm/mac-station-seal-" in command
                for command in root_python)
-    assert not credentials.exists()
-
-
-def test_a_failed_seal_keeps_the_console_passwords(tmp_path, station):
-    vm = FakeVM(tmp_path / "source")
-    credentials = vm.root / "enrollment-credentials.txt"
-    credentials.write_text("Administrator password: 12345678\n")
-    vm.refuse("firmstation2 has an unfinished application ledger")
-    with pytest.raises(RequestRefused, match="unfinished application ledger"):
-        image.seal_enrolled_image(FakeSandbox(vm), tmp_path / "image", RECIPE)
-    assert credentials.exists()
 
 
 def test_sealed_image_carries_the_recipe_applications_xcode_and_homebrew(tmp_path, station):

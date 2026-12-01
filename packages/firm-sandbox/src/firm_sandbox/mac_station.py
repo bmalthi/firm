@@ -99,8 +99,6 @@ DIRTY_MARKER = "mac-station-dirty"
 DIRTY_MARKER_CONTENT = b"Mac lease requires verified release\n"
 LEASE_SSH_HOST = "127.0.0.1"
 _STATION_LIMIT = 8
-# Every station number a Mac can have, whatever its record says it has.
-STATIONS = tuple(range(1, _STATION_LIMIT + 1))
 LEASE_ID = re.compile(r"[0-9a-f]{32}")
 _HELD_STATION_LOCKS = ContextVar("held_mac_station_locks", default=frozenset())
 # What the station helper serves: one shape per operation, applied as its reply enters.

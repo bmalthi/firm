@@ -1,7 +1,6 @@
 """One SQLite database per firm, with short transactions for state transitions."""
 
 import json
-import logging
 import os
 import secrets
 import sqlite3
@@ -19,8 +18,6 @@ from firm_sandbox.firm_paths import FirmDirectory
 
 from .errors import AuthError, FirmError
 from .schema import SCHEMAS
-
-LOGGER = logging.getLogger(__name__)
 
 OWNER = "owner"
 OPERATIONS = "runtime"
@@ -68,15 +65,12 @@ class _TxState:
     """One scope frame; nested scopes push a new frame instead of mutating the caller's.
 
     Context copies (``asyncio.to_thread``, anyio workers) therefore never observe a
-    depth or connection change made by another context. ``after_commit_hooks`` is
-    the outermost write transaction's list, shared by every nested frame, and is
-    ``None`` for read snapshots.
+    depth or connection change made by another context.
     """
 
     db: sqlite3.Connection
     writable: bool
     depth: int
-    after_commit_hooks: list[Callable[[], None]] | None
 
 
 class Store:
@@ -199,7 +193,7 @@ class Store:
         with self._connect() as db:
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
-            token = self._connection.set(_TxState(db, False, 0, None))
+            token = self._connection.set(_TxState(db, False, 0))
             try:
                 yield db
             finally:
@@ -211,9 +205,8 @@ class Store:
         """One IMMEDIATE write transaction; nested scopes are savepoints inside it.
 
         A nested scope shares the caller's connection, authorization, and final
-        commit, but an exception leaving it undoes only that scope's writes (and the
-        post-commit work it queued), so a caller that catches the error keeps a
-        consistent transaction.
+        commit, but an exception leaving it undoes only that scope's writes, so a
+        caller that catches the error keeps a consistent transaction.
         """
         current = self._connection.get()
         if current is not None:
@@ -222,32 +215,26 @@ class Store:
             with self._savepoint(current) as db:
                 yield db
             return
-        hooks: list[Callable[[], None]] = []
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            token = self._connection.set(_TxState(db, True, 0, hooks))
+            token = self._connection.set(_TxState(db, True, 0))
             try:
                 yield db
             except BaseException:
                 db.rollback()
-                hooks.clear()
                 raise
             else:
                 db.commit()
             finally:
                 self._connection.reset(token)
-        # Committed, unbound from this context, and closed: hooks may open fresh scopes.
-        self._run_after_commit(hooks)
 
     @contextmanager
     def _savepoint(self, current: _TxState) -> Iterator[sqlite3.Connection]:
-        db, hooks = current.db, current.after_commit_hooks
-        assert hooks is not None
+        db = current.db
         depth = current.depth + 1
         name = f"firm_tx_sp_{depth}"
-        queued = len(hooks)
         db.execute(f"SAVEPOINT {name}")
-        token = self._connection.set(_TxState(db, True, depth, hooks))
+        token = self._connection.set(_TxState(db, True, depth))
         try:
             yield db
         except BaseException:
@@ -256,34 +243,11 @@ class Store:
             if db.in_transaction:
                 db.execute(f"ROLLBACK TO {name}")
                 db.execute(f"RELEASE {name}")
-            del hooks[queued:]
             raise
         else:
             db.execute(f"RELEASE {name}")
         finally:
             self._connection.reset(token)
-
-    def after_commit(self, hook: Callable[[], None]) -> None:
-        """Run ``hook`` once the outermost write transaction commits; drop it on rollback.
-
-        Hooks run in order after the connection is closed and unbound, so they may
-        open their own transactions. Outside a write transaction it runs now.
-        """
-        current = self._connection.get()
-        if current is None or current.after_commit_hooks is None:
-            self._run_after_commit([hook])
-            return
-        current.after_commit_hooks.append(hook)
-
-    @staticmethod
-    def _run_after_commit(hooks: list[Callable[[], None]]) -> None:
-        for hook in hooks:
-            try:
-                hook()
-            except Exception:
-                # The transaction is already durable; a failed side effect must not
-                # report the committed operation as failed.
-                LOGGER.exception("Post-commit work failed")
 
     def firm(self, db: sqlite3.Connection) -> dict:
         row = db.execute("SELECT * FROM firm WHERE singleton=1").fetchone()

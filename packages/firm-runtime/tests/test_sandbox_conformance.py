@@ -445,7 +445,7 @@ def test_a_stop_the_guest_never_answered_about_the_run_names_its_own_cause(
     """A refusal the host met on the way, or the guest controller's own fault, is not
     this run's unconfirmed termination: it reaches the tick as itself, naming the fix
     or the fault."""
-    from firm_runtime.sandbox_dispatcher import TickFailed
+    from firm_runtime.sandbox_dispatcher import HostStepFailed
 
     with simulated_sandbox(tmp_path, monkeypatch) as (box, guest):
         dispatcher = SandboxDispatcher(make_runtime(tmp_path), box, {}, mcp_url="http://x/mcp")
@@ -457,11 +457,11 @@ def test_a_stop_the_guest_never_answered_about_the_run_names_its_own_cause(
                 dispatcher._stop(run, "sandbox has not confirmed execution termination")
         finally:
             runtime.chmod(0o700)
-        assert f"chmod 700 {runtime}" in str(TickFailed.of(refused.value))
+        assert f"chmod 700 {runtime}" in str(HostStepFailed.of(refused.value))
         monkeypatch.setattr(guest_controller, "stop_run", lambda run_id: {}["a bug"])
         with pytest.raises(SandboxUnavailable) as fault:
             dispatcher._stop(run, "sandbox has not confirmed execution termination")
-        assert "KeyError: 'a bug'" in str(TickFailed.of(fault.value))
+        assert "KeyError: 'a bug'" in str(HostStepFailed.of(fault.value))
 
 
 def test_a_forced_stop_with_an_unsafe_lock_directory_powers_off_and_names_the_fix(

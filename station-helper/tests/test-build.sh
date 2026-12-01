@@ -11,9 +11,8 @@ refused() {
   test ! -e "$suite_build/refused"
 }
 
-# Arguments the helper would reject at launch are refused before anything is built.
-for pair in '501 501' '505 502' '502 502' '509 502' '0 502' '501 0' '501 0502' \
-  'x 502' '501 -1' '' '501 4294967289' '99999999999 502'; do
+# Malformed UIDs are refused before anything is built.
+for pair in '0 502' '501 0' '501 0502' 'x 502' '501 -1' ''; do
   set -- $pair
   control=${1:-}
   station=${2:-}

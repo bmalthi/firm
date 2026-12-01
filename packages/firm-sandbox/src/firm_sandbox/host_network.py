@@ -101,21 +101,6 @@ def proxy_port(root: Path) -> int:
     return 20000 + int(hashlib.sha256(str(root).encode()).hexdigest()[:8], 16) % 20000
 
 
-def _port_taken(port: int) -> bool:
-    """Whether another socket holds ``127.0.0.1:port`` as the proxy would bind it.
-
-    Only explains a start that already failed closed; a probe that cannot tell answers
-    ``False`` rather than guess.
-    """
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # As the proxy binds.
-            probe.bind(("127.0.0.1", port))
-    except OSError as exc:
-        return exc.errno == errno.EADDRINUSE
-    return False
-
-
 def policy_id(gateway: str, port: int, mode: str, *, tooling_hosts: bool = True) -> str:
     """The filter's one fixed exception, the proxy's mode and its baseline tranches; a
     grant never changes it."""
@@ -474,11 +459,8 @@ class HostNetwork:
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
-        reason = ""
-        if _port_taken(self.proxy_port):
-            reason = f": another process holds its proxy port 127.0.0.1:{self.proxy_port}"
         raise SandboxUnavailable(
-            f"Host network boundary did not start{reason}; inspect {self.paths['log']}"
+            f"Host network boundary did not start; inspect {self.paths['log']}"
         )
 
     def stop(self) -> None:
@@ -860,14 +842,8 @@ def serve(configuration: Path) -> None:
             for ready in readable:
                 try:
                     connection = ready.accept()[0]
-                except OSError as exc:
-                    if exc.errno in (errno.EMFILE, errno.ENFILE):
-                        # The proxy's cap leaves this loop its descriptors, so only the
-                        # system's table, or a limit lowered under the filter, can be out
-                        # of them, and nothing here frees one. The caller stays queued:
-                        # take it next turn rather than spin on it.
-                        time.sleep(TURN)
-                    continue  # Otherwise the caller went away before its turn came.
+                except OSError:
+                    continue  # The caller went away before its turn came.
                 with connection:
                     if ready is commands:
                         _handle_control(

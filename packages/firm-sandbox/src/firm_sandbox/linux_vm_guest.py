@@ -545,9 +545,16 @@ def role_scope(info, argv, cwd=None):
 
     With ``cwd`` the account itself enters the directory once systemd-run has dropped
     to it, so root never resolves a path the role can rewrite.
+
+    ``systemd-run --scope`` changes only the user and primary group, so the role would
+    keep the controller's supplementary groups, root's group 0 among them. They are
+    cleared first, while still root: a role account holds only its own group.
     """
     enter = ["/bin/sh", "-c", ENTER_DIRECTORY, "sh", cwd] if cwd is not None else []
     return [
+        "/usr/bin/setpriv",
+        "--clear-groups",
+        "--",
         "systemd-run",
         "--quiet",
         "--collect",
@@ -2152,37 +2159,7 @@ def samba_account(name, uid, password, extra=()):
     privileged.run(["smbpasswd", "-s", "-a", name], input=f"{password}\n{password}\n")
 
 
-# The tree ``file_grants`` addresses; a grant may also name the request's own root.
-FILE_TREE = "/srv/firm"
-ACL_ENTRY = re.compile(r"(?:d:)?[ug]:[a-z_][a-z0-9_-]{0,31}:(?=[rwx])r?w?x?")
 SMB_SESSION_GRACE = 3.0
-
-
-def grant_argv(root, argv):
-    """A ``file_grants.Grant.argv``, refused unless it is exactly that grammar."""
-    if not isinstance(argv, list) or not all(isinstance(item, str) for item in argv):
-        raise ValueError("Invalid file server grant")
-    rest = argv[1:]
-    if rest[:1] == ["-R"]:
-        rest = rest[1:]
-    if argv[:1] == ["setfacl"] and len(rest) == 2 and rest[0] == "-b":
-        path = rest[1]
-    elif (
-        argv[:1] == ["setfacl"]
-        and len(rest) == 3
-        and rest[0] == "-m"
-        and all(ACL_ENTRY.fullmatch(entry) for entry in rest[1].split(","))
-    ):
-        path = rest[2]
-    else:
-        raise ValueError("Invalid file server grant")
-    for anchor in dict.fromkeys((root, FILE_TREE)):
-        if path == anchor:
-            return argv
-        if path.startswith(anchor + "/"):
-            relative_parts(path[len(anchor) + 1 :])
-            return argv
-    raise ValueError("File server grant is outside the shared trees")
 
 
 def smb_session_pids(name):
@@ -2334,8 +2311,7 @@ def file_step(root, item):
             trees = [os.path.join(root, n) for n in ("org", "shared")]
             privileged.run(["setfacl", "-R", "-x", f"u:{name},d:u:{name}", *trees])
     elif action == "grants":
-        # Validate the whole batch first: a refused grant applies none of them.
-        for argv in [grant_argv(root, argv) for argv in item["grants"]]:
+        for argv in item["grants"]:
             privileged.run(argv)
     elif action == "provision":
         os.makedirs(root, mode=0o770, exist_ok=True)  # Root's own path, before setup's.

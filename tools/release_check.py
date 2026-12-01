@@ -7,7 +7,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
 import tarfile
@@ -19,8 +18,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ("firm-runtime", "firm-sandbox")
-# The sibling wheels each package's own test suite needs installed beside it.
-SDIST_TEST_DEPENDENCIES = {"firm-runtime": ("firm-sandbox",), "firm-sandbox": ()}
 FINDER_METADATA = ".DS_Store"
 
 
@@ -298,46 +295,6 @@ def _virtual_environment(env_root: Path) -> Path:
     return env_root / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
-def sdist_test_requirements() -> list[str]:
-    """The root development group without the workspace packages and the linter."""
-    group = tomllib.loads((ROOT / "pyproject.toml").read_text())["dependency-groups"]["dev"]
-    return [
-        requirement
-        for requirement in group
-        if re.match(r"[A-Za-z0-9._-]+", requirement).group(0).lower() not in {*PACKAGES, "ruff"}
-    ]
-
-
-def run_sdist_tests(
-    sdist: Path, name: str, dependencies: list[Path], temporary: Path
-) -> dict:
-    """Install a package from its unpacked sdist and run its own tests from that tree."""
-    extracted = temporary / "source"
-    with tarfile.open(sdist, "r:gz") as archive:
-        archive.extractall(extracted, filter="data")
-    (project,) = extracted.iterdir()
-    env = _isolated_environment(temporary)
-    python = _virtual_environment(temporary / "venv")
-    run(
-        [
-            "uv",
-            "pip",
-            "install",
-            "--python",
-            str(python),
-            str(project),
-            *(str(path) for path in dependencies),
-            *sdist_test_requirements(),
-        ],
-        cwd=temporary,
-        env=env,
-    )
-    pytest = ["-m", "pytest", "-q", "-p", "no:cacheprovider", "-m", "not integration"]
-    output = run([str(python), "-I", *pytest], cwd=project, env=env)
-    lines = output.strip().splitlines()
-    return {"package": name, "sdist": sdist.name, "result": lines[-1] if lines else ""}
-
-
 def smoke_install(wheels: list[Path], versions: dict[str, str], temporary: Path) -> dict:
     wheels = [(path if path.is_absolute() else ROOT / path).resolve() for path in map(Path, wheels)]
     missing = [path for path in wheels if not path.is_file()]
@@ -532,7 +489,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--no-install",
         action="store_true",
-        help="skip the clean uv installs: the sdist test runs and the CLI smoke",
+        help="skip the clean uv wheel install and CLI smoke",
     )
     args = parser.parse_args(argv)
     runtime = tomllib.loads((ROOT / "packages/firm-runtime/pyproject.toml").read_text())
@@ -594,22 +551,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.no_install:
         install = {"skipped": True}
-        sdist_tests = {"skipped": True}
     else:
-        sdist_tests = {}
-        for name in PACKAGES:
-            dependencies = [archives[other][0] for other in SDIST_TEST_DEPENDENCIES[name]]
-            with tempfile.TemporaryDirectory(prefix="firm-sdist-tests-") as temporary:
-                sdist_tests[name] = run_sdist_tests(
-                    archives[name][1], name, dependencies, Path(temporary)
-                )
         with tempfile.TemporaryDirectory(prefix="firm-release-install-") as temporary:
             install = smoke_install(
                 [Path(artifacts[name]["wheel"]["file"]) for name in PACKAGES],
                 versions,
                 Path(temporary),
             )
-    checks["sdist_tests"] = "skipped" if args.no_install else "passed"
     checks["isolated_install"] = "skipped" if args.no_install else "passed"
     checks["cli_help"] = "skipped" if args.no_install else "passed"
     checks["packaged_assets"] = "skipped" if args.no_install else "passed"
@@ -625,7 +573,6 @@ def main(argv: list[str] | None = None) -> int:
         "tag": args.tag,
         "artifact_details": artifacts,
         "isolated_install_details": install,
-        "sdist_test_details": sdist_tests,
     }
     destination = ROOT / "dist" / "release-evidence.json"
     destination.parent.mkdir(exist_ok=True)

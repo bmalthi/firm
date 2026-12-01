@@ -137,7 +137,7 @@ class AnalysisReader:
             sections = SECTIONS if section is None else (section,)
             # The overview and readiness sections share one readiness pass.
             roles = (
-                self.readiness(db, now, employee_id, cutoffs["roles"])
+                analysis_readiness.readiness(db, now, employee_id, cutoffs["roles"])
                 if "overview" in sections and "readiness" in sections
                 else None
             )
@@ -152,7 +152,7 @@ class AnalysisReader:
                     total_rows=total_rows,
                     has_more=has_more,
                     next_cursor=next_cursor,
-                    role_labels=self.role_labels(db, shown),
+                    role_labels=analysis_common.role_labels(db, shown),
                 )
                 if section is None:
                     result[name] = data
@@ -166,24 +166,26 @@ class AnalysisReader:
         if name == "overview":
             data = self.overview(*context, readiness=roles)
         elif name == "timeline":
-            data = self.timeline(*context)
+            data = analysis_activity.timeline(*context)
         elif name == "usage":
-            data = self.usage(*context)
+            data = analysis_activity.usage(*context)
         elif name == "conversations":
-            data = self.conversations(*context, conversation_id=conversation_id)
+            data = analysis_mail.conversations(*context, conversation_id=conversation_id)
         elif name == "inbox":
-            data = self.inbox(db, now, employee_id, cutoffs["messages"])
+            data = analysis_mail.inbox(db, now, employee_id, cutoffs["messages"])
         elif name == "mac":
-            data = self.mac(*context)
+            data = analysis_infra.mac(*context)
         elif name == "resources":
-            data = self.resources(*context)
+            data = analysis_infra.resources(*context)
         elif name == "network":
-            data = self.network(db, now)
+            data = analysis_infra.network(db, now, self.network_status)
             result["coverage"]["limits"].extend(data.pop("coverage_limits"))
         elif roles is not None:
             data = {"rows": roles}
         else:
-            data = {"rows": self.readiness(db, now, employee_id, cutoffs["roles"])}
+            data = {
+                "rows": analysis_readiness.readiness(db, now, employee_id, cutoffs["roles"])
+            }
         return data
 
     def coverage(self, db, now):
@@ -210,7 +212,7 @@ class AnalysisReader:
         ]
         stale_disk = sorted(
             machine
-            for machine, state in self.disk_states(db, now).items()
+            for machine, state in analysis_infra.disk_states(db, now).items()
             if state["stale"] or state["unknown"]
         )
         if stale_disk:
@@ -228,31 +230,11 @@ class AnalysisReader:
             "limits": limits,
         }
 
-    # Each section is computed by its own module; the reader keeps every method name.
-    activations = staticmethod(analysis_common.activations)
-    tool_calls = staticmethod(analysis_common.tool_calls)
-    operations = staticmethod(analysis_common.operations)
-    role_labels = staticmethod(analysis_common.role_labels)
-    events = staticmethod(analysis_activity.events)
-    timeline = staticmethod(analysis_activity.timeline)
-    usage = staticmethod(analysis_activity.usage)
-    conversations = staticmethod(analysis_mail.conversations)
-    inbox = staticmethod(analysis_mail.inbox)
-    readiness = staticmethod(analysis_readiness.readiness)
-    console_readiness = staticmethod(analysis_readiness.console_readiness)
-    mac = staticmethod(analysis_infra.mac)
-    disk_states = staticmethod(analysis_infra.disk_states)
-    machines = staticmethod(analysis_infra.machines)
-    resources = staticmethod(analysis_infra.resources)
-
-    def network(self, db, now):
-        return analysis_infra.network(db, now, self.network_status)
-
     def overview(self, db, now, start, end, employee_id, cutoffs, *, readiness=None):
         if readiness is None:
-            readiness = self.readiness(db, now, employee_id, cutoffs["roles"])
-        activations = self.activations(db, start, end, employee_id, cutoffs)
-        disks = self.disk_states(db, now)
+            readiness = analysis_readiness.readiness(db, now, employee_id, cutoffs["roles"])
+        activations = analysis_common.activations(db, start, end, employee_id, cutoffs)
+        disks = analysis_infra.disk_states(db, now)
         return {
             "rows": readiness,
             "readiness_counts": dict(Counter(r["activity"] for r in readiness)),

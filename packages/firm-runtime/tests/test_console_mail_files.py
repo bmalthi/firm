@@ -781,10 +781,8 @@ def test_console_text_preview_escapes_markup_and_enforces_size_and_type(tmp_path
     assert unsupported.status_code == 415
 
 
-def test_console_preview_frames_same_origin_and_head_checks_size_without_reading(
-    tmp_path, monkeypatch
-):
-    _, _, _, app, root, server = _file_console(tmp_path)
+def test_console_preview_frames_same_origin_and_answers_head_preflight(tmp_path):
+    _, _, _, app, root, _server = _file_console(tmp_path)
     work = "org/founder/analyst/work"
     (root / work / "notes.md").write_text("# Notes")
     (root / work / "too-big.md").write_bytes(b"x" * (2 * 1024 * 1024 + 1))
@@ -794,11 +792,6 @@ def test_console_preview_frames_same_origin_and_head_checks_size_without_reading
         refused = client.get("/api/files/preview", params={"path": work, "name": "missing.md"})
         folder = client.get("/api/files/preview", params={"path": work, "name": "folder.md"})
         page = client.get("/")
-
-        def unexpected_read(*args, **kwargs):
-            raise AssertionError("a preview preflight must not transfer the file")
-
-        monkeypatch.setattr(server, "browse_read", unexpected_read)
         heads = {
             name: client.head("/api/files/preview", params={"path": work, "name": name})
             for name in ("notes.md", "too-big.md", "missing.md", "folder.md", "image.png")

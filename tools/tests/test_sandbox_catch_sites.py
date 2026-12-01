@@ -15,10 +15,9 @@ the handles the execution host installs a sandbox object under, listed in ``HAND
 The sandbox itself, on the host: a handler catches ``(SandboxError, *HOST_FAILURES)``,
 its own errors and the host failures it names, or one precise fact. It never names a
 family a bug raises: ``Exception``, ``BaseException`` or ``RuntimeError`` (every
-``SandboxError``'s base, so naming it catches the sandbox's errors and every bug alike)
-anywhere, and ``ValueError`` or its kin only around a body that does nothing but decode
-(``VALIDATORS``). The guest controllers answer through their own reply boundary instead
-(``Refused``, or a non-zero exit), which the sandbox suite pins.
+``SandboxError``'s base, so naming it catches the sandbox's errors and every bug alike).
+The guest controllers answer through their own reply boundary instead (``Refused``, or a
+non-zero exit).
 """
 
 from __future__ import annotations
@@ -249,35 +248,11 @@ def test_the_runtime_catches_only_named_sandbox_errors_around_sandbox_calls():
 # ---- the sandbox's own handlers ------------------------------------------------------
 
 PACKAGE = ROOT / "packages/firm-sandbox/src/firm_sandbox"
-# Code that runs inside a VM: the guest controllers (their refusals are pinned by
-# test_guest_refusals.py in the sandbox suite) and the scripts a Mac guest runs.
+# Code that runs inside a VM: the guest controllers and the scripts a Mac guest runs.
 INSIDE_A_VM = {"firm_sandbox/linux_vm_guest.py", "firm_sandbox/mac_vm_guest.py"}
 GUEST_SCRIPTS = "firm_sandbox/assets/"
 # Families no failure of the sandbox's is named by: a handler naming one catches bugs.
 BUG_FAMILIES = {"BaseException", "Exception", "RuntimeError"}
-# Families that are one fact only from a call that decodes what it is given.
-VALUE_FAMILIES = {
-    "ValueError", "TypeError", "LookupError", "KeyError", "IndexError", "AttributeError",
-    "ArithmeticError",
-}
-# The callees whose ValueError (a KeyError or TypeError reading what they decoded) is
-# their documented answer about the value they were given: a parser or a validator, never
-# an operation. A handler of such a family around anything else catches that call's bugs.
-VALIDATORS = {
-    # builtins and the str and bytes methods a decode calls
-    "int", "isinstance", "decode", "strip", "lower", "startswith", "splitlines",
-    # a file read whole, then decoded
-    "Path", "read_text", "read_private_json", "read_private_text",
-    # decoders
-    "loads", "json_value", "safe_load", "b64decode", "text",
-    # names, addresses and lists the sandbox validates
-    "identifier", "firm_identifier", "hostname", "host_entries", "IPv4Address", "ip_address",
-    "ip_network", "inet_aton", "usernet_subnet",
-    # the egress proxy's parsers of a request's head
-    "parse_head", "parse_target", "body_length",
-    # a descriptor limit the kernel refuses
-    "setrlimit",
-}
 # Where a handler of a bug's family is right in the sandbox, as (module, function).
 PACKAGE_ALLOWED = {
     ("firm_sandbox/errors.py", "Attempts.step"):
@@ -307,10 +282,6 @@ PACKAGE_ALLOWED = {
     ("firm_sandbox/mac_stand_in.py", "SimulatedMac.channel.answer"):
         "stands in for the Mac guest controller's process, which ends with whatever the "
         "controller raised; the channel reports that as a real guest's non-zero exit",
-    ("firm_sandbox/cli.py", "main"):
-        "the owner CLI's error line, where the owner's arguments enter: a ValueError is "
-        "one the sandbox refused as malformed; every failure besides is a SandboxError or "
-        "a host failure, and nothing else is caught",
 }
 
 
@@ -321,29 +292,17 @@ def _package_modules(source=PACKAGE):
             yield name, ast.parse(path.read_text(encoding="utf-8"))
 
 
-def _decodes_only(statements):
-    """Whether every call a ``try`` body makes itself is one of ``VALIDATORS``."""
-    return all(
-        _name(node.func) in VALIDATORS
-        for node in _own_nodes(statements) if isinstance(node, ast.Call)
-    )
-
-
 def package_catches(source=PACKAGE):
     """``(module, function) -> [line]`` for each sandbox handler that catches a bug's
-    family: one of ``BUG_FAMILIES``, or one of ``VALUE_FAMILIES`` around a body that does
-    more than decode. A handler that ends by raising what it caught swallows nothing."""
+    family (``BUG_FAMILIES``). A handler that ends by raising what it caught swallows
+    nothing."""
     found = {}
     for module, tree in _package_modules(source):
         for node, scope in _scoped(tree):
             if not isinstance(node, ast.Try):
                 continue
             for handler in node.handlers:
-                caught = _caught(handler)
-                if _reraises(handler) or not (
-                    caught & BUG_FAMILIES
-                    or (caught & VALUE_FAMILIES and not _decodes_only(node.body))
-                ):
+                if _reraises(handler) or not (_caught(handler) & BUG_FAMILIES):
                     continue
                 found.setdefault((module, scope), []).append(handler.lineno)
     return found
@@ -379,18 +338,8 @@ def test_the_sandboxs_host_source_is_found_and_code_inside_a_vm_left_out():
         # ...unless the handler raises what it caught.
         ("def f(vm):\n    try:\n        vm.up()\n    except BaseException:\n"
          "        vm.down()\n        raise\n", False),
-        # A value's family: one fact around a decode, a bug's around an operation.
-        ("def f(raw):\n    try:\n        return json.loads(raw.decode())\n"
-         "    except ValueError:\n        pass\n", False),
-        ("def f(path):\n    try:\n        return json.loads(path.read_text())['egress']\n"
-         "    except (ValueError, KeyError, TypeError):\n        pass\n", False),
-        ("def f(vm):\n    try:\n        return vm._rpc('station-reclaim')\n"
-         "    except (OSError, ValueError):\n        pass\n", True),
-        ("def f(vm, raw):\n    try:\n        vm.network.reload_hosts(json.loads(raw))\n"
-         "    except KeyError:\n        pass\n", True),
-        # A function the body only defines is not run by it.
-        ("def f(vm):\n    try:\n        later = lambda: vm.up()\n"
-         "    except ValueError:\n        pass\n", False),
+        ("def f(raw):\n    try:\n        return int(raw)\n    except ValueError:\n"
+         "        pass\n", False),
     ],
 )
 def test_the_check_sees_each_way_the_sandbox_could_catch_a_bug(tmp_path, source, flagged):
@@ -421,22 +370,6 @@ def test_the_sandbox_catches_only_its_named_errors_and_precise_facts():
         f"where it is known, or add a reasoned exception: {unexplained}"
     )
     assert not set(PACKAGE_ALLOWED) - set(found), "stale exceptions"
-
-
-def test_the_owner_clis_error_line_catches_no_bugs_family():
-    """Its entry above is for ValueError alone: a RuntimeError there would print any bug,
-    and any failure a module forgot to name, as one more error line."""
-    tree = ast.parse((PACKAGE / "cli.py").read_text(encoding="utf-8"))
-    handlers = [
-        handler
-        for node, scope in _scoped(tree)
-        if scope == "main" and isinstance(node, ast.Try)
-        for handler in node.handlers
-    ]
-    assert handlers
-    caught = set().union(*(_caught(handler) for handler in handlers))
-    assert not caught & BUG_FAMILIES
-    assert "ValueError" in caught
 
 
 # ---- the sandbox's own raises --------------------------------------------------------

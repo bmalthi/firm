@@ -323,9 +323,11 @@ def test_check_refuses_durable_symlink_before_opening_external_database(tmp_path
     )
 
     report = check_setup(directory, check_ports=False)
-    database_check = next(item for item in report["checks"] if item["check"] == "database")
-    assert database_check["status"] == "failure"
-    assert "durable parent" in database_check["message"]
+    checks = {item["check"]: item for item in report["checks"]}
+    # The refusal is the directory's; the database behind the link is never opened.
+    assert checks["directory"]["status"] == "failure"
+    assert "durable" in checks["directory"]["message"]
+    assert checks["database"]["status"] == "skipped"
     assert (database.read_bytes(), durable.stat().st_mode, durable.stat().st_mtime_ns) == before
 
 
@@ -1226,7 +1228,7 @@ def test_list_reports_directory_state_size_and_newest_event(tmp_path, monkeypatc
     assert by_directory["alpha"]["sandbox_state"] == "stopped"
     assert by_directory["alpha"]["newest_event_at"] == "2021-06-15T12:00:00+00:00"
     expected_size = sum(
-        path.stat().st_size
+        path.stat().st_blocks * 512
         for path in (alpha / "durable").rglob("*")
         if path.is_file() and not path.is_symlink()
     )
@@ -1338,6 +1340,26 @@ def test_list_durable_size_ignores_symlinks(tmp_path, monkeypatch, capsys, guest
     (directory / "durable" / "link").symlink_to(outside)
 
     assert alpha_size() == before
+
+
+def test_list_counts_the_space_a_sparse_vm_disk_occupies_not_its_virtual_size(
+    tmp_path, monkeypatch, capsys, guest
+):
+    directory = _init_firm(tmp_path, monkeypatch, capsys, "alpha")
+    _mark_sandbox(guest, directory, state="stopped")
+
+    def alpha_size():
+        entries = _invoke(monkeypatch, capsys, "list", tmp_path)
+        return next(e for e in entries if e["directory"] == "alpha")["durable_bytes"]
+
+    before = alpha_size()
+    disk = directory / "durable" / "linux-disk.img"
+    with disk.open("wb") as stream:
+        stream.truncate(1 << 30)  # A 1 GiB virtual disk holding nothing yet.
+    assert disk.stat().st_size == 1 << 30
+    if disk.stat().st_blocks * 512 >= 1 << 20:
+        pytest.skip("this volume does not keep sparse files")
+    assert alpha_size() - before < 1 << 20
 
 
 @pytest.mark.parametrize("mode,enabled", [("on", True), ("off", False), ("status", None)])

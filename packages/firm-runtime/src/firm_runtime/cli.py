@@ -99,13 +99,12 @@ def _initialize_firm(
 
 def _start_selected(args, directory: Path, *, guided: bool = False) -> None:
     firm = FirmDirectory(directory)
-    runtime = Runtime(Store(firm))
     sandbox_config = args.sandbox_config or firm.config
     if args.foreground:
         from .foreground import serve  # noqa: PLC0415 - keeps `firm` start-up fast; tests patch it
 
         serve(
-            runtime,
+            Runtime(Store(firm)),
             sandbox_config=sandbox_config,
             mcp_port=args.mcp_port,
             console_port=args.console_port,

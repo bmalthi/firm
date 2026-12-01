@@ -14,7 +14,6 @@ markers = [
     "darwin: requires macOS filesystem or process facilities",
     "slow: long-running synthetic scale benchmark or stress test",
 ]
-# Kept identical in both package tables; tools/tests/test_pytest_config.py checks it.
 filterwarnings = [
     "error",
     # Starlette 1.6's test client prefers httpx2, which is not locked.

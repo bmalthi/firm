@@ -8,7 +8,6 @@ retirement, then restarts the VM to inspect the retained state.
 import argparse
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 from firm_runtime.hosting import LocalServer
 from firm_runtime.mcp_http import build_http_app
@@ -67,7 +66,7 @@ printf '\nCLEANUP_VERIFY_PASS\n'
 
 
 class ProbeProvider(probe.ProbeProvider):
-    failure = SimpleNamespace(kind="cleanup_probe", category="unknown")
+    failure_category = "unknown"
 
     def build_spec(self, request, *, layout):
         invocation = request.invocation

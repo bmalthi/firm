@@ -26,11 +26,28 @@ from firm_runtime.console import build_console_app
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store
 from firm_runtime.workspaces import sandbox_role_id
-from firm_sandbox import Config, Layout, Organization
+from firm_sandbox import Config, Layout, Organization, Sandbox
 from firm_sandbox.file_server import FileServer
 from firm_sandbox.firm_paths import FirmDirectory
 from firm_sandbox.linux_stand_in import local_runner
 from tools.acceptance.verdict import Verdict
+
+
+class StoppedSandbox:
+    """The real Sandbox of a firm that has never booted, whose file server runs the
+    guest's file steps on a local tree (``local_runner``).
+
+    Every other answer the console gets (its network view, its state) is the real
+    sandbox's for a stopped firm, so a new call the console makes is answered as a real
+    firm answers it rather than missing from a hand-made stand-in.
+    """
+
+    def __init__(self, sandbox: Sandbox, file_server: FileServer):
+        self._sandbox = sandbox
+        self.file_server = file_server
+
+    def __getattr__(self, name):
+        return getattr(self._sandbox, name)
 
 
 class SyntheticControl:
@@ -47,10 +64,13 @@ class SyntheticControl:
             db.execute("UPDATE execution_host SET infrastructure_state='stopped' WHERE singleton=1")
         return self.runtime.stop(force)
 
-    def request_start(self):
-        self.calls.append("resume")
+    def wake(self):
+        # The host loop's part: take the owner's durable start request and start the firm.
         with self.runtime.store.transaction() as db:
+            if not self.runtime.take_start_request(db):
+                return
             db.execute("UPDATE execution_host SET infrastructure_state='running' WHERE singleton=1")
+        self.calls.append("resume")
         self.runtime.start()
 
     def request_close(self):
@@ -273,12 +293,10 @@ Public evidence has not been checked against private data.
 <b id="raw-html">Raw HTML stays text.</b>
 """,
     }
-    box = type("SyntheticSandbox", (), {})()
     file_root = root / "file-server"
     guest_root = file_root / "guest"
-    box.file_server = FileServer(
-        Config(file_root, firm_id="test"), local_runner(guest_root)
-    )
+    config = Config(file_root, firm_id="test")
+    box = StoppedSandbox(Sandbox(config), FileServer(config, local_runner(guest_root)))
     ledger = box.file_server._load()
     ledger["port"] = 445
     box.file_server._save(ledger)

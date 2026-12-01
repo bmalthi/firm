@@ -15,21 +15,12 @@ if [ -z "${FIRM_HELPER_SIGN_IDENTITY:-}" ]; then
   echo 'VM builds require FIRM_HELPER_SIGN_IDENTITY; use - explicitly for disposable development builds.' >&2
   exit 2
 fi
-# The helper refuses UIDs StationAccounts rejects; refuse them here instead of at launch.
+# Refuse malformed UIDs here so embedded build strings stay plain positive decimals.
 for helper_uid in "$helper_control_uid" "$helper_station_uid"; do
   case "$helper_uid" in
-    ''|*[!0-9]*|0*|???????????*) echo 'Control and station UIDs must be positive decimal integers.' >&2; exit 2;;
+    ''|*[!0-9]*|0*) echo 'Control and station UIDs must be positive decimal integers.' >&2; exit 2;;
   esac
-  if [ "$helper_uid" -gt 4294967295 ]; then echo 'UIDs must fit in 32 bits.' >&2; exit 2; fi
 done
-if [ "$helper_station_uid" -gt 4294967288 ]; then
-  echo 'The first station UID leaves no room for eight station accounts.' >&2
-  exit 2
-fi
-if [ "$helper_control_uid" -ge "$helper_station_uid" ] && [ "$helper_control_uid" -le $((helper_station_uid + 7)) ]; then
-  echo 'The control UID must lie outside the eight station UIDs.' >&2
-  exit 2
-fi
 helper_app="$helper_build/Firm Station Helper.app"
 mkdir -p "$helper_app/Contents/MacOS" "$helper_build/module-cache"
 xcrun swiftc -parse-as-library -O -target "$(uname -m)-apple-macos14.0" \

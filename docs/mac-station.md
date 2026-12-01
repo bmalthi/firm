@@ -140,7 +140,7 @@ from a station home: the installer puts a block at the top of `/etc/zshenv` that
 any member of `firmstations`, points `ZDOTDIR` at the root-owned
 `/usr/local/libexec/firm-lease-zsh`, whose `.zprofile` keeps Homebrew after the system
 directories and whose `.zshrc` writes history to `~/.zsh_history`, which release
-removes with the other shell history files, so no lease reads another's. It has to be
+clears with other best-effort shell history files during home reclaim. It has to be
 `/etc/zshenv` because sshd starts even the `ForceCommand` through the account's
 `zsh -c`, which reads `.zshenv` before the wrapper runs. The system's own `/etc/zprofile`
 and `/etc/zshrc` still run. A `~/.zshenv`, `~/.zprofile`, `~/.zshrc` or `~/.ssh/rc` a

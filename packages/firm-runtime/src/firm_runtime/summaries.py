@@ -116,14 +116,6 @@ class SummaryOutput:
     error: str | None = None
 
 
-class _Slots(threading.BoundedSemaphore):
-    """The in-process run slots, with a count a background scheduler can pace against."""
-
-    def available(self) -> int:
-        with self._cond:
-            return self._value
-
-
 class SummaryService:
     """Run at most MAX_SUMMARY_CONCURRENCY independent, non-retried summary turns."""
 
@@ -137,7 +129,7 @@ class SummaryService:
         self.provider = provider
         self.store = store
         self.capacity = capacity
-        self._slots = _Slots(MAX_SUMMARY_CONCURRENCY)
+        self._slots = threading.BoundedSemaphore(MAX_SUMMARY_CONCURRENCY)
         self._launch_lock = threading.RLock()
         self._accepting = True
         self._inflight: set[str] = set()
@@ -150,10 +142,6 @@ class SummaryService:
         """Close admission to new isolated runs; runs already started finish on their own."""
         with self._launch_lock:
             self._accepting = False
-
-    def available_slots(self) -> int:
-        """Isolated runs this service could start now without a ``slot_busy`` refusal."""
-        return self._slots.available()
 
     def _summary_reservation(self, caller_session_id: str | None):
         """The bound-account reservation for a summary; None keeps provider-free callers usable."""
@@ -171,11 +159,7 @@ class SummaryService:
         caller_session_id: str | None,
         timeout: float = SUMMARY_TIMEOUT_SECONDS,
     ) -> tuple[str, dict[str, Any]] | str:
-        """Durably reserve a run, or return why not.
-
-        ``slot_busy`` means every stateless slot is taken: that clears as runs end.
-        ``busy`` means the workload's account reservation refused the run.
-        """
+        """Durably reserve a run, or return ``"busy"`` when slots or capacity refuse."""
         run_id = "run-" + uuid4().hex
         start_token = secrets.token_urlsafe(32)
         now = self.store.clock()
@@ -185,7 +169,7 @@ class SummaryService:
             )}
             available = sorted(set(range(MAX_SUMMARY_CONCURRENCY)) - occupied)
             if not available:
-                return "slot_busy"
+                return "busy"
             stateless_slot = available[0]
             reservation = {} if reserve is None else reserve(db, run_id)
             if reservation is None:
@@ -449,8 +433,7 @@ class SummaryService:
         if self.provider is None:
             return {"status": "unavailable", "reason": "provider_unavailable"}
         if not self._slots.acquire(blocking=False):
-            # Transient: a background caller can wait for a slot without charging work.
-            return {"status": "unavailable", "reason": "slot_busy"}
+            return {"status": "unavailable", "reason": "busy"}
         run_id = None
         try:
             with self._launch_lock:
@@ -580,9 +563,7 @@ class SummaryService:
             input_bytes=snapshot.input_bytes,
         )
         if outcome["status"] != "completed":
-            # A role's summary never waits for a slot: any refusal is plainly busy.
-            reason = "busy" if outcome["reason"] == "slot_busy" else outcome["reason"]
-            result = {**result_base, "status": "unavailable", "reason": reason}
+            result = {**result_base, "status": "unavailable", "reason": outcome["reason"]}
         else:
             result = {**result_base, "status": "summarized", "summary": outcome["text"]}
             if outcome.get("truncated"):

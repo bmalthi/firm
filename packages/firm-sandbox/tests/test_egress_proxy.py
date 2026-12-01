@@ -8,7 +8,6 @@ plain HTTP. Nothing leaves this machine.
 import asyncio
 import base64
 import json
-import queue
 import socket
 import socketserver
 import threading
@@ -1160,185 +1159,50 @@ def test_a_name_that_resolves_only_to_ipv6_is_never_dialed(start, tmp_path):
     assert records(tmp_path)[-1]["reason"] == "private_address" and proxy.dialed == []
 
 
-class Lookups:
-    """A resolver whose lookups run on the proxy's lookup threads, as the real one's do.
+def test_concurrent_name_lookups_are_bounded_to_the_resolver_pool(start, monkeypatch):
+    from firm_sandbox import egress_proxy
 
-    A ``.slow.example`` name holds its thread until the test answers it, then fails as a
-    resolver timeout does; any other name answers from ``NAMES`` at once.
-    """
+    monkeypatch.setattr(egress_proxy, "CONNECT_TIMEOUT", 10.0)
+    lock = threading.Lock()
+    active = peak = started = 0
+    batch_full = threading.Event()
+    release = threading.Event()
 
-    def __init__(self):
-        self.started = queue.Queue()  # each slow name, as its lookup takes a thread
-        self.lock = threading.Lock()
-        self.gates, self.over = {}, False
-        self.running = self.most = 0
+    def slow_lookup(host):
+        nonlocal active, peak, started
+        with lock:
+            active += 1
+            started += 1
+            peak = max(peak, active)
+            if started == RESOLVERS:
+                batch_full.set()
+        release.wait(10)
+        with lock:
+            active -= 1
+        return [PUBLIC]
 
-    def gate(self, host):
-        with self.lock:
-            gate = self.gates.setdefault(host, threading.Event())
-            if self.over:
-                gate.set()
-            return gate
+    async def resolver(host, port):
+        return await asyncio.get_running_loop().run_in_executor(None, slow_lookup, host)
 
-    def lookup(self, host):
-        if not host.endswith(".slow.example"):
-            return NAMES[host]
-        gate = self.gate(host)
-        with self.lock:
-            self.running += 1
-            self.most = max(self.most, self.running)
-        self.started.put(host)
-        try:
-            gate.wait(10)
-        finally:
-            with self.lock:
-                self.running -= 1
-        raise socket.gaierror(socket.EAI_AGAIN, "timed out")
-
-    async def resolver(self, host, port):
-        return await asyncio.get_running_loop().run_in_executor(None, self.lookup, host)
-
-    def next(self):
-        """The next slow name to take a thread."""
-        return self.started.get(timeout=5)
-
-    def answer(self, host):
-        self.gate(host).set()
-
-    def answer_all(self):
-        with self.lock:
-            self.over = True
-            for gate in self.gates.values():
-                gate.set()
-
-
-@pytest.fixture
-def lookups():
-    resolver = Lookups()
-    yield resolver
-    resolver.answer_all()
-
-
-def lookup_counts(proxy):
-    """Each role's held and waiting lookups, read on the proxy's loop."""
-    seen, done = {}, threading.Event()
-
-    def read():
-        seen.update(held=dict(proxy._held), waiting=dict(proxy._waiting))
-        done.set()
-
-    proxy._loop.call_soon_threadsafe(read)
-    assert done.wait(5)
-    return seen
-
-
-def slow_names(proxy, role, count, batch=0):
-    """``count`` CONNECTs of ``role`` to slow names, each waiting for its answer."""
-    return [
-        connect(proxy, f"{role}-{batch}-{index}.slow.example:443", credentials(role))
-        for index in range(count)
+    proxy = start(resolver=resolver, mode="observe")
+    connections = [
+        connect(proxy, f"host-{index}.example:443", credentials("analyst"))
+        for index in range(RESOLVERS + 2)
     ]
-
-
-def in_background(work):
-    """Run ``work`` on a thread; the returned call waits for its result."""
-    result = []
-    thread = threading.Thread(target=lambda: result.append(work()), daemon=True)
-    thread.start()
-
-    def outcome():
-        thread.join(10)
-        assert result, "the work never finished"
-        return result[0]
-
-    return outcome
-
-
-def test_one_roles_slow_names_leave_name_lookups_for_every_other_role(
-    start, lookups, monkeypatch
-):
-    """A lookup holds its thread until the resolver answers, even after its request gave
-    up; a role alone may hold them all, and the next to come free goes to another role."""
-    from firm_sandbox import egress_proxy
-
-    monkeypatch.setattr(egress_proxy, "CONNECT_TIMEOUT", 1.0)
-    proxy = start(resolver=lookups.resolver, mode="observe")
-    for batch in range(2):
-        # More slow names than there are lookup threads, each past its deadline.
-        for connection in slow_names(proxy, "crawler", 2 * RESOLVERS, batch):
-            with connection:
-                assert read_head(connection).startswith(b"HTTP/1.1 502")
-        # The lookups that gave up still hold every thread: the second batch started
-        # none, and the requests that waited in vain left nothing behind.
-        assert lookups.started.qsize() == RESOLVERS
-        assert lookup_counts(proxy) == {"held": {"crawler": RESOLVERS}, "waiting": {}}
-    # From here on a request waits long enough to see who gets the next thread.
-    monkeypatch.setattr(egress_proxy, "CONNECT_TIMEOUT", 10.0)
-    analyst = in_background(lambda: tunnel(proxy, "pypi.org"))
-    until(lambda: lookup_counts(proxy)["waiting"] == {"analyst": 1})
-    lookups.answer(lookups.next())
-    assert analyst().startswith(b"HTTP/1.1 200")
-    # Once its lookups answer, the role has the threads back.
-    lookups.answer_all()
-    assert tunnel(proxy, "pypi.org", role="crawler").startswith(b"HTTP/1.1 200")
-    assert lookups.most == RESOLVERS
-
-
-def test_a_role_alone_looks_up_on_every_thread_at_once(start, lookups, monkeypatch):
-    """The Mac's one fixed role is never held to a share of the pool."""
-    from firm_sandbox import egress_proxy
-
-    monkeypatch.setattr(egress_proxy, "CONNECT_TIMEOUT", 10.0)
-    proxy = start(key=None, role="mac", resolver=lookups.resolver, mode="observe")
-    waiting = [connect(proxy, f"mac-{index}.slow.example:443") for index in range(RESOLVERS + 1)]
-    running = [lookups.next() for _ in range(RESOLVERS)]
-    until(lambda: lookup_counts(proxy) == {
-        "held": {"mac": RESOLVERS}, "waiting": {"mac": 1},
-    })
-    # The pool is the bound: the last lookup takes the first thread to come free.
-    lookups.answer(running[0])
-    lookups.answer(lookups.next())
-    lookups.answer_all()
-    for connection in waiting:
-        with connection:
-            assert read_head(connection).startswith(b"HTTP/1.1 502")
-    assert lookups.most == RESOLVERS
-
-
-def test_two_roles_with_slow_names_leave_a_third_its_turn(start, lookups, monkeypatch):
-    """Each free thread goes to the waiting role that holds the fewest: a role that asks
-    while others hold every thread has the next one, however many they have waiting."""
-    from firm_sandbox import egress_proxy
-
-    monkeypatch.setattr(egress_proxy, "CONNECT_TIMEOUT", 10.0)
-    proxy = start(resolver=lookups.resolver, mode="observe")
-    crawler = slow_names(proxy, "crawler", 2 * RESOLVERS)
-    crawling = [lookups.next() for _ in range(RESOLVERS)]
-    assert all(host.startswith("crawler-") for host in crawling)
-    scraper = slow_names(proxy, "scraper", 2 * RESOLVERS)
-    until(lambda: lookup_counts(proxy)["waiting"] == {
-        "crawler": RESOLVERS, "scraper": 2 * RESOLVERS,
-    })
-    # The newcomer takes each thread the crawler gives back until they hold the same.
-    for host in crawling[:RESOLVERS // 2]:
-        lookups.answer(host)
-        assert lookups.next().startswith("scraper-")
-    assert lookup_counts(proxy)["held"] == {
-        "crawler": RESOLVERS // 2, "scraper": RESOLVERS // 2,
-    }
-    # A third role, with both holding every thread and asking for more, waits for one
-    # lookup to end and no longer.
-    analyst = in_background(lambda: tunnel(proxy, "pypi.org"))
-    until(lambda: lookup_counts(proxy)["waiting"].get("analyst") == 1)
-    lookups.answer(crawling[RESOLVERS // 2])
-    assert analyst().startswith(b"HTTP/1.1 200")
-    # Its lookup done, the thread goes back to the slow role that now holds the fewest.
-    assert lookups.next().startswith("crawler-")
-    assert lookups.most == RESOLVERS
-    lookups.answer_all()
-    for connection in crawler + scraper:
-        with connection:
-            assert read_head(connection).startswith(b"HTTP/1.1 502")
+    try:
+        assert batch_full.wait(5)
+        until(lambda: len(proxy._relays) == RESOLVERS + 2)
+        settle(proxy)
+        with lock:
+            assert active == RESOLVERS and peak == RESOLVERS and started == RESOLVERS
+        release.set()
+        for connection in connections:
+            assert read_head(connection) == b"HTTP/1.1 200 Connection established\r\n\r\n"
+    finally:
+        release.set()
+        for connection in connections:
+            connection.close()
+    assert peak == RESOLVERS and started == RESOLVERS + 2
 
 
 def test_stop_ends_the_listener(start):
@@ -1350,56 +1214,26 @@ def test_stop_ends_the_listener(start):
         socket.create_connection(("127.0.0.1", proxy.port), timeout=1).close()
 
 
-def summary_rows(summary):
-    return {(row["role"], row["host"]): row for row in summary.snapshot()["entries"]}
-
-
-def test_summary_rows_are_shared_fairly_and_what_they_give_up_is_counted():
-    summary = Summary(capacity=4)
-    # One role alone may fill every row.
-    for host in ("one", "two", "three", "four"):
-        summary.request("a", f"{host}.example", True, True)
-    summary.request("a", "one.example", True, True)
-    summary.request("a", "two.example", False, False)
-    assert len(summary_rows(summary)) == 4 and summary.snapshot()["overflow"] == 0
-    # Another role takes the least recently seen row of the role with the most...
-    summary.request("b", "one.example", True, True)
-    summary.request("b", "two.example", True, True)
-    assert set(summary_rows(summary)) == {
-        ("a", "one.example"), ("a", "two.example"), ("b", "one.example"), ("b", "two.example"),
-    }
-    # ...until it holds as many, when a new host of its own displaces its own oldest.
-    summary.request("b", "three.example", True, True)
-    summary.transfer("a", "one.example", 5, 7)
-    summary.transfer("b", "one.example", 5, 7)  # Given up already: nothing to add to.
-    rows = summary_rows(summary)
-    assert set(rows) == {
-        ("a", "one.example"), ("a", "two.example"), ("b", "two.example"), ("b", "three.example"),
-    }
-    assert (rows["a", "one.example"]["requests"], rows["a", "one.example"]["bytes_down"]) == (2, 7)
-    assert (rows["a", "two.example"]["denied"], rows["a", "two.example"]["unlisted"]) == (1, 1)
-    # Every request is either in a row or counted as given up.
+def test_summary_is_bounded_and_counts_overflow():
+    summary = Summary(capacity=2)
+    summary.request("analyst", "one.example", True, True)
+    summary.request("analyst", "one.example", True, True)
+    summary.transfer("analyst", "one.example", 5, 7)
+    summary.request("analyst", "two.example", False, False)
+    summary.request("other", "three.example", True, True)
+    summary.transfer("other", "three.example", 11, 13)
     snapshot = summary.snapshot()
-    assert snapshot["overflow"] == 3
-    assert sum(row["requests"] for row in snapshot["entries"]) + snapshot["overflow"] == 9
-
-
-def test_requests_without_credentials_keep_to_a_small_lane_of_their_own():
-    assert Summary(capacity=512).unknown_lane == 32
-    assert Summary(capacity=8).unknown_lane == 1
-    summary = Summary(capacity=64)
-    assert summary.unknown_lane == 4
-    for index in range(10):
-        summary.request("unknown", f"h{index}.example", False, False)
-    for index in range(61):
-        summary.request("analyst", f"a{index}.example", True, True)
-    rows = summary_rows(summary)
-    assert len(rows) == 64
-    assert {host for role, host in rows if role == "unknown"} == {
-        f"h{index}.example" for index in range(6, 10)
-    }
-    assert sum(role == "analyst" for role, _ in rows) == 60
-    assert summary.snapshot()["overflow"] == 7
+    assert snapshot["overflow"] == 1
+    rows = {(row["role"], row["host"]): row for row in snapshot["entries"]}
+    assert set(rows) == {("analyst", "one.example"), ("analyst", "two.example")}
+    assert (
+        rows["analyst", "one.example"]["requests"],
+        rows["analyst", "one.example"]["bytes_down"],
+    ) == (2, 7)
+    assert (
+        rows["analyst", "two.example"]["denied"],
+        rows["analyst", "two.example"]["unlisted"],
+    ) == (1, 1)
 
 
 def test_long_hosts_without_credentials_cannot_outgrow_the_summary(start, tmp_path):
@@ -1420,64 +1254,6 @@ def test_a_recorded_host_is_cut_to_a_name_length_and_masked_to_visible_ascii():
 
     assert _bounded_host("api.anthropic.com") == "api.anthropic.com"
     assert _bounded_host("a\x00b\xa0c" + "d" * 300) == "a?b?c" + "d" * 248
-
-
-def test_the_fair_table_matches_its_rule_through_any_sequence_of_changes():
-    """Against a plain model: capacity, tiers, max-min shares and least-recent victims."""
-    import random
-
-    from firm_sandbox.egress_proxy import FairTable
-
-    generator = random.Random(6)
-    table, model = FairTable(8), {}  # model: key -> (partition, tier), least recent first
-
-    def size(partition):
-        return sum(place == partition for place, _ in model.values())
-
-    for step in range(5000):
-        partition = generator.randrange(5)
-        tier = partition % 3
-        choice = generator.random()
-        if choice < 0.6:
-            key = step
-            full = len(model) >= 8
-            expendable = max((level for _, level in model.values()), default=None)
-            added, displaced = table.add(key, key, partition, tier)
-            if not full:
-                assert (added, displaced) == (True, None)
-            elif expendable < tier:
-                assert (added, displaced) == (False, None)
-                continue
-            else:
-                victim_partition, victim_tier = model[displaced]
-                assert victim_tier == expendable
-                largest = max(size(place) for place, level in model.values()
-                              if level == expendable)
-                if expendable == tier and size(partition) == largest:
-                    assert victim_partition == partition
-                else:
-                    assert size(victim_partition) == largest
-                assert displaced == next(key for key, (place, _) in model.items()
-                                         if place == victim_partition)
-                del model[displaced]
-            model[key] = (partition, tier)
-        elif model and choice < 0.8:
-            key = generator.choice(list(model))
-            table.touch(key)
-            model[key] = model.pop(key)
-        elif model and choice < 0.9:
-            key = generator.choice(list(model))
-            assert table.remove(key) == key
-            del model[key]
-        elif model:
-            key = generator.choice(list(model))
-            table.move(key, partition, tier)
-            del model[key]
-            model[key] = (partition, tier)
-        assert len(table) == len(model) <= 8
-        assert sorted(table.values()) == sorted(model)
-        for place in range(5):
-            assert table.size(place) == size(place)
 
 
 @pytest.mark.parametrize("failure", ["read", "write"])

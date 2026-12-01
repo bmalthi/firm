@@ -39,6 +39,15 @@ def _result(name: str, status: str, message: str, *, action: str | None = None) 
     return result
 
 
+def _behind_refused_directory(name: str) -> dict:
+    """A check that reads the firm directory, skipped while the directory check fails.
+
+    Nothing is read in a refused directory, and no check advises a repair for a file whose
+    only fault may be the directory around it.
+    """
+    return _result(name, "skipped", "This cannot be checked until the firm directory check passes.")
+
+
 def _check_directory(path: Path) -> tuple[dict, FirmDirectory | None]:
     """The firm directory as every command takes it, without changing anything.
 
@@ -534,7 +543,9 @@ def check_setup(
     """Return a safe local setup report without constructing Store, Runtime, or Sandbox.
 
     By default the ports are probed only before `init`: an initialized firm's own host
-    holds them while it runs, so a bind failure would not be a setup fault.
+    holds them while it runs, so a bind failure would not be a setup fault. While the
+    firm directory is refused, nothing in it is read, and the checks that would read it,
+    the ports among them since whether the firm is initialized is unknown, are skipped.
     """
     directory = directory.absolute()
     directory_check, firm = _check_directory(directory)
@@ -547,18 +558,26 @@ def check_setup(
     except FirmError as exc:
         checks.append(_result("guidance_catalog", "failure", str(exc)))
 
-    database_check, saved, initialized = _check_database(firm)
-    checks.append(database_check)
-    mandate_check, mandate = _check_mandate(directory)
-    checks.append(mandate_check)
-    config_check, local_config = _check_firm_config(directory)
-    checks.append(config_check)
-    saved_checks, active_config, expected_firm_id = _check_saved(
-        directory, saved, local_config, mandate
-    )
-    checks.extend(saved_checks)
-    sandbox_check, sandbox_settings = _check_sandbox_config(firm, expected_firm_id)
-    checks.append(sandbox_check)
+    if firm is None:
+        initialized = False
+        saved = active_config = sandbox_settings = None
+        checks.extend(
+            _behind_refused_directory(name)
+            for name in ("database", "mandate", "firm_config", "sandbox_config")
+        )
+    else:
+        database_check, saved, initialized = _check_database(firm)
+        checks.append(database_check)
+        mandate_check, mandate = _check_mandate(directory)
+        checks.append(mandate_check)
+        config_check, local_config = _check_firm_config(directory)
+        checks.append(config_check)
+        saved_checks, active_config, expected_firm_id = _check_saved(
+            directory, saved, local_config, mandate
+        )
+        checks.extend(saved_checks)
+        sandbox_check, sandbox_settings = _check_sandbox_config(firm, expected_firm_id)
+        checks.append(sandbox_check)
 
     checks.append(_check_host_platform())
     checks.append(_check_lima())
@@ -583,9 +602,16 @@ def check_setup(
             )
         )
 
-    checks.extend(_check_credentials(active_config))
+    if firm is None:
+        checks.append(_behind_refused_directory("credentials"))
+    else:
+        checks.extend(_check_credentials(active_config))
     if check_ports is None:
-        check_ports = not initialized
+        check_ports = firm is not None and not initialized
+        if firm is None:
+            checks.extend(
+                _behind_refused_directory(name) for name in ("mcp_port", "console_port")
+            )
     if check_ports:
         checks.extend(_check_ports((("mcp_port", mcp_port), ("console_port", console_port))))
     failures = sum(check["status"] == "failure" for check in checks)
@@ -599,12 +625,9 @@ def check_setup(
     }
 
 
-def _check_database(firm: FirmDirectory | None) -> tuple[dict, dict | None, bool]:
-    """Classify the firm database; returns its check, the saved firm, and whether it is set up.
-
-    A refused firm directory's database is not opened: its durable parent is not safe.
-    """
-    database_state = "invalid" if firm is None else database_initialization_state(firm)
+def _check_database(firm: FirmDirectory) -> tuple[dict, dict | None, bool]:
+    """Classify the firm database; returns its check, the saved firm, and whether it is set up."""
+    database_state = database_initialization_state(firm)
     initialized = database_state == "initialized"
     saved = None
     if initialized:
@@ -626,12 +649,8 @@ def _check_database(firm: FirmDirectory | None) -> tuple[dict, dict | None, bool
         database_check = _result(
             "database",
             "failure",
-            "The firm database is not one Firm can open or resume, "
-            "or it or its durable parent is not a safe owner-controlled path.",
-            action=(
-                "Keep the durable directory and database owner-controlled, and restore the "
-                "database from a matching Firm export or use a new directory."
-            ),
+            "The firm database is not one Firm can open or resume.",
+            action="Restore the database from a matching Firm export or use a new directory.",
         )
     return database_check, saved, initialized
 
@@ -765,19 +784,12 @@ def _check_saved(
 
 
 def _check_sandbox_config(
-    firm: FirmDirectory | None, expected_firm_id: str | ValueError
+    firm: FirmDirectory, expected_firm_id: str | ValueError
 ) -> tuple[dict, Config | None]:
     """Check sandbox.toml; returns the check and the settings when they identify this firm.
 
     ``expected_firm_id`` is the refusal itself when the directory's name cannot be an ID.
-    Nothing is read in a firm directory that was refused.
     """
-    if firm is None:
-        return _result(
-            "sandbox_config",
-            "skipped",
-            "sandbox.toml cannot be checked until the firm directory is private.",
-        ), None
     sandbox_settings = None
     try:
         sandbox_config = Config.load(firm)

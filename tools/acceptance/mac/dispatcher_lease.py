@@ -15,7 +15,6 @@ import json
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from urllib.parse import urljoin
 
 from firm_runtime.console import build_console_app, console_key
@@ -38,6 +37,7 @@ from tools.acceptance.mac.acceptance_common import (
     shut_down,
     station_status,
 )
+from tools.acceptance.probe import probe_result
 
 PROGRAM = r"""
 import json, os, re, subprocess, time, urllib.error, urllib.request
@@ -202,13 +202,7 @@ class ProbeProvider:
 
     def parse_result(self, logs, exit_code):
         complete = b'"event": "complete"' in logs
-        return SimpleNamespace(
-            provider_session_id=None,
-            success=exit_code == 0 and complete,
-            error=(
-                None if complete else SimpleNamespace(kind="mac_lease_probe", category="unknown")
-            ),
-        )
+        return probe_result(complete, exit_code, name="Mac lease probe")
 
 
 @contextmanager

@@ -149,7 +149,7 @@ func runTests() throws {
   let path = root + "/station.sock"
   let helper = onMain { StandInHelper() }
   let endpoint = try UnixSocketListener(path: path, station: getuid())
-  let server = try SocketServer(endpoint: endpoint, control: getuid(), helper: helper)
+  let server = SocketServer(endpoint: endpoint, control: getuid(), helper: helper)
   server.run()
 
   // Requests are answered in order, several to a write.
@@ -252,8 +252,7 @@ func runTests() throws {
 
   let connections = onMain { helper.connections }
   try check(connections >= 6, "only \(connections) connections began")
-  try check(server.stop(), "the accept thread did not stop")
-  withExtendedLifetime(endpoint) {}
+  withExtendedLifetime((server, endpoint)) {}
 }
 
 @main enum MainTests {

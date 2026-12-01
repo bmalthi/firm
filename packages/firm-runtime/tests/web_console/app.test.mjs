@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {FakeWindow, fakeWindow, installGlobals, json, settle} from "../web_console_fake_dom.mjs";
 import {createApp} from "../../src/firm_runtime/web_console/app.js";
+import {founderTemplate} from "../../src/firm_runtime/web_console/overview.js";
 
 const rows = [
   {employee_id: "e1", identity: "Founder", address: "founder", activity: "idle", primary_reason: "idle_no_wake", reasons: ["idle_no_wake"], blockers: []},
@@ -237,10 +238,18 @@ test("starting a new draft abandons the uncertain send, so the same text is a ne
 
 test("operation keys are scoped to the firm: a different firm identity resets the composer", async (t) => {
   const {window, server, $} = await boot(t);
-  $("#send-body").value = "draft for the old firm";
+  server.post = () => json({}, 503);
+  await send($, "Hello");
+  assert.equal($("#send-body").value, "Hello");
+  assert.equal($("#new-message-draft").hidden, false);
   server.scope = "scope-2";
   await window.clock.advance(3000);
   assert.equal($("#send-body").value, "");
+  assert.equal($("#new-message-draft").hidden, true);
+  server.post = () => json({ok: true});
+  await send($, "Hello");
+  const [first, second] = posts(window, "/api/messages/send");
+  assert.notEqual(second.body.operation_id, first.body.operation_id);
 });
 
 test("replying from the Inbox puts the composer in the message and sends a reply that marks it done", async (t) => {
@@ -343,8 +352,8 @@ test("suggesting an instruction for the founder pre-fills a message to them", as
   $("#send-recipients").value = "e2";
   $("#instruct-founder").click();
   assert.equal($("#send-recipients").value, "e1");
-  assert.notEqual($("#send-body").value, "");
-  assert.notEqual($("#send-subject").value, "");
+  assert.equal($("#send-body").value, founderTemplate);
+  assert.equal($("#send-subject").value, "Continue from your saved notes");
 });
 
 test("source ages tick every second and go stale when the snapshot stops updating", async (t) => {

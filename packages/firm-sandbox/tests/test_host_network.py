@@ -842,55 +842,6 @@ def test_a_bug_asking_the_filter_is_never_read_as_its_silence(tmp_path, monkeypa
         network.boundary()
 
 
-@pytest.mark.parametrize("kind", ["file", "directory"])
-def test_a_non_socket_at_the_control_path_means_no_filter_runs(monkeypatch, kind):
-    root = Path("/tmp").resolve() / f"hn-{uuid4().hex[:8]}"  # short enough for a socket path
-    root.mkdir(mode=0o700)
-    try:
-        network = HostNetwork(settings(root), FakeCommands(), socket_root=root / "runtime")
-        control = network.paths["control"]
-        control.parent.mkdir(parents=True)
-        if kind == "file":
-            control.touch()
-        else:
-            control.mkdir()
-        network._filter = process = Exited()
-        answer(monkeypatch, OSError(errno.ENOTSOCK, "Socket operation on non-socket"))
-        no_wait(monkeypatch)
-        network.stop()
-        assert process.waited and network._filter is None
-        monkeypatch.setattr(network, "create_key", no_launch)
-        with pytest.raises(Launched):
-            network.start()
-        # The filter that start() launches binds its control socket in that place.
-        with listener(control):
-            assert stat.S_ISSOCK(control.lstat().st_mode)
-    finally:
-        shutil.rmtree(root)
-
-
-def test_a_link_at_the_control_path_is_never_taken_for_no_filter(monkeypatch):
-    root = Path("/tmp").resolve() / f"hn-{uuid4().hex[:8]}"  # short enough for a socket path
-    root.mkdir(mode=0o700)
-    try:
-        network = HostNetwork(settings(root), FakeCommands(), socket_root=root / "runtime")
-        control = network.paths["control"]
-        control.parent.mkdir(parents=True)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as live:
-            live.bind(str(root / "live.sock"))
-            control.symlink_to(root / "live.sock")
-            network._filter = process = Exited()
-            answer(monkeypatch, TimeoutError("busy"))
-            no_wait(monkeypatch)
-            with pytest.raises(RuntimeError, match="did not stop"):
-                network.stop()
-            assert not process.waited
-            with pytest.raises(RuntimeError, match="Stop the VM"):
-                network.start()
-    finally:
-        shutil.rmtree(root)
-
-
 def test_stop_and_start_refuse_a_runtime_that_may_be_another_firms(tmp_path, monkeypatch):
     def refuse():
         raise RuntimeError("runtime belongs to another firm")
@@ -910,52 +861,6 @@ class Launched(Exception):
 
 def no_launch():
     raise Launched
-
-
-@pytest.mark.parametrize("reply", [
-    TimeoutError("busy"), NoReply("empty reply"), OSError(errno.EMFILE, "Too many open files"),
-    {"policy": "another policy"}, {},
-])
-def test_start_never_takes_a_busy_or_different_filter_for_an_absent_one(monkeypatch, reply):
-    root = short_root()
-    try:
-        network = HostNetwork(settings(root), FakeCommands(), socket_root=root)
-        monkeypatch.setattr(network, "create_key", no_launch)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as busy:
-            busy.bind(str(network.paths["control"]))  # The filter's socket is there.
-            answer(monkeypatch, reply)
-            with pytest.raises(
-                RuntimeError, match="Stop the VM before changing its host network policy"
-            ):
-                network.start()
-            for absent in (FileNotFoundError(), ConnectionRefusedError()):
-                answer(monkeypatch, absent)
-                with pytest.raises(Launched):
-                    network.start()
-    finally:
-        shutil.rmtree(root)
-
-
-def test_a_filter_that_accepts_and_never_answers_is_neither_stopped_nor_replaced(monkeypatch):
-    """The real silence 06-3 describes: a filter alive on its socket but not answering."""
-    root = Path("/tmp").resolve() / f"hn-{uuid4().hex[:8]}"
-    root.mkdir(mode=0o700)
-    try:
-        network = HostNetwork(settings(root), FakeCommands(), socket_root=root)
-        assert network.paths["control"] == root / "net.sock"
-        monkeypatch.setattr(network, "create_key", no_launch)
-        no_wait(monkeypatch)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as silent:
-            silent.bind(str(network.paths["control"]))
-            silent.listen()
-            network._filter = process = Exited()
-            with pytest.raises(RuntimeError, match="did not stop"):
-                network.stop()
-            assert not process.waited
-            with pytest.raises(RuntimeError, match="Stop the VM before changing"):
-                network.start()
-    finally:
-        shutil.rmtree(root)
 
 
 @pytest.mark.parametrize(("soft", "hard", "chosen"), [
@@ -1057,65 +962,6 @@ def test_a_descriptor_limit_that_cannot_be_set_stops_the_filter(tmp_path, monkey
     configuration.write_text("not json")
     with pytest.raises(SandboxUnavailable, match="descriptor limit to 4096"):
         serve(configuration)  # Before it reads its settings.
-
-
-def test_the_filter_waits_out_descriptor_exhaustion_instead_of_spinning(tmp_path, monkeypatch):
-    import resource
-
-    paths = locations(tmp_path, socket_root=tmp_path / "runtime")
-    paths["upstream"].parent.mkdir(parents=True, exist_ok=True)
-    paths["upstream"].touch()  # the usernet child is up
-    configuration = tmp_path / "network.json"
-    configuration.write_text(json.dumps({
-        "subnet": "192.168.105.0/24", "proxy_port": 18080, "mode": "observe",
-        "proxy_role": "analyst", "tooling_hosts": False, "allow_hosts": [],
-        "scratch": str(paths["scratch"]), "socket_root": str(tmp_path / "runtime"),
-    }))
-    turns, sleeps = [], []
-
-    class Proxy:
-        alive = True
-        summary = SimpleNamespace(snapshot=dict)
-
-        def __init__(self, **options):
-            pass
-
-        def refresh(self):
-            pass
-
-        start = stop = refresh
-
-    class Backend:
-        stdin = SimpleNamespace(close=lambda: None)
-
-        def poll(self):
-            return 0 if len(turns) >= 3 else None
-
-        def wait(self, timeout=None):
-            return 0
-
-    class Exhausted:
-        def accept(self):
-            raise OSError(errno.EMFILE, "Too many open files")
-
-        def close(self):
-            pass
-
-    def ready(readable, *args):
-        turns.append(1)
-        return [readable[1]], [], []  # the control socket has a caller queued
-
-    monkeypatch.setattr(resource, "setrlimit", lambda kind, limits: None)
-    monkeypatch.setattr("firm_sandbox.host_network.signal.signal", lambda *args: None)
-    monkeypatch.setattr(host_network, "EgressProxy", Proxy)
-    monkeypatch.setattr(host_network.subprocess, "Popen", lambda *args, **kwargs: Backend())
-    monkeypatch.setattr(host_network, "listener", lambda path: Exhausted())
-    monkeypatch.setattr("firm_sandbox.host_network.select.select", ready)
-    monkeypatch.setattr(
-        host_network, "time", SimpleNamespace(monotonic=time.monotonic, sleep=sleeps.append)
-    )
-    serve(configuration)
-    assert len(turns) == 3 and sleeps == [host_network.TURN] * 3
 
 
 def stubbed_filter(tmp_path, monkeypatch, *, usernet_up=True, proxy_error=None):
@@ -1402,40 +1248,10 @@ def test_a_proxy_that_cannot_listen_stops_the_filter_with_it(live):
     with socket.socket() as taken:
         taken.bind(("127.0.0.1", network.proxy_port))
         taken.listen()
-        with pytest.raises(
-            RuntimeError,
-            match=f"did not start: another process holds its proxy port 127.0.0.1:"
-                  f"{network.proxy_port}; inspect",
-        ):
+        with pytest.raises(RuntimeError, match=r"did not start; inspect"):
             network.start()
     assert not network.paths["control"].exists()
     assert "Egress proxy cannot listen" in network.paths["log"].read_text()
-
-
-def test_the_port_probe_explains_only_a_port_it_saw_taken(monkeypatch):
-    from firm_sandbox.host_network import _port_taken
-
-    with socket.socket() as taken:
-        taken.bind(("127.0.0.1", 0))
-        taken.listen()
-        port = taken.getsockname()[1]
-        assert _port_taken(port)
-    assert not _port_taken(port)
-
-    def unavailable(*args, **kwargs):
-        raise OSError(errno.EMFILE, "Too many open files")
-
-    monkeypatch.setattr("firm_sandbox.host_network.socket.socket", unavailable)
-    assert not _port_taken(port)  # A probe that cannot tell does not guess.
-
-
-def test_a_start_that_fails_for_another_reason_does_not_blame_the_port(live, monkeypatch):
-    network = live
-    monkeypatch.setattr("firm_sandbox.host_network._port_taken", lambda port: False)
-    network.paths["config"].write_text("{}")  # A filter that cannot read its settings.
-    with pytest.raises(RuntimeError, match=r"did not start; inspect"):
-        network.start()
-    assert not network.paths["control"].exists()
 
 
 def hand_over(path, descriptor=None):

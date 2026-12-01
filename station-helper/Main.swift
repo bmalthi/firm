@@ -42,7 +42,7 @@ import Foundation
   private var current: Task<Void, Never>?
   private var disconnectStarted = false
   private var deadlineTask: Task<Void, Never>?
-  var onWriteFailure: (() -> Void)?
+  var onDisconnect: (() -> Void)?
   init(helper: StationHelperServing, output: FileHandle) {
     self.helper = helper
     self.output = output
@@ -132,7 +132,7 @@ import Foundation
         deadlineTask?.cancel()
         deadlineTask = Task { @MainActor [weak self] in
           do { try await Task.sleep(for: .seconds(duration)) } catch { return }
-          self?.onWriteFailure?()
+          self?.onDisconnect?()
         }
         return ok(result)
       case "launch_app":
@@ -216,7 +216,7 @@ import Foundation
     do {
       try output.write(contentsOf: response)
     } catch {
-      onWriteFailure?()
+      onDisconnect?()
     }
   }
 }
@@ -256,68 +256,25 @@ final class SocketServer: @unchecked Sendable {
   let helper: StationHelperServing
   private let endpoint: UnixSocketListener
   private var listener: Int32 { endpoint.descriptor }
-  /// Written by `stop()` to wake the accept thread from poll.
-  private let wake: (read: Int32, write: Int32)
-  private let lock = NSLock()
-  private var stopping = false
-  private let stopped = DispatchSemaphore(value: 0)
 
-  init(endpoint: UnixSocketListener, control: uid_t, helper: StationHelperServing) throws {
-    var descriptors: [Int32] = [-1, -1]
-    guard pipe(&descriptors) == 0 else { throw HelperError.operation("cannot create wake pipe") }
-    for descriptor in descriptors { _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC) }
-    self.wake = (descriptors[0], descriptors[1])
+  init(endpoint: UnixSocketListener, control: uid_t, helper: StationHelperServing) {
     self.endpoint = endpoint
     self.control = control
     self.helper = helper
   }
 
-  deinit {
-    close(wake.read)
-    close(wake.write)
-  }
-
   func run() {
     DispatchQueue.global(qos: .userInitiated).async { [self] in
-      defer { stopped.signal() }
       while let client = nextClient() { serve(client) }
     }
   }
 
-  /// Stops accepting once the current connection ends. Returns whether the accept thread
-  /// finished within `timeout`; call it off the main thread, which a connection needs.
-  func stop(timeout: DispatchTimeInterval = .seconds(10)) -> Bool {
-    lock.lock()
-    stopping = true
-    lock.unlock()
-    var byte: UInt8 = 0
-    _ = Darwin.write(wake.write, &byte, 1)
-    return stopped.wait(timeout: .now() + timeout) == .success
-  }
-
-  private var isStopping: Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return stopping
-  }
-
-  /// The next connection from the control account, or nil once stopping.
+  /// The next connection from the control account, or nil if the listener closed.
   private func nextClient() -> Int32? {
-    while !isStopping {
-      var descriptors = [
-        pollfd(fd: listener, events: Int16(POLLIN), revents: 0),
-        pollfd(fd: wake.read, events: Int16(POLLIN), revents: 0),
-      ]
-      let ready = poll(&descriptors, 2, -1)
-      if ready < 0, errno == EINTR { continue }
-      guard !isStopping else { return nil }
-      guard ready > 0, descriptors[0].revents & Int16(POLLIN) != 0 else {
-        // Back off rather than spin on a persistent poll error.
-        usleep(100_000)
-        continue
-      }
+    while true {
       let client = accept(listener, nil, nil)
       guard client >= 0 else {
+        if errno == EBADF { return nil }
         // The peer gave up, or descriptors ran out: retry, backing off from the latter.
         if errno != EINTR, errno != ECONNABORTED, errno != EAGAIN { usleep(100_000) }
         continue
@@ -331,7 +288,6 @@ final class SocketServer: @unchecked Sendable {
       }
       return client
     }
-    return nil
   }
 
   private func serve(_ client: Int32) {
@@ -343,7 +299,7 @@ final class SocketServer: @unchecked Sendable {
         helper.beginConnection()
         let server = JSONServer(
           helper: helper, output: FileHandle(fileDescriptor: client, closeOnDealloc: false))
-        server.onWriteFailure = { [weak server] in server?.disconnected(finish) }
+        server.onDisconnect = { [weak server] in server?.disconnected(finish) }
         return server
       }
     }
@@ -415,7 +371,7 @@ func readSocket(
       app.setActivationPolicy(.accessory)
       let endpoint = try UnixSocketListener(path: args[1], station: config.stationUID)
       let helper = StationHelper(config: config, ledger: try LeaseLedger(socketPath: args[1]))
-      let socket = try SocketServer(endpoint: endpoint, control: config.controlUID, helper: helper)
+      let socket = SocketServer(endpoint: endpoint, control: config.controlUID, helper: helper)
       socket.run()
       withExtendedLifetime(socket) { app.run() }
     } catch {

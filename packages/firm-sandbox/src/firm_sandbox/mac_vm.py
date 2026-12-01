@@ -51,9 +51,6 @@ from .models import VMSettings
 
 INSTANCE = "mac"
 CONTROL_USER = "firmvm"
-# What the owner types at an enrollment console turn, under the Mac's root; mac-prepare
-# removes it once no turn is left and a successful seal removes it again.
-ENROLLMENT_CREDENTIALS = "enrollment-credentials.txt"
 CONTROLLER = "/usr/local/libexec/firm-controller.py"
 PYTHON = "/usr/local/firm/bin/python3"
 CONTROLLER_COMMAND = (PYTHON, "-I", CONTROLLER)

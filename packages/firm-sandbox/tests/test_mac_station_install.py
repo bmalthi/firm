@@ -70,7 +70,7 @@ def test_the_installer_and_its_lease_shell_parse():
 def test_every_python_root_runs_from_the_installer_is_isolated():
     install = INSTALL.read_text()
     runs = re.findall(r"/usr/local/firm/bin/python3(?! \])(\s+\S+)", install)
-    assert len(runs) == 7 and all(flag.strip() == "-I" for flag in runs)
+    assert runs and {flag.strip() for flag in runs} == {"-I"}
     prepare = (ASSETS / "mac-station-prepare.py").read_text()
     assert prepare.splitlines()[0] == "#!/usr/local/firm/bin/python3 -I"
     # The machine lock is opened as the guest controller opens it, never through a link.

@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import analysis_history
-from .accounts import llm_settings
+from .accounts import llm_settings, usage
 from .credential_store import DEFAULT_MARGIN, CredentialStore
 from .errors import FirmError, InvalidLlmTokenError
 from .execution_activity import record_activity
@@ -219,12 +219,12 @@ class LlmService:
                 }
 
             accounts = self.runtime.accounts
-            unheld = self._unheld_accounts(db, accounts, matching)
+            unheld = self._unheld_accounts(db, accounts, matching, now)
             if not unheld:
                 return {"status": "unavailable", "reason": "hold"}
 
             binding = accounts.binding(db, activation["session_id"])
-            candidates = self._account_candidates(db, accounts, activation, binding, unheld)
+            candidates = self._account_candidates(db, accounts, activation, binding, unheld, now)
             if not candidates:
                 return {"status": "unavailable", "reason": "capacity"}
 
@@ -273,17 +273,17 @@ class LlmService:
         }
 
     @staticmethod
-    def _unheld_accounts(db, accounts, matching: list) -> list:
+    def _unheld_accounts(db, accounts, matching: list, now: float) -> list:
         """The matching accounts without an open hold, after refreshing each quota threshold."""
         unheld = []
         for index, account_id, account in matching:
-            accounts.refresh_quota_threshold(db, account_id, account)
-            if accounts.active_incident(db, "account", account_id) is None:
+            accounts._refresh_quota_threshold(db, account_id, account, now=now)
+            if accounts._incident(db, "account", account_id, now=now) is None:
                 unheld.append((index, account_id, account))
         return unheld
 
     @staticmethod
-    def _account_candidates(db, accounts, activation, binding, unheld: list) -> list:
+    def _account_candidates(db, accounts, activation, binding, unheld: list, now: float) -> list:
         """Sortable choices among ``unheld`` that have room, borrowing the caller's own slot."""
         caller_bound_account = binding["account_id"] if binding else None
         candidates = []
@@ -297,12 +297,12 @@ class LlmService:
                 ).fetchone()
                 is None
             )
-            projected = accounts.account_usage(db, account_id) + (0 if can_borrow else 1)
+            projected = usage(db, account_id, now) + (0 if can_borrow else 1)
             if projected <= account["max_active"]:
                 candidates.append(
                     (
                         not can_borrow,
-                        accounts.is_low_quota(db, account_id, account),
+                        accounts._low_quota(db, account_id, account, now=now),
                         projected / account["max_active"],
                         index,
                         account_id,

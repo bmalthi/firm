@@ -104,38 +104,6 @@ AGY_VALUE_FLAGS = {
 }
 _VALUE_FLAGS = {"claude": CLAUDE_VALUE_FLAGS, "codex": CODEX_VALUE_FLAGS, "agy": AGY_VALUE_FLAGS}
 
-# A cooperative guardrail, not a security boundary: the role can run these binaries
-# itself. The table only keeps a call from silently replacing what Firm sets for the
-# run (model, settings sources and launch framing). Values: "model" or "settings".
-MANAGED_FLAGS = {
-    "claude": {
-        "--fallback-model": "model",
-        "--agent": "model",
-        "--agents": "model",
-        "--settings": "settings",
-        "--setting-sources": "settings",
-    },
-    "codex": {
-        "-p": "model",
-        "--profile": "model",
-        "--oss": "model",
-        "--local-provider": "model",
-    },
-    "agy": {
-        "--agent": "settings",
-        "--input-format": "settings",
-        "--output-format": "settings",
-        "--print-timeout": "settings",
-    },
-}
-# Codex config keys Firm sets for every call; model and MCP keys have their own refusals.
-CODEX_MANAGED_CONFIG = frozenset({
-    "approval_policy",
-    "sandbox_mode",
-    "model_instructions_file",
-    "model_reasoning_effort",
-    "cli_auth_credentials_store",
-})
 MAX_SYSTEM_PROMPT_BYTES = 256 * 1024
 _MODEL_REFUSAL = (
     "firm: model selection is managed by the firm; "
@@ -386,14 +354,12 @@ def _read_system_prompt_file(path: str) -> str:
 
 
 def _managed_codex_config(value: str) -> str | None:
-    """The refusal for a ``-c key=value`` that would replace a setting Firm owns."""
+    """The refusal for a ``-c key=value`` that would replace model or MCP settings."""
     key = value.split("=", 1)[0].strip()
     if key == "mcp_servers" or key.startswith("mcp_servers."):
         return _MCP_REFUSAL
-    if key in {"model", "model_provider", "profile"} or key.startswith("model_providers"):
+    if key == "model":
         return _MODEL_REFUSAL
-    if key in CODEX_MANAGED_CONFIG:
-        return f"firm: {key} is managed by the firm and cannot be overridden in CLI calls"
     return None
 
 
@@ -489,7 +455,6 @@ def _validate_and_parse(provider: str, args: list[str]) -> dict | int:
         return {"help_or_version": True}
 
     value_flags = _VALUE_FLAGS[provider]
-    managed = MANAGED_FLAGS[provider]
 
     effort = None
     system_prompt = None
@@ -509,12 +474,6 @@ def _validate_and_parse(provider: str, args: list[str]) -> dict | int:
             return _refuse(_MODEL_REFUSAL)
         if name in {"--mcp-config", "--strict-mcp-config"}:
             return _refuse(_MCP_REFUSAL)
-        if name in managed:
-            return _refuse(
-                _MODEL_REFUSAL
-                if managed[name] == "model"
-                else f"firm: {name} is managed by the firm and cannot be overridden in CLI calls"
-            )
         if arg in value_flags and i + 1 >= len(head):
             return _refuse(f"firm: missing value for {arg}")
         if provider == "codex" and name in {"-c", "--config"}:

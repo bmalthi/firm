@@ -21,22 +21,6 @@ from .console_context import ConsoleContext, error_response
 PREVIEW_LIMIT = 2 * 1024 * 1024
 
 
-def _preview_status(sandbox, path: str, name: str) -> str:
-    """Classify a preview from the directory listing's stat, without reading the file."""
-    sandbox.file_server.validate_browse_file(path, name)
-    listing = sandbox.file_server.browse_list(path)
-    entry = next((item for item in listing["entries"] if item.get("name") == name), None)
-    if entry is None and listing["truncated"]:
-        # The listing is capped; only a bounded read can say whether the file exists.
-        return sandbox.file_server.browse_read(path, name, limit=PREVIEW_LIMIT)["status"]
-    if entry is None:
-        return "missing"
-    if entry.get("type") != "file":
-        return "unsupported"
-    size = entry.get("size")
-    return "too_large" if type(size) is int and size > PREVIEW_LIMIT else "available"
-
-
 def _failed(exc: SandboxError) -> Response:
     """A path the file server refused is the request's fault; anything else is the files'."""
     if isinstance(exc, RequestRefused) and exc.code == INVALID_PATH:
@@ -129,18 +113,15 @@ def routes(ctx: ConsoleContext) -> list[Route]:
                 415, "preview_type_unsupported", "Preview supports HTML, Markdown and text files."
             )
         try:
-            if request.method == "HEAD":
-                status = await ctx.run_files(_preview_status, sandbox, path, name)
-            else:
-                result = await ctx.run_files(
-                    sandbox.file_server.browse_read,
-                    path,
-                    name,
-                    limit=PREVIEW_LIMIT,
-                )
-                status = result["status"]
+            result = await ctx.run_files(
+                sandbox.file_server.browse_read,
+                path,
+                name,
+                limit=PREVIEW_LIMIT,
+            )
         except SandboxError as exc:
             return _failed(exc)
+        status = result["status"]
         if status != "available":
             # A directory or other non-regular entry is not previewable, whatever its size.
             return error_response(
@@ -167,7 +148,7 @@ def routes(ctx: ConsoleContext) -> list[Route]:
             "Cache-Control": "no-store",
         }
         if request.method == "HEAD":
-            # A preflight for the reader: the file fits, without transferring it.
+            # A preflight for the reader: confirm status and headers without rendering a body.
             return Response(None, media_type="text/html; charset=utf-8", headers=headers)
         data = base64.b64decode(result["data"], validate=True)
         if extension != ".html":

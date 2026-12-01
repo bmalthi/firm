@@ -2,11 +2,9 @@ import subprocess
 import sys
 
 import pytest
-from runtime_test_support import make_runtime
 
 from firm_runtime.errors import FirmError
 from firm_runtime.notify import OwnerNotifier, script, validate_owner
-from firm_runtime.store import OWNER
 
 
 def notifier(**kwargs):
@@ -86,27 +84,6 @@ def test_finished_notifier_processes_are_reaped_without_waiting():
     children[1].wait(timeout=10)
     sender._reap()
     assert sender._children == []
-
-
-def test_a_rolled_back_message_posts_no_banner(tmp_path):
-    runtime = make_runtime(
-        tmp_path,
-        {"max_active": 1, "staffing": False, "founder_profile": "d", "profiles": {"d": {}}},
-        mandate="Build",
-    )
-    posted = []
-    runtime.messaging.notifier = OwnerNotifier(runner=posted.append, platform="darwin")
-    with pytest.raises(RuntimeError, match="abandon"):
-        with runtime.store.transaction() as db:
-            runtime.messaging.notice(db, [OWNER], "Body", subject="Undone")
-            assert posted == []
-            raise RuntimeError("abandon")
-    assert posted == []
-    with runtime.store.transaction() as db:
-        runtime.messaging.notice(db, [OWNER], "Body", subject="Kept")
-        assert posted == []
-    (argv,) = posted
-    assert "Kept" in argv[2]
 
 
 @pytest.mark.parametrize(

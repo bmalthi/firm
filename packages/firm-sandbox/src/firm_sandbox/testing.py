@@ -13,8 +13,8 @@ Tests marked ``integration`` boot real VMs from the developer's real home and ta
 their settings from ``FIRM_*`` variables, so they keep the developer's environment and
 umask; what they leave changed is reported and put back all the same.
 
-This module ships in the package so that each package's suite, run from its own sdist,
-and the repository's tools and station-helper suites share it; only tests import it.
+This module lives in ``firm_sandbox`` so that both package suites and the repository's
+tools and station-helper suites share one importable definition; only tests import it.
 
 A suite's ``conftest.py`` imports the hooks and the fixtures::
 

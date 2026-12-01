@@ -161,7 +161,7 @@ Write three files inside `"$FIRM_DIR"`:
   --mandate "$FIRM_DIR/mandate.md" \
   --config "$FIRM_DIR/firm.toml"
 
-# 3. Launch the detached local host + Linux VM (prints JSON with console_url and unlock_url)
+# 3. Launch the detached local host + Linux VM (prints JSON with url and unlock_url)
 ~/.local/bin/firm start "$FIRM_DIR" --sandbox-config "$FIRM_DIR/sandbox.toml"
 ```
 
@@ -191,7 +191,12 @@ When `firm start "$FIRM_DIR"` returns JSON, give the user the `unlock_url` so th
 
 # Gracefully drain active work and shut down the VM
 ~/.local/bin/firm stop "$FIRM_DIR"
+
+# Start the stopped firm again
+~/.local/bin/firm start "$FIRM_DIR" --sandbox-config "$FIRM_DIR/sandbox.toml"
 ```
+
+`firm stop` leaves the local host and its console running. `firm start` on that stopped firm asks the running host to start it, the same request the console's **Resume** makes, and returns once the request is recorded; its JSON then shows `"reused": true` and `"request": "start"`. While a stop is still draining, or until VM shutdown is confirmed after a failed start, it refuses and prints the console's unlock URL: wait until `firm status` shows the firm stopped, or use `firm stop DIRECTORY --force`, then run it again. A `firm stop` while a start is still preparing cancels that start.
 
 ### Path (B): For Humans (Interactive Wizard)
 
@@ -235,7 +240,7 @@ Every guest VM's network interfaces are locked down at the host boundary: there 
 
 The first firm on a Mac builds the shared [Linux base image](linux-vm.md#create-and-start-a-firm), which can take several minutes. Later firms clone it and configure their guests offline. Keep the Mac connected to power and ensure enough free disk space for the VM. The owner console opens in your browser (`http://127.0.0.1:8766/` by default) and the local host continues running in the background after `firm start` returns and after its terminal closes. Bookmark the console URL to reconnect to the same firm.
 
-The console can be ready before the Linux VM finishes starting. If startup fails, the console stays available and shows the cause. Before clicking **Resume**, wait until the console confirms the VM has stopped; then retry from the console. If shutdown is still in progress, wait and check again.
+The console can be ready before the Linux VM finishes starting. If startup fails, the console stays available and shows the cause. Before retrying, wait until the console confirms the VM has stopped; then click **Resume** or run `firm start DIRECTORY`. If shutdown is still in progress, wait and check again.
 
 ### Provider sign-in and model defaults
 
@@ -270,7 +275,8 @@ Use **Overview** for instructions and decisions, **Inbox** to reply or mark mail
 **Results** to read attached files and follow up, **Team** for roles and mandates, and
 **System** for health, diagnostics and history. The [console](runtime.md#console) itself
 remains available when execution is stopped, but file browsing does not start a stopped
-VM; choose **Firm → Resume Firm** when you need its guest files again. Stop
+VM; choose **Firm → Resume Firm** or run `firm start DIRECTORY` when you need its guest
+files again. Stop
 the firm before closing its host: choose **Firm → Stop after current work**, wait for both
 execution and VM state to report stopped, then **Firm → Close Firm**. Start it again
 with `firm start DIRECTORY` or choose it under **Resume** in `firm start`.

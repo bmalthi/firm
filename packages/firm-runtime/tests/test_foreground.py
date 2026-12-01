@@ -3,6 +3,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import threading
 import time as wall_time
 from pathlib import Path
@@ -23,7 +24,7 @@ from firm_runtime.foreground import (
 )
 from firm_runtime.hosting import LocalServer
 from firm_runtime.notify import OwnerNotifier
-from firm_runtime.sandbox_dispatcher import SandboxDispatcher, StartFailed, TickFailed
+from firm_runtime.sandbox_dispatcher import HostStepFailed, SandboxDispatcher
 from firm_runtime.store import OWNER, Store
 from firm_sandbox import Config, Sandbox, SandboxUnavailable, lima_paths
 from firm_sandbox.firm_paths import HOST_LOCK, FirmDirectory, config_file
@@ -33,15 +34,6 @@ from firm_sandbox.linux_stand_in import (
     simulated_sandbox,
     simulated_tunnels,
 )
-
-
-def test_stop_cancels_a_pending_resume_request():
-    stopped = []
-    control = HostControl(lambda force=False: stopped.append(force) or {"status": "stopped"})
-    control.request_start()
-    control.stop()
-    assert control.consume(timeout=0) == (False, False)
-    assert stopped == [False]
 
 
 def _runtime(tmp_path, auth_file="/missing/codex-auth.json"):
@@ -82,6 +74,67 @@ def test_missing_absolute_auth_file_does_not_prevent_host_reopening(tmp_path):
 def test_relative_auth_file_is_still_rejected(tmp_path):
     with pytest.raises(FirmError, match="absolute auth_file"):
         _runtime(tmp_path, "relative-auth.json")
+
+
+def _start_requests(runtime):
+    with runtime.store.read() as db:
+        return [tuple(row) for row in db.execute("SELECT * FROM start_request")]
+
+
+def _take_start_request(runtime):
+    with runtime.store.transaction() as db:
+        return runtime.take_start_request(db)
+
+
+def test_a_repeated_start_request_is_the_one_request_the_host_takes_once(tmp_path):
+    now = [100.0]
+    runtime = _runtime(tmp_path)
+    runtime.store.clock = lambda: now[0]
+    assert runtime.request_start() == {"status": "requested"}
+    now[0] = 200.0
+    assert runtime.request_start() == {"status": "requested"}
+    assert _start_requests(runtime) == [(1, 100.0)]
+    assert _take_start_request(runtime) is True
+    assert _take_start_request(runtime) is False
+
+
+def test_a_stop_cancels_a_start_request_the_host_has_not_taken(tmp_path):
+    runtime = _runtime(tmp_path)
+    runtime.request_start()
+    runtime.stop()
+    assert _take_start_request(runtime) is False
+
+
+def test_a_start_request_is_refused_until_the_firm_has_fully_stopped(tmp_path):
+    runtime = _runtime(tmp_path)
+    with runtime.store.transaction() as db:
+        db.execute(
+            "INSERT INTO execution_host(singleton,sandbox_root,sandbox_firm_id,"
+            "sandbox_identity,infrastructure_state) VALUES(1,?,?,?,'running')",
+            (str(tmp_path), "test", "sandbox-identity"),
+        )
+    runtime.start()
+    assert runtime.request_start() == {"status": "running"}
+    assert runtime.stop()["state"] == "draining"
+    # Each refusal says what the owner can do about it.
+    with pytest.raises(FirmError, match=r"still stopping; wait until `firm status`.*--force"):
+        runtime.request_start()
+    with runtime.store.transaction() as db:
+        db.execute("UPDATE firm SET state='stopped'")
+        db.execute("UPDATE execution_host SET infrastructure_state='unknown'")
+    with pytest.raises(FirmError, match=r"not confirmed shutdown after a failed start.*--force"):
+        runtime.request_start()
+    with runtime.store.transaction() as db:
+        db.execute("UPDATE execution_host SET infrastructure_state='starting'")
+    # The host's own start is already under way; there is nothing to ask it.
+    assert runtime.request_start() == {"status": "starting"}
+    assert _start_requests(runtime) == []
+
+
+def test_scratch_state_has_no_host_to_ask_for_a_start(tmp_path):
+    runtime = make_runtime(tmp_path)
+    with pytest.raises(FirmError, match="no firm directory"):
+        runtime.request_start()
 
 
 def _sandbox_config(tmp_path):
@@ -261,7 +314,9 @@ def test_waiting_host_resumes_and_stops_again_without_releasing_its_lifecycle(
 
     def resume_then_close(control, timeout=1.0):
         consume_calls.append(True)
-        return len(consume_calls) == 1, len(consume_calls) == 2
+        if len(consume_calls) == 1:
+            runtime.request_start()
+        return len(consume_calls) == 2
 
     monkeypatch.setattr(foreground.HostControl, "consume", resume_then_close)
     foreground.serve(runtime, sandbox_config=config_file(config.root), wait_for_resume=True)
@@ -278,7 +333,7 @@ def test_failed_start_is_reported_to_the_caller(tmp_path, monkeypatch):
         def up(self):
             raise RuntimeError("Linux VM failed to start")
 
-    with pytest.raises(StartFailed, match="RuntimeError: Linux VM failed"):
+    with pytest.raises(HostStepFailed, match="RuntimeError: Linux VM failed"):
         _serve(monkeypatch, runtime, _sandbox_config(tmp_path), Unavailable)
     assert runtime.status()["state"] == "stopped"
     with runtime.store.read() as db:
@@ -331,13 +386,15 @@ def test_detached_failed_start_keeps_console_until_shutdown_is_confirmed_then_al
     original_start = sandbox_dispatcher.SandboxDispatcher._start
     starts = []
 
-    def fail_then_start(dispatcher):
+    def fail_then_start(dispatcher, answering):
         starts.append(True)
         if len(starts) == 1:
+            # Fails after the start opened: its request answered, the VMs booted.
+            assert answering and _take_start_request(dispatcher.runtime)
             dispatcher.sandbox.up()
             dispatcher._infrastructure_state("unknown")
             raise RuntimeError("Linux VM provisioning failed")
-        return original_start(dispatcher)
+        return original_start(dispatcher, answering)
 
     monkeypatch.setattr(sandbox_dispatcher.SandboxDispatcher, "_start", fail_then_start)
     original_stop = runtime.stop
@@ -356,7 +413,7 @@ def test_detached_failed_start_keeps_console_until_shutdown_is_confirmed_then_al
     def stop_after_retry(dispatcher):
         if runtime.status()["state"] == "stopping" and len(shutdown_failures) < 2:
             shutdown_failures.append(True)
-            raise TickFailed("VM shutdown probe failed")
+            raise HostStepFailed("VM shutdown probe failed")
         if runtime.status()["state"] == "running":
             runtime.stop()
         return original_tick(dispatcher)
@@ -379,8 +436,9 @@ def test_detached_failed_start_keeps_console_until_shutdown_is_confirmed_then_al
             assert "Linux VM provisioning failed" in message
             assert "VM shutdown is confirmed" in message
             assert len(message) < 256
-            return True, False
-        return False, True
+            runtime.request_start()
+            return False
+        return True
 
     monkeypatch.setattr(original_control, "consume", resume_only_after_shutdown)
     foreground.serve(
@@ -431,7 +489,7 @@ def test_first_tick_failure_after_successful_start_keeps_the_host_open(
     def interrupted(dispatcher):
         calls.append(True)
         if len(calls) == 1:
-            raise TickFailed("temporary inventory failure")
+            raise HostStepFailed("temporary inventory failure")
         runtime.stop()
         return tick(dispatcher)
 
@@ -441,6 +499,41 @@ def test_first_tick_failure_after_successful_start_keeps_the_host_open(
     assert (Box.latest.ups, Box.latest.downs) == (1, 1)
     assert runtime.status()["state"] == "stopped"
     assert "temporary inventory failure" in capsys.readouterr().out
+
+
+def test_locked_database_during_host_loop_passes_keeps_the_host_open(
+    tmp_path, monkeypatch, capsys
+):
+    """A locked database on status/start_requested reads outside _step never kills the host."""
+    runtime = _runtime(tmp_path)
+    original_read = runtime.store.read
+    original_tick = foreground.SandboxDispatcher.tick
+    locked_reads = 0
+    passes = 0
+
+    def flaky_read():
+        nonlocal locked_reads
+        if locked_reads < 3:
+            locked_reads += 1
+            raise sqlite3.OperationalError("database is locked")
+        return original_read()
+
+    def tick_with_locks(dispatcher):
+        nonlocal passes
+        passes += 1
+        if passes == 1:
+            monkeypatch.setattr(runtime.store, "read", flaky_read)
+            raise HostStepFailed("OperationalError: database is locked")
+        runtime.stop()
+        return original_tick(dispatcher)
+
+    monkeypatch.setattr(foreground.SandboxDispatcher, "tick", tick_with_locks)
+    _serve(monkeypatch, runtime, _sandbox_config(tmp_path))
+    assert passes >= 2
+    assert locked_reads == 3
+    assert (Box.latest.ups, Box.latest.downs) == (1, 1)
+    assert runtime.status()["state"] == "stopped"
+    assert capsys.readouterr().out.count("OperationalError: database is locked") == 1
 
 
 def test_a_started_firm_reapplies_the_hosts_the_owner_granted(tmp_path, monkeypatch):
@@ -562,7 +655,7 @@ def test_a_signal_while_waiting_for_resume_closes_without_waiting_again(
 
     def wait(control, timeout=1.0):
         consumed.append(True)
-        return False, False
+        return False
 
     monkeypatch.setattr(foreground.HostControl, "consume", wait)
     _serve(monkeypatch, runtime, config, wait_for_resume=True)
@@ -617,7 +710,7 @@ def test_unconfirmed_vm_shutdown_after_failed_start_paces_the_loop(tmp_path, mon
 
     def close_when_confirmed(control, timeout=1.0):
         waits.append(True)
-        return False, True
+        return True
 
     monkeypatch.setattr(foreground.HostControl, "consume", close_when_confirmed)
     foreground.serve(runtime, sandbox_config=config_file(config.root), wait_for_resume=True)
@@ -762,10 +855,8 @@ def test_a_dispatcher_refused_the_host_releases_nothing_the_host_holds(tmp_path,
 def test_detached_launcher_returns_reconnects_and_keeps_child_output_alive(tmp_path, monkeypatch):
     directory = tmp_path / "detached-firm"
     directory.mkdir(mode=0o700)
-
-
+    make_runtime(tmp_path, store=Store(FirmDirectory(directory, create=True)))
     durable = directory / "durable"
-    durable.mkdir(mode=0o700)
     key_file = durable / "console-key"
     key_file.write_text("A" * 43, encoding="ascii")
     key_file.chmod(0o600)
@@ -800,7 +891,7 @@ def test_detached_launcher_returns_reconnects_and_keeps_child_output_alive(tmp_p
         sandbox_config=config_file(directory),
         open_browser=False,
     )
-    assert first["reused"] is False
+    assert first["reused"] is False and first["request"] is None
     assert first["unlock_url"].endswith("/unlock/" + "A" * 43)
     # The child writes after the launcher returned; a write that killed it never logs.
     log = durable / foreground.HOST_LOG
@@ -816,6 +907,212 @@ def test_detached_launcher_returns_reconnects_and_keeps_child_output_alive(tmp_p
     )
     assert second["reused"] is True and second["pid"] == first["pid"]
     os.killpg(first["pid"], signal.SIGTERM)
+
+
+def _host_with_console(monkeypatch, runtime, config, owner):
+    """Serve the firm as the detached host does, its console listening on a free port.
+
+    Each time the stopped host waits for the owner, ``owner`` is called with how many
+    waits there have been and the host's console app; a true answer closes the host,
+    otherwise the wait goes on.
+    """
+    monkeypatch.setattr(foreground.Config, "load", lambda firm, path=None: config)
+    monkeypatch.setattr(foreground, "Sandbox", Box)
+    silent = OwnerNotifier(runner=lambda argv: None)
+    monkeypatch.setattr(foreground, "OwnerNotifier", lambda: silent)
+    monkeypatch.setattr(foreground, "time", SimpleNamespace(sleep=lambda seconds: None))
+    monkeypatch.setattr(sandbox_dispatcher, "ingest_public_profiles", lambda *args, **kwargs: None)
+    apps = []
+    build = foreground.build_console_app
+
+    def keep(*args, **kwargs):
+        apps.append(build(*args, **kwargs))
+        return apps[-1]
+
+    monkeypatch.setattr(foreground, "build_console_app", keep)
+    consume = foreground.HostControl.consume
+    waits = []
+
+    def wait(control, timeout=1.0):
+        waits.append(True)
+        (app,) = apps
+        if owner(len(waits), app):
+            control.request_close()
+        return consume(control, timeout)
+
+    monkeypatch.setattr(foreground.HostControl, "consume", wait)
+    # The guests are told the MCP port before it is bound, so it is a free one, not 0.
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        mcp_port = probe.getsockname()[1]
+    foreground.serve(
+        runtime, sandbox_config=config_file(config.root), mcp_port=mcp_port, console_port=0,
+        wait_for_resume=True,
+    )
+
+
+def _launch(directory):
+    """``firm start DIRECTORY`` from another terminal: the launcher against the live host."""
+    try:
+        return foreground.launch_local_host(
+            directory, sandbox_config=config_file(directory), open_browser=False
+        )
+    except FirmError as exc:
+        return str(exc)
+
+
+def _stop_whenever_running(monkeypatch, runtime, during=lambda: None):
+    """Each tick of a running firm calls ``during`` and then drains it."""
+    tick = foreground.SandboxDispatcher.tick
+
+    def drain(dispatcher):
+        if runtime.status()["state"] == "running":
+            during()
+            runtime.stop()
+        return tick(dispatcher)
+
+    monkeypatch.setattr(foreground.SandboxDispatcher, "tick", drain)
+
+
+def test_firm_start_asks_the_live_host_of_a_stopped_firm_to_start_it(tmp_path, monkeypatch):
+    """After `firm stop`, the host keeps its console up; `firm start` reconnects to it and
+    the host starts the firm, as the console's Resume would."""
+    runtime = _runtime(tmp_path)
+    config = _sandbox_config(tmp_path)
+    launches = []
+    _stop_whenever_running(monkeypatch, runtime, lambda: launches.append(_launch(tmp_path)))
+
+    def owner(waits, app):
+        if waits == 1:
+            launches.append(_launch(tmp_path))
+        return waits > 1
+
+    _host_with_console(monkeypatch, runtime, config, owner)
+    assert (Box.latest.ups, Box.latest.downs) == (2, 2)
+    # Running, it only reconnects; stopped, it asks; running again, it only reconnects.
+    assert [(result["reused"], result["request"]) for result in launches] == [
+        (True, None), (True, "start"), (True, None),
+    ]
+    assert {result["pid"] for result in launches} == {os.getpid()}
+    assert runtime.status()["state"] == "stopped"
+
+
+def test_firm_start_while_a_stop_drains_is_refused_and_asks_nothing(tmp_path, monkeypatch):
+    runtime = _runtime(tmp_path)
+    config = _sandbox_config(tmp_path)
+    refused = []
+    opened = []
+    tick = foreground.SandboxDispatcher.tick
+    monkeypatch.setattr(foreground.webbrowser, "open", opened.append)
+
+    def drain_then_start(dispatcher):
+        if runtime.status()["state"] == "running":
+            runtime.stop()
+            with pytest.raises(FirmError) as refusal:
+                foreground.launch_local_host(tmp_path, sandbox_config=config_file(tmp_path))
+            refused.append((runtime.status()["state"], str(refusal.value)))
+        return tick(dispatcher)
+
+    monkeypatch.setattr(foreground.SandboxDispatcher, "tick", drain_then_start)
+    _host_with_console(monkeypatch, runtime, config, lambda waits, app: True)
+    ((state, message),) = refused
+    # The refusal says what to do, and names the console, where the cause and the forced
+    # stop are; no browser is opened for it.
+    assert state == "draining"
+    assert "still stopping" in message and "firm stop --force" in message
+    unlock = f"/unlock/{foreground.read_console_key(FirmDirectory(tmp_path).durable)}"
+    assert unlock in message
+    assert opened == []
+    assert (Box.latest.ups, Box.latest.downs) == (1, 1)
+    assert _start_requests(runtime) == []
+
+
+def test_the_consoles_resume_makes_the_same_request_the_host_takes(tmp_path, monkeypatch):
+    from starlette.testclient import TestClient
+
+    runtime = _runtime(tmp_path)
+    config = _sandbox_config(tmp_path)
+    _stop_whenever_running(monkeypatch, runtime)
+    record = runtime.store.directory.durable / foreground.HOST_RECORD
+    responses = []
+
+    def resume(waits, app):
+        if waits > 1:
+            return True
+        origin = f"http://127.0.0.1:{json.loads(record.read_text())['console_port']}"
+        client = TestClient(app, base_url=origin)
+        client.get(f"/unlock/{app.state.console_key}", follow_redirects=False)
+        response = client.post(
+            "/api/control/resume",
+            headers={"Origin": origin, "Sec-Fetch-Site": "same-origin"},
+            json={"operation_id": "op-resume"},
+        )
+        responses.append(response.status_code)
+        return False
+
+    _host_with_console(monkeypatch, runtime, config, resume)
+    assert responses == [202]
+    assert (Box.latest.ups, Box.latest.downs) == (2, 2)
+
+
+def test_a_launching_host_answers_a_request_a_closed_host_left_with_one_start(
+    tmp_path, monkeypatch
+):
+    """A request recorded just as the last host closed is the new host's own start: the
+    firm boots once and nothing is left waiting."""
+    runtime = _runtime(tmp_path)
+    config = _sandbox_config(tmp_path)
+    assert runtime.request_start() == {"status": "requested"}
+    _stop_whenever_running(monkeypatch, runtime)
+    _host_with_console(monkeypatch, runtime, config, lambda waits, app: True)
+    assert (Box.latest.ups, Box.latest.downs) == (1, 1)
+    assert _start_requests(runtime) == []
+
+
+def test_a_stop_during_the_launching_hosts_preflight_cancels_its_start_cleanly(
+    tmp_path, monkeypatch, capsys
+):
+    """The host's first start is a request like any other: `firm stop` before the start
+    opens cancels it, nothing boots, and no failed start is reported. Shown for a firm a
+    closed host left stopped, whose stop has nothing to drain, and for a new firm."""
+    runtime = _runtime(tmp_path)
+    config = _sandbox_config(tmp_path)
+    with monkeypatch.context() as first:
+        _stop_whenever_running(first, runtime)
+        _host_with_console(first, runtime, config, lambda waits, app: True)
+    assert Box.latest.ups == 1 and runtime.status()["state"] == "stopped"
+    capsys.readouterr()
+
+    preflight = foreground.SandboxDispatcher._preflight
+
+    def stopped_during(dispatcher):
+        preflight(dispatcher)
+        assert runtime.stop()["state"] == "stopped"
+
+    monkeypatch.setattr(foreground.SandboxDispatcher, "_preflight", stopped_during)
+    _host_with_console(monkeypatch, runtime, config, lambda waits, app: True)
+    assert Box.latest.ups == 0
+    assert runtime.status()["state"] == "stopped"
+    assert _start_requests(runtime) == []
+    assert "startup failed" not in capsys.readouterr().out.lower()
+
+
+def test_a_stop_during_a_new_firms_first_preflight_cancels_its_start(
+    tmp_path, monkeypatch, capsys
+):
+    runtime = _runtime(tmp_path)
+    config = _sandbox_config(tmp_path)
+    preflight = foreground.SandboxDispatcher._preflight
+
+    def stopped_during(dispatcher):
+        preflight(dispatcher)
+        runtime.stop()
+
+    monkeypatch.setattr(foreground.SandboxDispatcher, "_preflight", stopped_during)
+    _host_with_console(monkeypatch, runtime, config, lambda waits, app: True)
+    assert Box.latest.ups == 0
+    assert runtime.status()["state"] == "stopped"
+    assert "startup failed" not in capsys.readouterr().out.lower()
 
 
 def test_console_reconnect_probe_rejects_a_stale_or_different_http_service(tmp_path, monkeypatch):
@@ -1098,7 +1395,12 @@ def test_a_resource_sample_that_raises_a_bug_does_not_end_the_host_loop(
             if len(passes) == 3:
                 runtime.stop()
 
-        dispatcher = SimpleNamespace(start=runtime.start, tick=tick, stop=runtime.stop)
+        def start(answering):
+            # The host's start answers the request it made for itself as it launched.
+            assert answering and _take_start_request(runtime)
+            return runtime.start()
+
+        dispatcher = SimpleNamespace(start=start, tick=tick, stop=runtime.stop)
         monkeypatch.setattr(foreground, "time", SimpleNamespace(sleep=lambda seconds: None))
         loop = foreground._HostLoop(runtime, box, dispatcher, observer,
                                     HostControl(runtime.stop), wait_for_resume=False)

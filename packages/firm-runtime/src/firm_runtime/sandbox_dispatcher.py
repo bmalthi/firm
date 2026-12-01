@@ -56,12 +56,12 @@ STORE_REFUSALS = (TypeError, ValueError, OverflowError, sqlite3.Error)
 
 
 class HostStepFailed(FirmError):
-    """One of the host loop's steps failed; the subclass says which.
+    """One of the host loop's steps (start, stop or tick) failed.
 
     Whatever a step meets (a sandbox that stops answering, a locked database, a run
     whose settlement raised) is the step's failure, never the host's: the loop reports
     it and goes on with the firm's VMs still under its control. The message is the
-    step's failure, which is also its cause.
+    step's first failure, which is also its cause.
     """
 
     @classmethod
@@ -73,29 +73,6 @@ class HostStepFailed(FirmError):
         for note in getattr(failure, "__notes__", ()):
             error.add_note(note)
         return error
-
-
-class TickFailed(HostStepFailed):
-    """One pass of the execution host failed; the next pass retries what it could not do.
-
-    The only failure ``SandboxDispatcher.tick`` raises. The message is the pass's first
-    failure; the note says how many more there were.
-    """
-
-
-class StartFailed(HostStepFailed):
-    """The firm did not start; the only failure ``SandboxDispatcher.start`` raises.
-
-    The firm's VMs may have booted before it failed, so the host forces a stop and
-    waits for VM shutdown before it allows another start.
-    """
-
-
-class StopFailed(HostStepFailed):
-    """A stop could not be recorded; the only failure ``SandboxDispatcher.stop`` raises.
-
-    The firm's state is as it was, admission included, and the stop may be asked again.
-    """
 
 
 def _offered_catalog(catalog: list[dict], capabilities: dict) -> list[dict]:
@@ -123,7 +100,7 @@ class ProviderPool(Protocol):
         ...
 
 
-class _MappingProviderPool:
+class MappingProviderPool:
     """Adapters keyed by execution profile, for controlled hosts and tests.
 
     It has no local credentials to check, and runs isolated turns only through a
@@ -175,7 +152,7 @@ class SandboxDispatcher:
         if not math.isfinite(execution_timeout) or execution_timeout <= 0:
             raise FirmError("execution inactivity timeout must be finite and positive")
         if isinstance(providers, Mapping):
-            providers = _MappingProviderPool(runtime, providers)
+            providers = MappingProviderPool(runtime, providers)
         self.runtime, self.sandbox = runtime, sandbox
         self.providers: ProviderPool = providers
         self.mcp_url, self.execution_timeout = mcp_url, execution_timeout
@@ -355,18 +332,22 @@ class SandboxDispatcher:
                 (run.vm_generation, activation_id),
             )
 
-    def start(self):
-        """Boot the firm's VMs and open admission; whatever fails is raised as ``StartFailed``.
+    def start(self, *, answering: bool = False):
+        """Boot the firm's VMs and open admission; whatever fails is raised as ``HostStepFailed``.
 
         A start that fails after the VMs booted leaves the infrastructure ``unknown``,
         so the host forces a stop and confirms VM shutdown before another start.
+
+        ``answering`` is the host's start, which answers the firm's start request
+        (``Runtime.request_start``): it takes the request in the transaction that opens the
+        start, and returns None without booting anything if a stop cancelled it first.
         """
         try:
-            return self._start()
+            return self._start(answering)
         except Exception as exc:
-            raise StartFailed.of(exc) from exc
+            raise HostStepFailed.of(exc) from exc
 
-    def _start(self):
+    def _start(self, answering):
         from .guidance import catalog  # noqa: PLC0415 - tests patch guidance.catalog
 
         catalog()
@@ -375,6 +356,8 @@ class SandboxDispatcher:
             raise FirmError("finish pending launch calls before restarting the firm VMs")
         self._preflight()
         with self.runtime.store.transaction() as db:
+            if answering and not self.runtime.take_start_request(db):
+                return None  # A stop cancelled the request; nothing was started.
             if self.runtime.store.firm(db)["state"] in {"draining", "stopping"}:
                 raise FirmError("finish stopping current execution before starting")
             db.execute(
@@ -1251,7 +1234,7 @@ class SandboxDispatcher:
             return
 
     def tick(self):
-        """One pass of the execution host; whatever fails in it is raised as ``TickFailed``.
+        """One pass of the execution host; whatever fails in it is raised as ``HostStepFailed``.
 
         A pass settles each run on its own and always does the firm-wide duties, so
         what one run or one duty raised has not cost the others; the first failure
@@ -1261,7 +1244,7 @@ class SandboxDispatcher:
         try:
             return self._tick()
         except Exception as exc:
-            raise TickFailed.of(exc) from exc
+            raise HostStepFailed.of(exc) from exc
 
     def _tick(self):
         if self.runtime.status()["state"] == "stopping":
@@ -1595,12 +1578,12 @@ class SandboxDispatcher:
         return True
 
     def stop(self, force=False):
-        """Close admission to drain the firm, or with ``force`` to stop it; ``StopFailed``."""
+        """Close admission to drain the firm, or with ``force`` to stop it; ``HostStepFailed``."""
         try:
             self._require_open()
             return self.runtime.stop(force)
         except Exception as exc:
-            raise StopFailed.of(exc) from exc
+            raise HostStepFailed.of(exc) from exc
 
     def _release(self):
         # Pending launch calls settle before anything they were issued is revoked.

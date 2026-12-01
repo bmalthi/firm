@@ -11,7 +11,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from .accounts import incident_recovery, incident_resolution
-from .analysis import AnalysisReader
+from .analysis_readiness import console_readiness
 from .console_context import ConsoleContext, error_response
 from .errors import FirmError
 from .messaging import MAX_BODY_BYTES, MAX_PARTICIPANTS
@@ -162,7 +162,7 @@ def incidents_value(ctx: ConsoleContext, recent):
     runtime = ctx.runtime
     with ctx.read() as db:
         now = runtime.store.clock()
-        readiness = AnalysisReader.console_readiness(db, now)
+        readiness = console_readiness(db, now)
         blocked = {}
         for role in readiness["rows"]:
             if role["activity"] in {"admitted", "running", "retired"}:

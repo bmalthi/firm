@@ -13,7 +13,6 @@ import secrets
 import time
 import tomllib
 from pathlib import Path
-from types import SimpleNamespace
 
 from firm_runtime.guest import credential_mirror
 from firm_runtime.hosting import LocalServer
@@ -243,12 +242,21 @@ def sanitize_evidence(provider, runs, probe):
 
 class ProbeProvider(probe.ProbeProvider):
     marker = "llm_cli"
-    failure = SimpleNamespace(kind="llm_cli_probe", category="unknown")
+    failure_category = "unknown"
 
     def __init__(self, cli_provider: str, nonce: str, timeout: int):
         self.cli_provider = cli_provider
         self.nonce = nonce
         self.timeout = timeout
+        self.verdict: dict | None = None
+
+    def parse_result(self, logs, exit_code):
+        # The runtime hands a run's output so far to its provider on each poll while it
+        # runs, and its whole output once it exits. The check reads the probe's verdict
+        # from those same bytes: the first marker row any of them holds, kept as parsed.
+        if self.verdict is None:
+            self.verdict = next(iter(probe.probe_rows(logs, self.marker)), None)
+        return super().parse_result(logs, exit_code)
 
     def build_spec(self, request, *, layout):
         llm_url = request.mcp_url.removesuffix("/mcp") + "/llm"
@@ -274,10 +282,6 @@ class ProbeProvider(probe.ProbeProvider):
             },
             secret_env={"FIRM_ACTIVATION_TOKEN": "activation-token"},
         )
-
-
-def _extract_probe_line(logs: bytes) -> dict | None:
-    return next(iter(probe.probe_rows(logs, "llm_cli")), None)
 
 
 def main():
@@ -309,16 +313,6 @@ def run_check(args, config, cli_provider, box, result):
         "Validate host-brokered guest LLM CLI execution.",
         config,
     )
-    probe_logs: dict[str, bytearray] = {}
-    follow = box.follow
-
-    def capture_follow(run):
-        buf = probe_logs.setdefault(run.run_id, bytearray())
-        for chunk in follow(run):
-            buf.extend(chunk)
-            yield chunk
-
-    box.follow = capture_follow
     server = LocalServer(
         lambda port: build_http_app(
             runtime,
@@ -358,8 +352,7 @@ def run_check(args, config, cli_provider, box, result):
                     if rows and all(
                         r["state"] in {"completed", "failed", "interrupted"} for r in rows
                     ):
-                        raw = b"".join(bytes(b) for b in probe_logs.values())
-                        checked = sanitize_evidence(cli_provider, runs, _extract_probe_line(raw))
+                        checked = sanitize_evidence(cli_provider, runs, provider.verdict)
                         if any(r["state"] != "completed" for r in rows):
                             checked["passed"] = False
                         break

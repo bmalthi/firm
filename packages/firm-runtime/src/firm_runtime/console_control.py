@@ -6,8 +6,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from firm_sandbox import RequestRefused
-from firm_sandbox.firm_paths import FirmDirectory
+from firm_sandbox.firm_paths import UnsafeFirmDirectory
 
 from .analysis import SECTIONS, AnalysisNotFound, AnalysisQueryError, AnalysisReader
 from .console_context import ConsoleContext, error_response
@@ -16,7 +15,7 @@ from .store import OWNER
 
 
 def control_status_value(ctx: ConsoleContext) -> dict:
-    """Firm and VM state from one read snapshot.
+    """Firm and VM state, and whether a start request waits, from one read snapshot.
 
     No execution-host row means no VM was ever provisioned, which reads as stopped.
     """
@@ -25,9 +24,11 @@ def control_status_value(ctx: ConsoleContext) -> dict:
         host = db.execute(
             "SELECT infrastructure_state FROM execution_host WHERE singleton=1"
         ).fetchone()
+        start_requested = db.execute("SELECT 1 FROM start_request").fetchone() is not None
     return {
         "firm_state": firm_state,
         "infrastructure_state": host["infrastructure_state"] if host else "stopped",
+        "start_requested": start_requested,
     }
 
 
@@ -44,7 +45,8 @@ def routes(ctx: ConsoleContext) -> list[Route]:
             {
                 **state,
                 "can_resume": settled,
-                "can_close": settled,
+                # A waiting start request is answered before any close.
+                "can_close": settled and not state["start_requested"],
                 "startup_error": (
                     control.startup_error()
                     if control is not None and hasattr(control, "startup_error")
@@ -92,26 +94,16 @@ def routes(ctx: ConsoleContext) -> list[Route]:
                 return prior_result
             if prior_result is not None:
                 return JSONResponse(prior_result, status_code=202)
-            state = await ctx.run(control_status_value, ctx)
-            if state["firm_state"] != "stopped":
-                return error_response(409, "not_stopped", "Stop execution fully before resuming.")
-            if state["infrastructure_state"] != "stopped":
-                return error_response(
-                    409, "infrastructure_not_stopped", "VM shutdown is not confirmed."
+            # The runtime owns the start request and its refusals; `firm start` makes it too.
+            try:
+                result = await ctx.run(
+                    mutate, "console_control.resume", payload, runtime.request_start
                 )
-            if ctx.sandbox is not None:
-                # The firm the host starts is its sandbox's; refuse before asking.
-                try:
-                    await ctx.run(FirmDirectory, ctx.sandbox.config.root)
-                except RequestRefused as exc:
-                    return error_response(409, "unsafe_firm_directory", str(exc))
-            result = await apply(
-                "console_control.resume",
-                payload,
-                lambda: control.request_start() or {"status": "starting"},
-            )
-            if isinstance(result, Response):
-                return result
+            except UnsafeFirmDirectory as exc:
+                return error_response(409, "unsafe_firm_directory", str(exc))
+            except FirmError as exc:
+                return error_response(409, "start_refused", str(exc))
+            control.wake()
             return JSONResponse(result, status_code=202)
         if action == "stop":
             result = await apply(
@@ -148,6 +140,12 @@ def routes(ctx: ConsoleContext) -> list[Route]:
                     409,
                     "firm_running",
                     "Stop the firm and confirm VM shutdown before closing the host.",
+                )
+            if state["start_requested"]:
+                return error_response(
+                    409,
+                    "start_requested",
+                    "A start request is waiting; the host starts the firm instead of closing.",
                 )
             result = await apply(
                 "console_control.close",

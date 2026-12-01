@@ -136,7 +136,9 @@ and settled is in the [sandbox design](../design/sandbox.md#roles-on-the-linux-v
 
 A run starts inside the slice: the guest controller starts the user manager and the
 rootless daemon, then launches the command with
-`systemd-run --scope --slice=user-<uid>.slice --uid=<uid> --gid=<gid>`. The
+`setpriv --clear-groups -- systemd-run --scope --slice=user-<uid>.slice --uid=<uid> --gid=<gid>`.
+In scope mode systemd-run changes only the user and primary group, so `setpriv` first
+drops root's supplementary groups: the run holds only its account's own group. The
 environment carries `HOME`, `DOCKER_HOST=unix:///run/user/<uid>/docker.sock`,
 `XDG_RUNTIME_DIR`, `FIRM_CREDENTIALS_DIR`, `FIRM_RUN_ID` and `FIRM_STATE_DIR`.
 State and credentials live under `/run/firm/<role>/`, a tmpfs that vanishes on

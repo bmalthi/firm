@@ -8,7 +8,7 @@ from runtime_test_support import provider_error
 from firm_runtime.errors import FirmError
 from firm_runtime.provider_contract import ProviderResult
 from firm_runtime.runtime import Runtime
-from firm_runtime.sandbox_dispatcher import TickFailed
+from firm_runtime.sandbox_dispatcher import HostStepFailed
 from firm_runtime.store import OWNER, Store
 from firm_sandbox import RequestRefused, RunSpec, SandboxUnavailable
 
@@ -126,7 +126,7 @@ def test_dead_network_during_drain_never_forces_vm_down(system):
         launch(dispatcher, runtime)
         box.unavailable = True
         dispatcher.stop()
-        with pytest.raises(TickFailed, match="engine unavailable") as raised:
+        with pytest.raises(HostStepFailed, match="engine unavailable") as raised:
             dispatcher.tick()
         assert type(raised.value.__cause__) is SandboxUnavailable
         assert runtime.status()["state"] == "draining"
@@ -215,7 +215,7 @@ def test_unavailable_engine_does_not_release_slots_or_kill_other_execution(syste
         dispatcher.start()
         launch(dispatcher, runtime)
         box.unavailable = True
-        with pytest.raises(TickFailed, match="unavailable") as raised:
+        with pytest.raises(HostStepFailed, match="unavailable") as raised:
             dispatcher.tick()
         assert type(raised.value.__cause__) is SandboxUnavailable
         assert len(runtime.status()["active"]) == 1
@@ -329,7 +329,7 @@ def test_a_log_read_that_gets_no_reply_ends_the_pass_without_asking_again(system
             raise SandboxUnavailable("Guest controller reply deadline exceeded")
 
         monkeypatch.setattr(box, "logs", logs)
-        with pytest.raises(TickFailed, match="deadline exceeded") as raised:
+        with pytest.raises(HostStepFailed, match="deadline exceeded") as raised:
             dispatcher.tick()
         assert type(raised.value.__cause__) is SandboxUnavailable
         # One reply deadline is spent, not one per run: nothing more can be learned.

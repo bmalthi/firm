@@ -704,7 +704,7 @@ print(json.dumps({'event': 'result', 'result': {'conversation_id': identifier,
     )
     credential = account(tmp_path, expiry=4102444800)
     adapter = AgyProvider(
-        model="gemini-4-hydrogen", effort="xhigh", auth_file=credential, executable=str(native)
+        model="gemini-4-hydrogen", effort="xhigh", auth_file=credential
     )
     private, state, staged = tmp_path / "private", tmp_path / "state", tmp_path / "staged"
     for path in (private, state, staged):
@@ -715,7 +715,7 @@ print(json.dumps({'event': 'result', 'result': {'conversation_id': identifier,
         run_id="run-example",
         session_id=str(uuid4()),
         mode=mode,
-        layout=Layout(),
+        layout=Layout(tools=str(native.parent)),
         model=adapter.model,
         effort=adapter.effort,
         instructions="Synthetic policy",
@@ -981,10 +981,6 @@ def test_launcher_runs_the_native_child_with_its_mode_environment(monkeypatch, t
 
 def test_invalid_launch_inputs_are_setup_errors_never_raw_value_errors(tmp_path):
     credential = account(tmp_path, expiry=4102444800)
-    with pytest.raises(ProviderSetupError) as executable:
-        AgyProvider(model="gemini-4-neon", effort="high", auth_file=credential,
-                    executable="x" * 200)
-    assert (executable.value.category, executable.value.code) == ("config", "invalid_executable")
     adapter = AgyProvider(model="gemini-4-neon", effort="high", auth_file=credential)
     with pytest.raises(ProviderSetupError) as session:
         adapter._spec(

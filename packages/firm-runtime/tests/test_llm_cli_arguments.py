@@ -26,50 +26,15 @@ def _refused(capsys, provider, args, fragment):
         ("codex", ["exec", "-mgpt-5", "hi"]),
         ("codex", ["exec", '-cmodel="o3"', "hi"]),
         ("codex", ["exec", '-c=model="o3"', "hi"]),
-        ("codex", ["exec", "--config=model_provider=oss", "hi"]),
-        ("codex", ["-c", 'profile="cheap"', "exec", "hi"]),
-        ("codex", ["exec", "-p", "cheap", "hi"]),
-        ("codex", ["exec", "-pcheap", "hi"]),
-        ("codex", ["exec", "--oss", "hi"]),
-        ("claude", ["-p", "--fallback-model", "haiku", "hi"]),
-        ("claude", ["-p", "--agents", "{}", "hi"]),
     ],
 )
-def test_attached_and_indirect_model_overrides_are_refused(capsys, provider, args):
+def test_attached_model_overrides_are_refused(capsys, provider, args):
     _refused(capsys, provider, args, "model selection is managed by the firm")
-
-
-@pytest.mark.parametrize(
-    "args",
-    [
-        ["exec", "-c", 'model_instructions_file="/tmp/other.md"', "hi"],
-        ["exec", "hi", "-c", 'approval_policy="on-request"'],
-        ["exec", "-c", 'sandbox_mode="read-only"', "hi"],
-        ["exec", "-c", 'model_reasoning_effort="low"', "hi"],
-        ["-c", 'cli_auth_credentials_store="keyring"', "exec", "hi"],
-    ],
-)
-def test_codex_config_firm_sets_is_refused_before_or_after_exec(capsys, args):
-    _refused(capsys, "codex", args, "is managed by the firm")
 
 
 def test_codex_unmanaged_config_passes_through_after_exec():
     parsed = llm_cli._validate_and_parse("codex", ["exec", "-c", "foo.bar=1", "hi"])
     assert parsed["post_exec"] == ["-c", "foo.bar=1", "hi"]
-
-
-@pytest.mark.parametrize(
-    "provider,args",
-    [
-        ("claude", ["-p", "--settings", "{}", "hi"]),
-        ("claude", ["-p", "--setting-sources=user", "hi"]),
-        ("agy", ["-p", "--agent", "mine", "hi"]),
-        ("agy", ["-p", "--print-timeout", "5s", "hi"]),
-        ("agy", ["-p", "--output-format=text", "hi"]),
-    ],
-)
-def test_flags_that_replace_firm_run_framing_are_refused(capsys, provider, args):
-    _refused(capsys, provider, args, "is managed by the firm")
 
 
 @pytest.mark.parametrize(

@@ -4,6 +4,7 @@ import json
 import shutil
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -76,11 +77,137 @@ def test_tunnel_events_and_program():
     assert [row["event"] for row in network.tunnel_events(output)] == ["held", "closed"]
 
 
-def verdicts(closed_seen, open_at_revoke=("example.com", "api.github.com"), usable=True):
-    events = [{"event": "usable", "host": "api.github.com", "status_line": "HTTP/1.1 200 OK"}]
+def loopback_certificate(directory, host):
+    """A CA file to trust and a key and certificate it signs for `host`."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    now = datetime.now(UTC)
+
+    def certificate(subject, key, issuer, signer, extensions):
+        builder = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer)
+                   .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                   .not_valid_before(now - timedelta(minutes=5))
+                   .not_valid_after(now + timedelta(hours=1)))
+        for extension, critical in extensions:
+            builder = builder.add_extension(extension, critical=critical)
+        return builder.sign(signer, hashes.SHA256())
+
+    ca_key, key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "tunnel test CA")])
+    ca = certificate(ca_name, ca_key, ca_name, ca_key, [
+        (x509.BasicConstraints(ca=True, path_length=None), True),
+        (x509.KeyUsage(digital_signature=False, content_commitment=False,
+                       key_encipherment=False, data_encipherment=False, key_agreement=False,
+                       key_cert_sign=True, crl_sign=True, encipher_only=False,
+                       decipher_only=False), True),
+        (x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), False),
+    ])
+    leaf = certificate(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)]), key,
+                       ca_name, ca_key, [
+        (x509.BasicConstraints(ca=False, path_length=None), True),
+        (x509.SubjectAlternativeName([x509.DNSName(host)]), False),
+        (x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False),
+        (x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), False),
+    ])
+    paths = directory / "ca.pem", directory / "leaf.pem", directory / "leaf.key"
+    paths[0].write_bytes(ca.public_bytes(serialization.Encoding.PEM))
+    paths[1].write_bytes(leaf.public_bytes(serialization.Encoding.PEM))
+    paths[2].write_bytes(key.private_bytes(serialization.Encoding.PEM,
+                                           serialization.PrivateFormat.PKCS8,
+                                           serialization.NoEncryption()))
+    return paths
+
+
+HEAD_REPLY = b"HTTP/1.1 301 Moved Permanently\r\nContent-Length: 0\r\n"
+GET_REPLY = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+
+
+@pytest.mark.parametrize("server, expected", [
+    # The server closes instead of answering the GET.
+    ("empty_eof", {"event": "unusable", "host": "kept.test", "error": "ConnectionError"}),
+    # The HEAD reply is still owed when the GET goes out, and arrives just before its answer.
+    ("late_head_reply", {"event": "usable", "host": "kept.test",
+                         "status_line": "HTTP/1.1 200 OK"}),
+    # A HEAD reply with more than one 4 KB read of headers, as github.com's are.
+    ("large_head_reply", {"event": "usable", "host": "kept.test",
+                          "status_line": "HTTP/1.1 200 OK"}),
+])
+def test_the_tunnel_program_reads_the_answer_to_its_final_get(tmp_path, server, expected):
+    """The program runs against a loopback proxy that terminates the tunnel's TLS itself."""
+    import socket
+    import ssl
+    import threading
+
+    host = "kept.test"
+    ca, certificate, key = loopback_certificate(tmp_path, host)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certificate, key)
+    done = tmp_path / network.TUNNEL_DONE
+    head_reply = HEAD_REPLY + (b"X-Padding: " + b"a" * 5000 + b"\r\n"
+                               if server == "large_head_reply" else b"") + b"\r\n"
+    listener = socket.create_server(("127.0.0.1", 0))
+    failures = []
+
+    def serve():
+        try:
+            raw, _ = listener.accept()
+            head = b""
+            while not head.endswith(b"\r\n\r\n"):
+                head += raw.recv(1)
+            assert head.startswith(f"CONNECT {host}:443 ".encode()), head
+            raw.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            with context.wrap_socket(raw, server_side=True) as tls:
+                pending, heads = b"", 0
+                while True:
+                    while b"\r\n\r\n" not in pending:
+                        data = tls.recv(4096)
+                        if not data:
+                            raise ConnectionError("The program closed before its GET")
+                        pending += data
+                    request, pending = pending.split(b"\r\n\r\n", 1)
+                    if request.startswith(b"HEAD "):
+                        heads += 1
+                        # The program's loop ends with this reply still in flight.
+                        done.touch()
+                        if server != "late_head_reply":
+                            tls.sendall(head_reply)
+                        continue
+                    assert request.startswith(b"GET "), request
+                    if server == "late_head_reply":
+                        tls.sendall(head_reply * heads)
+                    if server != "empty_eof":
+                        tls.sendall(GET_REPLY)
+                    return
+        except Exception as error:
+            failures.append(error)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    port = listener.getsockname()[1]
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", network.TUNNEL_PROGRAM, host],
+            env={"HTTPS_PROXY": f"http://role:secret@127.0.0.1:{port}",
+                 "FIRM_CREDENTIALS_DIR": str(tmp_path), "SSL_CERT_FILE": str(ca)},
+            capture_output=True, text=True, timeout=60,
+        )
+    finally:
+        thread.join(timeout=10)
+        listener.close()
+    assert not failures and result.returncode == 0, (failures, result.stderr)
+    assert network.tunnel_events(result.stdout) == [
+        {"event": "held", "hosts": [host]}, expected, {"event": "done"},
+    ]
+
+
+def verdicts(closed_seen, open_at_revoke=("example.com", "github.com"), usable=True):
+    events = [{"event": "usable", "host": "github.com", "status_line": "HTTP/1.1 200 OK"}]
     return network.tunnel_verdicts(
         events if usable else [], closed_seen, set(open_at_revoke), 100.0, 101.0,
-        "example.com", "api.github.com",
+        "example.com", "github.com",
     )
 
 
@@ -96,9 +223,9 @@ def test_tunnel_verdicts_require_a_prompt_close_and_a_surviving_other_tunnel():
     assert not verdicts({"example.com": 106.5})[0][0]
     assert not verdicts({})[0][0]
     assert not verdicts({"example.com": 99.0})[0][0]
-    assert not verdicts({"example.com": 103.0}, open_at_revoke=("api.github.com",))[0][0]
+    assert not verdicts({"example.com": 103.0}, open_at_revoke=("github.com",))[0][0]
     # The baseline tunnel must stay open and still answer.
-    assert not verdicts({"example.com": 103.0, "api.github.com": 104.0})[1][0]
+    assert not verdicts({"example.com": 103.0, "github.com": 104.0})[1][0]
     assert not verdicts({"example.com": 103.0}, usable=False)[1][0]
 
 
@@ -295,3 +422,70 @@ def test_probe_provider_runs_the_program_with_the_activation_token_as_a_secret()
     assert "activation-secret" not in json.dumps(spec.env)
     assert spec.secrets["probe-program"] == requests.PROGRAM.encode()
     compile(requests.PROGRAM, "probe-program", "exec")
+
+
+def test_network_check_mac_imports_resolve_as_a_package_module(tmp_path, monkeypatch):
+    """Both lazy Mac helper imports work under ``python -m tools.acceptance.network``."""
+    import firm_sandbox
+    from tools.acceptance.mac import acceptance_common as mac_common
+
+    root, evidence = tmp_path / "firm", tmp_path / "evidence"
+    root.mkdir(mode=0o700)
+    (root / "durable").mkdir(mode=0o700)
+    (root / "durable" / "firm.sqlite3").touch()
+    monkeypatch.setattr(sys, "path", [entry for entry in sys.path if Path(entry) != ACCEPTANCE])
+
+    mac = SimpleNamespace(
+        stations=(1,),
+        network=SimpleNamespace(gateway="192.168.6.2", proxy_port=23456,
+                                paths={"requests": tmp_path / "egress.jsonl"}),
+    )
+    box = SimpleNamespace(
+        mac=mac, granted_hosts=lambda: [], set_network_enabled=lambda enabled: None,
+        down=lambda force=False: None, state=lambda: "stopped",
+    )
+    monkeypatch.setattr(firm_sandbox, "Sandbox", lambda config: box)
+    monkeypatch.setattr(firm_sandbox.Config, "load", lambda path: None)
+    monkeypatch.setattr(mac_common, "select_station", lambda b, s: 1)
+
+    class StubProbe:
+        def __init__(self, firm, dir_path, station, *, role):
+            self.lease = self.run = None
+            self.station, self.role = station, role
+
+        def start(self):
+            pass
+
+        def acquire(self, name):
+            pass
+
+        def command(self, cmd, *, check=True):
+            if "scutil" in cmd:
+                return {"stdout": "<dictionary> {\n  HTTPEnable : 1\n  HTTPProxy : 192.168.6.2\n"
+                                  "  HTTPPort : 23456\n  HTTPSEnable : 1\n"
+                                  "  HTTPSProxy : 192.168.6.2\n  HTTPSPort : 23456\n}\n"}
+            if "printenv" in cmd:
+                return {"stdout": "http://192.168.6.2:23456\n"}
+            if "example.com" in cmd:
+                return {"returncode": 56, "stdout": "http=000 connect=403"}
+            if "api.github.com" in cmd:
+                return {"returncode": 0, "stdout": "http=200 connect=000"}
+            return {"returncode": 7, "stdout": ""}
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(mac_common, "Probe", StubProbe)
+    monkeypatch.setattr(network.NetworkCheck, "denials",
+                        lambda self, vm, since, role: [{"reason": "not_allowed"}])
+
+    def run_mac(self, report):
+        passed, details = self.mac_station()
+        assert passed and details["system_proxy_set"] is True
+        for name in network.CHECKS:
+            report.check(name, True)
+
+    monkeypatch.setattr(network.NetworkCheck, "run", run_mac)
+    monkeypatch.setattr(sys, "argv", ["check", "--root", str(root), "--evidence", str(evidence)])
+    network.main()
+    assert json.loads((evidence / "result.json").read_text())["passed"] is True

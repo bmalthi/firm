@@ -531,7 +531,7 @@ def test_unexpected_credential_failure_releases_the_reserved_slot(
         assert tuple(row) == ("unavailable", "provider_failure", None)
         assert db.execute("SELECT COUNT(*) FROM execution_incidents").fetchone()[0] == 0
     with runtime.store.read() as db:
-        assert runtime.accounts.account_usage(db, "codex_main") == 0
+        assert runtime.accounts._usage(db, "codex_main") == 0
 
 
 @pytest.mark.parametrize("ended", ["caller", "firm", "lease"])
@@ -562,7 +562,7 @@ def test_grant_is_reverified_after_credential_renewal(tmp_path, monkeypatch, end
     with runtime.store.read() as db:
         row = db.execute("SELECT state FROM summary_runs WHERE kind='llm'").fetchone()
         assert row["state"] == "unavailable"
-        assert runtime.accounts.account_usage(db, "codex_main") == 0
+        assert runtime.accounts._usage(db, "codex_main") == 0
 
 
 def test_grant_after_renewal_refreshes_its_lease(tmp_path, monkeypatch):

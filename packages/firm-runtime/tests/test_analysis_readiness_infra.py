@@ -12,8 +12,13 @@ from runtime_test_support import analysis_system
 from runtime_test_support import start_and_admit as start
 from runtime_test_support import store_dump as dump
 
-from firm_runtime import analysis_history, analysis_observer, cli
-from firm_runtime.analysis import AnalysisReader
+from firm_runtime import (
+    analysis_history,
+    analysis_infra,
+    analysis_observer,
+    analysis_readiness,
+    cli,
+)
 from firm_runtime.disk_policy import RESOURCE_INTERVAL, disk_state
 from firm_runtime.store import OWNER
 
@@ -63,7 +68,7 @@ def test_compact_readiness_retains_labels_and_blocker_references(system):
     before = dump(runtime)
     full = read(reader, "readiness")["rows"][0]
     with runtime.store.read() as db:
-        compact = AnalysisReader.console_readiness(db, now[0])
+        compact = analysis_readiness.console_readiness(db, now[0])
     assert compact["sampled_at"] == now[0]
     (row,) = compact["rows"]
     assert row.pop("blockers") == [
@@ -176,7 +181,7 @@ def test_disk_states_reports_each_machines_own_latest_sample_regardless_of_windo
     )
     now[0] = 1200
     with reader.snapshot() as (db, sampled_at):
-        states = reader.disk_states(db, sampled_at)
+        states = analysis_infra.disk_states(db, sampled_at)
     assert set(states) == {"linux", "host"}  # host included; the Mac was never sampled
     # The latest sample by sequence (1120), not the window's largest or its first.
     assert (states["linux"]["used_bytes"], states["linux"]["total_bytes"]) == (41 * GIB, 60 * GIB)
@@ -627,7 +632,7 @@ def test_readiness_guidance_pending_matches_birth_wait(
                 (eid, now[0]),
             )
     with runtime.store.read() as db:
-        row = AnalysisReader.readiness(db, now[0], eid, can_select=selector)[0]
+        row = analysis_readiness.readiness(db, now[0], eid, can_select=selector)[0]
     assert ("guidance_pending" in row["reasons"]) == expected
     assert "level_pending" not in row["reasons"]
 
@@ -656,26 +661,6 @@ def test_readiness_distinguishes_conditional_review_from_offered_pending_mail(sy
     assert runtime.messaging.peek("founder")["threads"][0]["message_id"] == (
         result["message_id"]
     )
-
-
-def test_readiness_counts_non_borrowed_running_llm_calls_in_account_occupancy(system):
-    runtime, now, reader = system
-    first = start(runtime)
-    with runtime.store.transaction() as db:
-        bound_account = runtime.accounts.binding(db, first.session_id)["account_id"]
-        # First same-account CLI call borrows the live caller's slot; second takes an extra slot.
-        for idx in (1, 2):
-            db.execute(
-                "INSERT INTO summary_runs(run_id,started_at,state,input_bytes,account_id,"
-                "profile,provider,kind,caller_activation_id) "
-                "VALUES(?,1001,'running',0,?,'main','codex','llm',?)",
-                (f"t{idx}", bound_account, first.activation_id),
-            )
-    with runtime.store.transaction() as db:
-        rows = AnalysisReader.readiness(db, now[0])
-    founder = next(r for r in rows if r["employee_id"] == "founder")
-    option = next(o for o in founder["account_options"] if o["account_id"] == bound_account)
-    assert option["occupied"] == 2
 
 
 @pytest.mark.parametrize(
@@ -711,8 +696,7 @@ def test_readiness_occupancy_matches_the_accounts_slot_count(
                 (caller.activation_id,),
             )
     with runtime.store.transaction() as db:
-        rows = AnalysisReader.readiness(db, now[0])
-        slots = runtime.accounts._usage(db, account, now=now[0])
+        rows = analysis_readiness.readiness(db, now[0])
     founder = next(r for r in rows if r["employee_id"] == "founder")
     option = next(o for o in founder["account_options"] if o["account_id"] == account)
-    assert (option["occupied"], slots) == (expected, expected)
+    assert option["occupied"] == expected

@@ -8,7 +8,6 @@ an LLM capability test. Run only against a fresh disposable firm.
 import argparse
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 from firm_runtime.hosting import LocalServer
 from firm_runtime.mcp_http import build_http_app
@@ -72,7 +71,7 @@ print(json.dumps({'probe':'complete','uid':os.getuid()}),flush=True)
 
 
 class ProbeProvider(probe.ProbeProvider):
-    failure = SimpleNamespace(kind="dispatcher_probe", category="config")
+    failure_category = "config"
 
     def __init__(self, founder, box):
         self.founder, self.box = founder, box

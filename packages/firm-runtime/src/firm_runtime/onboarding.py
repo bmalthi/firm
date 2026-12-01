@@ -51,23 +51,8 @@ def choose_directory(root: Path, task: str, *, today: date | None = None) -> Pat
 def _write_new_file(path: Path, content: str) -> None:
     """Create one owner-only UTF-8 file atomically in the firm directory the caller
     holds; never replace user data."""
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
-    try:
-        os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as output:
-            output.write(content)
-            output.flush()
-            os.fsync(output.fileno())
-        # link() gives create-if-absent semantics; replace() would overwrite a file
-        # created by another process after the wizard's existence check.
-        os.link(temporary, path)
-    except FileExistsError:
-        raise FirmError(f"refusing to replace existing {path.name}: {path}") from None
-    finally:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
+    if not create_if_absent(path, content.encode("utf-8")):
+        raise FirmError(f"refusing to replace existing {path.name}: {path}")
 
 
 def generated_files(directory: Path, provider: str, mandate: str) -> dict[Path, str]:
@@ -418,7 +403,7 @@ def _login_agy(account, *, target_credentials_path=None, force_login=False):
         prepare_profile,
     )
 
-    target =(credentials_path(account, "agy") if target_credentials_path is None
+    target = (credentials_path(account, "agy") if target_credentials_path is None
               else Path(target_credentials_path).expanduser())
     home = prepare_profile(target)
     store = CredentialStore("agy", target)

@@ -20,6 +20,7 @@ from .guidance import MAX_ATTEMPTS, MAX_CHOICE_REASON_CHARS, RETRY_DELAY_SECONDS
 from .prompt_assembly import level_instructions
 from .prompt_resources import render
 from .provider_definitions import PROVIDER_DEFINITIONS
+from .schema import MAX_SUMMARY_CONCURRENCY
 from .store import OWNER, encoded
 from .summaries import SummaryInputTooLarge, check_prompt_size
 
@@ -30,11 +31,6 @@ EFFORTS = ("low", "medium", "high", "xhigh")
 FOUNDER_LEVEL = ("high", "high")
 FALLBACK_LEVEL = ("medium", "high")
 CHOOSER_TIMEOUT_SECONDS = 120.0
-# A chooser turn that found every isolated slot taken waits this long, uncharged,
-# before trying again; a decision pending longer than the cap stops waiting and
-# falls back, so a host whose slots never free up cannot strand a hire.
-CHOOSER_BUSY_RETRY_SECONDS = 5.0
-MAX_CHOOSER_PENDING_SECONDS = 600.0
 # Keys a chooser reply carries, used to pick its answer out of surrounding prose.
 _REPLY_KEYS = frozenset({"model_class", "effort", "scope_guidance", "functional_guidance"})
 MAX_STAFFING_PROMPT_BYTES = 256 * 1024
@@ -279,10 +275,6 @@ def _extract_json_object(text: str) -> dict:
     return first
 
 
-class _ChooserBusy(Exception):
-    """Every isolated slot was taken: nothing was attempted, so nothing is charged."""
-
-
 def parse_level(value: dict) -> tuple[str, str, str]:
     model_class, effort = value.get("model_class"), value.get("effort")
     if model_class not in CLASSES:
@@ -310,8 +302,7 @@ class Levels:
         self.runtime, self.store = runtime, runtime.store
         self._inflight: set[str] = set()
         self._threads: set[threading.Thread] = set()
-        # Uncharged waits for an isolated slot: when each began, and when to try again.
-        self._busy_since: dict[str, float] = {}
+        # Backoff after an unexpected background failure in _assess.
         self._busy_until: dict[str, float] = {}
         self._closed = False
         self._lock = threading.Lock()
@@ -319,8 +310,6 @@ class Levels:
     def open(self) -> None:
         with self._lock:
             self._closed = False
-            # Slot waits belong to one run of the firm; a restart begins them afresh.
-            self._busy_since.clear()
             self._busy_until.clear()
 
     def close(self, *, wait: bool = False) -> None:
@@ -363,22 +352,6 @@ class Levels:
                 "EXISTS(SELECT 1 FROM role_guidance g "
                 "WHERE g.employee_id=r.employee_id AND g.state='pending')) LIMIT 1"
             ).fetchone() is not None
-
-    def _paced(self, candidates: list[str], now: float) -> list[str]:
-        """Start no more isolated turns than there are free slots.
-
-        Called under ``self._lock``. A decision that has already waited out the
-        pending-age cap still starts, so that it either gets a slot or falls back.
-        """
-        overdue = [
-            e for e in candidates
-            if now - self._busy_since.get(e, now) >= MAX_CHOOSER_PENDING_SECONDS
-        ]
-        waiting = [e for e in candidates if e not in overdue]
-        limit = max(0, self.runtime.summary_service.available_slots() - len(overdue))
-        for employee_id in waiting[limit:]:
-            self._busy_since.setdefault(employee_id, now)
-        return overdue + waiting[:limit]
 
     def tick(self, *, background: bool = True) -> list[str]:
         """Start each employee's due decisions together, preserving independent retries."""
@@ -468,22 +441,19 @@ class Levels:
         return now, due
 
     def _start_due(self, due: list[str], now: float, background: bool) -> list[str]:
-        """Pace the due decisions and assess them on threads, or here in the foreground."""
+        """Cap concurrent assessments to the isolated slot limit and run them."""
         with self._lock:
             if self._closed:
                 return []
             # Forget waits for decisions that settled some other way.
-            for waits in (self._busy_since, self._busy_until):
-                for employee_id in set(waits) - set(due) - self._inflight:
-                    del waits[employee_id]
-            due = self._paced(
-                [
-                    e
-                    for e in due
-                    if e not in self._inflight and self._busy_until.get(e, now) <= now
-                ],
-                now,
-            )
+            for employee_id in set(self._busy_until) - set(due) - self._inflight:
+                del self._busy_until[employee_id]
+            limit = max(0, MAX_SUMMARY_CONCURRENCY - len(self._inflight))
+            due = [
+                e
+                for e in due
+                if e not in self._inflight and self._busy_until.get(e, now) <= now
+            ][:limit]
             if background:
                 started = []
                 for employee_id in due:
@@ -536,7 +506,6 @@ class Levels:
 
     def _assess(self, employee_id: str) -> None:
         level_request = guide_request = None
-        waiting = False
         try:
             try:
                 with self.store.read() as db:
@@ -568,13 +537,6 @@ class Levels:
                         guides=guide_request is not None,
                     )
                 value = self._choose(prompt)
-            except _ChooserBusy:
-                waiting = self._wait_for_slot(employee_id)
-                if not waiting:
-                    self._fail_decisions(
-                        employee_id, level_request, guide_request, "slot_busy", retry=False
-                    )
-                return
             except (FirmError, ValueError) as exc:
                 self._fail_decisions(
                     employee_id,
@@ -598,9 +560,7 @@ class Levels:
             )
         finally:
             with self._lock:
-                if not waiting:
-                    self._busy_since.pop(employee_id, None)
-                    self._busy_until.pop(employee_id, None)
+                self._busy_until.pop(employee_id, None)
 
     @staticmethod
     def _parse_reply(value, level_request, guide_request):
@@ -671,16 +631,6 @@ class Levels:
                     db=db,
                 )
 
-    def _wait_for_slot(self, employee_id: str) -> bool:
-        """Defer an uncharged retry, or return False once the decision waited too long."""
-        now = self.store.clock()
-        with self._lock:
-            since = self._busy_since.setdefault(employee_id, now)
-            if now - since >= MAX_CHOOSER_PENDING_SECONDS:
-                return False
-            self._busy_until[employee_id] = now + CHOOSER_BUSY_RETRY_SECONDS
-            return True
-
     def _fail_decisions(
         self,
         employee_id,
@@ -746,11 +696,9 @@ class Levels:
         )
         if outcome.get("reason") == "input_limit":
             raise SummaryInputTooLarge("staffing prompt exceeds the isolated runner's input limit")
-        if outcome.get("reason") == "slot_busy":
-            raise _ChooserBusy
         if outcome["status"] != "completed":
-            # Includes busy: a refused account reservation is charged, so a
-            # persistently held account defaults through the bounded retries.
+            # Includes busy: a refused slot or account reservation is charged, so a
+            # persistently held account or slot defaults through the bounded retries.
             raise FirmError(outcome["reason"])
         return _extract_json_object(outcome["text"])
 

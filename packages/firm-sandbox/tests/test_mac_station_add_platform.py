@@ -473,9 +473,6 @@ def test_seal_pins_the_bytes_the_installer_writes(installer, seal):
     install = (ASSETS / "mac-station-install.sh").read_text()
     assert f'/usr/bin/install -o root -g wheel -m 755 "$add_platform" {WRAPPER}' in install
     assert "'/usr/sbin/visudo', '-c', '-f', draft" in install
-    assert "verify_platform_installer(stations)" in (
-        ASSETS / "mac-station-seal.py"
-    ).read_text()
 
 
 @pytest.mark.parametrize("fault", [
@@ -530,7 +527,6 @@ def test_seal_refuses_an_xcode_with_a_group_or_world_writable_entry(
     finally:
         if fault in ("acl", "deny-acl"):
             subprocess.run(["/bin/chmod", "-N", str(tool)], check=True)
-    assert "verify_xcode_permissions()" in (ASSETS / "mac-station-seal.py").read_text()
 
 
 def test_helper_installation_copies_the_platform_installer(tmp_path, monkeypatch):

@@ -27,9 +27,10 @@ from .guest_control import lifecycle, save
 from .guest_results import MAC_COMMANDS, checked, decoded
 from .host_paths import atomic_write_text
 from .mac_station import ASSETS, DIRTY_MARKER, awake_settled, station_locks
-from .mac_vm import CONTROL_USER, ENROLLMENT_CREDENTIALS, root_script
+from .mac_vm import CONTROL_USER, root_script
 from .strict_json import flag, text
 
+ENROLLMENT_CREDENTIALS = "enrollment-credentials.txt"
 PREPARE_TIMEOUT = 1860
 INSTALL_TIMEOUT = 660
 AUTO_LOGIN_SCRIPT = r'''import fcntl,json,os,stat,subprocess,sys,time

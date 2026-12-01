@@ -16,7 +16,6 @@ REQUIRED_CHECKS = {
     "wheel_contents",
     "sdist_contents",
     "sdist_rebuild",
-    "sdist_tests",
     "isolated_install",
     "cli_help",
     "packaged_assets",

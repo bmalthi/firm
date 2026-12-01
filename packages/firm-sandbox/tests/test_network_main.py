@@ -4,9 +4,6 @@
 import runpy
 import subprocess
 import sys
-from pathlib import Path
-
-import firm_sandbox.host_network
 
 
 def test_run_as_a_program_it_serves_the_configuration_it_is_given(monkeypatch, tmp_path):
@@ -31,8 +28,3 @@ def test_the_filter_process_fails_on_a_configuration_it_cannot_read(tmp_path):
     )
     assert result.returncode != 0
     assert "FileNotFoundError" in result.stderr
-
-
-def test_it_is_the_one_entry_point():
-    source = Path(firm_sandbox.host_network.__file__).read_text()
-    assert "__main__" not in source

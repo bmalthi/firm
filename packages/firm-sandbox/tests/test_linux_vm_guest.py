@@ -55,7 +55,10 @@ def user_systemctl(*args):
 
 
 def scope(*argv):
-    return ["systemd-run", "--quiet", "--collect", "--scope", f"--slice=user-{UID}.slice",
+    # Root's supplementary groups are cleared before systemd-run drops to the account,
+    # which in scope mode changes only the user and primary group.
+    return ["/usr/bin/setpriv", "--clear-groups", "--",
+            "systemd-run", "--quiet", "--collect", "--scope", f"--slice=user-{UID}.slice",
             f"--uid={UID}", f"--gid={UID}", "--", *argv]
 
 
@@ -92,12 +95,6 @@ def journal(run_id, request, record=None):
     guest.save(directory / "request.json", request)
     guest.save(directory / "record.json", record or {"role_id": ROLE, "run_id": run_id})
     return directory
-
-
-def test_the_installed_controller_carries_no_test_harness():
-    source = Path(guest.__file__).read_text()
-    assert not hasattr(guest, "simulation") and "simulate" not in source
-    assert type(guest.privileged) is guest.Privileged
 
 
 # ---- identity, ranges, units -----------------------------------------------------------
@@ -2512,30 +2509,6 @@ def test_storage_never_measures_through_a_substituted_directory(sim, provisioned
     result = guest.storage(ROLE)["roles"][ROLE]
     assert result["scratch"] == guest.storage_unknown("du_error")
     assert calls == []  # Neither the link nor the missing Docker directory reached du.
-
-
-@pytest.mark.parametrize("grant", [
-    ["rm", "-rf", "/"],
-    ["setfacl", "-m", "u:firmfile-a:rwx", "/etc"],
-    ["setfacl", "-R", "-m", "u:firmfile-a:rwx", "/srv/firm/org/../../etc"],
-    ["setfacl", "-R", "-m", "u:firmfile-a:rwx", "/srv/firmament"],
-    ["setfacl", "--set-file=/tmp/acl", "/srv/firm/org"],
-    ["setfacl", "-m", "u:firmfile-a:rwx,o::rwx", "/srv/firm/org"],
-    ["setfacl", "-m", "u:firmfile-a:", "/srv/firm/org"],
-    ["setfacl", "-R", "-L", "-m", "u:firmfile-a:rx", "/srv/firm/org"],
-    ["setfacl", "-m", "u:firmfile-a:rx", "/srv/firm/org", "/etc"],
-])
-def test_grants_run_only_acl_entries_on_the_shared_trees(sim, grant):
-    root = str(sim.tree / "srv")
-    valid = ["setfacl", "-R", "-m", "u:firmfile-a:rwx,d:u:firmfile-a:rwx",
-             "/srv/firm/org/founder/work"]
-    with pytest.raises(ValueError, match="grant|relative path"):
-        guest.files({"root": root, "steps": [{"action": "grants", "grants": [valid, grant]}]})
-    assert sim.commands == []  # Validated as a batch: nothing ran.
-    (reply,) = guest.files({"root": root, "steps": [{"action": "grants", "grants": [
-        valid, ["setfacl", "-R", "-b", "/srv/firm/org"], ["setfacl", "-m", "g:firmfiles:x", root],
-    ]}]})
-    assert len(reply["commands"]) == 3
 
 
 def sessions(*entries):

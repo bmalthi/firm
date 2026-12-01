@@ -12,7 +12,7 @@ from runtime_test_support import FakeProvider, FakeSandbox, make_runtime
 from firm_runtime import claude_provider
 from firm_runtime.errors import FirmError
 from firm_runtime.provider_contract import ProviderResult, ProviderUsage, SubscriptionObservation
-from firm_runtime.sandbox_dispatcher import SandboxDispatcher, TickFailed
+from firm_runtime.sandbox_dispatcher import HostStepFailed, SandboxDispatcher
 from firm_runtime.store import OWNER, Store
 from firm_runtime.workspaces import sandbox_run_id
 
@@ -478,7 +478,7 @@ def test_a_parser_that_raises_holds_only_its_own_run_and_is_reported(tmp_path):
         dispatcher.start()
         healthy = json.dumps({"success": True, "session": "native-session"}).encode()
         first, second, _ = _one_poisoned_run(runtime, box, dispatcher, b"poison", healthy)
-        with pytest.raises(TickFailed, match="KeyError") as raised:
+        with pytest.raises(HostStepFailed, match="KeyError") as raised:
             dispatcher.tick()
         assert type(raised.value.__cause__) is KeyError
         states = _activation_states(runtime)

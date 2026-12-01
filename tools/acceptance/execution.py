@@ -94,7 +94,9 @@ def run_check(args, firm, report):
                 "test ! -w /usr/local/libexec/firm-controller.py; test ! -w /usr/local/bin; "
                 "test ! -r /srv/firm/org; ! sudo -n true; "
                 f"if cat {a.drive}/org/role-b/work/work-note; then exit 30; fi; "
-                f"if touch {a.drive}/org/role-b/work/denied; then exit 31; fi; id",
+                f"if touch {a.drive}/org/role-b/work/denied; then exit 31; fi; "
+                # The account holds only its own group: none of root's, group 0 above all.
+                'test "$(id -G)" = "$(id -g)" || exit 32; id',
                 organization=a_org,
             ),
         )

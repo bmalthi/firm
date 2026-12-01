@@ -11,10 +11,6 @@ import pytest
 from tools.acceptance import console_browser
 
 
-def test_importing_the_check_leaves_the_import_path_as_it_was():
-    assert not [entry for entry in sys.path if entry.endswith("firm-sandbox/tests")]
-
-
 def test_the_synthetic_firm_is_owner_only_under_an_ordinary_umask(tmp_path):
     root = tmp_path / "firm"
     previous = os.umask(0o022)

@@ -1453,18 +1453,3 @@ def test_fresh_selection_reads_one_clock_for_holds_and_eligibility(tmp_path):
         finally:
             ticking[0] = False
     assert (selected["profile"], selected["account_id"]) == ("alternate", "c")
-
-
-def test_public_account_helpers_match_admission(system):
-    runtime, now = system
-    with runtime.store.transaction() as db:
-        hold = runtime.accounts.hold(db, "account", "a", "quota", until=now[0] + 10)
-        assert runtime.accounts.active_incident(db, "account", "a")["incident_id"] == hold
-        assert runtime.accounts.refresh_quota_threshold(
-            db, "a", {"provider": "codex", "max_active": 1}
-        ) is None
-        assert runtime.accounts.account_usage(db, "a") == 0
-        assert runtime.accounts.is_low_quota(db, "a", {"min_fresh_fraction": 0.1}) is False
-    now[0] += 11
-    with runtime.store.transaction() as db:
-        assert runtime.accounts.active_incident(db, "account", "a") is None

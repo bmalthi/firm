@@ -899,10 +899,9 @@ def clear_user_immutable(fd, flags):
         raise OSError(number, os.strerror(number))
 
 
-# Each directory being cleared holds two descriptors, its own and its listing's, against
-# macOS's default limit of 256; a subtree deeper than this is lifted up instead.
-CLEAR_MAX_DEPTH = 32
-LIFTED = ".firm-reclaim-"
+# Each directory level being cleared holds one descriptor against macOS's default limit
+# of 256; deeper subtrees are skipped and reported.
+CLEAR_MAX_DEPTH = 128
 
 
 def owner_access(mode):
@@ -918,11 +917,11 @@ def clear_station_tree(info, parent, names, deadline, counts, progress):
     clearing its flag would change the other name too. Skipped directory sizes are
     not recursive estimates. Concurrent replacements are reported, not retried.
 
-    Descriptors stay bounded however deep a lease nests directories: a directory
-    CLEAR_MAX_DEPTH levels down is renamed up into the top-level entry being removed,
-    ``stack[1]``, and removed from there; never into ``parent``, whose other entries are
-    kept. A station directory whose owner took away its own access (``0500``, ``0000``)
-    is given it back first: it is the station's own, and the walk runs as the station.
+    Descriptors stay bounded however deep a lease nests directories: parent listings
+    are closed before descending so only one descriptor per level stays open, and a
+    subtree ``CLEAR_MAX_DEPTH`` levels down is skipped and reported. A station
+    directory whose owner took away its own access (``0500``, ``0000``) is given it
+    back first: it is the station's own, and the walk runs as the station.
     """
     parent_info = os.fstat(parent)
     device = parent_info.st_dev
@@ -934,7 +933,6 @@ def clear_station_tree(info, parent, names, deadline, counts, progress):
     if owner_access(parent_info.st_mode) != stat.S_IMODE(parent_info.st_mode):
         os.fchmod(parent, owner_access(parent_info.st_mode))
     stack = [(os.dup(parent), iter(names), None)]
-    lifted = []  # names lifted into stack[1]'s directory during its current pass
     try:
         while stack:
             if time.monotonic() >= deadline:
@@ -943,13 +941,6 @@ def clear_station_tree(info, parent, names, deadline, counts, progress):
             try:
                 name = next(children)
             except StopIteration:
-                if len(stack) == 2 and lifted:
-                    # A listing need not show names added while it ran: take the lifted
-                    # subtrees by name, then remove the emptied top-level entry.
-                    if hasattr(children, "close"):
-                        children.close()
-                    stack[-1], lifted = (fd, iter(lifted), removal), []
-                    continue
                 if removal is not None:
                     parent_fd, name, original = removal
                     try:
@@ -963,13 +954,10 @@ def clear_station_tree(info, parent, names, deadline, counts, progress):
                         pass
                     except OSError as exc:
                         cleanup_skip(counts, f"errno:{exc.errno}")
-                if hasattr(children, "close"):
-                    children.close()
                 os.close(fd)
                 stack.pop()
                 progress()
                 continue
-            name = name.name if isinstance(name, os.DirEntry) else name
             entry = None
             try:
                 entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -991,6 +979,9 @@ def clear_station_tree(info, parent, names, deadline, counts, progress):
                     cleanup_skip(counts, "hard_link", entry)
                     continue
                 is_directory = stat.S_ISDIR(entry.st_mode)
+                if is_directory and len(stack) >= CLEAR_MAX_DEPTH:
+                    cleanup_skip(counts, "depth", entry)
+                    continue
                 opened = None
                 try:
                     if is_directory or flags & stat.UF_IMMUTABLE:
@@ -1022,19 +1013,10 @@ def clear_station_tree(info, parent, names, deadline, counts, progress):
                             )
                             continue
                         clear_user_immutable(opened, flags)
-                    if is_directory and len(stack) > CLEAR_MAX_DEPTH:
-                        root = stack[1][0]
-                        while True:
-                            fresh = LIFTED + os.urandom(8).hex()
-                            try:
-                                os.stat(fresh, dir_fd=root, follow_symlinks=False)
-                            except FileNotFoundError:
-                                break
-                        os.rename(name, fresh, src_dir_fd=fd, dst_dir_fd=root)
-                        lifted.append(fresh)
-                    elif is_directory:
-                        children = os.scandir(opened)
-                        stack.append((opened, children, (fd, name, entry)))
+                    if is_directory:
+                        with os.scandir(opened) as entries:
+                            children = [child.name for child in entries]
+                        stack.append((opened, iter(children), (fd, name, entry)))
                         opened = None
                     else:
                         current = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -1057,9 +1039,7 @@ def clear_station_tree(info, parent, names, deadline, counts, progress):
             progress()
         return True
     finally:
-        for fd, children, _ in stack:
-            if hasattr(children, "close"):
-                children.close()
+        for fd, _, _ in stack:
             os.close(fd)
 
 
@@ -1146,9 +1126,9 @@ def reclaim_station_files(info, deadline, publish):
                             keep_entries.get(path, set())
                         )
                         with os.scandir(fd) as entries:
-                            names = (entry.name for entry in entries if entry.name not in kept)
-                            if not clear_station_tree(info, fd, names, deadline, counts, progress):
-                                return {**report, "timed_out": True}
+                            names = [entry.name for entry in entries if entry.name not in kept]
+                        if not clear_station_tree(info, fd, names, deadline, counts, progress):
+                            return {**report, "timed_out": True}
                 except FileNotFoundError:
                     pass
                 except UnsafeStationDirectory as exc:

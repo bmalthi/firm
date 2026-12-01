@@ -12,7 +12,7 @@ from firm_runtime.claude_provider import ClaudeProvider
 from firm_runtime.codex_provider import CodexProvider
 from firm_runtime.errors import FirmError
 from firm_runtime.mcp_http import build_http_app
-from firm_runtime.sandbox_dispatcher import SandboxDispatcher, _MappingProviderPool
+from firm_runtime.sandbox_dispatcher import MappingProviderPool, SandboxDispatcher
 from firm_runtime.store import Store
 from firm_runtime.summaries import SummaryLaunch, SummaryOutput
 from firm_runtime.summary_runner import SandboxSummaryRunner
@@ -97,7 +97,7 @@ def setup(tmp_path):
         start_allowed=lambda: runtime.status()["state"] == "running",
     )
 
-    providers = _MappingProviderPool(runtime, {"codex": FakeProvider()}, summary_runner=runner)
+    providers = MappingProviderPool(runtime, {"codex": FakeProvider()}, summary_runner=runner)
     runtime.summary_service.capacity = None
     with SandboxDispatcher(
         runtime, box, providers, mcp_url="http://127.0.0.1:8000/mcp"

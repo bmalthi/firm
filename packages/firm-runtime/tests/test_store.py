@@ -85,51 +85,6 @@ def test_failed_nested_scope_rolls_back_only_its_own_writes(tmp_path):
         assert value(db) == 5
 
 
-def test_after_commit_runs_in_order_once_unbound_and_closed(tmp_path):
-    store = Store.scratch(tmp_path / "firm.sqlite3")
-    seen = []
-
-    def first():
-        # The committed connection is no longer bound: this is a fresh transaction.
-        with store.transaction() as db:
-            seen.append(("first", value(db)))
-            db.execute("UPDATE employee_sequence SET next_number=9")
-
-    with store.transaction() as db:
-        db.execute("UPDATE employee_sequence SET next_number=2")
-        store.after_commit(first)
-        with store.transaction():
-            store.after_commit(lambda: seen.append(("second", None)))
-        assert seen == []
-    assert seen == [("first", 2), ("second", None)]
-    with store.read() as db:
-        assert value(db) == 9
-
-
-def test_after_commit_is_dropped_by_rollback_and_failures_do_not_escape(tmp_path):
-    store = Store.scratch(tmp_path / "firm.sqlite3")
-    seen = []
-    with store.transaction():
-        with pytest.raises(ValueError):
-            with store.transaction():
-                store.after_commit(lambda: seen.append("rolled back savepoint"))
-                raise ValueError
-        store.after_commit(lambda: seen.append("kept"))
-    with pytest.raises(ValueError):
-        with store.transaction():
-            store.after_commit(lambda: seen.append("rolled back transaction"))
-            raise ValueError
-
-    def broken():
-        raise RuntimeError("side effect failed")
-
-    with store.transaction():
-        store.after_commit(broken)
-        store.after_commit(lambda: seen.append("after broken"))
-    store.after_commit(lambda: seen.append("no transaction"))
-    assert seen == ["kept", "after broken", "no transaction"]
-
-
 def test_context_copies_never_observe_each_others_scopes(tmp_path):
     # asyncio.to_thread and anyio workers run in a copy of the caller's context.
     store = Store.scratch(tmp_path / "firm.sqlite3")

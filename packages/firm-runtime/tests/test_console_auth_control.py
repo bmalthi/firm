@@ -13,12 +13,20 @@ from runtime_test_support import CONSOLE_ORIGIN as ORIGIN
 from runtime_test_support import console_login as _login
 from runtime_test_support import console_post as _post
 from runtime_test_support import console_system as _system
+from runtime_test_support import make_runtime
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from firm_runtime.console import build_console_app
 from firm_runtime.console_context import MAX_MUTATION_BYTES
 from firm_runtime.errors import FirmError
+from firm_runtime.store import Store
+from firm_sandbox.firm_paths import FirmDirectory
+
+
+def _firm_runtime(tmp_path):
+    """A firm in its own directory, which a host could be asked to start."""
+    return make_runtime(tmp_path, store=Store(FirmDirectory(tmp_path / "firm", create=True)))
 
 
 def test_console_authentication_and_local_origin_boundary(tmp_path):
@@ -185,7 +193,7 @@ def test_console_lifecycle_mutation_replays_its_durable_receipt(tmp_path):
             self.calls += 1
             return {"status": "stopped", "force": force}
 
-        def request_start(self):
+        def wake(self):
             raise AssertionError("stop replay must not start")
 
         def request_close(self):
@@ -214,7 +222,7 @@ def test_console_surfaces_startup_failure_and_holds_resume_until_vm_shutdown(tmp
         def startup_error(self):
             return "Firm startup failed; VM shutdown is not yet confirmed."
 
-        def request_start(self):
+        def wake(self):
             raise AssertionError("resume must remain disabled until shutdown is confirmed")
 
         def request_close(self):
@@ -281,13 +289,13 @@ def test_console_routes_keep_sqlite_off_the_event_loop(tmp_path, monkeypatch):
     import asyncio
     from contextlib import contextmanager
 
-    runtime, _, _, _ = _system(tmp_path)
+    runtime = _firm_runtime(tmp_path)
 
     class Control:
         def startup_error(self):
             return None
 
-        def request_start(self):
+        def wake(self):
             return None
 
         def request_close(self):
@@ -318,22 +326,55 @@ def test_console_routes_keep_sqlite_off_the_event_loop(tmp_path, monkeypatch):
         assert client.get("/api/session").status_code == 200
         assert client.get("/api/control/status").status_code == 200
         assert client.get("/api/snapshot").status_code == 200
-        for action in ("resume", "close", "stop"):
+        # Close first: once Resume records a start request, close is refused for it.
+        for action in ("close", "resume", "stop"):
             response = _post(client, f"/api/control/{action}", {"operation_id": f"op-{action}"})
             assert response.status_code in {200, 202}, response.text
     assert on_loop == []
 
 
+def test_console_close_waits_for_a_waiting_start_request(tmp_path):
+    """A start request waiting is answered before any close: status does not offer close,
+    and close is refused until the host has taken the request."""
+    runtime = _firm_runtime(tmp_path)
+
+    class Control:
+        def startup_error(self):
+            return None
+
+        def wake(self):
+            return None
+
+        def request_close(self):
+            raise AssertionError("close must wait for the waiting start request")
+
+    app = build_console_app(runtime, allowed_host=HOST, control=Control())
+    with _login(app) as client:
+        resumed = _post(client, "/api/control/resume", {"operation_id": "op-resume"})
+        assert resumed.status_code == 202
+        status = client.get("/api/control/status").json()
+        refused = _post(client, "/api/control/close", {"operation_id": "op-close"})
+    assert status["start_requested"] is True
+    assert status["can_resume"] is True and status["can_close"] is False
+    assert refused.status_code == 409 and refused.json()["error"]["code"] == "start_requested"
+    assert _start_requests(runtime) == 1
+
+
+def _start_requests(runtime):
+    with runtime.store.read() as db:
+        return db.execute("SELECT COUNT(*) FROM start_request").fetchone()[0]
+
+
 def test_console_without_an_execution_host_row_reads_stopped_and_allows_resume(tmp_path):
-    runtime, _, _, _ = _system(tmp_path)
+    runtime = _firm_runtime(tmp_path)
     started = []
 
     class Control:
         def startup_error(self):
             return None
 
-        def request_start(self):
-            started.append(True)
+        def wake(self):
+            started.append(_start_requests(runtime))
 
         def request_close(self):
             raise AssertionError("close is not expected")
@@ -349,39 +390,65 @@ def test_console_without_an_execution_host_row_reads_stopped_and_allows_resume(t
         resumed = _post(client, "/api/control/resume", {"operation_id": "op-resume"})
     assert status["infrastructure_state"] == "stopped"
     assert status["can_resume"] is True and status["can_close"] is True
-    assert resumed.status_code == 202 and resumed.json() == {"status": "starting"}
-    assert started == [True]
+    assert resumed.status_code == 202 and resumed.json() == {"status": "requested"}
+    # The host is woken once the durable request is committed, so it finds it.
+    assert started == [1]
 
 
-def test_console_resume_refuses_a_sandbox_whose_firm_directory_is_unsafe(tmp_path):
-    """The host would start the sandbox's firm, so a firm directory other users may
-    write is refused before the start is asked for, and nothing is recorded."""
-    runtime, _, _, _ = _system(tmp_path)
-    unsafe = tmp_path / "shared-firm"
-    unsafe.mkdir()
-    unsafe.chmod(0o777)
+def test_console_resume_refuses_while_a_stop_drains_and_records_nothing(tmp_path):
+    runtime = _firm_runtime(tmp_path)
+
+    class Control:
+        def startup_error(self):
+            return None
+
+        def wake(self):
+            raise AssertionError("a refused start must not wake the host")
+
+    with runtime.store.transaction() as db:
+        db.execute(
+            "INSERT INTO execution_host(singleton,sandbox_root,sandbox_firm_id,"
+            "sandbox_identity,infrastructure_state) VALUES(1,?,?,?,'running')",
+            (str(tmp_path), "test", "sandbox-identity"),
+        )
+    runtime.start()
+    assert runtime.stop()["state"] == "draining"
+    app = build_console_app(runtime, allowed_host=HOST, control=Control())
+    with _login(app) as client:
+        refused = _post(client, "/api/control/resume", {"operation_id": "op-resume"})
+    assert refused.status_code == 409, refused.text
+    assert "still stopping" in refused.json()["error"]["message"]
+    assert _start_requests(runtime) == 0
+
+
+def test_console_resume_refuses_a_firm_directory_others_can_write(tmp_path):
+    """The host would start this firm, so a firm directory other users may write is
+    refused before the start is asked for, and nothing is recorded."""
+    runtime = _firm_runtime(tmp_path)
+    unsafe = runtime.store.directory.root
     started = []
 
     class Control:
         def startup_error(self):
             return None
 
-        def request_start(self):
+        def wake(self):
             started.append(True)
 
-    class Box:
-        config = type("Config", (), {"root": unsafe})()
-        file_server = None
-
-    app = build_console_app(runtime, allowed_host=HOST, sandbox=Box(), control=Control())
-    with _login(app) as client:
-        refused = _post(client, "/api/control/resume", {"operation_id": "op-resume"})
-        assert refused.status_code == 409, refused.text
-        error = refused.json()["error"]
-        assert error["code"] == "unsafe_firm_directory"
-        assert str(unsafe) in error["message"] and "chmod 700" in error["message"]
-        assert started == []
+    app = build_console_app(runtime, allowed_host=HOST, control=Control())
+    unsafe.chmod(0o777)
+    try:
+        with _login(app) as client:
+            refused = _post(client, "/api/control/resume", {"operation_id": "op-resume"})
+            assert refused.status_code == 409, refused.text
+            error = refused.json()["error"]
+            assert error["code"] == "unsafe_firm_directory"
+            assert str(unsafe) in error["message"] and "chmod 700" in error["message"]
+            assert started == [] and _start_requests(runtime) == 0
+            unsafe.chmod(0o700)
+            # The refusal recorded no operation: the same request now goes ahead.
+            resumed = _post(client, "/api/control/resume", {"operation_id": "op-resume"})
+    finally:
         unsafe.chmod(0o700)
-        # The refusal recorded no operation: the same request now goes ahead.
-        resumed = _post(client, "/api/control/resume", {"operation_id": "op-resume"})
     assert resumed.status_code == 202 and started == [True]
+    assert _start_requests(runtime) == 1

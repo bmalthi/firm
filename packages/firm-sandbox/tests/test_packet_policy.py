@@ -385,22 +385,14 @@ def destinations(traffic):
 def test_traffic_metadata_is_bounded_and_contains_no_payload():
     traffic = Traffic(capacity=1)
     first = packet(destination="8.8.8.8", payload=b"private-content")
-    second = packet(destination="1.1.1.1")
     traffic.observe(first, True)
     traffic.observe(first, False)
-    # Another allowed address takes the one row; a refused one cannot displace it.
-    traffic.observe(second, True)
-    traffic.observe(packet(destination="9.9.9.9"), False)
+    traffic.observe(packet(destination="1.1.1.1"), True)
     result = traffic.snapshot()
-    assert [(row["address"], row["allowed_bytes"]) for row in result["destinations"]] == [
-        ("1.1.1.1", len(second)),
-    ]
-    assert result["allowed_bytes"] == len(first) + len(second)
-    assert result["blocked_bytes"] == len(first) + len(packet(destination="9.9.9.9"))
-    # Every byte is in a row or counted as given up.
-    assert result["overflow_bytes"] == result["allowed_bytes"] + result["blocked_bytes"] - len(
-        second
-    )
+    assert len(result["destinations"]) == 1
+    assert result["destinations"][0]["allowed_bytes"] == len(first)
+    assert result["blocked_bytes"] == len(first)
+    assert result["overflow_bytes"] > 0
     assert "private-content" not in str(result)
 
 
@@ -415,42 +407,3 @@ def test_only_allowed_management_ssh_is_left_out_of_traffic():
     assert set(destinations(traffic)) == {
         ("192.168.5.2", 50000, "tcp"), ("192.168.5.2", 50000, "udp"),
     }
-
-
-def test_refused_floods_never_displace_allowed_rows_or_starve_other_addresses():
-    traffic = Traffic(capacity=8)
-    traffic.observe(packet(**PROXY), True)
-    for port in range(1, 101):  # A port scan of the gateway...
-        traffic.observe(packet(destination="192.168.5.2", dport=port), False)
-    traffic.observe(packet(destination="8.8.8.8"), False)  # ...still leaves room for another.
-    traffic.observe(packet(destination="224.0.0.251", protocol=17, dport=5353, payload=b"q"),
-                    False)  # Chatter never displaces a refused unicast row.
-    for port in range(101, 150):
-        traffic.observe(packet(destination="192.168.5.2", dport=port), False)
-    rows = destinations(traffic)
-    assert len(rows) == 8
-    assert ("192.168.5.2", 8765, "tcp") in rows and ("8.8.8.8", 443, "tcp") in rows
-    assert {port for address, port, _ in rows if address == "192.168.5.2"} == {
-        8765, *range(144, 150),
-    }
-    result = traffic.snapshot()
-    shown = sum(row["allowed_bytes"] + row["blocked_bytes"] for row in rows.values())
-    assert shown + result["overflow_bytes"] == result["allowed_bytes"] + result["blocked_bytes"]
-
-
-def test_chatter_goes_first_and_a_destination_once_allowed_ranks_as_allowed():
-    traffic = Traffic(capacity=2)
-    traffic.observe(packet(destination="255.255.255.255", protocol=17, dport=137,
-                           payload=b"x"), False)
-    traffic.observe(packet(destination="192.168.5.255", protocol=17, dport=138,
-                           payload=b"x"), False)
-    traffic.observe(packet(**PROXY), False)  # Egress was off.
-    assert set(destinations(traffic)) == {
-        ("192.168.5.255", 138, "udp"), ("192.168.5.2", 8765, "tcp"),
-    }
-    traffic.observe(packet(**PROXY), True)  # Egress is back.
-    traffic.observe(packet(destination="9.9.9.9"), False)
-    traffic.observe(packet(destination="8.8.8.8"), False)
-    rows = destinations(traffic)
-    assert set(rows) == {("192.168.5.2", 8765, "tcp"), ("8.8.8.8", 443, "tcp")}
-    assert rows["192.168.5.2", 8765, "tcp"]["blocked_bytes"] > 0

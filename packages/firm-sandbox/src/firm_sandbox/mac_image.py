@@ -57,7 +57,6 @@ from .host_paths import (
 from .mac_station import ASSETS, DIRTY_MARKER, station_locks
 from .mac_vm import (
     CONTROL_USER,
-    ENROLLMENT_CREDENTIALS,
     PYTHON,
     copy_image_file,
     copy_private_file,
@@ -980,9 +979,6 @@ def seal_enrolled_image(sandbox, destination: Path, recipe: Recipe):
         except BaseException:
             remove_directory(destination.parent, destination.name)
             raise
-        # The console turns are over and every clone rotates firmvm's password at first
-        # boot, so the enrollment's typed passwords have no further use on this host.
-        (vm.root / ENROLLMENT_CREDENTIALS).unlink(missing_ok=True)
         return manifest
 
 

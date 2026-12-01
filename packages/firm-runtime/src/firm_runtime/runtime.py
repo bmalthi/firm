@@ -7,6 +7,8 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from uuid import uuid4
 
+from firm_sandbox.firm_paths import FirmDirectory
+
 from . import analysis_history, guidance
 from .accounts import Accounts
 from .discovery import Discovery, identity
@@ -104,6 +106,62 @@ class Runtime:
                 ],
             }
 
+    def request_start(self, *, launching: bool = False) -> dict:
+        """Ask the firm's execution host to start the stopped firm; the one start request.
+
+        The request is a durable row. Every start the host makes answers one, taking it in
+        the transaction that opens the start (``take_start_request``), and a stop before
+        then cancels it, so the console's Resume, ``firm start`` in another process and a
+        launching host's own first start are all asked, and cancelled, the same way.
+        Asking again while a request waits changes nothing. Returns ``requested`` once the
+        row is recorded or while one waits, ``starting`` while a start is under way and
+        ``running`` for a running firm.
+
+        Refuses while a stop is still draining, and for a firm directory other users could
+        write, since that is the firm the host would start. Unless ``launching``, it also
+        refuses while VM shutdown after a failed start is unconfirmed; a launching host
+        starts from whatever state the last host left its VMs in.
+        """
+        if self.store.directory is None:
+            raise FirmError("scratch state has no firm directory for a host to start")
+        FirmDirectory(self.store.directory.root)
+        with self.store.transaction() as db:
+            state = self.store.firm(db)["state"]
+            # A launching host boots a firm left running by a host that ended.
+            if state == "running" and not launching:
+                return {"status": "running"}
+            if state in {"draining", "stopping"}:
+                raise FirmError(
+                    "the firm is still stopping; wait until `firm status` shows it stopped, "
+                    "or end its runs now with `firm stop --force`, then start it again"
+                )
+            if db.execute("SELECT 1 FROM start_request").fetchone() is not None:
+                return {"status": "requested"}
+            if not launching:
+                host = db.execute(
+                    "SELECT infrastructure_state FROM execution_host WHERE singleton=1"
+                ).fetchone()
+                infrastructure = host["infrastructure_state"] if host is not None else "stopped"
+                if infrastructure == "starting":
+                    return {"status": "starting"}
+                if infrastructure != "stopped":
+                    raise FirmError(
+                        "the firm's VMs have not confirmed shutdown after a failed start; "
+                        "wait until `firm status` shows the sandbox stopped, or use "
+                        "`firm stop --force`, then start it again"
+                    )
+            db.execute("INSERT INTO start_request VALUES(1,?)", (self.store.clock(),))
+        return {"status": "requested"}
+
+    def start_requested(self) -> bool:
+        """Whether a start request waits for the host."""
+        with self.store.read() as db:
+            return db.execute("SELECT 1 FROM start_request").fetchone() is not None
+
+    def take_start_request(self, db) -> bool:
+        """Remove the waiting start request in the transaction that opens the start."""
+        return db.execute("DELETE FROM start_request").rowcount > 0
+
     def start(self) -> dict:
         with self.store.transaction() as db:
             firm = self.store.firm(db)
@@ -138,6 +196,8 @@ class Runtime:
                 "SELECT infrastructure_state FROM execution_host WHERE singleton=1"
             ).fetchone()
             stopping = active or (host is not None and host["infrastructure_state"] != "stopped")
+            # A stop cancels a start the host has not taken yet.
+            db.execute("DELETE FROM start_request")
             db.execute("UPDATE firm SET state=?", (state if stopping else "stopped",))
             analysis_history.firm_changed(db, self.store.clock(), firm["state"])
             if active and not force:

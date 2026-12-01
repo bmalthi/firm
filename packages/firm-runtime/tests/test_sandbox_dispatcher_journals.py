@@ -11,7 +11,7 @@ from dispatcher_test_support import host, launch, usage_row
 from firm_runtime.errors import FirmError
 from firm_runtime.provider_contract import ProviderUsage
 from firm_runtime.runtime import Runtime
-from firm_runtime.sandbox_dispatcher import TickFailed
+from firm_runtime.sandbox_dispatcher import HostStepFailed
 from firm_runtime.store import Store
 from firm_runtime.workspaces import sandbox_run_id
 from firm_sandbox import RequestRefused, Run, SandboxUnavailable
@@ -171,7 +171,7 @@ def test_a_run_that_cannot_settle_for_any_reason_does_not_starve_the_runs_after_
             monkeypatch.setattr(box, "status", status)
             expected = RequestRefused
         released = released_after(runtime, monkeypatch, healthy.activation_id)
-        with pytest.raises(TickFailed) as raised:
+        with pytest.raises(HostStepFailed) as raised:
             dispatcher.tick()
         assert type(raised.value.__cause__) is expected
         with runtime.store.read() as db:
@@ -288,7 +288,7 @@ def test_a_hard_stop_settles_every_run_even_when_one_settlement_fails(system, mo
         monkeypatch.setattr(dispatcher, "_missing", flaky)
         released = released_after(runtime, monkeypatch, second.activation_id)
         dispatcher.stop(force=True)
-        with pytest.raises(TickFailed, match="database is locked"):
+        with pytest.raises(HostStepFailed, match="database is locked"):
             dispatcher.tick()
         with runtime.store.read() as db:
             assert runtime.activation(db, second.activation_id)["state"] == "interrupted"

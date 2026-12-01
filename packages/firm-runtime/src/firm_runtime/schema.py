@@ -15,6 +15,11 @@ CREATE TABLE IF NOT EXISTS firm (
         CHECK(state IN ('stopped','running','draining','stopping')),
     created_at REAL NOT NULL
 );
+-- The owner's request that the host start the stopped firm: a row while one waits.
+CREATE TABLE IF NOT EXISTS start_request (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    requested_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS roles (
     employee_id TEXT PRIMARY KEY,
     address TEXT NOT NULL,

@@ -12,7 +12,7 @@ from starlette.routing import Route
 
 from . import guidance
 from .accounts import credentials_path
-from .analysis import AnalysisReader
+from .analysis_readiness import console_readiness
 from .console_context import (
     MAX_DIAGNOSTIC_HISTORY,
     ConsoleContext,
@@ -242,7 +242,7 @@ def snapshot_value(ctx: ConsoleContext) -> dict:
             "host_epoch": ctx.host_epoch,
             "console": {"state": "available"},
             "needs_you": needs_you,
-            "readiness": AnalysisReader.console_readiness(
+            "readiness": console_readiness(
                 db, runtime.store.clock(), can_select=runtime.levels.can_select()
             ),
             "infrastructure_state": host["infrastructure_state"] if host is not None else None,

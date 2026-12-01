@@ -485,10 +485,7 @@ def test_oversized_input_is_rejected_before_reservation_even_when_slots_are_busy
         assert service.run_isolated(prompt + "x", max_input_bytes=max_input_bytes)["reason"] == (
             "input_limit"
         )
-        assert service.available_slots() == 0
-        assert service.run_isolated(prompt, max_input_bytes=max_input_bytes)["reason"] == (
-            "slot_busy"
-        )
+        assert service.run_isolated(prompt, max_input_bytes=max_input_bytes)["reason"] == "busy"
         assert service.summarize(summary_snapshot())["reason"] == "busy"
     finally:
         for _ in range(MAX_SUMMARY_CONCURRENCY):
@@ -840,7 +837,9 @@ def test_slot_and_run_are_released_when_launch_setup_is_interrupted(
     service = SummaryService(runner, store=store)
     with pytest.raises(_Interrupted):
         service.run_isolated("bounded", reserve=reserve)
-    assert service.available_slots() == MAX_SUMMARY_CONCURRENCY
+    assert all(service._slots.acquire(blocking=False) for _ in range(MAX_SUMMARY_CONCURRENCY))
+    for _ in range(MAX_SUMMARY_CONCURRENCY):
+        service._slots.release()
     assert service.inflight() == set()
     assert runner.requests == []
 
@@ -863,7 +862,9 @@ def test_a_reservation_that_fails_to_commit_is_never_in_flight(tmp_path, monkeyp
     with pytest.raises(sqlite3.OperationalError):
         service.run_isolated("bounded")
     assert service.inflight() == set()
-    assert service.available_slots() == MAX_SUMMARY_CONCURRENCY
+    assert all(service._slots.acquire(blocking=False) for _ in range(MAX_SUMMARY_CONCURRENCY))
+    for _ in range(MAX_SUMMARY_CONCURRENCY):
+        service._slots.release()
     monkeypatch.undo()
     with store.read() as db:
         assert db.execute("SELECT COUNT(*) FROM summary_runs").fetchone()[0] == 0

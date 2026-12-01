@@ -2096,43 +2096,15 @@ def test_reclaim_of_a_deep_tree_holds_a_bounded_number_of_descriptors(station):
     directory.mkdir()
     nested(directory, 150)
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    # Room for what is open now and a walk CLEAR_MAX_DEPTH deep, not for one 150 deep.
-    budget = len(os.listdir("/dev/fd")) + 2 * guest.CLEAR_MAX_DEPTH + 16
+    # Room for what is open now and CLEAR_MAX_DEPTH levels, not for one 150 deep.
+    budget = len(os.listdir("/dev/fd")) + guest.CLEAR_MAX_DEPTH + 16
     resource.setrlimit(resource.RLIMIT_NOFILE, (budget, hard))
     try:
         report = guest.station_reclaim(guest.station_info(1))
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
-    assert report["completed"] is True and report["categories"]["home"]["skipped"] == {}
-    assert report["categories"]["home"]["count"] == 152  # 151 directories and the file
-    assert not directory.exists()
-
-
-def test_a_deep_subtree_is_lifted_inside_the_entry_being_removed_never_beside_it(
-    station, monkeypatch,
-):
-    # A LaunchAgents entry is removed by name; anything lifted into LaunchAgents itself
-    # would be left there as a new agent the next sweep reports.
-    agents = station.home / "Library" / "LaunchAgents"
-    (agents / "kept.plist").write_text("baseline")
-    deep = agents / "lease.agent"
-    deep.mkdir()
-    nested(deep, 3 * guest.CLEAR_MAX_DEPTH)
-    lifted = []
-    rename = os.rename
-
-    def recorded(source, target, *, src_dir_fd, dst_dir_fd):
-        lifted.append(os.fstat(dst_dir_fd).st_ino)
-        return rename(source, target, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
-
-    monkeypatch.setattr(guest.os, "rename", recorded)
-    inode = deep.stat().st_ino
-    result = guest.remove_station_agents(
-        guest.station_info(1), ["lease.agent"], time.monotonic() + 30, lambda value: None,
-    )
-    assert result == {"completed": True, "errors": {}}
-    assert lifted and set(lifted) == {inode}
-    assert sorted(path.name for path in agents.iterdir()) == ["kept.plist"]
+    assert report["completed"] is True
+    assert report["categories"]["home"]["skipped"]["depth"] == {"count": 1, "bytes": 0}
 
 
 def test_reclaim_gives_a_station_back_its_own_locked_directories(station):

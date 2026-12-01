@@ -5,7 +5,26 @@ Not itself a check. Each check subclasses `ProbeProvider` with its own `build_sp
 
 import json
 import time
-from types import SimpleNamespace
+
+from firm_runtime.provider_contract import ProviderError, ProviderResult
+
+
+def probe_result(complete, exit_code, *, name, category="unknown"):
+    """A probe run's result, of the runtime's own type: it succeeds only when the
+    program exited 0 and printed its marker; otherwise it is the run's failure."""
+    if exit_code == 0 and complete:
+        return ProviderResult(provider_session_id=None, success=True, final_text=None, error=None)
+    if complete:
+        message = f"The {name} program printed its completion marker but exited {exit_code}"
+    else:
+        message = f"The {name} program exited {exit_code} without printing its completion marker"
+    error = ProviderError(
+        kind="invalid_output" if exit_code == 0 else "process_exit",
+        category=category,
+        message=message,
+        exit_code=exit_code,
+    )
+    return ProviderResult(provider_session_id=None, success=False, final_text=None, error=error)
 
 
 def probe_rows(logs, marker):
@@ -28,7 +47,7 @@ class ProbeProvider:
 
     name = model = "probe"
     marker = "complete"
-    failure = SimpleNamespace(kind="probe", category="unknown")
+    failure_category = "unknown"
 
     def validate_credentials(self):
         return None
@@ -50,11 +69,7 @@ class ProbeProvider:
 
     def parse_result(self, logs, exit_code):
         complete = bool(probe_rows(logs, self.marker))
-        return SimpleNamespace(
-            provider_session_id=None,
-            success=exit_code == 0 and complete,
-            error=None if complete else self.failure,
-        )
+        return probe_result(complete, exit_code, name=self.name, category=self.failure_category)
 
 
 def drain(runtime, dispatcher, seconds=60):

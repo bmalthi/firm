@@ -272,7 +272,7 @@ def test_check_rejects_directory_init_would_refuse(tmp_path, monkeypatch, capsys
         assert stat.S_IMODE(target.stat().st_mode) == 0o777
 
 
-@pytest.mark.parametrize("target", [".", "durable"])
+@pytest.mark.parametrize("target", [".", "durable", "locks"])
 def test_check_refuses_an_initialized_firm_directory_start_would_refuse(
     tmp_path, monkeypatch, capsys, target
 ):
@@ -286,12 +286,26 @@ def test_check_refuses_an_initialized_firm_directory_start_would_refuse(
     assert _invoke(monkeypatch, capsys, directory)["ok"] is True
     path = (directory / target).absolute()
     path.chmod(0o755)
+    # Its running host would hold its ports; a held port must not be reported either.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as held:
+        held.bind(("127.0.0.1", 0))
+        held.listen()
+        report = _invoke(
+            monkeypatch, capsys, directory, ports=(held.getsockname()[1], _ports()[1]),
+            fails=True,
+        )
 
-    report = _invoke(monkeypatch, capsys, directory, fails=True)
-
-    check = _checks(report)["directory"]
-    assert check["status"] == "failure"
-    assert f"`chmod 700 {path}`" in check["action"]
+    checks = _checks(report)
+    assert checks["directory"]["status"] == "failure"
+    assert f"`chmod 700 {path}`" in checks["directory"]["action"]
+    # Only the directory is at fault: every check that would read it waits for it, so
+    # nothing advises replacing a sound database or freeing a port its own host holds.
+    assert [name for name, c in checks.items() if c["status"] == "failure"] == ["directory"]
+    assert [name for name, c in checks.items() if "action" in c] == ["directory"]
+    for name in ("database", "mandate", "firm_config", "sandbox_config", "credentials",
+                 "mcp_port", "console_port"):
+        assert checks[name]["status"] == "skipped", name
+    assert "saved_configuration" not in checks
     # The validation firm start runs first refuses it too, rather than the host later.
     with pytest.raises(RequestRefused, match="owner-only"):
         FirmDirectory(directory)

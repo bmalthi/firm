@@ -148,7 +148,12 @@ def firm_id(database: Path) -> str | None:
 
 
 def durable_size(durable: Path) -> int:
-    """Sum file sizes under durable/, without following symlinks."""
+    """The disk space allocated to durable/'s files, without following symlinks.
+
+    Allocated blocks, not apparent sizes: a VM's disk is a sparse file whose apparent size
+    is its whole virtual disk, many times what it holds. Each name is counted, so a hard
+    link counts twice, and blocks a clone still shares with its source count in full.
+    """
     total = 0
     stack = [durable]
     while stack:
@@ -163,7 +168,8 @@ def durable_size(durable: Path) -> int:
                 stack.append(entry.path)
             elif entry.is_file(follow_symlinks=False):
                 try:
-                    total += entry.stat(follow_symlinks=False).st_size
+                    # st_blocks counts 512-byte units on every platform Firm runs on.
+                    total += entry.stat(follow_symlinks=False).st_blocks * 512
                 except OSError:
                     continue
     return total

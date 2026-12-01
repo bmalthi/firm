@@ -36,7 +36,6 @@ from .provider_support import (
     activation_url,
     canonical_uuid,
     role_mcp_settings,
-    text_setting,
 )
 from .summaries import SummaryOutput, summary_role_id
 
@@ -322,26 +321,12 @@ def parse_subscription(logs: bytes | str) -> SubscriptionObservation | None:
 class AgyProvider:
     name = "agy"
 
-    def __init__(self, *, model, effort, auth_file, executable=None):
+    def __init__(self, *, model, effort, auth_file):
         native_model_id(model, effort)
         self.model, self.effort = resolve_model("agy", model), effort
         if not isinstance(auth_file, Path):
             raise TypeError("auth_file must be a Path")
         self.auth_file = auth_file
-        if executable is not None:
-            try:
-                executable = text_setting(executable, "executable")
-            except ValueError as exc:
-                raise ProviderSetupError(
-                    category="config", code="invalid_executable", message=str(exc)
-                ) from None
-            if not executable.startswith("/"):
-                raise ProviderSetupError(
-                    category="config",
-                    code="invalid_executable",
-                    message="executable must be an absolute sandbox path",
-                )
-        self.executable = executable
 
     def validate_credentials(self):
         CredentialStore(self.name, self.auth_file).snapshot(margin=None)
@@ -390,7 +375,7 @@ class AgyProvider:
                 category="config", code="invalid_session", message="invalid AGY conversation ID"
             )
         command = [
-            self.executable or f"{layout.tools}/agy",
+            f"{layout.tools}/agy",
             "--print=",
             "--input-format=stream-json",
             "--output-format=stream-json",

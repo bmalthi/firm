@@ -6,7 +6,6 @@ from runtime_test_support import FakeProvider, FakeSandbox, make_runtime, use_ch
 from simulation_support import ControlledExecutor, SimulationDispatcher
 
 from firm_runtime.errors import AuthError, FirmError
-from firm_runtime.fleet import runtime_owner_lock
 from firm_runtime.lifecycle import FOUNDER_ID
 from firm_runtime.role_output import person, render_tool_result
 from firm_runtime.runtime import Runtime
@@ -412,25 +411,6 @@ def test_host_restart_reconciles_reservation_and_preserves_delay(system):
         assert recovered.context["recovery"]["cause"] == "host_restart"
         assert recovered.context["recovery"]["time_is_detection"]
         assert recovered.session_id == first.session_id
-
-
-def test_the_simulated_host_holds_the_one_host_lock_of_its_firm(system, tmp_path):
-    """While it runs, what must not meet a host (an export that boots, a discard, a
-    delete) sees it, and a second host is refused; scratch state has no host at all."""
-    runtime, _, _ = system
-    firm = runtime.store.directory
-    with SimulationDispatcher(runtime, ControlledExecutor()):
-        with runtime_owner_lock(firm) as free:
-            assert free is False
-        with pytest.raises(FirmError, match="another execution host owns this firm"):
-            SimulationDispatcher(Runtime(Store(firm)), ControlledExecutor()).__enter__()
-    with runtime_owner_lock(firm) as free:
-        assert free is True
-        with pytest.raises(FirmError, match="another execution host owns this firm"):
-            SimulationDispatcher(runtime, ControlledExecutor()).__enter__()
-    scratch = make_runtime(tmp_path / "scratch")
-    with pytest.raises(FirmError, match="not scratch state"):
-        SimulationDispatcher(scratch, ControlledExecutor()).__enter__()
 
 
 def test_wake_priority_is_outstanding_opportunity_not_old_mail(system):

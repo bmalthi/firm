@@ -9,7 +9,7 @@ from dispatcher_test_support import host, launch
 
 from firm_runtime.errors import FirmError
 from firm_runtime.runtime import Runtime
-from firm_runtime.sandbox_dispatcher import SandboxDispatcher, _MappingProviderPool
+from firm_runtime.sandbox_dispatcher import MappingProviderPool, SandboxDispatcher
 from firm_runtime.store import OWNER, Store
 from firm_runtime.workspaces import sandbox_role_id
 from firm_sandbox import Organization, SandboxUnavailable
@@ -256,7 +256,7 @@ def test_a_start_that_fails_after_the_vms_booted_is_one_failed_step_of_the_host(
     import sqlite3
 
     from firm_runtime.foreground import HostControl, _HostLoop
-    from firm_runtime.sandbox_dispatcher import StartFailed
+    from firm_runtime.sandbox_dispatcher import HostStepFailed
 
     runtime, box, _ = system
     with host(system) as dispatcher:
@@ -267,10 +267,10 @@ def test_a_start_that_fails_after_the_vms_booted_is_one_failed_step_of_the_host(
         started = dispatcher.start
         failures = []
 
-        def start():
+        def start(**options):
             try:
-                return started()
-            except StartFailed as exc:
+                return started(**options)
+            except HostStepFailed as exc:
                 failures.append(exc)
                 raise
 
@@ -278,7 +278,8 @@ def test_a_start_that_fails_after_the_vms_booted_is_one_failed_step_of_the_host(
         control = HostControl(dispatcher.stop)
         loop = _HostLoop(runtime, box, dispatcher, SimpleNamespace(sample=lambda: None),
                          control, wait_for_resume=True)
-        loop.start_pending = True
+        with runtime.store.transaction() as db:  # the host's own start, as it launches
+            db.execute("INSERT INTO start_request VALUES(1,0)")
         loop._step()
         assert [str(failure) for failure in failures] == ["OperationalError: database is locked"]
         assert box.live, "the VMs booted before the start failed"
@@ -294,7 +295,7 @@ def test_a_start_that_fails_after_the_vms_booted_is_one_failed_step_of_the_host(
 def test_a_stop_that_cannot_be_recorded_is_the_stops_one_named_failure(system, monkeypatch):
     import sqlite3
 
-    from firm_runtime.sandbox_dispatcher import StopFailed
+    from firm_runtime.sandbox_dispatcher import HostStepFailed
 
     runtime, _, _ = system
     with host(system) as dispatcher:
@@ -304,7 +305,7 @@ def test_a_stop_that_cannot_be_recorded_is_the_stops_one_named_failure(system, m
             raise sqlite3.OperationalError("database is locked")
 
         monkeypatch.setattr(runtime, "stop", locked)
-        with pytest.raises(StopFailed, match="OperationalError: database is locked"):
+        with pytest.raises(HostStepFailed, match="OperationalError: database is locked"):
             dispatcher.stop(force=True)
         monkeypatch.undo()
         assert runtime.status()["state"] == "running"
@@ -471,7 +472,7 @@ def test_closing_the_host_restores_every_runtime_hook_and_offline_hiring(system)
     with SandboxDispatcher(
         runtime,
         box,
-        _MappingProviderPool(runtime, {"codex": provider}, summary_runner=runner),
+        MappingProviderPool(runtime, {"codex": provider}, summary_runner=runner),
         mcp_url="http://127.0.0.1:9000/mcp",
     ) as dispatcher:
         during = _hooks(runtime)

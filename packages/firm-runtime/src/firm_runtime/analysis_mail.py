@@ -70,12 +70,9 @@ def conversations(
 
 def _load_messages(db, start, end, employee_id, cutoffs, conversation_id):
     """The window's messages, or one conversation's, keyed by message id in sequence order."""
-    # The conversation list shows only an 80-character preview; read whole bodies only
-    # for the one conversation whose messages are returned.
-    body = "m.body" if conversation_id else "substr(m.body,1,200) AS body"
     cols = (
         "m.message_id,m.sequence,m.conversation_id,m.author_id,m.subject,"
-        f"{body},m.created_at,m.reply_to"
+        "m.body,m.created_at,m.reply_to"
     )
     if conversation_id:
         cols += ",m.summary"

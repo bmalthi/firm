@@ -363,7 +363,7 @@ and a complete wipe before reuse. Unconfirmed process exit or cleanup keeps that
 unavailable until reconciliation confirms cleanup; other slots remain usable.
 
 An unavailable summary or hiring-level assessment returns a short reason. Pre-reservation
-refusals (`busy`, `slot_busy`, `input_limit`, and unconfigured `provider_unavailable`)
+refusals (`busy`, `input_limit`, and unconfigured `provider_unavailable`)
 return before inserting a `summary_runs` row, whereas runs that reserved a slot record
 their terminal reason in `summary_runs.reason`, such as `timeout`, `output_limit`,
 `empty_summary` or `host_restart`.
@@ -718,7 +718,10 @@ provider credentials are private, readable, and well formed, and, before `init`,
 ports 8765 and 8766 are free. `--mcp-port` and `--console-port` check the values intended for
 `start`. The bind probes are temporary, so another process can still claim a port after the command
 exits. An initialized firm's ports are not probed, because its own running host holds them; a port
-conflict on restart is reported by `start`.
+conflict on restart is reported by `start`. When the firm directory itself is refused, because it,
+its `durable` or its `locks` is open to other users or a link, only that check fails, with the fix:
+nothing in the directory is read, and the database, files, credentials and ports are reported as
+`skipped` until it passes.
 Opening a WAL database may create SQLite's normal `-wal` or `-shm` bookkeeping files; the
 query-only connection does not alter logical firm state.
 
@@ -737,13 +740,20 @@ Advanced operators can inspect its connection details with
 
 `firm start` opens the console and prints its local address, which defaults to
 `http://127.0.0.1:8766/`; bookmark it to reconnect. In guided mode it prints the unlock
-URL directly, while `firm start DIRECTORY` emits a JSON object containing `console_url`
-(`http://127.0.0.1:8766/`) and `unlock_url` (`http://127.0.0.1:8766/unlock/<key>`):
+URL directly, while `firm start DIRECTORY` emits a JSON object containing `url`
+(`http://127.0.0.1:8766/`) and `unlock_url` (`http://127.0.0.1:8766/unlock/<key>`).
+`reused` says whether it found the firm's host already running, and `request` is `"start"`
+when it asked that host to start the stopped firm:
 
 ```json
 {
-  "console_url": "http://127.0.0.1:8766/",
-  "unlock_url": "http://127.0.0.1:8766/unlock/<key>"
+  "pid": 12345,
+  "mcp_port": 8765,
+  "console_port": 8766,
+  "url": "http://127.0.0.1:8766/",
+  "unlock_url": "http://127.0.0.1:8766/unlock/<key>",
+  "reused": false,
+  "request": null
 }
 ```
 
@@ -760,7 +770,18 @@ browse, preview or download files under firm workspaces and shared deliverables.
 By default, `firm start DIRECTORY` starts a detached host, opens the browser, prints its
 console details and returns. That host survives terminal closure and remains available
 when the firm is stopped. Repeating the command reconnects to the authenticated console
-for the same firm instead of creating a second host. Use `firm start DIRECTORY --foreground`
+for the same firm instead of creating a second host. If that firm is stopped, it also asks
+the host to start it, the same durable request **Firm → Resume Firm** makes, and returns
+once the request is recorded. While a stop is still draining, or VM shutdown after a
+failed start is unconfirmed, it refuses, says to wait for `firm status` to show the firm
+stopped or to use `firm stop DIRECTORY --force`, and names the console's unlock URL,
+where the cause is shown; the browser is not opened for a refusal.
+
+Every start the host makes, its own first start as it launches included, answers that one
+durable request, and the start takes it in the transaction that opens it. A `firm stop`
+before then cancels the start: nothing boots and no failed start is shown. The console
+does not offer **Close host** while a start request waits. Use
+`firm start DIRECTORY --foreground`
 to keep the host in the terminal for diagnosis; Ctrl-C or SIGTERM requests a drain and
 waits for confirmed VM shutdown, then closes the foreground host. Repeated Ctrl-C does not
 silently escalate. Choose **Firm → Stop after current work** to drain while keeping its
@@ -773,7 +794,8 @@ runs; this is a firm-wide startup failure, not an isolated role failure.
 The console can finish opening while a new VM is still booting. If guest setup fails,
 the console remains available and displays the startup cause. A short package-download
 retry may recover transient network errors; if setup remains incomplete, Firm keeps the
-firm resumable. Use **Firm → Resume Firm** after the console confirms VM shutdown. If shutdown
+firm resumable. Use **Firm → Resume Firm** or `firm start DIRECTORY` after the console
+confirms VM shutdown. If shutdown
 is still in progress, wait for confirmation before trying again.
 
 To close the detached host, stop execution and wait until both firm and VM states are
@@ -1285,8 +1307,11 @@ uv run firm delete firms/2026-09-09_demo --confirm 2026-09-09_demo
 `firm list` lists the same firms guided `firm start` offers to resume: each immediate
 subdirectory that is an initialized firm (`state` `initialized`, so it appears before its
 first start) or a setup not yet initialized (`incomplete`), with its sandbox state and
-durable size once it has a database. A subdirectory with a `durable` entry or setup files
-that Firm refuses as a firm directory, because it, its `durable` or its `locks` is open to
+durable size once it has a database. The size, `durable_bytes`, is the disk space
+allocated to `durable/`, not its files' apparent sizes, so a sparse VM disk counts what it
+holds. It still counts blocks a VM disk shares with the base image it was cloned from, so
+removing a firm can free less than it shows, a Mac firm most of all. A subdirectory with a
+`durable` entry or setup files that Firm refuses as a firm directory, because it, its `durable` or its `locks` is open to
 other users or a link, or that cannot be inspected, is listed as `needs attention` with
 `needs_attention` saying what to do; nothing in it is read or written.
 

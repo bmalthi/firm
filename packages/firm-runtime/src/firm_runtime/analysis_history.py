@@ -119,8 +119,14 @@ def _record(
         raise ValueError("unknown analysis event kind")
     unknown = _unknown_fields(payload)
     if unknown:
-        raise ValueError(f"unknown analysis event fields: {', '.join(sorted(unknown))}")
-    body = json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False)
+        LOGGER.warning(
+            "Dropping unknown analysis event fields from %s: %s",
+            event_kind,
+            ", ".join(sorted(unknown)),
+        )
+    body = json.dumps(
+        public_event(payload), separators=(",", ":"), sort_keys=True, allow_nan=False
+    )
     if len(body.encode()) > 4096:
         raise ValueError("analysis event exceeds 4 KiB")
     path = db.execute("PRAGMA database_list").fetchone()[2]

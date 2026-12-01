@@ -112,20 +112,6 @@ def test_catalog_ignores_dotfiles_beside_the_bodies(tmp_path, monkeypatch):
         guidance.catalog.cache_clear()
 
 
-def test_catalog_callers_cannot_change_the_cached_catalog():
-    first = guidance.catalog()
-    count = len(first)
-    first[0]["title"] = "Changed by a caller"
-    first.append({"id": "injected"})
-    guidance.chooser_entries()[0]["applies"] = "Changed too"
-    fresh = guidance.catalog()
-    assert len(fresh) == count
-    assert fresh[0]["title"] != "Changed by a caller"
-    assert guidance.chooser_entries()[0]["applies"] != "Changed too"
-    # Callers serialize entries, so each must stay a plain dict.
-    assert json.loads(json.dumps(fresh)) == fresh
-
-
 def test_combined_default_notice_names_both_distinct_reasons(system):
     runtime, _ = system
     employee = hire(runtime)
@@ -324,7 +310,7 @@ def test_setup_and_host_start_refuse_invalid_catalog(system, tmp_path, monkeypat
     )
     # Validation precedes even the host-open and provider preflight checks.
     with pytest.raises(FirmError, match="guidance legal"):
-        sandbox_dispatcher.SandboxDispatcher._start(None)
+        sandbox_dispatcher.SandboxDispatcher._start(None, answering=True)
 
 
 def test_guidance_resource_directory_contains_only_catalog_bodies():

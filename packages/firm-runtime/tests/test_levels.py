@@ -1405,99 +1405,30 @@ def isolated_hires(runtime, count):
     ]
 
 
-def test_assessments_are_paced_to_free_slots_without_charging_the_rest(system):
+def test_concurrent_assessments_are_capped_without_charging_waiting_hires(system):
     runtime, _ = system
     hires = isolated_hires(runtime, 6)
-    slots = runtime.summary_service._slots
-    for _ in range(2):
-        assert slots.acquire(blocking=False)
+    assessed = runtime.levels.tick(background=False)
+    assert len(assessed) == 4
+    assert [record(runtime, e)["state"] for e in assessed] == ["chosen"] * 4
+    waiting = [e for e in hires if e not in assessed]
+    assert [
+        (record(runtime, e)["state"], record(runtime, e)["attempts"]) for e in waiting
+    ] == [("pending", 0), ("pending", 0)]
+    with runtime.levels._lock:
+        runtime.levels._inflight.update({"in-flight-1", "in-flight-2", "in-flight-3"})
     try:
-        assessed = runtime.levels.tick(background=False)
-        assert len(assessed) == 2
-        assert [record(runtime, e)["state"] for e in assessed] == ["chosen", "chosen"]
-        waiting = [e for e in hires if e not in assessed]
-        assert all(
-            (record(runtime, e)["state"], record(runtime, e)["attempts"]) == ("pending", 0)
-            for e in waiting
+        second = runtime.levels.tick(background=False)
+        assert second == [waiting[0]]
+        assert (record(runtime, waiting[1])["state"], record(runtime, waiting[1])["attempts"]) == (
+            "pending", 0,
         )
-        for _ in range(2):
-            assert slots.acquire(blocking=False)
-        assert runtime.levels.tick(background=False) == []
     finally:
-        for _ in range(4):
-            slots.release()
-    assert sorted(runtime.levels.tick(background=False)) == sorted(waiting)
+        with runtime.levels._lock:
+            runtime.levels._inflight.clear()
+    assert runtime.levels.tick(background=False) == [waiting[1]]
     assert {record(runtime, e)["state"] for e in hires} == {"chosen"}
     assert all(record(runtime, e)["attempts"] == 1 for e in hires)
-
-
-def test_slot_contention_defers_uncharged_then_a_stranded_hire_falls_back(
-    system, monkeypatch
-):
-    runtime, now = system
-    (employee,) = isolated_hires(runtime, 1)
-    calls = []
-
-    def contended(*args, **kwargs):
-        calls.append(now[0])
-        return {"status": "unavailable", "reason": "slot_busy"}
-
-    monkeypatch.setattr(runtime.summary_service, "run_isolated", contended)
-    assert runtime.levels.tick(background=False) == [employee]
-    assert (record(runtime, employee)["state"], record(runtime, employee)["attempts"]) == (
-        "pending", 0,
-    )
-    # Deferred, not retried on every tick.
-    assert runtime.levels.tick(background=False) == []
-    now[0] += levels.CHOOSER_BUSY_RETRY_SECONDS
-    assert runtime.levels.tick(background=False) == [employee]
-    assert record(runtime, employee)["attempts"] == 0
-    assert len(calls) == 2
-    now[0] = calls[0] + levels.MAX_CHOOSER_PENDING_SECONDS
-    assert runtime.levels.tick(background=False) == [employee]
-    decision = record(runtime, employee)
-    assert (decision["state"], decision["attempts"], decision["reason"]) == (
-        "defaulted", 1, "slot_busy",
-    )
-    assert guide_record(runtime, employee)["state"] == "defaulted"
-    assert runtime.levels._busy_since == runtime.levels._busy_until == {}
-
-
-def test_a_restart_begins_slot_waits_afresh(system, monkeypatch):
-    runtime, now = system
-    (employee,) = isolated_hires(runtime, 1)
-    monkeypatch.setattr(
-        runtime.summary_service,
-        "run_isolated",
-        lambda *args, **kwargs: {"status": "unavailable", "reason": "slot_busy"},
-    )
-    assert runtime.levels.tick(background=False) == [employee]
-    assert employee in runtime.levels._busy_since
-    runtime.levels.close()
-    runtime.levels.open()
-    assert runtime.levels._busy_since == runtime.levels._busy_until == {}
-    # The wait before the restart is not counted against the fresh budget.
-    now[0] += levels.MAX_CHOOSER_PENDING_SECONDS
-    assert runtime.levels.tick(background=False) == [employee]
-    assert record(runtime, employee)["state"] == "pending"
-
-
-def test_a_hire_held_back_by_full_slots_still_falls_back_after_the_cap(system):
-    runtime, now = system
-    (employee,) = isolated_hires(runtime, 1)
-    slots = runtime.summary_service._slots
-    for _ in range(4):
-        assert slots.acquire(blocking=False)
-    try:
-        assert runtime.levels.tick(background=False) == []
-        now[0] += levels.MAX_CHOOSER_PENDING_SECONDS
-        assert runtime.levels.tick(background=False) == [employee]
-    finally:
-        for _ in range(4):
-            slots.release()
-    decision = record(runtime, employee)
-    assert (decision["state"], decision["reason"]) == ("defaulted", "slot_busy")
-    assert runtime.summary_service.provider.requests == []
 
 
 def test_a_refused_account_reservation_is_charged_and_defaults(system, monkeypatch):

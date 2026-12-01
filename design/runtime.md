@@ -36,7 +36,7 @@ Neither the hiring manager nor the new employee chooses or sees model names (`[s
 | **Model Class** | `low`, `medium`, `high` | **Codex:** `gpt-6.1-terra` / `gpt-6.2-sol` / `gpt-6.2-astra`<br>**Claude:** `sonnet` / `opus` / `fable`<br>**AGY:** `gemini-4-hydrogen` / `gemini-4-neon` / `gemini-4-neon` (`xhigh` → `gemini-4-carbon-high`) |
 | **Effort** | `low`, `medium`, `high`, `xhigh` | Passed to the provider CLI for reasoning depth. |
 
-* **Non-blocking registration:** `hire` registers the role immediately on the fallback level (`medium` class, `high` effort) with state `pending`. Admission skips roles while `pending`, and the dispatcher runs the chooser turn before admitting work. When all isolated slots are occupied (`slot_busy`), the chooser retries every 5 seconds without charging an attempt and falls back after 10 minutes (`MAX_CHOOSER_PENDING_SECONDS = 600.0`) with reason `"slot_busy"`. Account reservation refusals (`"busy"`) and turn failures count toward the 3 attempts; after 3 failed assessments (or an oversized >256 KiB prompt on the first try), the role defaults to `medium`/`high` and Operations notifies the owner.
+* **Non-blocking registration:** `hire` registers the role immediately on the fallback level (`medium` class, `high` effort) with state `pending`. Admission skips roles while `pending`, and the dispatcher runs the chooser turn before admitting work. At most four chooser assessments run concurrently; additional simultaneous hires stay `pending` uncharged until an in-flight assessment finishes. Slot or account refusals (`"busy"`) and turn failures count toward the 3 attempts; after 3 failed assessments (or an oversized >256 KiB prompt on the first try), the role defaults to `medium`/`high` and Operations notifies the owner.
 * **Owner override:** The owner can override any role's model/effort at any time via `firm route`.
 
 ### Key Design Trade-offs: Hiring & Staffing
@@ -329,7 +329,7 @@ When a role calls a tool that hits an owner-controlled gate, the tool opens a pe
 | Command | Behavior |
 | :--- | :--- |
 | `firm init <dir>` | Validate mandate and `firm.toml`, and create the stopped firm with its `founder`. |
-| `firm start [<dir>]` | Without `<dir>`: interactive setup wizard. With `<dir>`: launch or reconnect to the detached local host and open the Owner Console (`--foreground` attaches to terminal). |
+| `firm start [<dir>]` | Without `<dir>`: interactive setup wizard. With `<dir>`: launch or reconnect to the detached local host and open the Owner Console (`--foreground` attaches to terminal). Reconnecting to the host of a stopped firm records the owner's durable start request, the one the console's Resume records. Every host start, its launch start included, answers that request in the transaction that opens it, so a stop before then cancels it. |
 | `firm stop <dir> [--force]` | **Soft drain** (default): close admission, ask active roles to save a `handoff`, then shut down VMs. **`--force`**: terminate active runs immediately and shut down VMs. |
 | `firm status` / `firm analyze` | Read-only state summary or windowed JSON telemetry (`overview`, `inbox`, `readiness`, `timeline`, `usage`, `conversations`, `mac`, `resources`, `network`; omit `--section` for all sections). Works offline without booting VMs. |
 | `firm export` / `firm discard-vms` | Stream the database, host logs, and Linux `/srv/firm` drive into `<dir>/export/` (verified by SHA-256 `manifest.json`). `discard-vms` exports with role homes and deletes the VM disk images while keeping the firm inspectable via `firm analyze`. |

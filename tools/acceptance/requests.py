@@ -14,7 +14,6 @@ import json
 import time
 from http.client import HTTPConnection
 from pathlib import Path
-from types import SimpleNamespace
 
 from tools.acceptance import probe
 from tools.acceptance.egress.acceptance_common import code, fields, firm, proxy_records
@@ -172,7 +171,7 @@ def refused_with_note(answer):
 
 
 class ProbeProvider(probe.ProbeProvider):
-    failure = SimpleNamespace(kind="requests_probe", category="config")
+    failure_category = "config"
 
     def build_spec(self, request, *, layout):
         invocation = request.invocation

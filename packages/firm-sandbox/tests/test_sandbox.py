@@ -38,7 +38,7 @@ from firm_sandbox.errors import (
     STATION_BUSY,
 )
 from firm_sandbox.firm_paths import FirmDirectory, config_file
-from firm_sandbox.guest_control import RequestNotSent, read_record, save
+from firm_sandbox.guest_control import RequestNotSent, read_record
 from firm_sandbox.linux_stand_in import (
     SimulatedLinuxVM,
     SimulatedTunnel,
@@ -1689,33 +1689,6 @@ def test_mac_replace_discards_lease_records_and_markers(box, tunnels):
     assert box.mac_replace() == {"replaced": True}
 
 
-@pytest.mark.parametrize("operation", ["down", "mac_replace", "replace", "discard"])
-def test_a_mac_record_without_its_inventory_can_still_be_stopped_or_removed(box, operation):
-    """What stops or removes the Mac locks every station a Mac can have rather than read
-    how many the record names; what boots it or reads its stations still refuses."""
-    from firm_sandbox.mac_station import DIRTY_MARKER
-
-    box.up()
-    box.down()
-    station = box.mac_station(1)
-    station.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    (station.root / DIRTY_MARKER).write_text("unverified")
-    state = read_record(box.mac.record)
-    del state["stations"]
-    save(box.mac.record, state)
-    for refused in (box.mac_status, box.up):
-        with pytest.raises(RequestRefused, match="no valid 'stations'"):
-            refused()
-    getattr(box, operation)()
-    assert box.state() == {
-        "down": "stopped", "mac_replace": "stopped", "replace": "running",
-        "discard": "discarded",
-    }[operation]
-    if operation in ("mac_replace", "replace"):
-        # The stations' records went with the Mac they described.
-        assert not (station.root / DIRTY_MARKER).exists()
-
-
 def test_mac_replace_validates_the_configured_image_before_removing_the_mac(box):
     calls = []
     box.mac._image_base = lambda image: calls.append(("image", image))
@@ -2635,8 +2608,10 @@ def test_a_retained_mac_record_without_its_inventory_is_refused_by_name(box, mac
     box.mac.record.write_text(json.dumps(record))
     with pytest.raises(RequestRefused, match=f"no valid '{field}'"):
         box.mac_status()
-    # Stopping, replacing or discarding it reads neither, so the owner has a way out
-    # (test_a_mac_record_without_its_inventory_can_still_be_stopped_or_removed).
+    if field == "stations":
+        for operation in (box.replace, box.mac_replace):
+            with pytest.raises(RequestRefused, match="not written by this release"):
+                operation()
 
 
 def test_an_export_without_boot_holds_the_lifecycle_lock(box, monkeypatch):

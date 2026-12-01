@@ -332,23 +332,23 @@ test("readiness dependency phrases name the incident and respect timing and alte
 });
 
 test("every other readiness reason has a phrase; unrecognized reasons remain visible", () => {
-  const reasons = [
-    "ready", "firm_capacity", "account_capacity", "reminder_due", "owner_paused", "idle_no_wake",
-    "pending_mail_no_wake", "idle_inbox_review_available", "refusal", "attempts_exhausted", "temporary_exhausted",
-    "level_pending", "guidance_pending", "exit_pending", "retired", "firm_stopped", "firm_draining", "firm_stopping",
-    "infrastructure_not_ready", "account_config_hold", "profile_config_hold", "account_quota_hold",
-    "profile_quota_hold", "account_hold", "profile_hold", "pinned_dependency",
-  ];
-  const phrases = reasons.map((reason) => readinessPhrase(row(reason)));
-  for (const [index, phrase] of phrases.entries()) {
-    assert.ok(phrase.trim(), reasons[index]);
-    assert.notEqual(phrase, reasons[index]);
-    assert.doesNotMatch(phrase, /_/, reasons[index]);
-  }
-  assert.equal(new Set(phrases).size, reasons.length);
+  const expected = {
+    ready: "Starting soon", firm_capacity: "Queued for a slot", account_capacity: "Queued for an account slot",
+    reminder_due: "Reminder due · starting soon", owner_paused: "Paused by you", idle_no_wake: "Idle · nothing scheduled",
+    pending_mail_no_wake: "Mail waiting, already offered", idle_inbox_review_available: "Mail waiting for idle review", refusal: "Held · work refused",
+    attempts_exhausted: "Held · retry attempts exhausted", temporary_exhausted: "Held · temporary work periods exhausted",
+    level_pending: "Waiting for role routing", guidance_pending: "Waiting for role guidance", exit_pending: "Finishing current work", retired: "Retired",
+    firm_stopped: "Firm stopped", firm_draining: "Stopping after current work", firm_stopping: "Force stopping",
+    infrastructure_not_ready: "Waiting for the VM", account_config_hold: "Paused · account configuration needs repair",
+    profile_config_hold: "Paused · profile configuration needs repair", account_quota_hold: "Paused · account allowance exhausted",
+    profile_quota_hold: "Paused · model allowance exhausted",
+    account_hold: "Paused · account hold", profile_hold: "Paused · profile hold", pinned_dependency: "Paused · execution dependency held",
+  };
+  assert.equal(new Set(Object.values(expected)).size, Object.keys(expected).length);
+  for (const [reason, phrase] of Object.entries(expected)) assert.equal(readinessPhrase(row(reason)), phrase);
   assert.equal(readinessPhrase(row("unknown")), "unknown");
   // A configuration hold outranks the idle reason listed before it.
-  assert.equal(readinessPhrase(row("idle_no_wake", {reasons: ["idle_no_wake", "profile_config_hold"]})), readinessPhrase(row("profile_config_hold")));
+  assert.equal(readinessPhrase(row("idle_no_wake", {reasons: ["idle_no_wake", "profile_config_hold"]})), "Paused · profile configuration needs repair");
 });
 
 test("a row without listed reasons falls back to its primary reason, then to unknown", () => {
@@ -435,27 +435,24 @@ test("an authentication hold says whether signing in can help", () => {
 test("an authentication card asks for sign-in only when that can repair the hold", () => {
   const command = "firm login main --provider claude";
   const guidance = "The provider's own sentence.";
-  const signIn = authRecovery({kind: "auth", repair: "sign_in", guidance, login_command: command});
-  assert.match(signIn.button, /sign/i);
   for (const repair of [undefined, null, "sign_in"]) {
-    assert.deepEqual(authRecovery({kind: "auth", repair, guidance, login_command: command}), signIn);
+    const card = authRecovery({kind: "auth", repair, guidance, login_command: command});
+    assert.deepEqual([card.guidance, card.command, card.button], [guidance, command, "I've signed in again · resume work"]);
+    assert.match(card.commandNote, /^Sign in with this command, then resume work\. /);
   }
-  assert.deepEqual([signIn.guidance, signIn.command], [guidance, command]);
   for (const repair of ["organization", "account"]) {
     const card = authRecovery({kind: "auth", repair, guidance, login_command: command});
     // The command stays available for switching accounts, but the card does not ask for it.
-    assert.deepEqual([card.guidance, card.command], [guidance, command]);
-    assert.ok(card.button.trim() && card.commandNote.trim());
-    assert.notEqual(card.button, signIn.button);
-    assert.notEqual(card.commandNote, signIn.commandNote);
-    assert.doesNotMatch(card.button, /sign/i);
+    assert.deepEqual([card.guidance, card.command, card.button], [guidance, command, "Resume work"]);
+    assert.match(card.commandNote, /^This command signs in to the account\. /);
     assert.doesNotMatch(card.commandNote, /then resume work/);
   }
   // A removed account has no command, and an older row may carry no guidance.
-  const removed = authRecovery({kind: "auth"});
-  assert.equal(removed.command, null);
-  assert.ok(removed.guidance.trim());
-  assert.deepEqual([removed.commandNote, removed.button], [signIn.commandNote, signIn.button]);
+  assert.deepEqual(authRecovery({kind: "auth"}), {
+    guidance: "Sign in again, then resume work.", command: null,
+    commandNote: "Sign in with this command, then resume work. Credentials stay on your computer and never pass through this page.",
+    button: "I've signed in again · resume work",
+  });
 });
 
 test("VM and runtime labels share state wording without hiding unknown states", () => {
@@ -556,6 +553,6 @@ test("owner mail labels distinguish read receipt from a dismissed message", () =
   assert.equal(ownerMailState({owner_delivery: {disposition: "pending"}}), "New");
   assert.equal(ownerMailState({owner_delivery: {disposition: "dismissed"}}), "Done");
   assert.equal(ownerMailState({owner_delivery: {disposition: "future"}}), "future");
-  // Without an owner delivery the message is either the owner's own or between roles.
-  assert.notEqual(ownerMailState({author: {employee_id: "owner"}}), ownerMailState({author: {employee_id: "e1"}}));
+  assert.equal(ownerMailState({author: {employee_id: "owner"}}), "Sent");
+  assert.equal(ownerMailState({author: {employee_id: "e1"}}), "Between roles");
 });

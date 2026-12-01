@@ -9,8 +9,6 @@ from dataclasses import dataclass
 from firm_runtime.errors import FirmError
 from firm_runtime.provider_contract import Invocation
 from firm_runtime.runtime import Runtime
-from firm_sandbox.firm_paths import HOST_LOCK
-from firm_sandbox.locking import LockBusy, hold
 
 
 @dataclass(frozen=True)
@@ -42,28 +40,17 @@ class ControlledExecutor:
 
 
 class SimulationDispatcher:
-    """An execution host of the firm whose store ``runtime`` holds; all execution is offline.
-
-    It holds the firm's one host lock (``HOST_LOCK`` in its ``locks/``) for its whole
-    life, as ``SandboxDispatcher`` does, so a real host, an export or a removal meets it.
-    Scratch state is no firm's and has no host.
-    """
+    """Offline execution host for unit tests; all execution is in memory."""
 
     def __init__(self, runtime: Runtime, executor: ControlledExecutor):
         self.runtime = runtime
         self.executor = executor
-        self._lock = None
+        self._open = False
 
     def __enter__(self):
-        if self._lock is not None:
+        if self._open:
             raise FirmError("dispatcher is already open")
-        firm = self.runtime.store.directory
-        if firm is None:
-            raise FirmError("an execution host serves a firm's store, not scratch state")
-        try:
-            self._lock = hold(firm.locks, HOST_LOCK, timeout=0)
-        except LockBusy:
-            raise FirmError("another execution host owns this firm") from None
+        self._open = True
         try:
             # Controlled executions cannot survive their host; terminate any same-instance
             # handles before reconciling the durable reservations left by an earlier host.
@@ -75,12 +62,12 @@ class SimulationDispatcher:
                     aid, "interrupted", category="owner_stop" if intentional else "host_restart"
                 )
         except BaseException:
-            self._release()
+            self._open = False
             raise
         return self
 
     def _require_open(self):
-        if self._lock is None:
+        if not self._open:
             raise FirmError("dispatcher must own the firm before controlling execution")
 
     def tick(self) -> list[Invocation]:
@@ -134,13 +121,8 @@ class SimulationDispatcher:
                     self.runtime.finish(aid, "interrupted", category="owner_stop")
         return self.runtime.status()
 
-    def _release(self):
-        if self._lock is not None:
-            self._lock.release()
-            self._lock = None
-
     def __exit__(self, exc_type, exc, traceback):
         try:
             self.stop(force=True)
         finally:
-            self._release()
+            self._open = False

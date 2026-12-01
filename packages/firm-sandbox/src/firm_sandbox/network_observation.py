@@ -8,27 +8,14 @@ import struct
 import threading
 import time
 
-from .egress_proxy import FairTable
 from .packet_policy import ipv4
-
-# The table gives rows up in the reverse of this order: frames the filter allowed are
-# kept longest, then refused unicast, then refused broadcast and multicast chatter.
-ALLOWED, BLOCKED, CHATTER = 0, 1, 2
 
 
 class Traffic:
-    """Outbound destinations within ``capacity`` rows.
-
-    Frames carry no role, so rows are shared by tier and then max-min fairly by
-    destination address: one address scanned across every port keeps only its share once
-    others need room, and no refused frame displaces a destination the filter allowed.
-    """
-
     def __init__(self, *, capacity=256, gateway="192.168.5.2"):
         self.capacity = capacity
         self.gateway = ipaddress.IPv4Address(gateway).packed
-        self.broadcasts = {b"\xff" * 4, self.gateway[:3] + b"\xff"}
-        self.destinations = FairTable(capacity)
+        self.destinations = {}
         self.allowed_bytes = self.blocked_bytes = self.overflow_bytes = 0
         # Transport loss is distinct from policy refusals. Count frames rather
         # than bytes: recvmsg does not report the original size of a truncated one.
@@ -38,13 +25,6 @@ class Traffic:
         }
         self.started = time.time()
         self.lock = threading.Lock()
-
-    def _tier(self, destination: bytes, allowed: bool) -> int:
-        if allowed:
-            return ALLOWED
-        if destination in self.broadcasts or ipaddress.IPv4Address(destination).is_multicast:
-            return CHATTER
-        return BLOCKED
 
     def observe(self, frame, allowed):
         packet = ipv4(frame)
@@ -61,10 +41,11 @@ class Traffic:
                 self.allowed_bytes += len(frame)
             else:
                 self.blocked_bytes += len(frame)
-            record = self.destinations.get(key)
-            if record is None:
-                tier = self._tier(destination, allowed)
-                record = {
+            if key not in self.destinations:
+                if len(self.destinations) >= self.capacity:
+                    self.overflow_bytes += len(frame)
+                    return
+                self.destinations[key] = {
                     "address": key[0],
                     "port": port,
                     "protocol": key[2],
@@ -73,17 +54,7 @@ class Traffic:
                     "allowed_bytes": 0,
                     "blocked_bytes": 0,
                 }
-                added, displaced = self.destinations.add(key, record, (tier, destination), tier)
-                if displaced is not None:
-                    self.overflow_bytes += displaced["allowed_bytes"] + displaced["blocked_bytes"]
-                if not added:
-                    self.overflow_bytes += len(frame)
-                    return
-            elif allowed and not record["allowed_bytes"]:
-                # First allowed frame to a refused destination: it now ranks as allowed.
-                self.destinations.move(key, (ALLOWED, destination), ALLOWED)
-            else:
-                self.destinations.touch(key)
+            record = self.destinations[key]
             record["last_seen"] = now
             record["allowed_bytes" if allowed else "blocked_bytes"] += len(frame)
 
@@ -98,7 +69,6 @@ class Traffic:
                 "since": self.started,
                 "allowed_bytes": self.allowed_bytes,
                 "blocked_bytes": self.blocked_bytes,
-                # Bytes of destinations refused a row or given one up: counted, not shown.
                 "overflow_bytes": self.overflow_bytes,
                 "dropped_frames": {
                     direction: dict(counts) for direction, counts in self.dropped_frames.items()

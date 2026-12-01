@@ -21,7 +21,6 @@ argument (a path, a name, a size) is a ``ValueError``.
 from __future__ import annotations
 
 import base64
-import contextlib
 import secrets
 import socket
 from dataclasses import dataclass
@@ -29,7 +28,6 @@ from dataclasses import dataclass
 from .errors import (
     INVALID_PATH,
     RequestRefused,
-    SandboxError,
     SandboxUnavailable,
     failing_as_unavailable,
 )
@@ -119,8 +117,6 @@ class Credentials:
 
 def _port_free(port: int) -> bool:
     with socket.socket() as probe:
-        # As the forwards' own listeners do, so a closed forward's TIME_WAIT is no obstacle.
-        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             probe.bind(("127.0.0.1", port))
         except OSError:
@@ -194,16 +190,11 @@ class FileServer:
         with self._lock():
             self._ready_roles.clear()
             ledger = self._load()
-            # On a repeated start this firm's own forward may still hold the port; that
-            # is no reason to move. A port something else took since moves.
             port = ledger["port"]
-            if type(port) is not int or port not in PORT_RANGE or not (
-                self._ours(port) or _port_free(port)
-            ):
+            if port is None:
                 ledger["port"] = _free_port()
-                if type(port) is int and port in PORT_RANGE:
-                    # A forward still bound to the old port would refuse the new binding.
-                    self._close_forwards(port)
+            elif type(port) is not int or not 1 <= port <= 65535:
+                raise SandboxUnavailable(f"Invalid file server port in {self.record}")
             self._save(ledger)
             # Replay every current role's directories and account before the
             # grants, so a provisioning step lost to the guest converges here.
@@ -252,29 +243,6 @@ class FileServer:
                     if not record["archived"] and self._login(ledger["accounts"].get(role_id))
                 )
             return self.owner_access()
-
-    def _ours(self, port: int) -> bool:
-        """Whether this firm's own live host forward is what holds ``port``.
-
-        Only the owner forward listens on host loopback; the Mac's reverse forward
-        listens inside the Mac, so its being alive says nothing about the host port.
-        A check that cannot answer (it timed out or could not run) keeps the port, and
-        starting the forward decides.
-        """
-        forwards = tuple(self.forwards(port))
-        if not forwards:
-            return False
-        try:
-            return forwards[0].ready()
-        except RequestRefused:
-            return False
-        except SandboxUnavailable:
-            return True
-
-    def _close_forwards(self, port: int) -> None:
-        for tunnel in self.forwards(port):
-            with contextlib.suppress(SandboxError):
-                tunnel.close()
 
     def stop(self) -> None:
         with self._lock():

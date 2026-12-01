@@ -108,16 +108,13 @@ class Messaging:
         self.files = None
 
     def notify_owner(self, db: sqlite3.Connection, title: str, body: str, *, key) -> None:
-        """Nudge the owner unless `[owner] notifications` is off, once the change commits."""
-        notifier = self.notifier
-        if notifier is None:
+        """Nudge the owner unless `[owner] notifications` is off."""
+        if self.notifier is None:
             return
         firm = self.store.firm(db)
         enabled = self.store.config(db).get("owner", {}).get("notifications", True)
-        if not enabled:
-            return
-        self.store.after_commit(
-            lambda: notifier.notify_owner(f"{firm['firm_id']}: {title}", body, key=key)
+        self.notifier.notify_owner(
+            f"{firm['firm_id']}: {title}", body, key=key, enabled=enabled
         )
 
     # ----------------------------------------------------------------- sending

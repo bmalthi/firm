@@ -38,14 +38,9 @@ def record(db, employee_id: str) -> dict | None:
     return dict(row) if row else None
 
 
-def catalog() -> list[dict]:
-    """The validated, ordered catalog; each call returns its own copy to change freely."""
-    return [dict(entry) for entry in _load_catalog()]
-
-
 @cache
-def _load_catalog() -> tuple[tuple[tuple[str, str], ...], ...]:
-    """Validate every packaged entry and body once; cache it in a form no caller can edit."""
+def catalog() -> list[dict]:
+    """Validate every packaged entry and body once and return the ordered catalog."""
     directory = files("firm_runtime").joinpath("prompts", "guidance")
     try:
         entries = json.loads(directory.joinpath("catalog.json").read_text(encoding="utf-8"))
@@ -84,10 +79,7 @@ def _load_catalog() -> tuple[tuple[tuple[str, str], ...], ...]:
             continue  # Finder and editors leave dotfiles (.DS_Store) beside the bodies.
         if resource.name not in expected or not resource.is_file():
             raise FirmError(f"guidance {resource.name}: orphan body or unexpected resource")
-    return tuple(tuple(entry.items()) for entry in entries)
-
-
-catalog.cache_clear = _load_catalog.cache_clear
+    return entries
 
 
 def chooser_entries() -> list[dict]:

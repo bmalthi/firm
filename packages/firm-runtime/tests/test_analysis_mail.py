@@ -150,7 +150,7 @@ def test_a_conversation_is_titled_by_its_first_message(system):
         founder, "analyst", "Own analysis.", "main", request_id="hire-analyst"
     )["employee_id"]
     first = runtime.messaging.send(
-        founder, [analyst], [], "Opening question body", request_id="open"
+        founder, [analyst], [], " " * 220 + "Opening question body", request_id="open"
     )
     runtime.messaging.reply(
         analyst, first["message_id"], [founder], "A later reply body", request_id="reply"

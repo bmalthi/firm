@@ -38,7 +38,14 @@ def test_read_only_export_missing_storage_and_secret_allowlist(system, monkeypat
             "INSERT INTO execution_incidents "
             "VALUES('expired','account','a','quota',900,800,NULL,NULL,NULL)"
         )
-        analysis_history.record(db, 1001, "role.held", "founder", secret="must-not-export")
+        analysis_history.record(
+            db, 1001, "role.held", "founder", hold_reason="refusal", secret="must-not-export"
+        )
+        db.execute(
+            "INSERT INTO analysis_events(observed_at,kind,employee_id,payload_json) "
+            "VALUES(1002,'role.held','founder',?)",
+            (json.dumps({"hold_reason": "refusal", "stored_secret": "must-not-export"}),),
+        )
     before = dump(runtime)
 
     def forbidden(*args, **kwargs):
@@ -48,6 +55,10 @@ def test_read_only_export_missing_storage_and_secret_allowlist(system, monkeypat
     monkeypatch.setattr(runtime.accounts, "_incident", forbidden)
     monkeypatch.setattr(cli, "Runtime", forbidden)
     data = read(reader)
+    assert not data["coverage"]["recording_failure_pending"]
+    assert [
+        r["evidence"] for r in data["timeline"]["rows"] if r.get("kind") == "role.held"
+    ] == [{"hold_reason": "refusal"}, {"hold_reason": "refusal"}]
     output = json.dumps(data)
     for secret in (
         "/secret/auth",

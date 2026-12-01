@@ -283,22 +283,6 @@ class Accounts:
         ).fetchone()
         return dict(row) if row else None
 
-    def active_incident(self, db, scope, dependency):
-        """The dependency's open hold, resolving one that has already expired."""
-        return self._incident(db, scope, dependency)
-
-    def refresh_quota_threshold(self, db, account_id, account):
-        """Store a freshly crossed subscription threshold as its timed account hold."""
-        return self._refresh_quota_threshold(db, account_id, account)
-
-    def account_usage(self, db, account_id):
-        """Configured slots the account's live roles and guest LLM CLI runs now take."""
-        return self._usage(db, account_id)
-
-    def is_low_quota(self, db, account_id, account) -> bool:
-        """Whether a current reading puts the account below its fresh-work threshold."""
-        return self._low_quota(db, account_id, account)
-
     def _incident(self, db, scope, dependency, *, write=True, now=None):
         """The dependency's open hold; with ``write`` an expired one is also resolved."""
         row = db.execute(

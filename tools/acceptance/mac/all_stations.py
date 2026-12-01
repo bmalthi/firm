@@ -11,7 +11,6 @@ evidence, then releases all accounts and stops both VMs. No model account needed
 import base64
 import json
 import time
-from types import SimpleNamespace
 
 from firm_runtime.hosting import LocalServer
 from firm_runtime.mcp_http import build_http_app
@@ -33,6 +32,7 @@ from tools.acceptance.mac.acceptance_common import (
     select_station,
     shut_down,
 )
+from tools.acceptance.probe import probe_result
 
 PROGRAM = r"""
 import json, os, re, subprocess, time, urllib.error, urllib.request
@@ -174,15 +174,7 @@ class ProbeProvider:
 
     def parse_result(self, logs, exit_code):
         complete = b'"event": "complete"' in logs
-        return SimpleNamespace(
-            provider_session_id=None,
-            success=exit_code == 0 and complete,
-            error=(
-                None
-                if complete
-                else SimpleNamespace(kind="mac_all_stations_probe", category="unknown")
-            ),
-        )
+        return probe_result(complete, exit_code, name="Mac all-stations probe")
 
 
 def probe_events(box, role_ids):

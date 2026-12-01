@@ -14,90 +14,34 @@ from firm_sandbox import linux_vm_guest as guest
 from firm_sandbox.errors import INVALID_PATH
 from firm_sandbox.file_server import (
     OWNER,
+    PORT_RANGE,
     SHARE,
     SMB_CONF,
     WORK_FILE_LIMIT,
     FileServer,
-    _port_free,
+    _free_port,
 )
 from firm_sandbox.guest_control import GuestRefused
 from firm_sandbox.linux_stand_in import local_runner
 from firm_sandbox.locking import lifecycle_locked, locked
 
 
-class Forwards:
-    """Forward state shared by every ``Forward`` the fixture builds, keyed by port.
-
-    The owner forward listens on host loopback as ``ssh -L`` does; the Mac's reverse
-    forward listens inside the Mac, so it holds no host port. Like ``Tunnel.start``, a
-    forward still open on another port refuses a new binding.
-    """
-
-    def __init__(self, log):
-        self.log, self.events = log, []
-        self.names = ("files-owner",)
-        self.open: dict[int, dict[str, socket.socket | None]] = {}
-        self.timeouts: set[str] = set()
-
-    def __call__(self, port):
-        return [Forward(self, name, port) for name in self.names]
-
-    def assume_open(self, port):
-        """An owner forward recorded as up without a host listener (a privileged port)."""
-        self.open.setdefault(port, {})["files-owner"] = None
-
-    def drop(self, name, port):
-        """The forward's master died without a close."""
-        listener = self.open.get(port, {}).pop(name, None)
-        if listener is not None:
-            listener.close()
-
-    def close_all(self):
-        for port, names in self.open.items():
-            for name in list(names):
-                self.drop(name, port)
-
-
 class Forward:
-    def __init__(self, state, name, port):
-        self.state, self.name, self.port = state, name, port
+    def __init__(self, port, log, open_ports):
+        self.port, self.log, self.open_ports = port, log, open_ports
 
     def start(self):
-        self.state.log.append(("start", self.port))
-        self.state.events.append(("start", self.name, self.port))
-        for other, names in self.state.open.items():
-            if other != self.port and self.name in names:
-                raise RequestRefused(f"An existing {self.name} tunnel has a different binding")
-        if self.name in self.state.open.get(self.port, {}):
-            return
-        listener = None
-        if self.name == "files-owner":
-            listener = socket.socket()
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                listener.bind(("127.0.0.1", self.port))
-            except OSError:
-                listener.close()
-                raise SandboxUnavailable("ssh: ExitOnForwardFailure") from None
-            listener.listen()
-        self.state.open.setdefault(self.port, {})[self.name] = listener
+        self.log.append(("start", self.port))
+        self.open_ports.add(self.port)
 
     def close(self):
-        self.state.log.append(("close", self.port))
-        self.state.events.append(("close", self.name, self.port))
-        if self.name in self.state.timeouts:  # Tunnel.close checks the master first
-            raise SandboxUnavailable("ssh -O check did not finish")
-        self.state.drop(self.name, self.port)
-
-    def ready(self):
-        self.state.log.append(("ready", self.port))
-        if self.name in self.state.timeouts:
-            raise SandboxUnavailable("ssh -O check did not finish")
-        return self.name in self.state.open.get(self.port, {})
+        self.log.append(("close", self.port))
+        self.open_ports.discard(self.port)
 
     def require_ready(self):
-        if not self.ready():
-            raise SandboxUnavailable(f"{self.name} connection is unavailable; reconnect before use")
+        self.log.append(("ready", self.port))
+        if self.port not in self.open_ports:
+            raise SandboxUnavailable("files-owner connection is unavailable; reconnect before use")
 
 
 @pytest.fixture
@@ -108,6 +52,7 @@ def server(tmp_path):
     tree.mkdir()
     runner = local_runner(tree)
     log = []
+    open_ports = set()
 
     def recording(request):
         replies = runner(request)
@@ -115,11 +60,11 @@ def server(tmp_path):
             log.append((step["action"], reply["commands"]))
         return replies
 
-    forwards = Forwards(log)
-    server = FileServer(config, recording, forwards=forwards)
-    server.tree, server.log, server.forwards_state = tree, log, forwards
-    yield server
-    forwards.close_all()
+    server = FileServer(
+        config, recording, forwards=lambda port: [Forward(port, log, open_ports)]
+    )
+    server.tree, server.log, server.open_ports = tree, log, open_ports
+    return server
 
 
 @pytest.mark.parametrize(
@@ -702,7 +647,7 @@ def test_owner_browse_is_bounded_and_does_not_follow_guest_links(server, tmp_pat
             "pending_archive": None,
         }
     )
-    server.forwards_state.assume_open(445)
+    server.open_ports.add(445)
     provision(server, "r-one")
     root = server.workspace_path("r-one")
     (server.tree / root / "weekly-planner.html").write_bytes(b"<h1>Plan</h1>")
@@ -746,7 +691,7 @@ def test_owner_browse_rejects_symlinks_fifos_hardlinks_and_traversal(server, tmp
             "pending_archive": None,
         }
     )
-    server.forwards_state.assume_open(445)
+    server.open_ports.add(445)
     provision(server, "r-one")
     root = server.workspace_path("r-one")
     workspace = server.tree / root
@@ -800,7 +745,7 @@ def test_owner_browse_reports_large_files_without_returning_contents(server):
             "pending_archive": None,
         }
     )
-    server.forwards_state.assume_open(445)
+    server.open_ports.add(445)
     provision(server, "r-one")
     root = server.workspace_path("r-one")
     (server.tree / root / "large.bin").write_bytes(b"x" * (6 * 1024 * 1024 + 1))
@@ -842,75 +787,33 @@ def test_new_files_never_get_world_access_and_keep_the_acl_mask_open():
     assert "create mask = 0770" in SMB_CONF and SMB_CONF.count("create mask") == 1
 
 
-def test_the_forwarded_port_is_outside_ephemeral_ranges_and_moves_only_when_taken(server):
+def test_the_forwarded_port_is_chosen_once_outside_ephemeral_ranges(server, monkeypatch):
     server.start()
     port = server._load()["port"]
-    assert 41000 <= port < 49000
-    # A repeated start finds its own live forward on the port and keeps it.
-    assert not _port_free(port)
+    assert port in PORT_RANGE
     assert server.start()["url"].endswith(f":{port}/firm")
     assert server._load()["port"] == port
     server.stop()
     server.start()
     assert server._load()["port"] == port
-    server.stop()
-    with socket.socket() as taken:
-        taken.bind(("127.0.0.1", port))
-        taken.listen()
-        moved = server.start()
-    new = server._load()["port"]
-    assert new != port and 41000 <= new < 49000 and f":{new}/" in moved["url"]
-    server.stop()
+
+    monkeypatch.setattr("firm_sandbox.file_server._port_free", lambda candidate: candidate == 42000)
+    assert _free_port() == 42000
+    monkeypatch.undo()
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        taken = listener.getsockname()[1]
+        monkeypatch.setattr("firm_sandbox.file_server.PORT_RANGE", range(taken, taken + 1))
+        with pytest.raises(SandboxUnavailable, match="No free loopback port"):
+            _free_port()
+
     ledger = server._load()
-    ledger["port"] = 55555  # An ephemeral port an older ledger recorded.
+    ledger["port"] = "not-a-port"
     server._save(ledger)
-    server.start()
-    assert 41000 <= server._load()["port"] < 49000
-
-
-def test_a_repeated_start_with_a_mac_keeps_the_port_and_every_forward(server):
-    state = server.forwards_state
-    state.names = ("files-owner", "files-mac")
-    server.start()
-    port = server._load()["port"]
-    state.events.clear()
-    server.start()
-    assert server._load()["port"] == port
-    assert set(state.open[port]) == {"files-owner", "files-mac"}
-    assert not any(event == "close" for event, _, _ in state.events)
-
-
-def test_a_dead_owner_forward_on_a_taken_port_moves_and_closes_the_old_forwards_first(server):
-    state = server.forwards_state
-    state.names = ("files-owner", "files-mac")
-    server.start()
-    port = server._load()["port"]
-    # The owner forward died and a stranger took its host port; the Mac's reverse
-    # forward is alive, but it listens inside the Mac and holds no host port.
-    state.drop("files-owner", port)
-    state.events.clear()
-    with socket.socket() as taken:
-        taken.bind(("127.0.0.1", port))
-        taken.listen()
+    with pytest.raises(SandboxUnavailable, match="Invalid file server port"):
         server.start()
-    new = server._load()["port"]
-    assert new != port
-    assert not state.open.get(port) and set(state.open[new]) == {"files-owner", "files-mac"}
-    events = state.events
-    assert events.index(("close", "files-mac", port)) < events.index(("start", "files-mac", new))
-    assert events.index(("close", "files-owner", port)) < events.index(
-        ("start", "files-owner", new)
-    )
-
-
-def test_an_owner_forward_check_that_times_out_keeps_the_port(server):
-    state = server.forwards_state
-    server.start()
-    port = server._load()["port"]
-    state.timeouts.add("files-owner")
-    server.start()
-    assert server._load()["port"] == port and "files-owner" in state.open[port]
-    assert ("close", "files-owner", port) not in state.events
 
 
 def test_provision_takes_the_lifecycle_lock_before_the_ledger_lock(server):

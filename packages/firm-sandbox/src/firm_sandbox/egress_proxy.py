@@ -79,11 +79,8 @@ CONNECT_PARALLEL = 4
 IDLE_TIMEOUT = 300
 # How often the proxy re-checks hosts.json without a request to prompt it.
 HOSTS_CHECK = 1.0
-# Name lookups run on threads of their own, at most this many at once; the others wait
-# for one within their CONNECT_TIMEOUT. A lookup holds its thread until the resolver
-# answers, even after the request it served gave up, so roles share the threads max-min
-# fairly (EgressProxy._resolve): one role's slow names cost every other role at most a
-# wait for the next lookup to end.
+# Name lookups run on threads of their own, at most this many at once, so resolver
+# file descriptors stay bounded within PROXY_DESCRIPTORS.
 RESOLVERS = 8
 # A client connection's descriptors at their most: its own and its parallel dials.
 DESCRIPTORS_PER_CONNECTION = 1 + CONNECT_PARALLEL
@@ -539,129 +536,12 @@ def _bounded_host(host: str) -> str:
     return re.sub(r"[^\x21-\x7e]", "?", host[:253])
 
 
-def _count(counts: dict, key, change: int) -> None:
-    """Add ``change`` to ``counts[key]``, keeping no key at zero."""
-    value = counts.get(key, 0) + change
-    if value:
-        counts[key] = value
-    else:
-        del counts[key]
-
-
-class FairTable:
-    """At most ``capacity`` rows, shared max-min fairly between partitions; O(1) per call.
-
-    Any partition may fill every free slot. Once full, a new row takes the least recently
-    used row of the largest partition in the most expendable tier present (the highest
-    ``tier`` number), or its own partition's when that is the largest. A row never
-    displaces one in a more important tier; it is refused instead.
-    """
-
-    def __init__(self, capacity: int):
-        if capacity < 1:
-            raise ValueError("A table needs room for at least one row")
-        self.capacity = capacity
-        self._rows = {}  # key -> value
-        self._place = {}  # key -> partition
-        self._members = {}  # partition -> {key: None}, least recently used first
-        self._tier = {}  # partition -> tier
-        self._sizes = {}  # tier -> {size: {partition: None}}
-        self._largest = {}  # tier -> the size of its largest partition
-        self._tier_rows = {}  # tier -> rows in it
-
-    def __len__(self) -> int:
-        return len(self._rows)
-
-    def get(self, key):
-        return self._rows.get(key)
-
-    def values(self):
-        return self._rows.values()
-
-    def size(self, partition) -> int:
-        return len(self._members.get(partition, ()))
-
-    def oldest(self, partition):
-        """The partition's least recently used key."""
-        return next(iter(self._members[partition]))
-
-    def touch(self, key) -> None:
-        """Mark ``key`` as just used."""
-        members = self._members[self._place[key]]
-        del members[key]
-        members[key] = None
-
-    def add(self, key, value, partition, tier=0):
-        """Insert a new ``key``: ``(added, displaced)``, ``displaced`` the value given up
-        to make room, if any."""
-        displaced = None
-        if len(self._rows) >= self.capacity:
-            victim = self._victim(partition, tier)
-            if victim is None:
-                return False, None
-            displaced = self.remove(victim)
-        self._insert(key, value, partition, tier)
-        return True, displaced
-
-    def remove(self, key):
-        partition, value = self._place.pop(key), self._rows.pop(key)
-        members, tier = self._members[partition], self._tier[partition]
-        del members[key]
-        self._resized(partition, tier, len(members) + 1, len(members))
-        self._tier_rows[tier] -= 1
-        if not members:
-            del self._members[partition], self._tier[partition]
-        return value
-
-    def move(self, key, partition, tier=0) -> None:
-        """Put ``key`` in another partition, as just used; the table's size is unchanged."""
-        self._insert(key, self.remove(key), partition, tier)
-
-    def _insert(self, key, value, partition, tier):
-        members = self._members.setdefault(partition, {})
-        self._tier[partition] = tier
-        members[key] = None
-        self._rows[key], self._place[key] = value, partition
-        self._resized(partition, tier, len(members) - 1, len(members))
-        self._tier_rows[tier] = self._tier_rows.get(tier, 0) + 1
-
-    def _victim(self, partition, tier):
-        expendable = max(level for level, rows in self._tier_rows.items() if rows)
-        if expendable < tier:
-            return None
-        largest = self._largest[expendable]
-        if expendable == tier and self.size(partition) >= largest:
-            return self.oldest(partition)
-        return self.oldest(next(iter(self._sizes[expendable][largest])))
-
-    def _resized(self, partition, tier, old, new):
-        """Keep each tier's partitions grouped by size; sizes change by one at a time."""
-        sizes = self._sizes.setdefault(tier, {})
-        if old:
-            group = sizes[old]
-            del group[partition]
-            if not group:
-                del sizes[old]
-        if new:
-            sizes.setdefault(new, {})[partition] = None
-        largest = self._largest.get(tier, 0)
-        if new > largest or (old == largest and old not in sizes):
-            self._largest[tier] = new
-
-
 class Summary:
-    """Requests, denials and bytes by (role, host), within ``capacity`` rows.
-
-    Roles share the rows max-min fairly: one role alone may fill them all, and a role
-    with fewer rows takes the least recently seen row of the role with the most. Requests
-    without valid credentials share a small lane of their own, so they can never crowd
-    the roles out.
-    """
+    """Requests, denials and bytes by (role, host), bounded like the filter's traffic table."""
 
     def __init__(self, capacity=SUMMARY_KEYS):
         self.capacity = capacity
-        self.unknown_lane = min(32, max(1, capacity // 16))
-        self.rows = FairTable(capacity)
+        self.rows = {}
         self.overflow = 0
         self.started = time.time()
         self.lock = threading.Lock()
@@ -673,18 +553,14 @@ class Summary:
         with self.lock:
             row = self.rows.get(key)
             if row is None:
-                if role == UNKNOWN and self.rows.size(UNKNOWN) >= self.unknown_lane:
-                    self.overflow += self.rows.remove(self.rows.oldest(UNKNOWN))["requests"]
-                row = {
+                if len(self.rows) >= self.capacity:
+                    self.overflow += 1
+                    return
+                row = self.rows[key] = {
                     "role": role, "host": key[1], "listed": listed, "requests": 0,
                     "denied": 0, "unlisted": 0, "bytes_up": 0, "bytes_down": 0,
                     "last_seen": 0.0,
                 }
-                _, displaced = self.rows.add(key, row, role)
-                if displaced is not None:
-                    self.overflow += displaced["requests"]
-            else:
-                self.rows.touch(key)
             row["requests"] += 1
             row["denied"] += not allowed
             row["unlisted"] += not listed
@@ -696,7 +572,6 @@ class Summary:
         with self.lock:
             row = self.rows.get(key)
             if row is not None:
-                self.rows.touch(key)
                 row["bytes_up"] += up
                 row["bytes_down"] += down
                 row["last_seen"] = time.time()
@@ -706,7 +581,7 @@ class Summary:
             return {
                 "observed_at": time.time(),
                 "since": self.started,
-                # Requests of (role, host) rows given up to make room: counted, not shown.
+                # Requests from (role, host) pairs past the capacity, counted but not shown.
                 "overflow": self.overflow,
                 "entries": [dict(row) for row in self.rows.values()],
             }
@@ -744,9 +619,6 @@ class EgressProxy:
         self.reserve = reserve
         self.capacity = None  # Set by start(), from the limit then in force.
         self.connections = 0
-        # The lookup threads: each role's held and waiting lookups, and the condition a
-        # waiting lookup is woken on when either changes (made on the loop).
-        self._held, self._waiting, self._turns = {}, {}, None
         self.error = None
         self._loop = self._thread = None
         # Every open relay's task and its record, so a revocation can end it.
@@ -847,7 +719,6 @@ class EgressProxy:
                 return
             self.port = listener.getsockname()[1]
             self._loop = loop
-            self._held, self._waiting, self._turns = {}, {}, asyncio.Condition()
             loop.create_task(self._accept(listener))
             # Idle tunnels make no requests: a timer keeps the grants they hold current.
             loop.create_task(self._watch_hosts())
@@ -905,10 +776,8 @@ class EgressProxy:
                 client, _ = await loop.sock_accept(listener)
             except OSError as exc:
                 if exc.errno in (errno.EMFILE, errno.ENFILE):
-                    # The cap keeps the proxy inside its limit, so only the system's table,
-                    # or a limit lowered under the proxy, can be out, and nothing here
-                    # frees a descriptor. The client stays queued: take it at the next
-                    # hosts check rather than spin on it.
+                    # Pause rather than spin if the system table runs out outside the
+                    # proxy's cap.
                     LOGGER.warning("Out of descriptors outside the proxy's cap: %s", exc)
                     await asyncio.sleep(HOSTS_CHECK)
                 continue  # Otherwise the client went away before its turn came.
@@ -1007,47 +876,6 @@ class EgressProxy:
         self.summary.request(record["role"], record["host"], record["allowed"], record["listed"])
         self.log.write(record)
 
-    async def _resolve(self, role, host, port):
-        """``host``'s addresses, looked up on one of the ``RESOLVERS`` lookup threads.
-
-        Roles share the threads max-min fairly, as ``FairTable`` shares rows: a free thread
-        goes to the waiting role that holds the fewest, so one role alone may use them all,
-        and a role that asks while others hold them all has the next one to come free. A
-        thread, unlike a row, cannot be taken back: it is held until the resolver answers,
-        not until this request stops waiting, so a request that gave up still occupies one.
-        """
-        turns = self._turns
-        async with turns:
-            _count(self._waiting, role, 1)
-            try:
-                await turns.wait_for(lambda: self._may_start(role))
-            finally:
-                # Wakes the others: one gone from the waiting may leave another the fewest.
-                _count(self._waiting, role, -1)
-                turns.notify_all()
-            _count(self._held, role, 1)
-            lookup = asyncio.ensure_future(self._lookup(role, host, port))
-        # Retrieved, so a lookup no request awaits any more stays quiet.
-        lookup.add_done_callback(lambda done: done.cancelled() or done.exception())
-        return await asyncio.shield(lookup)
-
-    def _may_start(self, role) -> bool:
-        """Whether a lookup of ``role`` may take a thread: one is free, and no waiting role
-        holds fewer than ``role`` does."""
-        held = self._held.get(role, 0)
-        return sum(self._held.values()) < RESOLVERS and all(
-            self._held.get(other, 0) >= held for other in self._waiting
-        )
-
-    async def _lookup(self, role, host, port):
-        """One lookup on a thread ``role`` holds, given back when the resolver answers."""
-        try:
-            return await self.resolver(host, port)
-        finally:
-            async with self._turns:
-                _count(self._held, role, -1)
-                self._turns.notify_all()
-
     async def _deny(self, writer, record, status, reason, message, headers=()):
         self._refuse(record, reason)
         await respond(writer, status, message, headers)
@@ -1103,9 +931,7 @@ class EgressProxy:
         self._relays[task] = record
         try:
             try:
-                addresses = await asyncio.wait_for(
-                    self._resolve(role, host, port), CONNECT_TIMEOUT
-                )
+                addresses = await asyncio.wait_for(self.resolver(host, port), CONNECT_TIMEOUT)
             except (OSError, TimeoutError):
                 logged = True
                 return await self._deny(writer, record, 502, "unresolved", f"Cannot resolve {host}")

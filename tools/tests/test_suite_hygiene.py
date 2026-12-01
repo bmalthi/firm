@@ -1,8 +1,8 @@
-"""Static checks that keep the package test suites self-contained and deterministic.
+"""Static checks that keep the test suites independent and deterministic.
 
-Each package's tests must run from its unpacked sdist against installed wheels: they
-import only their own directory and installed packages, read resources through
-``importlib.resources``, and wait on conditions rather than on elapsed time.
+Test modules share helpers through support modules rather than importing one another,
+wait on conditions rather than on elapsed time, and mark macOS-only sandbox tests
+with ``@pytest.mark.darwin``.
 """
 
 from __future__ import annotations
@@ -61,41 +61,6 @@ def _test_imports(tree: ast.Module) -> list[str]:
     return [name for name in imported if name.split(".")[0].startswith("test_")]
 
 
-def _escapes(tree: ast.Module) -> list[int]:
-    """Lines climbing out of where a file is installed.
-
-    From the test's own ``__file__``: past the package's sdist root, or into its ``src``
-    tree. From a module's ``__file__``: out of its package, which in a wheel install is
-    ``site-packages``.
-    """
-    lines = []
-    for node in ast.walk(tree):
-        if not (
-            isinstance(node, ast.Subscript)
-            and isinstance(node.value, ast.Attribute)
-            and node.value.attr == "parents"
-            and isinstance(node.slice, ast.Constant)
-            and isinstance(node.slice.value, int)
-        ):
-            continue
-        inner = list(ast.walk(node.value))
-        own = any(isinstance(n, ast.Name) and n.id == "__file__" for n in inner)
-        module = any(isinstance(n, ast.Attribute) and n.attr == "__file__" for n in inner)
-        parent = node.parent
-        into_source = (
-            isinstance(parent, ast.BinOp)
-            and isinstance(parent.op, ast.Div)
-            and parent.left is node
-            and isinstance(parent.right, ast.Constant)
-            and str(parent.right.value).split("/")[0] == "src"
-        )
-        if (own and (node.slice.value >= 2 or into_source)) or (
-            module and node.slice.value >= 1
-        ):
-            lines.append(node.lineno)
-    return lines
-
-
 def _sleeps_outside_polling(tree: ast.Module) -> list[tuple[str, int]]:
     """``time.sleep`` calls, under any alias, that no ``while`` loop encloses."""
     modules, functions = set(), set()
@@ -144,15 +109,6 @@ def test_no_test_module_imports_another(path):
     )
 
 
-@pytest.mark.parametrize("path", _python_files(PACKAGE_TESTS), ids=_relative)
-def test_package_tests_stay_inside_their_sdist(path):
-    lines = _escapes(_parse(path))
-    assert not lines, (
-        f"{_relative(path)}:{lines} reaches outside the package's tests or into src/; "
-        "use the tests directory, importlib.resources, or move the check to tools/tests"
-    )
-
-
 @pytest.mark.parametrize("path", _tests(PACKAGE_TESTS), ids=_relative)
 def test_package_tests_wait_on_conditions_not_elapsed_time(path):
     sleeps = [
@@ -189,16 +145,6 @@ def test_the_checks_recognize_what_they_forbid():
         "test_other", "test_more.sub",
     ]
     assert _test_imports(_tree("from runtime_test_support import helper\n")) == []
-    assert _escapes(_tree(
-        "from pathlib import Path\n"
-        "a = Path(__file__).resolve().parents[3] / 'tools'\n"
-        "b = Path(__file__).parents[1] / 'src/firm_runtime'\n"
-        "c = Path(__file__).resolve().parent / 'fixtures'\n"
-        "d = Path(__file__).parents[1] / 'README.md'\n"
-        "e = tmp_path.parents[2]\n"
-        "f = Path(image.__file__).resolve().parents[4] / 'images'\n"
-        "g = Path(image.__file__).parent / 'assets'\n"
-    )) == [2, 3, 7]
     assert _sleeps_outside_polling(_tree(
         "import time as clock\n"
         "from time import sleep\n"

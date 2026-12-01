@@ -76,11 +76,15 @@ probe() {
 # A revoke must close the revoked host's open tunnels within this many seconds, and leave
 # every other tunnel open at least as long.
 REVOKE_SECONDS = 5
+# The baseline tunnel the revoke must leave open. Not `ALLOWED_HOST`: every request to the
+# API counts against the unauthenticated hourly quota its `/zen` probes need.
+KEPT_HOST = "github.com"
 TUNNEL_DONE = "tunnel-done"
 # Held TLS tunnels through the role's proxy, one per host argument. It prints JSON events
-# (`held`, `closed`, `usable`, `done`) and never the proxy URL or its credential. It reads
-# each tunnel until the proxy or the server closes it, or until the check publishes the
-# `tunnel-done` credential; then it sends one request on each tunnel still open.
+# (`held`, `closed`, `usable`, `unusable`, `done`) and never the proxy URL or its
+# credential. It reads each tunnel until the proxy or the server closes it, or until the
+# check publishes the `tunnel-done` credential; then it sends one GET on each tunnel still
+# open, and a tunnel is `usable` only when an HTTP status line answers that GET.
 TUNNEL_PROGRAM = r"""import base64, json, os, socket, ssl, sys, time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -112,10 +116,57 @@ def tunnel(host):
     return held
 
 
+def close(host):
+    say("closed", host=host)
+    tunnels.pop(host).close()
+
+
 tunnels = {host: tunnel(host) for host in sys.argv[1:]}
 say("held", hosts=list(tunnels))
 deadline = time.monotonic() + 180
+# Each tunnel carries a HEAD every 2 s, so only the proxy ends one here: GitHub closes a
+# TLS connection idle for about 5 s, and answers a request without a User-Agent with 403
+# and a close.
+def request(host, method):
+    return (f"{method} / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: firm-network-check\r\n"
+            + ("Connection: close\r\n" if method == "GET" else "") + "\r\n").encode()
+
+
+# The HEAD replies each tunnel still owes, and its bytes not yet read as one. A HEAD reply
+# has no body, so each ends at its first blank line; what follows the last is the GET's.
+owed = dict.fromkeys(tunnels, 0)
+unread = dict.fromkeys(tunnels, b"")
+
+
+def receive(host, data):
+    unread[host] += data
+    while owed[host] and b"\r\n\r\n" in unread[host]:
+        unread[host] = unread[host].split(b"\r\n\r\n", 1)[1]
+        owed[host] -= 1
+
+
+def answer(host, held):
+    # The status line answering a GET sent after every HEAD on this tunnel.
+    held.settimeout(15)
+    held.sendall(request(host, "GET"))
+    while owed[host] or b"\r\n" not in unread[host]:
+        data = held.recv(4096)
+        if not data:
+            raise ConnectionError(f"{host} closed the tunnel before answering the GET")
+        receive(host, data)
+    return unread[host].split(b"\r\n", 1)[0].decode(errors="replace")
+
+
+next_request = 0.0
 while tunnels and not done.exists() and time.monotonic() < deadline:
+    if time.monotonic() >= next_request:
+        for host, held in list(tunnels.items()):
+            try:
+                held.sendall(request(host, "HEAD"))
+                owed[host] += 1
+            except OSError:
+                close(host)
+        next_request = time.monotonic() + 2
     for host, held in list(tunnels.items()):
         try:
             data = held.recv(4096)
@@ -123,17 +174,18 @@ while tunnels and not done.exists() and time.monotonic() < deadline:
             continue
         except OSError:
             data = b""
-        if not data:
-            say("closed", host=host)
-            tunnels.pop(host).close()
+        if data:
+            receive(host, data)
+        else:
+            close(host)
 for host, held in tunnels.items():
     try:
-        held.settimeout(15)
-        held.sendall(f"GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
-        line = held.recv(4096).split(b"\r\n", 1)[0].decode(errors="replace")
-        say("usable", host=host, status_line=line[:100])
+        line = answer(host, held)
     except OSError as error:
         say("unusable", host=host, error=type(error).__name__)
+        continue
+    say("usable" if line.startswith("HTTP/") else "unusable", host=host,
+        status_line=line[:100])
 say("done")
 """
 
@@ -550,12 +602,12 @@ class NetworkCheck:
         The role's program reports each tunnel's close; the check notes when it first sees
         each report, polling the run's log, so the seconds are on the host's clock.
         """
-        from firm_sandbox import RunSpec
+        from firm_sandbox import RequestRefused, RunSpec
 
         box = self.box
         self.network("allow", UNLISTED)
         run = box.start(RunSpec(
-            ROLE, (box.layout(ROLE).python, "-I", "-c", TUNNEL_PROGRAM, UNLISTED, ALLOWED_HOST),
+            ROLE, (box.layout(ROLE).python, "-I", "-c", TUNNEL_PROGRAM, UNLISTED, KEPT_HOST),
             organization=self.organization,
         ))
         self.runs += 1
@@ -577,17 +629,22 @@ class NetworkCheck:
                 if not box.status(run).get("running") or time.monotonic() > deadline:
                     raise RuntimeError(f"The tunnels were never held; inspect {log.name}")
                 time.sleep(0.2)
-            open_at_revoke = {UNLISTED, ALLOWED_HOST} - set(closed_seen)
+            open_at_revoke = {UNLISTED, KEPT_HOST} - set(closed_seen)
             revoke_started = time.time()
             self.network("revoke", UNLISTED)
             revoke_done = time.time()
             while time.time() < revoke_done + REVOKE_SECONDS:
                 read()
                 time.sleep(0.2)
-            box.linux._rpc(
-                "write-credential", role_id=ROLE, name=TUNNEL_DONE,
-                data=base64.b64encode(b"done").decode(),
-            )
+            try:
+                box.linux._rpc(
+                    "write-credential", role_id=ROLE, name=TUNNEL_DONE,
+                    data=base64.b64encode(b"done").decode(),
+                )
+            except RequestRefused:
+                if box.status(run).get("running"):
+                    raise
+                # The program ended on its own, every tunnel closed: the verdicts judge it.
             state = box.wait(run, timeout=60)
             events = read()
             if state.get("unresolved") or not any(row["event"] == "done" for row in events):
@@ -596,11 +653,11 @@ class NetworkCheck:
             if box.status(run).get("running"):
                 box.stop(run)
         return tunnel_verdicts(events, closed_seen, open_at_revoke, revoke_started,
-                               revoke_done, UNLISTED, ALLOWED_HOST)
+                               revoke_done, UNLISTED, KEPT_HOST)
 
     def mac_station(self):
         """A leased station reaches an allowed host through the proxy and nothing else."""
-        from mac.acceptance_common import Probe
+        from tools.acceptance.mac.acceptance_common import Probe
 
         box = self.box
         directory = self.args.evidence / "mac-station"
@@ -745,7 +802,7 @@ def main():
                      "because the check changes the network with `firm network`")
     check = NetworkCheck(args, Config.load(firm))
     if check.box.mac is not None:
-        from mac.acceptance_common import select_station
+        from tools.acceptance.mac.acceptance_common import select_station
 
         args.station = select_station(check.box, args.station)
     with Verdict(args.evidence, CHECKS, root=str(args.root)) as report:
