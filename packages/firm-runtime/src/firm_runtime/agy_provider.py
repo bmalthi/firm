@@ -391,7 +391,7 @@ class AgyProvider:
             role_id=role_id,
             stateless=mode == "tool_free",
             run_id=run_id,
-            argv=(layout.python, layout.credential("agy-launcher")),
+            argv=(layout.python, layout.credential("provider-launcher")),
             env={
                 "FIRM_AGY_ARGV": json.dumps(command),
                 "FIRM_AGY_MODE": mode,
@@ -400,6 +400,7 @@ class AgyProvider:
                 "FIRM_AGY_MCP_TOOLS": json.dumps(list(mcp_tools)),
                 "FIRM_AGY_MCP_TIMEOUT": str(mcp_timeout),
                 "FIRM_RUNTIME_SESSION_ID": session_id,
+                "FIRM_SESSIONS_DIR": layout.sessions,
                 "FIRM_STATE_DIR": layout.state,
                 "FIRM_PRIVATE_HOME": layout.private,
                 ("FIRM_ACTIVATION_START_URL" if role else "FIRM_SUMMARY_START_URL"): start_url,
@@ -410,8 +411,8 @@ class AgyProvider:
             },
             secrets={
                 token_name: token.encode(),
-                "agy-auth": self._access_snapshot(),
-                "agy-launcher": Path(agy_launch.__file__).read_bytes(),
+                "provider-auth": self._access_snapshot(),
+                "provider-launcher": Path(agy_launch.__file__).read_bytes(),
                 "credential-mirror": Path(credential_mirror.__file__).read_bytes(),
                 **support_files(),
                 "role-instructions" if role else "summary-instructions": instructions.encode(),

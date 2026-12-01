@@ -17,7 +17,6 @@ import urllib.error
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import UUID
 
 if __package__:  # The host imports this module; the sandbox runs it beside its staged helper.
     from . import guest_support
@@ -44,7 +43,7 @@ def _absolute(name):
 
 
 def _directory(path):
-    guest_support.safe_directory(path)
+    return guest_support.safe_directory(path)
 
 
 def _write(path, content):
@@ -102,13 +101,10 @@ def _resume_arguments(native_id, home):
 
 
 def _home():
-    session = os.environ["FIRM_RUNTIME_SESSION_ID"]
-    if str(UUID(session)) != session:
-        raise ValueError("runtime session must be a canonical UUID")
-    root = _absolute("FIRM_PRIVATE_HOME") / ".firm"
-    for directory in (root, root / "agy-sessions", root / "agy-sessions" / session):
-        _directory(directory)
-    return root / "agy-sessions" / session
+    session = guest_support.runtime_session_uuid(os.environ["FIRM_RUNTIME_SESSION_ID"])
+    root = _directory(_absolute("FIRM_SESSIONS_DIR"))
+    sessions = _directory(root / "sessions")
+    return _directory(sessions / session)
 
 
 def _link_ephemeral(path, source):
@@ -135,7 +131,7 @@ def _prepare_home(mode):
     _cleanup(home)  # Remove stale credential links before any settings work.
     credentials = _absolute("FIRM_CREDENTIALS_DIR")
     auth = home / ".gemini/antigravity-cli/antigravity-oauth-token"
-    _link_ephemeral(auth, credentials / "agy-auth")
+    _link_ephemeral(auth, credentials / "provider-auth")
     _write(home / ".gemini/antigravity-cli/settings.json", json.dumps(_settings(mode)))
     _write(
         home / ".gemini/config/config.json", json.dumps({"userSettings": {"useAiCredits": False}})
@@ -143,8 +139,8 @@ def _prepare_home(mode):
     mcp = _mcp_settings(mode)
     mcp_path = home / ".gemini/config/mcp_config.json"
     if mcp is not None:
-        _write(credentials / "agy-mcp", json.dumps(mcp))
-        _link_ephemeral(mcp_path, credentials / "agy-mcp")
+        _write(credentials / "provider-mcp", json.dumps(mcp))
+        _link_ephemeral(mcp_path, credentials / "provider-mcp")
     else:
         mcp_path.unlink(missing_ok=True)
     instructions_name = "role-instructions" if mode == "role" else "summary-instructions"
@@ -175,7 +171,12 @@ def _begin_activation(url, token):
 def _environment(home, mode="role"):
     # Preserve guest networking, identity and (for roles) git, Docker and the session
     # bus; never role admission secrets, API keys or provider endpoint overrides.
-    return guest_support.agy_environment(home, os.environ, mode)
+    private_home = (
+        _absolute("FIRM_PRIVATE_HOME")
+        if mode == "role" and "FIRM_PRIVATE_HOME" in os.environ
+        else None
+    )
+    return guest_support.agy_environment(home, os.environ, mode, private_home=private_home)
 
 
 def _relay(stream, expected, failed):
@@ -292,17 +293,12 @@ def main():
         if not _begin_activation(url, token):
             return 70
         if role and (llm_url := os.environ.pop("FIRM_LLM_URL", None)):
-            runpy.run_path(str(_absolute("FIRM_CREDENTIALS_DIR") / "llm-cli"))["install_shims"](
-                _absolute("FIRM_STATE_DIR"),
-                _absolute("FIRM_CREDENTIALS_DIR"),
-                _absolute("FIRM_PRIVATE_HOME"),
-                llm_url,
-            )
+            guest_support.install_llm_shims(llm_url)
         with ExitStack() as stack:
             module = runpy.run_path(str(_absolute("FIRM_CREDENTIALS_DIR") / "credential-mirror"))
             try:
                 stack.enter_context(
-                    module["CredentialMirror"](_absolute("FIRM_CREDENTIALS_DIR") / "agy-auth")
+                    module["CredentialMirror"](_absolute("FIRM_CREDENTIALS_DIR") / "provider-auth")
                 )
             except module["MirrorUnavailable"]:
                 return 72

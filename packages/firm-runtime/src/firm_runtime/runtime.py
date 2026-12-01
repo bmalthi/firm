@@ -946,18 +946,31 @@ class Runtime:
                     "UPDATE roles SET hold_reason=?,retry_at=NULL WHERE employee_id=?",
                     (reason, role["employee_id"]),
                 )
-                self.messaging.notice(
-                    db,
-                    [role["manager_id"]],
-                    render(
+                if role["manager_id"] == OWNER:
+                    notice = render(
+                        "notices",
+                        "held_owner",
+                        address=role["address"],
+                        reason=reason,
+                        episode=role["recovery_episode"],
+                        detail=(
+                            render("notices", "held_mcp_connection")
+                            if failure_code == "mcp_connection_unavailable"
+                            else ""
+                        ),
+                    )
+                else:
+                    notice = render(
                         "notices",
                         "held",
                         address=role["address"],
                         reason=reason,
                         episode=role["recovery_episode"],
-                        detail=(render("notices", "held_mcp_connection")
-                                if failure_code == "mcp_connection_unavailable" else ""),
-                    ),
+                    )
+                self.messaging.notice(
+                    db,
+                    [role["manager_id"]],
+                    notice,
                     subject=render("notices", "held_subject"),
                     priority=CONTROL_PRIORITY,
                 )

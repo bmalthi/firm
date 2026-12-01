@@ -35,7 +35,7 @@ def launch_spec(**kwargs):
         "FIRM_AGY_MODE": "tool_free", "FIRM_AGY_ARGV": json.dumps([
             "/usr/local/bin/agy", "--print=", "--model", "gemini-4-hydrogen-high",
         ]),
-    }, secrets={"agy-auth": json.dumps(access_document()).encode()}, **kwargs)
+    }, secrets={"provider-auth": json.dumps(access_document()).encode()}, **kwargs)
 
 
 def native_stream(*, model="gemini-4-hydrogen-high", native_id="synthetic-native-id",
@@ -138,7 +138,7 @@ def test_launch_receipt_checks_actual_model_and_projection(tmp_path):
     assert evidence["route"] == "native-subscription"
     assert evidence["quota"] == evidence["context"] == "unavailable"
     assert "synthetic-access" not in (tmp_path / "run-one.launch.json").read_text()
-    spec.secrets["agy-auth"] = b'{"refresh_token":"synthetic-private-field"}'
+    spec.secrets["provider-auth"] = b'{"refresh_token":"synthetic-private-field"}'
     with pytest.raises(ValueError, match="access projection"):
         box.start(spec)
     assert len(calls) == 1

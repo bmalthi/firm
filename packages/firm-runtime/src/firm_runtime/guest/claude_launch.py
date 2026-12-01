@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import runpy
 import shutil
@@ -22,17 +23,17 @@ _uuid = guest_support.runtime_session_uuid
 
 
 # The sandbox entrypoint supplies FIRM_CREDENTIALS_DIR; the runtime supplies the
-# state and private-home paths from the sandbox layout. Nothing here is fixed.
+# state and sessions paths from the sandbox layout. Nothing here is fixed.
 def _claude_home() -> Path:
-    return _absolute("FIRM_STATE_DIR") / "claude"
+    return _absolute("FIRM_STATE_DIR") / "harness"
 
 
 def _auth_source() -> Path:
-    return _absolute("FIRM_CREDENTIALS_DIR") / "claude-auth"
+    return _absolute("FIRM_CREDENTIALS_DIR") / "provider-auth"
 
 
 def _session_root() -> Path:
-    return _absolute("FIRM_PRIVATE_HOME") / ".firm" / "claude-sessions"
+    return _absolute("FIRM_SESSIONS_DIR") / "sessions"
 
 
 def _prepare_home(runtime_session_id: str) -> None:
@@ -64,47 +65,76 @@ def _prepare_auth(kind: str) -> None:
     raise ValueError("invalid Claude authentication kind")
 
 
+def _prepare_mcp(token: str) -> Path:
+    url = os.environ["FIRM_CLAUDE_MCP_URL"]
+    if not url:
+        raise ValueError("missing Claude MCP URL")
+    timeout = float(os.environ["FIRM_CLAUDE_MCP_TIMEOUT"])
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("invalid Claude MCP timeout")
+    config = {
+        "mcpServers": {
+            "firm": {
+                "type": "http",
+                "url": url,
+                "headers": {"Authorization": "Bearer " + token},
+                # Per-server milliseconds also raise Claude's HTTP idle timeout.
+                "timeout": math.ceil(timeout * 1000),
+            }
+        }
+    }
+    path = _absolute("FIRM_CREDENTIALS_DIR") / "provider-mcp"
+    guest_support.write_atomic(path, json.dumps(config).encode())
+    return path
+
+
 def _begin_activation(url: str, token: str) -> bool:
     """Enter the one-use role or summary gate; a summary gate grants no role/MCP authority."""
     return guest_support.begin_gate(url, token)
+
+
+def _child_env(auth_kind: str, claude_home: Path, *, summary: bool) -> dict[str, str]:
+    keep = frozenset() if summary else frozenset({"FIRM_CREDENTIALS_DIR", "FIRM_GITHUB_URL"})
+    env = guest_support.scrub_launcher_env(os.environ, keep=keep)
+    # The selected account token is the only provider credential source.
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"):
+        env.pop(name, None)
+    if auth_kind == "credentials-json":
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    env["CLAUDE_CONFIG_DIR"] = str(claude_home)
+    # The role runs as an ordinary account inside the firm's Linux VM, whose
+    # policy denies the nested namespaces Claude's optional PID sandbox needs.
+    env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "0"
+    return env
 
 
 def main() -> int:
     try:
         command = guest_support.launch_command("FIRM_CLAUDE_ARGV", "invalid Claude command")
         _prepare_home(os.environ["FIRM_RUNTIME_SESSION_ID"])
-        _prepare_auth(os.environ["FIRM_CLAUDE_AUTH_KIND"])
+        auth_kind = os.environ["FIRM_CLAUDE_AUTH_KIND"]
+        _prepare_auth(auth_kind)
         if os.environ.get("FIRM_SUMMARY_RUN") == "1":
             token = os.environ.get("FIRM_SUMMARY_TOKEN", "")
             if not _begin_activation(os.environ.get("FIRM_SUMMARY_START_URL", ""), token):
                 return 70
-            for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"):
-                os.environ.pop(name, None)
             claude_home = _claude_home()
-            os.environ["CLAUDE_CONFIG_DIR"] = str(claude_home)
-            # The guest denies the nested namespaces Claude's optional subprocess
-            # environment sandbox requires, for workers as well as roles.
-            os.environ["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "0"
+            child_env = _child_env(auth_kind, claude_home, summary=True)
             mirror = runpy.run_path(str(_auth_source().parent / "credential-mirror"))
-            return mirror["run_claude"](command, claude_home / ".credentials.json")
+            return mirror["run_claude"](command, claude_home / ".credentials.json", env=child_env)
         token = os.environ["FIRM_ACTIVATION_TOKEN"]
         if not token:
             raise ValueError("missing activation token")
         if not _begin_activation(os.environ["FIRM_ACTIVATION_START_URL"], token):
             return 70
+        _prepare_mcp(token)
         if llm_url := os.environ.pop("FIRM_LLM_URL", None):
             guest_support.install_llm_shims(llm_url)
 
-        # The selected account token is the only provider credential source.
-        for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"):
-            os.environ.pop(name, None)
         claude_home = _claude_home()
-        os.environ["CLAUDE_CONFIG_DIR"] = str(claude_home)
-        # The role runs as an ordinary account inside the firm's Linux VM, whose
-        # policy denies the nested namespaces Claude's optional PID sandbox needs.
-        os.environ["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "0"
+        child_env = _child_env(auth_kind, claude_home, summary=False)
         mirror = runpy.run_path(str(_auth_source().parent / "credential-mirror"))
-        return mirror["run_claude"](command, claude_home / ".credentials.json")
+        return mirror["run_claude"](command, claude_home / ".credentials.json", env=child_env)
     except (KeyError, OSError, ValueError, json.JSONDecodeError):
         guest_support.emit_launch_failed("launcher_setup")
         return 71

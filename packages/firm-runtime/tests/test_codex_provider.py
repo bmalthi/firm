@@ -65,11 +65,12 @@ def test_builds_fresh_sandbox_spec_without_exposing_credentials(tmp_path, config
 
     assert spec.role_id == "r-example"
     assert spec.run_id == "run-example"
-    assert spec.argv == (Layout().python, Layout().credential("codex-launcher"))
+    assert spec.argv == (Layout().python, Layout().credential("provider-launcher"))
     assert spec.secret_env == {"FIRM_ACTIVATION_TOKEN": "activation-token"}
     assert spec.secrets["activation-token"] == b"activation-secret"
-    assert b"host-secret" in spec.secrets["codex-auth"]
+    assert b"host-secret" in spec.secrets["provider-auth"]
     assert spec.env["FIRM_ACTIVATION_START_URL"] == ("http://firm.local:8421/activation/start")
+    assert spec.env["FIRM_SESSIONS_DIR"] == Layout().sessions
     command = json.loads(spec.env["FIRM_CODEX_ARGV"])
     assert command[:3] == [f"{Layout().tools}/codex", "--model", resolved]
     assert "features.image_generation=true" in command
@@ -106,6 +107,7 @@ def test_builds_fresh_sandbox_spec_without_exposing_credentials(tmp_path, config
 ISOLATION_FLAGS = (
     "features.memories=false",
     "features.plugins=false",
+    "features.apps=false",
     "features.skill_search=false",
     "features.skip_host_skill_discovery=true",
     "features.hooks=false",
@@ -514,22 +516,22 @@ def test_launcher_keeps_only_session_tree_in_persistent_home(tmp_path, monkeypat
     run_root = tmp_path / "run" / "firm"
     credentials = run_root / "credentials"
     credentials.mkdir(parents=True)
-    auth_source = credentials / "codex-auth"
+    auth_source = credentials / "provider-auth"
     auth_source.write_bytes(b'{"tokens":{"access_token":"secret"}}')
-    role_home = tmp_path / "home" / "agent"
-    role_home.mkdir(parents=True)
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
     monkeypatch.setenv("FIRM_STATE_DIR", str(run_root))
     monkeypatch.setenv("FIRM_CREDENTIALS_DIR", str(credentials))
-    monkeypatch.setenv("FIRM_PRIVATE_HOME", str(role_home))
+    monkeypatch.setenv("FIRM_SESSIONS_DIR", str(sessions_dir))
 
     codex_launch._prepare_home(runtime_session_id)
 
-    codex_home = run_root / "codex"
+    codex_home = run_root / "harness"
     assert (codex_home / "auth.json").read_bytes() == auth_source.read_bytes()
     assert not (codex_home / "auth.json").is_symlink()
     assert (codex_home / "sessions").is_symlink()
     assert (codex_home / "generated_images").is_symlink()
-    persistent = role_home / ".firm" / "codex-sessions" / runtime_session_id
+    persistent = sessions_dir / "sessions" / runtime_session_id
     assert (codex_home / "sessions").resolve() == (persistent / "sessions").resolve()
     assert (codex_home / "generated_images").resolve() == (
         persistent / "generated_images"
@@ -538,7 +540,6 @@ def test_launcher_keeps_only_session_tree_in_persistent_home(tmp_path, monkeypat
         persistent / "generated_images",
         persistent / "sessions",
     ]
-    assert not (role_home / "auth.json").exists()
 
 
 def test_launcher_posts_empty_authenticated_gate_request(monkeypatch):
@@ -1013,6 +1014,10 @@ def test_launcher_child_environment_uses_selected_credentials_for_both_paths(
     monkeypatch.setenv("FIRM_SUMMARY_START_URL", "http://firm/summary/start")
     monkeypatch.setenv("CODEX_HOME", "ambient-home")
     monkeypatch.setenv("FIRM_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("FIRM_SESSIONS_DIR", str(tmp_path / "sessions"))
+    monkeypatch.setenv("FIRM_PRIVATE_HOME", "/home/agent")
+    monkeypatch.setenv("FIRM_RUN_ID", "run-1")
+    monkeypatch.setenv("FIRM_GITHUB_URL", "http://firm/github")
     credentials = stage_stub_credential_mirror(tmp_path / "credentials")
     monkeypatch.setenv("FIRM_CREDENTIALS_DIR", str(credentials))
     monkeypatch.setenv("FIRM_CREDENTIALS_URL", "http://firm/credentials")
@@ -1028,10 +1033,29 @@ def test_launcher_child_environment_uses_selected_credentials_for_both_paths(
     monkeypatch.setattr(codex_launch.subprocess, "Popen", popen)
     assert codex_launch.main() == 0
     assert not set(conflicts) & seen.keys()
-    assert seen["CODEX_HOME"] == str(tmp_path / "codex")
+    assert seen["CODEX_HOME"] == str(tmp_path / "harness")
     assert seen["PATH"] == os.environ["PATH"]
-    token_key = "FIRM_SUMMARY_TOKEN" if summary else "FIRM_ACTIVATION_TOKEN"
-    assert seen[token_key] == os.environ[token_key]
+    for secret_var in (
+        "FIRM_CODEX_ARGV",
+        "FIRM_CREDENTIALS_URL",
+        "FIRM_RUNTIME_SESSION_ID",
+        "FIRM_STATE_DIR",
+        "FIRM_SESSIONS_DIR",
+        "FIRM_PRIVATE_HOME",
+        "FIRM_RUN_ID",
+        "FIRM_SUMMARY_TOKEN",
+        "FIRM_SUMMARY_START_URL",
+        "FIRM_ACTIVATION_START_URL",
+    ):
+        assert secret_var not in seen
+    if summary:
+        assert "FIRM_ACTIVATION_TOKEN" not in seen
+        assert "FIRM_CREDENTIALS_DIR" not in seen
+        assert "FIRM_GITHUB_URL" not in seen
+    else:
+        assert seen["FIRM_ACTIVATION_TOKEN"] == "role-token"
+        assert seen["FIRM_CREDENTIALS_DIR"] == str(credentials)
+        assert seen["FIRM_GITHUB_URL"] == "http://firm/github"
 
 
 @pytest.mark.parametrize(

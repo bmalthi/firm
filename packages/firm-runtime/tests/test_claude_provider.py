@@ -51,13 +51,16 @@ def test_builds_fresh_spec_with_explicit_settings_and_secret_token(tmp_path):
 
     assert spec.role_id == "r-example"
     assert spec.run_id == "run-example"
-    assert spec.argv == (Layout().python, Layout().credential("claude-launcher"))
+    assert spec.argv == (Layout().python, Layout().credential("provider-launcher"))
     assert spec.secret_env == {
         "FIRM_ACTIVATION_TOKEN": "activation-token",
-        "CLAUDE_CODE_OAUTH_TOKEN": "claude-auth",
+        "CLAUDE_CODE_OAUTH_TOKEN": "provider-auth",
     }
-    assert spec.secrets["claude-auth"] == b"oauth-test-secret"
+    assert spec.secrets["provider-auth"] == b"oauth-test-secret"
     assert spec.env["FIRM_ACTIVATION_START_URL"] == ("http://firm.local:8421/activation/start")
+    assert spec.env["FIRM_SESSIONS_DIR"] == Layout().sessions
+    assert spec.env["FIRM_CLAUDE_MCP_URL"] == "http://firm.local:8421/mcp"
+    assert spec.env["FIRM_CLAUDE_MCP_TIMEOUT"] == "120"
     assert spec.env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
     assert spec.env["CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS"] == "0"
     assert spec.env["CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS"] == "1"
@@ -77,17 +80,7 @@ def test_builds_fresh_spec_with_explicit_settings_and_secret_token(tmp_path):
         "claudeMdExcludes": ["**"],
     }
     assert "--strict-mcp-config" in command
-    mcp = json.loads(command[command.index("--mcp-config") + 1])
-    assert mcp == {
-        "mcpServers": {
-            "firm": {
-                "headers": {"Authorization": "Bearer ${FIRM_ACTIVATION_TOKEN}"},
-                "type": "http",
-                "url": "http://firm.local:8421/mcp",
-                "timeout": 120000,
-            }
-        }
-    }
+    assert command[command.index("--mcp-config") + 1] == Layout().credential("provider-mcp")
     rendered = "\n".join(command)
     assert "oauth-test-secret" not in rendered
     assert "activation-secret" not in rendered
@@ -120,7 +113,7 @@ def test_builds_summary_spec_with_empty_tool_set_and_no_activation(tmp_path):
     spec = adapter.build_summary_spec(request, layout=Layout())
     command = json.loads(spec.env["FIRM_CLAUDE_ARGV"])
     assert spec.secret_env == {
-        "CLAUDE_CODE_OAUTH_TOKEN": "claude-auth",
+        "CLAUDE_CODE_OAUTH_TOKEN": "provider-auth",
         "FIRM_SUMMARY_TOKEN": "summary-token",
     }
     assert "FIRM_ACTIVATION_TOKEN" not in spec.env
@@ -211,10 +204,45 @@ def test_launcher_selects_isolation_after_authenticated_gate(tmp_path, monkeypat
         assert calls == [("http://firm/start", "gate-secret")]
         # Neither run may require bubblewrap, which the Linux VM does not provide.
         assert environment["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "0"
-        assert environment["CLAUDE_CONFIG_DIR"] == "/run/firm/claude"
+        assert environment["CLAUDE_CONFIG_DIR"] == "/run/firm/harness"
         assert "ANTHROPIC_API_KEY" not in environment
         assert "ANTHROPIC_AUTH_TOKEN" not in environment
         assert "ANTHROPIC_BASE_URL" not in environment
+        for secret_var in (
+            "FIRM_CLAUDE_ARGV",
+            "FIRM_CLAUDE_AUTH_KIND",
+            "FIRM_CLAUDE_MCP_URL",
+            "FIRM_CLAUDE_MCP_TIMEOUT",
+            "FIRM_ACTIVATION_TOKEN",
+            "FIRM_ACTIVATION_START_URL",
+            "FIRM_SUMMARY_TOKEN",
+            "FIRM_SUMMARY_START_URL",
+            "FIRM_CREDENTIALS_URL",
+            "FIRM_RUNTIME_SESSION_ID",
+            "FIRM_SESSIONS_DIR",
+            "FIRM_STATE_DIR",
+            "FIRM_PRIVATE_HOME",
+            "FIRM_RUN_ID",
+        ):
+            assert secret_var not in environment
+        if summary:
+            assert "FIRM_CREDENTIALS_DIR" not in environment
+            assert "FIRM_GITHUB_URL" not in environment
+        else:
+            assert environment["FIRM_CREDENTIALS_DIR"] == str(credentials)
+            assert environment["FIRM_GITHUB_URL"] == "http://firm/github"
+            mcp = json.loads((credentials / "provider-mcp").read_text())
+            assert mcp == {
+                "mcpServers": {
+                    "firm": {
+                        "type": "http",
+                        "url": "http://firm.local:8421/mcp",
+                        "headers": {"Authorization": "Bearer gate-secret"},
+                        "timeout": 120000,
+                    }
+                }
+            }
+            assert (credentials / "provider-mcp").stat().st_mode & 0o077 == 0
         raise ExecReached
 
     monkeypatch.setattr(claude_launch.os, "execvpe", execute)
@@ -225,6 +253,11 @@ def test_launcher_selects_isolation_after_authenticated_gate(tmp_path, monkeypat
     monkeypatch.setenv("FIRM_CREDENTIALS_DIR", str(credentials))
     monkeypatch.setenv("FIRM_CREDENTIALS_URL", "http://firm/credentials")
     monkeypatch.setenv("FIRM_PRIVATE_HOME", "/home/agent")
+    monkeypatch.setenv("FIRM_SESSIONS_DIR", str(tmp_path / "sessions"))
+    monkeypatch.setenv("FIRM_RUN_ID", "run-1")
+    monkeypatch.setenv("FIRM_GITHUB_URL", "http://firm/github")
+    monkeypatch.setenv("FIRM_CLAUDE_MCP_URL", "http://firm.local:8421/mcp")
+    monkeypatch.setenv("FIRM_CLAUDE_MCP_TIMEOUT", "120")
     monkeypatch.setenv("FIRM_CLAUDE_AUTH_KIND", "credentials-json")
     monkeypatch.setenv("FIRM_RUNTIME_SESSION_ID", str(uuid4()))
     monkeypatch.setenv("FIRM_SUMMARY_RUN", "1" if summary else "0")
@@ -358,7 +391,7 @@ def test_exported_credentials_json_is_copied_to_tmpfs_not_put_in_environment(tmp
     )
     assert spec.env["FIRM_CLAUDE_AUTH_KIND"] == "credentials-json"
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in spec.secret_env
-    assert spec.secrets["claude-auth"].startswith(b"{")
+    assert spec.secrets["provider-auth"].startswith(b"{")
 
     token_spec = provider(tmp_path).build_spec(
         RoleLaunchRequest(
@@ -372,32 +405,32 @@ def test_exported_credentials_json_is_copied_to_tmpfs_not_put_in_environment(tmp
         layout=Layout(),
     )
     assert token_spec.env["FIRM_CLAUDE_AUTH_KIND"] == "oauth-token"
-    assert token_spec.secret_env["CLAUDE_CODE_OAUTH_TOKEN"] == "claude-auth"
+    assert token_spec.secret_env["CLAUDE_CODE_OAUTH_TOKEN"] == "provider-auth"
 
 
 @pytest.mark.usefixtures("umask")  # Preparation sets the launcher's own umask.
 def test_launcher_keeps_only_projects_tree_in_persistent_home(tmp_path, monkeypatch):
     runtime_session_id = str(uuid4())
-    claude_home = tmp_path / "run" / "firm" / "claude"
+    claude_home = tmp_path / "run" / "firm" / "harness"
     claude_home.parent.mkdir(parents=True)
-    role_home = tmp_path / "home" / "agent"
-    role_home.mkdir(parents=True)
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
     monkeypatch.setenv("FIRM_STATE_DIR", str(claude_home.parent))
-    monkeypatch.setenv("FIRM_PRIVATE_HOME", str(role_home))
+    monkeypatch.setenv("FIRM_SESSIONS_DIR", str(sessions_dir))
 
     claude_launch._prepare_home(runtime_session_id)
 
     assert (claude_home / "projects").is_symlink()
-    persistent = role_home / ".firm" / "claude-sessions" / runtime_session_id
+    persistent = sessions_dir / "sessions" / runtime_session_id
     assert (claude_home / "projects").resolve() == (persistent / "projects").resolve()
     assert list(persistent.iterdir()) == [persistent / "projects"]
     assert not (persistent / ".credentials.json").exists()
 
 
 def test_launcher_keeps_exported_credentials_on_tmpfs(tmp_path, monkeypatch):
-    claude_home = tmp_path / "run" / "firm" / "claude"
+    claude_home = tmp_path / "run" / "firm" / "harness"
     claude_home.mkdir(parents=True)
-    source = tmp_path / "run" / "firm" / "credentials" / "claude-auth"
+    source = tmp_path / "run" / "firm" / "credentials" / "provider-auth"
     source.parent.mkdir()
     source.write_bytes(b'{"claudeAiOauth":{"accessToken":"secret"}}')
     monkeypatch.setenv("FIRM_STATE_DIR", str(claude_home.parent))

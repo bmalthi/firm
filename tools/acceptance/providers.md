@@ -16,7 +16,7 @@ sanitized evidence to `result.json` and exits nonzero on failure.
 `session_persisted`, `completed_runs`) and hashed `summary_runs` (`kind = "llm"`)
 telemetry, never raw answers, nonces, or credentials. It verifies that ephemeral `/run`
 auth directories under `$FIRM_STATE_DIR/llm` are removed after CLI exit while
-persistent session files remain under `$FIRM_PRIVATE_HOME/.firm/cli/<provider>`.
+persistent session files remain under `$FIRM_SESSIONS_DIR/cli/<provider>`.
 
 
 ## Experimental AGY integrated acceptance
@@ -116,7 +116,7 @@ in the first turn, without fresh routing.
 
 Acceptance requires server-side peek receipts in `server-tools.json`, native Firm
 MCP events and the workspace artifact; admission inbox reads do not count. Evidence
-checks the actual `agy-auth` projection before sandbox launch and saves allowlisted
+checks the actual `provider-auth` projection before sandbox launch and saves allowlisted
 `init.model` and cumulative usage, excluding prose, arguments, native session IDs
 and credentials. Quota/context are `unavailable`. Summary/chooser checks fail on
 any native tool step, including implicit `manage_task`.

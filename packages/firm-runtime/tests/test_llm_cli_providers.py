@@ -29,14 +29,14 @@ def _provider_guest(tmp_path, provider, cli):
     write_fake_exe(fake_bin, provider, cli)
     runtime, founder = llm_runtime(tmp_path, max_active=2)
     with LoopbackBroker(runtime) as broker:
-        state_dir, _creds_dir, private_home, bin_dir, env = prepare_guest(
+        state_dir, _creds_dir, sessions_dir, bin_dir, env = prepare_guest(
             tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
         )
         yield SimpleNamespace(
             runtime=runtime,
             founder=founder,
             state_dir=state_dir,
-            private_home=private_home,
+            sessions_dir=sessions_dir,
             bin_dir=bin_dir,
             env=env,
         )
@@ -216,7 +216,7 @@ def test_claude_fresh_and_resumed_runs_scrub_the_env_and_keep_projects_private(t
         )
         assert r2.returncode == 0, r2.stderr
         assert r2.stdout == "claude answer 2\n"
-        turn_file = guest.private_home / ".firm" / "cli" / "claude" / "projects" / "turn.txt"
+        turn_file = guest.sessions_dir / "cli" / "claude" / "projects" / "turn.txt"
         assert turn_file.read_text() == "turn-2"
 
     claude_calls = json.loads(record.read_text())
@@ -229,6 +229,7 @@ def test_claude_fresh_and_resumed_runs_scrub_the_env_and_keep_projects_private(t
         "GH_TOKEN": None,
         "ANTHROPIC_API_KEY": None,
     }
+    assert "Workflow" in claude_calls[0]["argv"]
     assert "--effort" in claude_calls[0]["argv"]
     assert claude_calls[0]["argv"][claude_calls[0]["argv"].index("--effort") + 1] == "high"
     assert "Be concise." in claude_calls[0]["instructions"]
@@ -266,7 +267,7 @@ def test_codex_fresh_and_resumed_runs_record_each_turns_own_usage(tmp_path):
         )
         assert c2.returncode == 0, c2.stderr
         assert c2.stdout == "codex answer 2\n"
-        codex_home = guest.private_home / ".firm" / "cli" / "codex"
+        codex_home = guest.sessions_dir / "cli" / "codex"
         assert (codex_home / "sessions" / "rollout-1.jsonl").exists()
         assert (codex_home / "generated_images").is_dir()
 
@@ -287,6 +288,7 @@ def test_codex_fresh_and_resumed_runs_record_each_turns_own_usage(tmp_path):
     assert codex_calls[0]["sessions_is_symlink"] is True
     assert codex_calls[0]["images_is_symlink"] is True
     assert "features.image_generation=true" in codex_calls[0]["argv"]
+    assert "features.apps=false" in codex_calls[0]["argv"]
     assert "--dangerously-bypass-approvals-and-sandbox" in codex_calls[0]["argv"]
     assert 'model_reasoning_effort="high"' in codex_calls[0]["argv"]
     assert "-C" in codex_calls[1]["argv"]
@@ -311,7 +313,7 @@ def test_agy_fresh_strict_and_resumed_runs_use_their_own_tool_lists(tmp_path):
         assert a1.stdout == "agy answer 1\n"
         assert "firm: session agy-conv-1" in a1.stderr
         assert list((guest.state_dir / "llm").iterdir()) == []
-        agy_home = guest.private_home / ".firm" / "cli" / "agy"
+        agy_home = guest.sessions_dir / "cli" / "agy"
         assert (agy_home / "conversations" / "agy-conv-1.db").is_file()
         assert (agy_home / "brain").is_dir()
 

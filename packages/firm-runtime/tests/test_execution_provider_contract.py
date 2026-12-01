@@ -123,19 +123,18 @@ def test_real_role_request_preserves_native_mcp_and_resume_behavior(
     assert "summary-token" not in spec.secrets
     assert spec.env["FIRM_ACTIVATION_START_URL"] == "http://firm.local:8421/activation/start"
     command = json.loads(spec.env[f"FIRM_{name.upper()}_ARGV"])
+    assert spec.argv == (Layout().python, Layout().credential("provider-launcher"))
+    assert "provider-auth" in spec.secrets
     if name == "claude":
-        mcp = json.loads(command[command.index("--mcp-config") + 1])
-        assert mcp == {"mcpServers": {"firm": {
-            "type": "http", "url": request.mcp_url,
-            "headers": {"Authorization": "Bearer ${FIRM_ACTIVATION_TOKEN}"},
-            "timeout": MCP_TIMEOUT_SECONDS * 1000,
-        }}}
+        assert command[command.index("--mcp-config") + 1] == Layout().credential("provider-mcp")
+        assert spec.env["FIRM_CLAUDE_MCP_URL"] == request.mcp_url
+        assert spec.env["FIRM_CLAUDE_MCP_TIMEOUT"] == str(MCP_TIMEOUT_SECONDS)
         assert "--strict-mcp-config" in command
         flag = "--resume" if resumed else "--session-id"
         assert command[command.index(flag) + 1] == (native if resumed else call.session_id)
         assert "--tools" not in command  # Native shell/file tools remain available.
         denied = command[command.index("--disallowedTools") + 1:command.index("--mcp-config")]
-        assert denied == ["SendMessage", "ListAgents", "Task", "Agent", *[
+        assert denied == ["SendMessage", "ListAgents", "Task", "Agent", "Workflow", *[
             f"mcp__firm__{tool}" for tool in TOOL_DESCRIPTIONS
             if tool not in request.offered_tools
         ]]
@@ -196,9 +195,8 @@ def test_real_role_catalog_policy_handles_full_subset_and_empty(real_provider, t
     elif name == "claude":
         denied = {value for value in command if value.startswith("mcp__firm__")}
         assert denied == {f"mcp__firm__{tool}" for tool in TOOL_DESCRIPTIONS if tool not in tools}
-        assert json.loads(command[command.index("--mcp-config") + 1])["mcpServers"]["firm"][
-            "timeout"
-        ] == MCP_TIMEOUT_SECONDS * 1000
+        assert command[command.index("--mcp-config") + 1] == Layout().credential("provider-mcp")
+        assert spec.env["FIRM_CLAUDE_MCP_TIMEOUT"] == str(MCP_TIMEOUT_SECONDS)
     else:
         assert spec.env["FIRM_AGY_MCP_TIMEOUT"] == str(MCP_TIMEOUT_SECONDS)
 
@@ -454,7 +452,7 @@ def test_every_spec_stages_the_guest_helpers_and_launchers_load_them_without_the
         capture_output=True, text=True, cwd=guest, check=True, timeout=20,
     )
     loaded = json.loads(result.stdout)
-    assert set(loaded) == {f"{name}-launcher", "llm-cli"}
+    assert set(loaded) == {"provider-launcher", "llm-cli"}
     # The staged decoder is the strict one: a duplicate key is no object.
     assert all(value == ["http_404", "strict", None] for value in loaded.values())
 

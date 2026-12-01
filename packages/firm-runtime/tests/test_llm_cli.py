@@ -25,10 +25,10 @@ from firm_runtime.guest import llm_cli
 def test_install_shims_layout_permissions_and_symlink_guards(tmp_path, monkeypatch):
     state_dir = tmp_path / "state"
     creds_dir = tmp_path / "creds"
-    private_home = tmp_path / "private"
+    sessions_dir = tmp_path / "sessions"
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
 
-    bin_dir = llm_cli.install_shims(state_dir, creds_dir, private_home, "http://127.0.0.1:8765/llm/")
+    bin_dir = llm_cli.install_shims(state_dir, creds_dir, sessions_dir, "http://127.0.0.1:8765/llm/")
     assert bin_dir == state_dir / "bin"
     assert stat.S_IMODE(bin_dir.stat().st_mode) == 0o700
 
@@ -40,7 +40,7 @@ def test_install_shims_layout_permissions_and_symlink_guards(tmp_path, monkeypat
         "credentials_url": "http://127.0.0.1:8765/credentials",
         "credentials_dir": str(creds_dir),
         "state_dir": str(state_dir),
-        "private_home": str(private_home),
+        "sessions_dir": str(sessions_dir),
     }
 
     for provider in ("claude", "codex", "agy"):
@@ -53,21 +53,21 @@ def test_install_shims_layout_permissions_and_symlink_guards(tmp_path, monkeypat
 
     assert os.environ["PATH"] == f"{bin_dir}:/usr/bin:/bin"
     # Second install does not duplicate bin_dir on PATH.
-    llm_cli.install_shims(state_dir, creds_dir, private_home, "http://127.0.0.1:8765/llm")
+    llm_cli.install_shims(state_dir, creds_dir, sessions_dir, "http://127.0.0.1:8765/llm")
     assert os.environ["PATH"].split(os.pathsep).count(str(bin_dir)) == 1
 
     # Reject relative paths and symlinks.
     with pytest.raises(ValueError, match="absolute"):
-        llm_cli.install_shims("rel/state", creds_dir, private_home, "http://127.0.0.1:8765/llm")
+        llm_cli.install_shims("rel/state", creds_dir, sessions_dir, "http://127.0.0.1:8765/llm")
     with pytest.raises(ValueError, match="end in /llm"):
-        llm_cli.install_shims(state_dir, creds_dir, private_home, "http://127.0.0.1:8765/other")
+        llm_cli.install_shims(state_dir, creds_dir, sessions_dir, "http://127.0.0.1:8765/other")
 
     symlink_target = tmp_path / "target-file"
     symlink_target.write_text("x", encoding="utf-8")
     (bin_dir / "claude").unlink()
     (bin_dir / "claude").symlink_to(symlink_target)
     with pytest.raises(ValueError, match="regular file"):
-        llm_cli.install_shims(state_dir, creds_dir, private_home, "http://127.0.0.1:8765/llm")
+        llm_cli.install_shims(state_dir, creds_dir, sessions_dir, "http://127.0.0.1:8765/llm")
 
 
 def test_local_guards_help_version_and_validation(tmp_path):
@@ -437,13 +437,12 @@ def test_local_setup_failure_still_settles_the_run(tmp_path):
     write_fake_exe(fake_bin, "codex", "raise SystemExit('must not run')\n")
     runtime, founder = llm_runtime(tmp_path, max_active=2)
     with LoopbackBroker(runtime) as broker:
-        state_dir, _creds, private_home, bin_dir, env = prepare_guest(
+        state_dir, _creds, sessions_dir, bin_dir, env = prepare_guest(
             tmp_path, founder.token, broker.llm_url, fake_bin=fake_bin
         )
         elsewhere = tmp_path / "elsewhere"
         elsewhere.mkdir()
-        (private_home / ".firm").mkdir()
-        (private_home / ".firm" / "cli").symlink_to(elsewhere, target_is_directory=True)
+        (sessions_dir / "cli").symlink_to(elsewhere, target_is_directory=True)
         result = run_shim(bin_dir, "codex", ["exec", "hi"], env)
         assert result.returncode == 1, result.stderr
         assert "could not be prepared" in result.stderr

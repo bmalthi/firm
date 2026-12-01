@@ -70,6 +70,7 @@ def test_probe_provider_build_spec_keeps_activation_token_secret():
         python="/usr/bin/python3",
         state="/tmp/state",
         private="/home/role",
+        sessions="/var/lib/firm-sessions/r-founder",
         credential=lambda name: f"/run/credentials/{name}",
     )
     probe = llm_cli_acceptance.ProbeProvider("claude", "secret-nonce", 120)
@@ -85,6 +86,7 @@ def test_probe_provider_build_spec_keeps_activation_token_secret():
     assert isinstance(spec, RunSpec)
     assert spec.argv == ("/usr/bin/python3", "/run/credentials/probe-program")
     assert spec.env["FIRM_LLM_URL"] == "http://127.0.0.1:9100/llm"
+    assert spec.env["PROBE_SESSIONS"] == "/var/lib/firm-sessions/r-founder"
     assert spec.secret_env == {"FIRM_ACTIVATION_TOKEN": "activation-token"}
     assert "secret-activation-token" not in json.dumps(spec.env)
     assert "llm-cli" in spec.secrets and "llm-instructions" in spec.secrets

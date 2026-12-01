@@ -51,6 +51,7 @@ else:  # Run by path in the guest, where no package is installed.
     strict_json = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("strict_json.py"))))
 
 STATE = Path("/var/lib/firm")  # ledger, run journals
+SESSIONS = Path("/var/lib/firm-sessions")  # per-role provider and guest CLI sessions
 RUN_ROOT = Path("/run/firm")  # per-role state and credentials; tmpfs, gone on reboot
 HOMES = Path("/home")
 SUBID = Path("/etc")  # subuid and subgid
@@ -619,6 +620,7 @@ def role_environment(info):
         "LOGNAME": info["account"],
         "SHELL": "/bin/bash",
         "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "TMPDIR": f"{info['home']}/scratch/.tmp",
         "XDG_RUNTIME_DIR": f"/run/user/{info['uid']}",
         "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{info['uid']}/bus",
         "DOCKER_HOST": f"unix:///run/user/{info['uid']}/docker.sock",
@@ -1278,7 +1280,7 @@ def provision(role, *, stateless=False):
         raise Refused("Reserved role account name is occupied by an unrelated account")
     gid = entry.pw_gid
     managed_directory(home, uid, gid, 0o700)
-    for name in ("work", "drive"):
+    for name in ("scratch", "work", "drive"):
         managed_directory(home / name, uid, gid, 0o700)
     if not stateless:
         link_shared_browsers({"home": str(home), "uid": uid, "gid": gid})
@@ -1296,8 +1298,15 @@ def provision(role, *, stateless=False):
     }
     if stateless:
         info["stateless"] = True
+        info["sessions"] = str(RUN_ROOT / role / "state" / "sessions")
     else:
+        managed_directory(SESSIONS, 0, 0, 0o711)
+        managed_directory(SESSIONS / role, uid, gid, 0o700)
+        info["sessions"] = str(SESSIONS / role)
         info["subordinate"] = subordinate_range(account, index)
+        # The account's TMPDIR (role_environment) exists from creation, so every command run
+        # as the role, the Docker installer below included, has it; each run re-heals it.
+        prepare_role_tmpdir(info)
     write_units(role, uid)
     privileged.run(["systemctl", "daemon-reload"])
     if not stateless:
@@ -1514,6 +1523,31 @@ def heal_role_directory(info, name):
         print(f"{label} repaired for {info['role_id']}: {action}", file=sys.stderr)
 
 
+def prepare_role_tmpdir(info):
+    """Ensure ``~/scratch/.tmp`` is a 0700 directory owned by the role."""
+    scratch = _open_relative_dir(info["home"], ("scratch",), same_device=True)
+    try:
+        try:
+            entry = os.stat(".tmp", dir_fd=scratch, follow_symlinks=False)
+        except FileNotFoundError:
+            entry = None
+        if entry is not None and not stat.S_ISDIR(entry.st_mode):
+            os.unlink(".tmp", dir_fd=scratch)
+        try:
+            os.mkdir(".tmp", 0o700, dir_fd=scratch)
+        except FileExistsError:
+            pass
+        fd = os.open(".tmp", DIRECTORY_FLAGS, dir_fd=scratch)
+        try:
+            if privileged.owner(fd) != info["uid"]:
+                privileged.chown(fd, info["uid"], info["gid"])
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(scratch)
+
+
 def prepare_run_state(info):
     """Fresh tmpfs state and credentials directories owned by the account."""
     clean_run_state(info)
@@ -1524,6 +1558,12 @@ def prepare_run_state(info):
     managed_directory(role_root, 0, 0, 0o711)
     for name in ("state", "credentials"):
         managed_directory(role_root / name, info["uid"], info["gid"], 0o700)
+    if info.get("stateless"):
+        managed_directory(role_root / "state" / "sessions", info["uid"], info["gid"], 0o700)
+    else:
+        prepare_role_tmpdir(info)
+        managed_directory(SESSIONS, 0, 0, 0o711)
+        managed_directory(SESSIONS / info["role_id"], info["uid"], info["gid"], 0o700)
 
 
 def clean_run_state(info):
@@ -1841,10 +1881,11 @@ def supervise(run_id):
         **request.get("env", {}),
         "FIRM_CREDENTIALS_DIR": info["credentials"],
         "FIRM_RUN_ID": run_id,
+        "FIRM_SESSIONS_DIR": info["sessions"],
         "FIRM_STATE_DIR": info["state"],
     }
     if info.get("stateless"):
-        for name in ("DBUS_SESSION_BUS_ADDRESS", "DOCKER_HOST", "DOCKER_CONFIG"):
+        for name in ("DBUS_SESSION_BUS_ADDRESS", "DOCKER_HOST", "DOCKER_CONFIG", "TMPDIR"):
             environment.pop(name, None)
         environment["XDG_RUNTIME_DIR"] = info["home"] + "/.runtime"
     # An organizational run works in its workspace on the drive; anything else
@@ -2778,7 +2819,7 @@ def export(request, stream):
     """Write the shared trees, and with ``homes`` each role's work and provider sessions,
     to ``stream`` as one tar archive.
 
-    Members are ``drive/...`` and ``homes/<role>/work/...`` or ``homes/<role>/.firm/...``;
+    Members are ``drive/...`` and ``homes/<role>/work/...`` or ``homes/<role>/sessions/...``;
     links are archived as links, never followed, and every entry is opened relative to
     its already-open directory, so a role renaming its tree during the copy cannot steer
     root outside it. The host unpacks the stream with its own extraction filter; nothing
@@ -2800,19 +2841,29 @@ def export(request, stream):
             finally:
                 os.close(root_fd)
         if request["homes"]:
-            for role, info in sorted(database()["roles"].items()):
-                if "home" not in info:
-                    continue  # retired before its account existed
-                prefix = f"homes/{identifier(role)}"
-                try:
-                    home = os.open(info["home"], DIRECTORY_FLAGS)
-                except FileNotFoundError:
-                    continue
-                try:
-                    for name in ("work", ".firm"):
-                        archive_tree(archive, home, name, f"{prefix}/{name}")
-                finally:
-                    os.close(home)
+            try:
+                sessions_root = os.open(SESSIONS, DIRECTORY_FLAGS)
+            except FileNotFoundError:
+                sessions_root = None
+            try:
+                for role, info in sorted(database()["roles"].items()):
+                    if "home" not in info:
+                        continue  # retired before its account existed
+                    prefix = f"homes/{identifier(role)}"
+                    try:
+                        home = os.open(info["home"], DIRECTORY_FLAGS)
+                    except FileNotFoundError:
+                        home = None
+                    if home is not None:
+                        try:
+                            archive_tree(archive, home, "work", f"{prefix}/work")
+                        finally:
+                            os.close(home)
+                    if sessions_root is not None and not info.get("stateless"):
+                        archive_tree(archive, sessions_root, identifier(role), f"{prefix}/sessions")
+            finally:
+                if sessions_root is not None:
+                    os.close(sessions_root)
 
 
 # ---- dispatch --------------------------------------------------------------------------

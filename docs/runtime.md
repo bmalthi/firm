@@ -437,10 +437,10 @@ puts the caller's prompt after a single `--`, after all options, so the variadic
 `--mcp-config` never read it as a value; each caller option takes one value (comma-separated
 lists, not space-separated). The `codex` wrapper drops caller copies of the flags it adds
 itself. Each wrapper strips
-`FIRM_*`, `GH_TOKEN`, `GITHUB_TOKEN`, and raw API key environment variables, sets
+`FIRM_*`, `CLAUDECODE`, `CLAUDE_CODE_*`, `GH_TOKEN`, `GITHUB_TOKEN`, and raw API key environment variables, sets
 `FIRM_LLM_CHILD=1` so a nested wrapper call refuses to start, stages credentials only
 transiently on `/run` during the live lease, persists transcripts under
-`<private_home>/.firm/cli/<provider>`, writes only the answer to `stdout`, and prints the
+`<sessions_dir>/cli/<provider>`, writes only the answer to `stdout`, and prints the
 session ID and waiting-mail cues to `stderr`. These are guardrails against accidents, not a
 boundary: the wrapper runs as the role's own account, and a role can run the provider binaries
 itself or call the broker with its own token. The host checks the caller, `max_concurrent`,
@@ -938,8 +938,10 @@ This preserves files, mail and previous failure accounting. It starts fresh cont
 transfer a provider conversation. `resume-role` reopens a paused role with its retained
 conversation instead. Isolated role holds still require an authorized `retry` against the current
 recovery episode, and a stopped firm additionally needs an explicit start.
-The held-role notice, sent to the role's manager (the owner, for the founder), names
-`firm route --fresh` on the current profile for when retained context is unusable. Routing
+The held-role notice, sent to the role's manager (the owner, for the founder), tells
+a non-owner manager to ask the owner to reset the role's retained context if needed
+before authorizing retry; for the founder, the notice to the owner names `firm route --fresh`
+on the current profile (plus MCP connection details when applicable), which
 discards that conversation and resets the role's effort to the profile default.
 
 ## Handoff
@@ -1501,14 +1503,16 @@ ordinary tool errors from transport/auth failures. Missing MCP without a structu
 failure cannot be reliably inferred from prose. Before an AGY role activation
 completes, Firm requires its own authenticated `tools/list` receipt for that exact
 activation. A previous activation's receipt does not satisfy a resume. Missing
-discovery is a transient failure with normal bounded retries; exhaustion notices
-name the Firm MCP connection. Live fresh/resumed catalog-only checks establish the
+discovery is a transient failure with normal bounded retries; exhaustion records
+`mcp_connection_unavailable` in runtime diagnostics while keeping manager mail
+provider-neutral. Live fresh/resumed catalog-only checks establish the
 supported AGY client's eager listing behavior without requesting model tool use.
 Codex and Claude do not use this gate because their discovery/cache behavior needs
 separate verification.
 
-Each Firm session retains a private native HOME at `.firm/agy-sessions/SESSION_UUID`
-for conversations, summaries and cache. Settings/agents are rewritten per activation;
+Each Firm session retains a private native HOME under `$FIRM_SESSIONS_DIR/sessions/SESSION_UUID`
+for `.gemini/` conversations, summaries, and cache, while role `XDG_*` directories and
+`TMPDIR` stay in the role's ordinary home and scratch. Settings/agents are rewritten per activation;
 access credentials and role MCP headers link to ephemeral credentials, with stale
 links removed before preparation and links removed at exit. Resume requires an
 existing regular, non-symlink `conversations/ID.db`; a returned ID mismatch kills

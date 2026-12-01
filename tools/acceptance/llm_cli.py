@@ -41,7 +41,7 @@ provider = os.environ["PROBE_PROVIDER"]
 nonce = os.environ["PROBE_NONCE"]
 creds_dir = os.environ["FIRM_CREDENTIALS_DIR"]
 state_dir = os.environ["PROBE_STATE"]
-private_home = os.environ["PROBE_PRIVATE"]
+sessions_dir = os.environ["PROBE_SESSIONS"]
 llm_url = os.environ["FIRM_LLM_URL"]
 
 def post(path, value):
@@ -61,7 +61,7 @@ def post(path, value):
 post("/activation/start", {})
 
 ns = runpy.run_path(os.path.join(creds_dir, "llm-cli"), run_name="firm_llm_cli_probe")
-ns["install_shims"](state_dir, creds_dir, private_home, llm_url)
+ns["install_shims"](state_dir, creds_dir, sessions_dir, llm_url)
 
 def cli_args(prompt_text, *, resume_id=None, tools=True):
     if provider == "codex":
@@ -132,7 +132,7 @@ concurrent_refused = any(
 # 4) Verify no ephemeral staged auth directories remain and persist dir has session state.
 llm_dir = Path(state_dir) / "llm"
 cleanup_clean = not llm_dir.exists() or list(llm_dir.iterdir()) == []
-persist_root = Path(private_home) / ".firm" / "cli" / provider
+persist_root = Path(sessions_dir) / "cli" / provider
 session_persisted = persist_root.exists() and any(persist_root.rglob("*"))
 
 print(
@@ -269,7 +269,7 @@ class ProbeProvider(probe.ProbeProvider):
                 **llm_env,
                 "PROBE_MCP": request.mcp_url.removesuffix("/mcp"),
                 "PROBE_STATE": layout.state,
-                "PROBE_PRIVATE": layout.private,
+                "PROBE_SESSIONS": layout.sessions,
                 "PROBE_PROVIDER": self.cli_provider,
                 "PROBE_NONCE": self.nonce,
                 "PROBE_TIMEOUT": str(self.timeout),
