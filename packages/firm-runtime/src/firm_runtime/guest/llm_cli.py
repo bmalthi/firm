@@ -136,17 +136,17 @@ _write_atomic = guest_support.write_atomic
 def install_shims(
     state_dir: str | Path,
     credentials_dir: str | Path,
-    private_home: str | Path,
+    sessions_dir: str | Path,
     llm_url: str,
 ) -> Path:
     """Install guest CLI shims and config under state_dir and prepend bin to PATH."""
     state = Path(state_dir)
     creds = Path(credentials_dir)
-    private = Path(private_home)
+    sessions = Path(sessions_dir)
     for label, path in (
         ("state_dir", state),
         ("credentials_dir", creds),
-        ("private_home", private),
+        ("sessions_dir", sessions),
     ):
         if not path.is_absolute():
             raise ValueError(f"{label} must be an absolute path")
@@ -163,7 +163,7 @@ def install_shims(
         "credentials_url": credentials_url,
         "credentials_dir": str(creds),
         "state_dir": str(state),
-        "private_home": str(private),
+        "sessions_dir": str(sessions),
     }
     _write_atomic(config_path, json.dumps(config, indent=2).encode("utf-8"), 0o600)
 
@@ -193,7 +193,7 @@ def _load_config(path_str: str) -> dict:
     if not stat.S_ISREG(details.st_mode):
         raise ValueError("llm-config.json must be a regular file")
     data = json.loads(config_path.read_text(encoding="utf-8"))
-    for key in ("llm_url", "credentials_url", "credentials_dir", "state_dir", "private_home"):
+    for key in ("llm_url", "credentials_url", "credentials_dir", "state_dir", "sessions_dir"):
         if not isinstance(data.get(key), str) or not data[key]:
             raise ValueError(f"missing {key} in llm-config.json")
     return data
@@ -224,6 +224,7 @@ _PROVIDER_SCRUB_VARS = frozenset(
     {
         "GH_TOKEN",
         "GITHUB_TOKEN",
+        "CLAUDECODE",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "CLAUDE_CONFIG_DIR",
         "ANTHROPIC_API_KEY",
@@ -248,7 +249,7 @@ def _scrub_base_env(child_env: dict[str, str], *, child_marker: bool = True) -> 
     result = {
         k: v
         for k, v in child_env.items()
-        if not k.startswith("FIRM_") and k not in _PROVIDER_SCRUB_VARS
+        if not k.startswith(("FIRM_", "CLAUDE_CODE_")) and k not in _PROVIDER_SCRUB_VARS
     }
     if child_marker:
         result["FIRM_LLM_CHILD"] = "1"
@@ -980,7 +981,7 @@ def _prepare_run(
     parsed: dict,
     creds: dict,
     run_root: Path,
-    private_home: Path,
+    sessions_dir: Path,
     creds_dir: Path,
     child_env: dict[str, str],
 ) -> tuple[Path, Path, str, Path]:
@@ -991,8 +992,7 @@ def _prepare_run(
     """
     run_dir = _directory(run_root / provider)
 
-    cli_root = _directory(private_home / ".firm")
-    cli_base = _directory(cli_root / "cli")
+    cli_base = _directory(sessions_dir / "cli")
     provider_persist = _directory(cli_base / provider)
     persist_sub = {"claude": "projects", "codex": "sessions", "agy": "conversations"}[provider]
     persist_dir = _directory(provider_persist / persist_sub)
@@ -1069,8 +1069,8 @@ def _claude_command(
     child_env["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] = "1"
     child_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
     child_env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "0"
-    # No one can approve the shell deletes Claude Code refuses in bypass mode. Claude Code
-    # ignores this inside another Claude session, so it helps Codex and AGY callers only.
+    # No one can approve the shell deletes Claude Code refuses in bypass mode;
+    # scrubbing CLAUDECODE / CLAUDE_CODE_* lets nested claude -p work uniformly.
     child_env["CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS"] = "1"
     instructions_file = run_dir / "instructions.md"
     _write_atomic(instructions_file, full_instructions.encode("utf-8"), 0o600)
@@ -1109,6 +1109,7 @@ def _claude_command(
         "ListAgents",
         "Task",
         "Agent",
+        "Workflow",
         "Skill",
         "--settings",
         settings_json,
@@ -1177,6 +1178,8 @@ def _codex_command(
         "features.memories=false",
         "-c",
         "features.plugins=false",
+        "-c",
+        "features.apps=false",
         "-c",
         "features.skill_search=false",
         "-c",
@@ -1504,7 +1507,7 @@ def _run_managed(
 
     state_dir = Path(config["state_dir"])
     creds_dir = Path(config["credentials_dir"])
-    private_home = Path(config["private_home"])
+    sessions_dir = Path(config["sessions_dir"])
     llm_url = config["llm_url"]
     credentials_url = config["credentials_url"]
 
@@ -1523,7 +1526,7 @@ def _run_managed(
         llm_root = _directory(state_dir / "llm")
         run_root = _directory(llm_root / run_id)
         run_dir, persist_dir, full_instructions, auth_path = _prepare_run(
-            provider, parsed, creds, run_root, private_home, creds_dir, child_env
+            provider, parsed, creds, run_root, sessions_dir, creds_dir, child_env
         )
         mirror = _enter_mirror(creds_dir, auth_path, credentials_url, run_token, child_env)
 
@@ -1660,8 +1663,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if provider == "agy" and parsed.get("resume_id"):
         db_path = (
-            Path(config["private_home"])
-            / ".firm"
+            Path(config["sessions_dir"])
             / "cli"
             / "agy"
             / "conversations"

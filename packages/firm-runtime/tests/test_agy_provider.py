@@ -278,9 +278,10 @@ def test_fake_launch_spec_has_one_native_turn_and_mode_authority(tmp_path, mode)
     assert len(spec.stdin.splitlines()) == 1
     assert json.loads(spec.stdin)["event"] == "user"
     assert "content" in json.loads(spec.stdin)["message"]
-    assert b"synthetic-host-refresh" not in spec.secrets["agy-auth"]
-    assert b"removed" not in spec.secrets["agy-auth"]
-    assert spec.argv == (Layout().python, Layout().credential("agy-launcher"))
+    assert b"synthetic-host-refresh" not in spec.secrets["provider-auth"]
+    assert b"removed" not in spec.secrets["provider-auth"]
+    assert spec.argv == (Layout().python, Layout().credential("provider-launcher"))
+    assert spec.env["FIRM_SESSIONS_DIR"] == Layout().sessions
     provider.validate_credentials()
     assert provider.parse_result("", 1).error.model == "gemini-4-hydrogen-medium"
 
@@ -391,29 +392,40 @@ def test_guest_environment_drops_admission_and_cloud_credentials(monkeypatch, tm
 
 
 def test_guest_environment_keeps_the_roles_playwright_cache(monkeypatch, tmp_path):
-    # AGY's HOME is its session folder, so Playwright must be told where the role's
-    # cache, with its links to the base image's browsers, is.
+    # AGY's HOME is its session folder, so Playwright, XDG and TMPDIR
+    # point at the role's ordinary home and scratch.
+    private_home = tmp_path / "role-home"
+    private_home.mkdir()
+    tmpdir = private_home / "scratch" / ".tmp"
+    tmpdir.mkdir(parents=True)
     monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "/home/role/.cache/ms-playwright")
     monkeypatch.setenv("PLAYWRIGHT_SKIP_BROWSER_GC", "1")
-    env = agy_launch._environment(tmp_path)
+    monkeypatch.setenv("FIRM_PRIVATE_HOME", str(private_home))
+    monkeypatch.setenv("TMPDIR", str(tmpdir))
+    env = agy_launch._environment(tmp_path / "harness", "role")
     assert env["PLAYWRIGHT_BROWSERS_PATH"] == "/home/role/.cache/ms-playwright"
     assert env["PLAYWRIGHT_SKIP_BROWSER_GC"] == "1"
+    assert env["XDG_CONFIG_HOME"] == str(private_home / ".config")
+    assert env["XDG_DATA_HOME"] == str(private_home / ".local" / "share")
+    assert env["XDG_CACHE_HOME"] == str(private_home / ".cache")
+    assert env["TMPDIR"] == str(tmpdir)
 
 
 @pytest.mark.usefixtures("umask")  # Preparation sets the launcher's own umask.
 @pytest.mark.parametrize("mode", ["role", "tool_free"])
 def test_preparation_writes_private_native_home_and_named_agent(tmp_path, monkeypatch, mode):
-    state, credentials = tmp_path / "state", tmp_path / "credentials"
-    state.mkdir()
+    credentials = tmp_path / "credentials"
+    sessions = tmp_path / "sessions"
     credentials.mkdir()
-    (credentials / "agy-auth").write_text('{"synthetic":"access-only"}')
-    (credentials / "agy-auth").chmod(0o600)
+    sessions.mkdir()
+    (credentials / "provider-auth").write_text('{"synthetic":"access-only"}')
+    (credentials / "provider-auth").chmod(0o600)
     instructions_name = "role-instructions" if mode == "role" else "summary-instructions"
     instructions = "  Synthetic instructions 🧭\n\n  Exact indentation.\n"
     (credentials / instructions_name).write_text(instructions)
-    monkeypatch.setenv("FIRM_RUNTIME_SESSION_ID", str(uuid4()))
-    monkeypatch.setenv("FIRM_STATE_DIR", str(state))
-    monkeypatch.setenv("FIRM_PRIVATE_HOME", str(tmp_path))
+    session_id = str(uuid4())
+    monkeypatch.setenv("FIRM_RUNTIME_SESSION_ID", session_id)
+    monkeypatch.setenv("FIRM_SESSIONS_DIR", str(sessions))
     monkeypatch.setenv("FIRM_CREDENTIALS_DIR", str(credentials))
     if mode == "role":
         monkeypatch.setenv("FIRM_AGY_MCP_TOOLS", '["peek"]')
@@ -421,6 +433,7 @@ def test_preparation_writes_private_native_home_and_named_agent(tmp_path, monkey
         monkeypatch.setenv("FIRM_AGY_MCP_URL", "http://firm.local:8421/mcp")
         monkeypatch.setenv("FIRM_ACTIVATION_TOKEN", "synthetic-activation")
     home, auth = agy_launch._prepare_home(mode)
+    assert home == sessions / "sessions" / session_id
     assert auth == home / ".gemini/antigravity-cli/antigravity-oauth-token"
     assert auth.stat().st_mode & 0o777 == 0o600
     assert home.stat().st_mode & 0o777 == 0o700
@@ -729,11 +742,14 @@ print(json.dumps({'event': 'result', 'result': {'conversation_id': identifier,
         target = staged / name
         target.write_bytes(data)
         target.chmod(0o600)
+    sessions = tmp_path / "sessions"
+    sessions.mkdir(mode=0o700)
     env = {
         "PATH": "/usr/bin:/bin",
         "HOME": str(tmp_path),
         **spec.env,
         "FIRM_PRIVATE_HOME": str(private),
+        "FIRM_SESSIONS_DIR": str(sessions),
         "FIRM_STATE_DIR": str(state),
         "FIRM_CREDENTIALS_DIR": str(staged),
     }
@@ -751,7 +767,7 @@ print(json.dumps({'event': 'result', 'result': {'conversation_id': identifier,
     assert first.returncode == 0, first.stderr.decode()
     assert parse_result(first.stdout, first.returncode).success
     assert parse_usage(first.stdout).resolved_model == "gemini-4-carbon-high"
-    home = private / ".firm/agy-sessions" / spec.env["FIRM_RUNTIME_SESSION_ID"]
+    home = sessions / "sessions" / spec.env["FIRM_RUNTIME_SESSION_ID"]
     assert (home / ".gemini/antigravity-cli/conversations/synthetic-session.db").is_file()
     for relative in (
         ".gemini/antigravity-cli/antigravity-oauth-token",

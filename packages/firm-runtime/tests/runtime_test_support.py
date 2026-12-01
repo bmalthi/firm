@@ -801,8 +801,8 @@ class CredentialMirror:
         return False
 
 
-def run_claude(command, path):
-    os.execvpe(command[0], command, os.environ)
+def run_claude(command, path, *, env=None):
+    os.execvpe(command[0], command, os.environ if env is None else env)
 """
 
 

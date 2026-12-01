@@ -262,7 +262,38 @@ def test_refusal_is_immediate_role_hold_and_retry_requires_manager(system):
     assert role["hold_reason"] == "refusal"
     with pytest.raises(FirmError, match="manager"):
         runtime.retry(analyst.employee_id, analyst.employee_id, role["recovery_episode"], "self")
+    with runtime.store.read() as db:
+        founder_inbox = db.execute(
+            "SELECT m.body FROM messages m "
+            "JOIN message_deliveries d ON d.message_id = m.message_id "
+            "WHERE d.employee_id=? ORDER BY m.message_id DESC LIMIT 1",
+            (founder,),
+        ).fetchone()["body"]
+    assert "ask the owner to reset the role's retained context" in founder_inbox
+    assert "firm route --fresh" not in founder_inbox
+    assert "MCP" not in founder_inbox
     runtime.retry(founder, analyst.employee_id, role["recovery_episode"], "manager-retry")
+
+
+def test_owner_held_notice_keeps_operator_and_mcp_hints(system):
+    runtime, founder, _ = system
+    runtime.start()
+    invocation = run(runtime)
+    runtime.finish(
+        invocation.activation_id,
+        "failed",
+        category="refusal",
+        failure_code="mcp_connection_unavailable",
+    )
+    with runtime.store.read() as db:
+        owner_inbox = db.execute(
+            "SELECT m.body FROM messages m "
+            "JOIN message_deliveries d ON d.message_id = m.message_id "
+            "WHERE d.employee_id=? ORDER BY m.message_id DESC LIMIT 1",
+            (OWNER,),
+        ).fetchone()["body"]
+    assert "firm route --fresh" in owner_inbox
+    assert "MCP connection" in owner_inbox
 
 
 def test_completed_execution_rejects_failure_classification_without_side_effects(system):

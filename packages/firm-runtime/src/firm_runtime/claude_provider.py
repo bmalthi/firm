@@ -83,17 +83,6 @@ class ClaudeProvider:
             request, invocation, mcp_url, provider_session_id, "Claude provider session ID"
         )
 
-        mcp_config = {
-            "mcpServers": {
-                "firm": {
-                    "type": "http",
-                    "url": mcp_url,
-                    "headers": {"Authorization": "Bearer ${FIRM_ACTIVATION_TOKEN}"},
-                    # Per-server milliseconds also raise Claude's HTTP idle timeout.
-                    "timeout": mcp_timeout * 1000,
-                }
-            }
-        }
         settings = {
             "crossSessionInbound": "refuse",
             "autoMemoryEnabled": False,
@@ -129,9 +118,10 @@ class ClaudeProvider:
             "ListAgents",
             "Task",
             "Agent",
+            "Workflow",
             *denied_mcp,
             "--mcp-config",
-            json.dumps(mcp_config, separators=(",", ":"), sort_keys=True),
+            layout.credential("provider-mcp"),
             "--strict-mcp-config",
             "--disable-slash-commands",
             "--system-prompt-file",
@@ -147,19 +137,21 @@ class ClaudeProvider:
         auth_kind, auth = claude_auth.read_auth(self.auth_file)
         secret_env = {"FIRM_ACTIVATION_TOKEN": "activation-token"}
         if auth_kind == "oauth-token":
-            secret_env["CLAUDE_CODE_OAUTH_TOKEN"] = "claude-auth"
+            secret_env["CLAUDE_CODE_OAUTH_TOKEN"] = "provider-auth"
         return RunSpec(
             role_id=role_id,
             run_id=run_id,
-            argv=(layout.python, layout.credential("claude-launcher")),
+            argv=(layout.python, layout.credential("provider-launcher")),
             env={
                 "FIRM_ACTIVATION_START_URL": start_url,
                 "FIRM_CREDENTIALS_URL": start_url.replace("/activation/start", "/credentials"),
                 "FIRM_CLAUDE_ARGV": json.dumps(command, ensure_ascii=True),
                 "FIRM_CLAUDE_AUTH_KIND": auth_kind,
+                "FIRM_CLAUDE_MCP_URL": mcp_url,
+                "FIRM_CLAUDE_MCP_TIMEOUT": str(mcp_timeout),
                 "FIRM_RUNTIME_SESSION_ID": runtime_session_id,
+                "FIRM_SESSIONS_DIR": layout.sessions,
                 "FIRM_STATE_DIR": layout.state,
-                "FIRM_PRIVATE_HOME": layout.private,
                 # Telemetry and update checks stay off the firm's allowlist.
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
                 # Keep Firm MCP tool responses synchronous in the calling turn.
@@ -173,8 +165,8 @@ class ClaudeProvider:
                 **support_files(),
                 "activation-token": invocation.token.encode(),
                 "role-instructions": instructions.encode(),
-                "claude-auth": access_credentials("claude", auth),
-                "claude-launcher": Path(claude_launch.__file__).read_bytes(),
+                "provider-auth": access_credentials("claude", auth),
+                "provider-launcher": Path(claude_launch.__file__).read_bytes(),
             },
             secret_env=secret_env,
             stdin=prompt.encode(),
@@ -229,18 +221,18 @@ class ClaudeProvider:
         auth_kind, auth = claude_auth.read_auth(self.auth_file)
         secret_env = {}
         if auth_kind == "oauth-token":
-            secret_env["CLAUDE_CODE_OAUTH_TOKEN"] = "claude-auth"
+            secret_env["CLAUDE_CODE_OAUTH_TOKEN"] = "provider-auth"
         return RunSpec(
             role_id=summary_role_id(request.run_id, request.stateless_slot),
             stateless=True,
             run_id=request.run_id,
-            argv=(layout.python, layout.credential("claude-launcher")),
+            argv=(layout.python, layout.credential("provider-launcher")),
             env={
                 "FIRM_CLAUDE_ARGV": json.dumps(command, ensure_ascii=True),
                 "FIRM_CLAUDE_AUTH_KIND": auth_kind,
                 "FIRM_RUNTIME_SESSION_ID": str(uuid5(NAMESPACE_URL, request.run_id)),
+                "FIRM_SESSIONS_DIR": layout.sessions,
                 "FIRM_STATE_DIR": layout.state,
-                "FIRM_PRIVATE_HOME": layout.private,
                 "FIRM_SUMMARY_RUN": "1",
                 "CLAUDE_CODE_MAX_RETRIES": "0",
                 "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1",
@@ -251,8 +243,8 @@ class ClaudeProvider:
             secrets={
                 "credential-mirror": Path(credential_mirror.__file__).read_bytes(),
                 **support_files(),
-                "claude-auth": access_credentials("claude", auth),
-                "claude-launcher": Path(claude_launch.__file__).read_bytes(),
+                "provider-auth": access_credentials("claude", auth),
+                "provider-launcher": Path(claude_launch.__file__).read_bytes(),
                 "summary-token": request.start_token.encode(),
                 "summary-instructions": (request.instructions or summary_instructions()).encode(),
             },

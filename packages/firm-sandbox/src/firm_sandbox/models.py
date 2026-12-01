@@ -276,6 +276,7 @@ class Layout:
     shared: str = "/home/firmrole/drive/shared"
     state: str = "/run/firm/role/state"
     credentials: str = "/run/firm/role/credentials"
+    sessions: str = "/var/lib/firm-sessions/role"
     python: str = "/usr/bin/python3"
     tools: str = "/usr/local/bin"
     host: str = "127.0.0.1"
@@ -294,6 +295,7 @@ class Layout:
             shared=f"{home}/drive/shared",
             state=f"{run}/state",
             credentials=f"{run}/credentials",
+            sessions=f"/var/lib/firm-sessions/{role_id}",
         )
 
     def workspace(self, address: str) -> str:

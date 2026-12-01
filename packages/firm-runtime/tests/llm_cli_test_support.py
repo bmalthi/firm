@@ -211,10 +211,10 @@ def prepare_guest(
     tmp_path.mkdir(parents=True, exist_ok=True)
     state_dir = tmp_path / "guest-state"
     creds_dir = tmp_path / "guest-creds"
-    private_home = tmp_path / "guest-private"
+    sessions_dir = tmp_path / "guest-sessions"
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     creds_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    private_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    sessions_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     shutil.copy(llm_cli.__file__, creds_dir / "llm-cli")
     shutil.copy(credential_mirror.__file__, creds_dir / "credential-mirror")
@@ -226,7 +226,7 @@ def prepare_guest(
     # install_shims prepends its bin directory to PATH; keep that to the guest's env.
     guest_base = f"{fake_bin}{os.pathsep}{os.path.dirname(sys.executable)}"
     with mock.patch.dict(os.environ, {"PATH": guest_base}):
-        bin_dir = llm_cli.install_shims(state_dir, creds_dir, private_home, llm_url)
+        bin_dir = llm_cli.install_shims(state_dir, creds_dir, sessions_dir, llm_url)
         guest_path = os.environ["PATH"]
 
     role_home = tmp_path / "role-home"
@@ -247,7 +247,7 @@ def prepare_guest(
     }
     if base_env:
         env.update(base_env)
-    return state_dir, creds_dir, private_home, bin_dir, env
+    return state_dir, creds_dir, sessions_dir, bin_dir, env
 
 
 def run_shim(bin_dir: Path, provider: str, args: list[str], env: dict[str, str], **kwargs):

@@ -30,17 +30,17 @@ _uuid = guest_support.runtime_session_uuid
 
 
 # The sandbox entrypoint supplies FIRM_CREDENTIALS_DIR; the runtime supplies the
-# state and private-home paths from the sandbox layout. Nothing here is fixed.
+# state and sessions paths from the sandbox layout. Nothing here is fixed.
 def _codex_home() -> Path:
-    return _absolute("FIRM_STATE_DIR") / "codex"
+    return _absolute("FIRM_STATE_DIR") / "harness"
 
 
 def _auth_source() -> Path:
-    return _absolute("FIRM_CREDENTIALS_DIR") / "codex-auth"
+    return _absolute("FIRM_CREDENTIALS_DIR") / "provider-auth"
 
 
 def _session_root() -> Path:
-    return _absolute("FIRM_PRIVATE_HOME") / ".firm" / "codex-sessions"
+    return _absolute("FIRM_SESSIONS_DIR") / "sessions"
 
 
 def _prepare_home(runtime_session_id: str) -> None:
@@ -81,18 +81,22 @@ def _relay(stream) -> None:
         pass
 
 
-def _run(command: list[str], sessions: Path) -> int:
+def _run(command: list[str], sessions: Path, *, summary: bool = False) -> int:
     mirror = runpy.run_path(str(_auth_source().parent / "credential-mirror"))
     try:
         with mirror["CredentialMirror"](sessions.parent / "auth.json"):
-            return _run_process(command, sessions)
+            return _run_process(command, sessions, summary=summary)
     except mirror["MirrorUnavailable"]:
         return 72
 
 
-def _run_process(command: list[str], sessions: Path) -> int:
+def _run_process(command: list[str], sessions: Path, *, summary: bool = False) -> int:
     offsets = {path: path.stat().st_size for path in guest_support.codex_rollouts(sessions)}
-    environment = dict(os.environ)
+    keep = frozenset() if summary else frozenset(
+        {"FIRM_CREDENTIALS_DIR", "FIRM_GITHUB_URL", "FIRM_ACTIVATION_TOKEN"}
+    )
+    environment = guest_support.scrub_launcher_env(os.environ, keep=keep)
+    environment["CODEX_HOME"] = str(sessions.parent)
     # Codex 0.153.4 login and OpenAI provider overrides. The
     # copied auth.json and explicit launch settings own authentication/routing.
     for key in (
@@ -145,9 +149,7 @@ def main() -> int:
             token = os.environ.get("FIRM_SUMMARY_TOKEN", "")
             if not _begin_activation(os.environ.get("FIRM_SUMMARY_START_URL", ""), token):
                 return 70
-            codex_home = _codex_home()
-            os.environ["CODEX_HOME"] = str(codex_home)
-            return _run(command, codex_home / "sessions")
+            return _run(command, _codex_home() / "sessions", summary=True)
         token = os.environ["FIRM_ACTIVATION_TOKEN"]
         if not token:
             raise ValueError("missing activation token")
@@ -155,9 +157,7 @@ def main() -> int:
             return 70
         if llm_url := os.environ.pop("FIRM_LLM_URL", None):
             guest_support.install_llm_shims(llm_url)
-        codex_home = _codex_home()
-        os.environ["CODEX_HOME"] = str(codex_home)
-        return _run(command, codex_home / "sessions")
+        return _run(command, _codex_home() / "sessions", summary=False)
     except (KeyError, OSError, ValueError, json.JSONDecodeError):
         guest_support.emit_launch_failed("launcher_setup")
         return 71

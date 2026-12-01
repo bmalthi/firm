@@ -122,7 +122,9 @@ def test_stateless_slot_reuses_uid_without_docker_and_wipes_home_and_credentials
     assert not any("docker" in " ".join(argv) for argv in sim.commands)
     assert not (guest.SUBID / "subuid").exists()
     assert not (home / "cache").exists()
+    assert not (home / "scratch" / ".tmp").exists()
     guest.supervise("second")
+    assert "TMPDIR" not in sim.spawned[-1][1]["env"]
 
 
 def test_stateless_cleanup_failure_quarantines_until_retry_confirms_clean(sim, monkeypatch):
@@ -319,14 +321,18 @@ def test_provision_reserves_identity_range_units_and_docker(sim):
         "home": str(home), "drive": str(home / "drive"),
         "state": str(sim.tree / "run" / ROLE / "state"),
         "credentials": str(sim.tree / "run" / ROLE / "credentials"),
+        "sessions": str(sim.tree / "sessions" / ROLE),
         "subordinate": [100000, 65536], "slice": f"user-{UID}.slice",
     }
     layout = Layout.for_role(ROLE)
-    assert (info["home"], str(home / "work"), info["state"], info["credentials"]) == (
+    assert (
+        info["home"], str(home / "work"), info["state"], info["credentials"], info["sessions"]
+    ) == (
         layout.private.replace("/home", str(sim.tree / "home"), 1),
         layout.private_work.replace("/home", str(sim.tree / "home"), 1),
         layout.state.replace("/run/firm", str(sim.tree / "run"), 1),
         layout.credentials.replace("/run/firm", str(sim.tree / "run"), 1),
+        layout.sessions.replace("/var/lib/firm-sessions", str(sim.tree / "sessions"), 1),
     )
     for path in (home, home / "work", home / "drive"):
         assert path.stat().st_mode & 0o777 == 0o700
@@ -416,6 +422,21 @@ def test_provision_does_not_commit_role_before_docker_install_is_durable(sim, mo
     assert guest.database()["pending"]["role_id"] == ROLE
     monkeypatch.setattr(sim, "run", run)
     assert guest.provision(ROLE)["role_id"] == ROLE
+
+
+def test_provision_gives_the_docker_installer_an_existing_tmpdir(sim, monkeypatch):
+    run = sim.run
+    seen = []
+
+    def record(argv, **kwargs):
+        if "dockerd-rootless-setuptool.sh" in argv:
+            tmpdir = Path(kwargs["env"]["TMPDIR"])
+            seen.append(tmpdir.is_dir() and not tmpdir.is_symlink())
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(sim, "run", record)
+    guest.provision(ROLE)
+    assert seen == [True]
 
 
 def test_second_role_gets_the_next_range_and_retired_slots_stay_reserved(sim):
@@ -792,15 +813,23 @@ def test_supervise_mounts_starts_services_runs_in_the_slice_settles_and_unmounts
     assert mount_environment["PASSWD"] == "pw-secret" and mount_environment["USER"] == DRIVE["user"]
     assert "pw-secret" not in " ".join(sim.commands[0])
     ((argv, options),) = sim.spawned
-    # The account enters the workspace after the drop; root resolves no role path.
-    assert argv == scope(*entered(f"{provisioned['drive']}/org/founder/dev/work"),
-                         "/bin/sh", "-c", "work")
-    assert options["cwd"] == "/"
     environment = options["env"]
+    # The account enters the workspace after the drop; root resolves no role path.
+    assert argv == scope(
+        *entered(f"{provisioned['drive']}/org/founder/dev/work"),
+        "/bin/sh",
+        "-c",
+        "work",
+    )
+    assert "synthetic-secret" not in " ".join(argv)
+    assert options["cwd"] == "/"
     assert environment["TOKEN"] == "synthetic-secret" and environment["EXAMPLE"] == "1"
     assert environment["FIRM_CREDENTIALS_DIR"] == provisioned["credentials"]
+    assert environment["FIRM_SESSIONS_DIR"] == provisioned["sessions"]
     assert environment["FIRM_STATE_DIR"] == provisioned["state"]
     assert environment["FIRM_RUN_ID"] == "run-1"
+    assert environment["TMPDIR"] == f"{provisioned['home']}/scratch/.tmp"
+    assert (Path(provisioned["home"]) / "scratch" / ".tmp").is_dir()
     assert environment["DOCKER_HOST"] == f"unix:///run/user/{UID}/docker.sock"
     assert environment["HOME"] == provisioned["home"] and environment["USER"] == ACCOUNT
     assert (directory / "log").read_bytes() == b"hello\n"
@@ -1078,6 +1107,7 @@ def test_stop_hands_the_usage_it_read_to_the_exit_journal(sim, provisioned, monk
 def test_scratch_reclaim_keeps_home_work_tools_sessions_and_link_targets(sim, provisioned):
     home = Path(provisioned["home"])
     scratch = home / "scratch"
+    (scratch / ".tmp").rmdir()
     for name in ("work/code", ".firm/claude/projects/transcript", ".cache/uv/wheel",
                  ".local/bin/tool", ".npm/package", ".local/share/docker/volumes/data"):
         path = home / name
@@ -1101,6 +1131,7 @@ def test_scratch_chain_beyond_recursion_limit_uses_bounded_descriptors(
     sim, provisioned, monkeypatch,
 ):
     scratch = Path(provisioned["home"]) / "scratch"
+    (scratch / ".tmp").rmdir()
     depth = sys.getrecursionlimit() + guest.SCRATCH_MAX_DEPTH + 10
     fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -1153,6 +1184,7 @@ def test_scratch_chain_beyond_recursion_limit_uses_bounded_descriptors(
 
 def test_large_scratch_tree_makes_progress_across_deadlines(sim, provisioned, monkeypatch):
     scratch = Path(provisioned["home"]) / "scratch"
+    (scratch / ".tmp").rmdir()
     total = 0
     for directory in range(20):
         folder = scratch / str(directory)
@@ -1186,7 +1218,7 @@ def test_large_scratch_tree_makes_progress_across_deadlines(sim, provisioned, mo
 
 def test_scratch_regular_file_is_replaced(sim, provisioned):
     scratch = Path(provisioned["home"]) / "scratch"
-    scratch.rmdir()
+    shutil.rmtree(scratch)
     scratch.write_bytes(b"discard")
     report = guest.reclaim_scratch(provisioned, guest.time.monotonic() + 10)
     assert report["completed"] and report["count"] == 1 and report["bytes"] == 7
@@ -1303,7 +1335,7 @@ def test_scratch_symlink_is_replaced_without_touching_target(sim, provisioned):
     target = Path(provisioned["home"]) / "work"
     precious = target / "precious"
     precious.write_text("keep")
-    scratch.rmdir()
+    shutil.rmtree(scratch)
     scratch.symlink_to(target, target_is_directory=True)
     result = guest.reclaim_scratch(provisioned, guest.time.monotonic() + 10)
     assert result["completed"] and not result["skipped"]
@@ -1730,6 +1762,8 @@ def test_export_streams_the_drive_and_only_requested_home_directories(sim):
         (home / name).mkdir(parents=True)
     (home / "work" / "draft.md").write_text("private")
     (home / ".cache" / "blob").write_text("cache")
+    (guest.SESSIONS / ROLE / "sessions").mkdir(parents=True)
+    (guest.SESSIONS / ROLE / "sessions" / "s.jsonl").write_text("{}\n")
     guest.save(guest.STATE / "firm.json", {"roles": {
         ROLE: {"role_id": ROLE, "home": str(home)},
         "r-gone": {"role_id": "r-gone", "retired": True},
@@ -1751,7 +1785,8 @@ def test_export_streams_the_drive_and_only_requested_home_directories(sim):
     with_homes = members(True)
     assert {name for name in with_homes if name.startswith("homes/")} == {
         f"homes/{ROLE}/work", f"homes/{ROLE}/work/draft.md",
-        f"homes/{ROLE}/.firm", f"homes/{ROLE}/.firm/claude-sessions",
+        f"homes/{ROLE}/sessions", f"homes/{ROLE}/sessions/sessions",
+        f"homes/{ROLE}/sessions/sessions/s.jsonl",
     }
     with pytest.raises(ValueError, match="absolute"):
         guest.export({"operation": "export", "root": "srv", "homes": False}, io.BytesIO())
@@ -2170,7 +2205,7 @@ def test_settlement_preserves_scratch_symlink_and_disposal_replaces_it(sim, prov
     home = Path(provisioned["home"])
     scratch, target = home / "scratch", home / "work"
     (target / "precious").write_bytes(b"keep")
-    scratch.rmdir()
+    shutil.rmtree(scratch)
     scratch.symlink_to(target, target_is_directory=True)
     directory = journal("symlink", {"role_id": ROLE, "argv": ["true"]})
     guest.supervise("symlink")
@@ -2232,7 +2267,7 @@ def test_launch_heals_only_substituted_scratch(sim, provisioned, kind, capsys):
     target = home / "work/precious"
     target.write_bytes(b"keep target")
     if kind in {"symlink", "file"}:
-        scratch.rmdir()
+        shutil.rmtree(scratch)
         if kind == "symlink":
             scratch.symlink_to(target)
         else:
@@ -2260,7 +2295,7 @@ def test_launch_heals_only_substituted_scratch(sim, provisioned, kind, capsys):
             assert sim.owned[(scratch / "precious").stat().st_ino] == (UID + 2, UID + 2)
             assert (scratch / "precious").stat().st_mode & 0o777 == 0o640
     else:
-        assert not list(scratch.iterdir())
+        assert list(scratch.iterdir()) == [scratch / ".tmp"]
         assert "replaced_non_directory" in diagnostic
 
 
@@ -2577,6 +2612,23 @@ def test_stateless_services_hide_other_accounts_processes(sim):
     assert "--property=ProtectProc=invisible" in command
     # ProcSubset=pid would hide /proc/meminfo and /proc/cpuinfo from Python and V8.
     assert not any("ProcSubset" in argument for argument in command)
+
+
+def test_prepare_role_tmpdir_replaces_symlink_and_reowns_subuid_dir(sim, provisioned):
+    home = Path(provisioned["home"])
+    target = home / "work" / "precious"
+    target.write_text("keep")
+    tmpdir = home / "scratch" / ".tmp"
+    sim.owned[tmpdir.stat().st_ino] = (UID + 2, UID + 2)
+    guest.prepare_role_tmpdir(provisioned)
+    assert sim.owned[tmpdir.stat().st_ino] == (provisioned["uid"], provisioned["gid"])
+    tmpdir.rmdir()
+    tmpdir.symlink_to(target)
+    guest.prepare_role_tmpdir(provisioned)
+    assert tmpdir.is_dir() and not tmpdir.is_symlink()
+    assert sim.owned[tmpdir.stat().st_ino] == (provisioned["uid"], provisioned["gid"])
+    assert tmpdir.stat().st_mode & 0o777 == 0o700
+    assert target.read_text() == "keep"
 
 
 def test_storage_never_measures_through_a_substituted_directory(sim, provisioned, monkeypatch):

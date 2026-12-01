@@ -122,14 +122,14 @@ class CredentialMirror:
             self.thread.join(timeout=21)
 
 
-def run_claude(command, path):
+def run_claude(command, path, *, env=None):
     try:
-        mirror = CredentialMirror(path)
+        mirror = CredentialMirror(path, env=env)
         mirror.__enter__()
     except MirrorUnavailable:
         return 72
     try:
-        process = subprocess.Popen(command)
+        process = subprocess.Popen(command, env=env)
 
         def forward(signum, _frame):
             if process.poll() is None:

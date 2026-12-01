@@ -1384,7 +1384,8 @@ def test_transient_setup_failures_use_bounded_existing_budget_and_notice(system)
     with runtime.store.read() as db:
         notices = db.execute("SELECT body FROM messages WHERE body LIKE ?",
                              ("Employee work requires manager action\n\n%",)).fetchall()
-    assert len(notices) == 1 and "firm route --fresh" in notices[0][0]
+    assert len(notices) == 1
+    assert "firm route --fresh" in notices[0][0]
     episode = role(runtime)["recovery_episode"]
     runtime.owner.route(OWNER, "founder", "primary", "fresh")
     assert role(runtime)["session_id"] is None

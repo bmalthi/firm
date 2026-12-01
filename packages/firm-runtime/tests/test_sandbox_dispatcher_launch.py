@@ -59,7 +59,9 @@ def test_agy_missing_catalog_consumes_bounded_attempts_and_names_mcp_hold(system
                 "SELECT body FROM messages "
                 "WHERE body LIKE 'Employee work requires manager action\n\n%'"
             ).fetchall()
-        assert len(notices) == 1 and "Firm MCP connection" in notices[0][0]
+        assert len(notices) == 1
+        assert "Firm MCP connection" in notices[0][0]
+        assert "firm route --fresh" in notices[0][0]
 
 
 def test_agy_resume_requires_this_activations_catalog_receipt(system):

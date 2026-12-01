@@ -120,6 +120,7 @@ _AGY_ENVIRONMENT = (
     "LOGNAME",
     "LANG",
     "SHELL",
+    "TMPDIR",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "NO_PROXY",
@@ -259,9 +260,16 @@ def install_llm_shims(llm_url: str) -> None:
     runpy.run_path(str(absolute_env_path("FIRM_CREDENTIALS_DIR") / "llm-cli"))["install_shims"](
         absolute_env_path("FIRM_STATE_DIR"),
         absolute_env_path("FIRM_CREDENTIALS_DIR"),
-        absolute_env_path("FIRM_PRIVATE_HOME"),
+        absolute_env_path("FIRM_SESSIONS_DIR"),
         llm_url,
     )
+
+
+def scrub_launcher_env(
+    source: dict[str, str], *, keep: frozenset[str] = frozenset()
+) -> dict[str, str]:
+    """Return ``source`` without ``FIRM_*`` launcher plumbing except explicitly kept keys."""
+    return {k: v for k, v in source.items() if not k.startswith("FIRM_") or k in keep}
 
 
 def emit_launch_failed(kind: str, code: str | None = None) -> None:
@@ -314,7 +322,13 @@ def agy_settings(mode: str) -> dict:
     }
 
 
-def agy_environment(home: Path, source: dict[str, str], mode: str) -> dict[str, str]:
+def agy_environment(
+    home: Path,
+    source: dict[str, str],
+    mode: str,
+    *,
+    private_home: Path | None = None,
+) -> dict[str, str]:
     """An allowlisted AGY child environment: no admission secrets, API keys or overrides.
 
     Every mode keeps the guest's shell, proxy, certificates and Playwright cache. A
@@ -336,8 +350,19 @@ def agy_environment(home: Path, source: dict[str, str], mode: str) -> dict[str, 
             if key in names or key.startswith(prefixes)
         )
     result.update(HOME=str(home), AGY_CLI_DISABLE_AUTO_UPDATE="true")
-    for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR"):
-        result[key] = str(safe_directory(home / key.lower()))
+    if mode == "role" and private_home is not None:
+        result["XDG_CONFIG_HOME"] = str(safe_directory(private_home / ".config"))
+        result["XDG_DATA_HOME"] = str(
+            safe_directory(safe_directory(private_home / ".local") / "share")
+        )
+        result["XDG_CACHE_HOME"] = str(safe_directory(private_home / ".cache"))
+        if "TMPDIR" not in result:
+            result["TMPDIR"] = str(safe_directory(home / "tmpdir"))
+    else:
+        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
+            result[key] = str(safe_directory(home / key.lower()))
+        if mode != "llm" or "TMPDIR" not in result:
+            result["TMPDIR"] = str(safe_directory(home / "tmpdir"))
     return result
 
 

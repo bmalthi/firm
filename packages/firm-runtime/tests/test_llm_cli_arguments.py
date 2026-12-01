@@ -207,3 +207,16 @@ def test_agy_llm_child_environment_keeps_shell_docker_and_git_identity(tmp_path)
         assert env[key] == source[key]
     assert "GIT_ASKPASS" not in env and "GEMINI_API_KEY" not in env
     assert env["HOME"] == str(tmp_path)
+
+
+def test_scrub_base_env_strips_claudecode_and_claude_code_vars():
+    scrubbed = llm_cli._scrub_base_env(
+        {
+            "PATH": "/usr/bin",
+            "CLAUDECODE": "1",
+            "CLAUDE_CODE_ENTRYPOINT": "sdk-ts",
+            "CLAUDE_CODE_OAUTH_TOKEN": "tok",
+            "FIRM_ACTIVATION_TOKEN": "act",
+        }
+    )
+    assert scrubbed == {"PATH": "/usr/bin", "FIRM_LLM_CHILD": "1"}

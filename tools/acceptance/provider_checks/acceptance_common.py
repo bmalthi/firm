@@ -96,7 +96,7 @@ def agy_projection_evidence(raw):
 
 def agy_launch_evidence(spec):
     """Inspect the actual staged bytes, without re-projecting away a leak."""
-    projection = agy_projection_evidence(spec.secrets.get("agy-auth", b""))
+    projection = agy_projection_evidence(spec.secrets.get("provider-auth", b""))
     try:
         argv = json.loads(spec.env.get("FIRM_AGY_ARGV", "null"))
         model = argv[argv.index("--model") + 1]

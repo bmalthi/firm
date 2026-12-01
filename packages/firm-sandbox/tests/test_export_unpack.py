@@ -606,10 +606,12 @@ def test_the_guest_walkers_stream_unpacks_to_the_tree_it_walked(tmp_path, monkey
     (home / "work").mkdir(parents=True)
     (home / "work" / "draft.md").write_text("private")
     (home / "work" / "draft.md").chmod(0o600)
-    (home / ".firm" / "claude-sessions").mkdir(parents=True)
-    (home / ".firm" / "claude-sessions" / "s.jsonl").write_text("{}\n")
-    (home / ".firm" / "claude-sessions" / "s.jsonl").chmod(0o644)
     (home / ".cache").mkdir()
+    sessions_root = tmp_path / "sessions"
+    (sessions_root / "r-a" / "sessions").mkdir(parents=True)
+    (sessions_root / "r-a" / "sessions" / "s.jsonl").write_text("{}\n")
+    (sessions_root / "r-a" / "sessions" / "s.jsonl").chmod(0o644)
+    monkeypatch.setattr(guest, "SESSIONS", sessions_root)
     monkeypatch.setattr(guest, "database", lambda: {"roles": {"r-a": {"home": str(home)}}})
     stream = io.BytesIO()
     guest.export({"operation": "export", "root": str(source), "homes": True}, stream)
@@ -643,4 +645,5 @@ def test_the_guest_walkers_stream_unpacks_to_the_tree_it_walked(tmp_path, monkey
     assert tree(destination / "drive") == tree(
         source, drop={"org/founder/work/outside", "org/up"}
     )
-    assert tree(destination / "homes" / "r-a") == tree(home, drop={".cache"})
+    assert tree(destination / "homes" / "r-a" / "work") == tree(home / "work")
+    assert tree(destination / "homes" / "r-a" / "sessions") == tree(sessions_root / "r-a")

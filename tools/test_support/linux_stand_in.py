@@ -55,8 +55,8 @@ from firm_sandbox.sandbox import Sandbox
 
 # The guest controller's paths, as (directory in the tree, module attribute).
 TREE = (
-    ("state", "STATE"), ("run", "RUN_ROOT"), ("home", "HOMES"), ("etc", "SUBID"),
-    ("units", "UNITS"), ("cgroup", "CGROUP"), ("proc", "PROC"),
+    ("state", "STATE"), ("sessions", "SESSIONS"), ("run", "RUN_ROOT"), ("home", "HOMES"),
+    ("etc", "SUBID"), ("units", "UNITS"), ("cgroup", "CGROUP"), ("proc", "PROC"),
 )
 
 
