@@ -40,7 +40,7 @@ STATIC_ASSETS = {
     "styles.css": "text/css; charset=utf-8",
     **dict.fromkeys(
         (
-            "app.js", "analysis.js", "format.js", "role_tree.js", "overview.js",
+            "app.js", "analysis.js", "dom.js", "format.js", "role_tree.js", "overview.js",
             "inbox.js", "results.js", "team.js", "system.js",
         ),
         "text/javascript; charset=utf-8",

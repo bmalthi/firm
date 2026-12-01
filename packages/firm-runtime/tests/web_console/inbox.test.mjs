@@ -18,7 +18,7 @@ const live = () => new AbortController().signal;
 const snapshot = {readiness: {rows: [{employee_id: "e1", identity: "Founder", address: "founder"}]}};
 const card = ($, id) => $(`#messages [data-message-id=${id}]`);
 
-test("mail groups by conversation and incident, newest first, with the incident's current status", async (t) => {
+test("conversations run newest first, each reading oldest first, with the incident's current status", async (t) => {
   const {$, panel} = inbox(t, {
     "/api/inbox": page([message("m1", 1, {conversation_id: "c1"}), message("m2", 4, {conversation_id: "c1"}), notice("n1", 2, "i1"), notice("n2", 3, "i1")]),
     "/api/incidents": {open: [{incident_id: "i1", scope: "account", dependency: "main", kind: "auth"}], recent: []},
@@ -27,11 +27,44 @@ test("mail groups by conversation and incident, newest first, with the incident'
   const groups = $("#messages").querySelectorAll(".conversation-card");
   assert.equal(groups.length, 2);
   const ids = (group) => group.querySelectorAll(".message-card").map((node) => node.dataset.messageId);
-  assert.deepEqual(groups.map(ids), [["m2", "m1"], ["n2", "n1"]]);
+  assert.deepEqual(groups.map(ids), [["m1", "m2"], ["n1", "n2"]]);
   assert.equal(groups[0].querySelector(".incident-status").hidden, true);
   assert.ok(groups[1].classList.contains("incident-group"));
   assert.equal(groups[1].querySelector(".incident-status").hidden, false);
-  assert.equal(card($, "m1").querySelector("strong").textContent, "Founder");
+  assert.equal(card($, "m1").querySelector("strong .role-identity").textContent, "Founder");
+  assert.equal(card($, "m1").querySelector("strong .role-path").textContent, "founder");
+});
+
+test("a conversation states its title once; a message repeats it only when its own differs", async (t) => {
+  const {$, panel} = inbox(t, {"/api/inbox": page([
+    message("m1", 1, {conversation_id: "c1", subject: "Plan"}), message("m2", 2, {conversation_id: "c1", subject: "Plan"}),
+    message("m3", 3, {conversation_id: "c1", subject: "Revised plan"}),
+  ])});
+  await panel.refresh(live(), snapshot);
+  assert.equal($("#messages .conversation-heading h2").textContent, "Revised plan");
+  const heading = (id) => card($, id).querySelector("h3");
+  assert.deepEqual(["m1", "m2", "m3"].map((id) => heading(id).hidden), [false, false, true]);
+});
+
+test("a subjectless message is not headed by the first line its body already shows", async (t) => {
+  const {$, panel} = inbox(t, {"/api/inbox": page([
+    message("n1", 1, {conversation_id: "c1", subject: null, body: "Access granted: a\n\nDetails."}),
+    message("n2", 2, {conversation_id: "c1", subject: null, body: "Access declined: b\n\nReason."}),
+  ])});
+  await panel.refresh(live(), snapshot);
+  assert.deepEqual(["n1", "n2"].map((id) => card($, id).querySelector("h3").hidden), [true, true]);
+});
+
+test("each message's identifiers sit behind a reveal on its header line; a spent notice has no actions row", async (t) => {
+  const {$, panel} = inbox(t, {"/api/inbox": page([message("m1", 1), notice("n1", 2, "i1"), {...notice("n2", 3, "i1"), owner_delivery: {disposition: "dismissed"}}])});
+  await panel.refresh(live(), snapshot);
+  assert.match(card($, "m1").querySelector(".message-header .info .info-content").textContent, /Message: m1/);
+  // The time and its reveal are one unit beside the wrapping author and recipients.
+  const when = card($, "m1").querySelector(".message-header > .message-when");
+  assert.deepEqual(when.children.map((node) => node.localName), ["time", "span"]);
+  assert.ok(card($, "m1").querySelector(".message-header > .message-who strong"));
+  assert.equal(card($, "n1").querySelector(".owner-controls").hidden, false);
+  assert.equal(card($, "n2").querySelector(".owner-controls").hidden, true);
 });
 
 test("role mail can be replied to; runtime notices cannot; only new mail can be marked done", async (t) => {
@@ -39,7 +72,7 @@ test("role mail can be replied to; runtime notices cannot; only new mail can be 
     message("m1", 1), message("m2", 2, {owner_delivery: {disposition: "dismissed"}}), notice("n1", 3, "i1"),
   ])});
   await panel.refresh(live(), snapshot);
-  const buttons = (id) => card($, id).querySelectorAll(".owner-controls button").filter((node) => !node.hidden).map((node) => node.textContent);
+  const buttons = (id) => card($, id).querySelectorAll(".owner-controls > button").filter((node) => !node.hidden).map((node) => node.textContent);
   assert.deepEqual(buttons("m1"), ["Reply", "Mark done"]);
   assert.deepEqual(buttons("m2"), ["Reply"]);
   assert.deepEqual(buttons("n1"), ["Mark done"]);
@@ -105,7 +138,7 @@ test("long mail shows an excerpt that expands and collapses in place", async (t)
   const {$, panel} = inbox(t, {"/api/inbox": page([message("m1", 1, {body})])});
   await panel.refresh(live(), snapshot);
   const text = card($, "m1").querySelector(".message-body");
-  const toggle = card($, "m1").querySelector("[aria-expanded]");
+  const toggle = card($, "m1").querySelector(".text-button");
   assert.notEqual(text.textContent, body);
   assert.equal(toggle.getAttribute("aria-expanded"), "false");
   toggle.click();
@@ -115,7 +148,7 @@ test("long mail shows an excerpt that expands and collapses in place", async (t)
   toggle.click();
   await settle();
   assert.notEqual(text.textContent, body);
-  assert.equal(card($, "m1").querySelector("[aria-expanded]"), toggle);
+  assert.equal(card($, "m1").querySelector(".text-button"), toggle);
 });
 
 test("older mail loads 50 more at a time up to 200, then the control goes away", async (t) => {
@@ -149,7 +182,7 @@ test("including mail between roles adds that source to the window and its freshn
   await panel.refresh(live(), snapshot);
   assert.equal(api.called("/api/messages").length, 1);
   assert.ok(card($, "r1"));
-  assert.equal(card($, "r1").querySelectorAll(".owner-controls button").filter((node) => !node.hidden).length, 1);
+  assert.equal(card($, "r1").querySelectorAll(".owner-controls > button").filter((node) => !node.hidden).length, 1);
   panel.freshness();
   assert.equal($("#inbox-age").textContent.split(" · ").length, without + 1);
 });

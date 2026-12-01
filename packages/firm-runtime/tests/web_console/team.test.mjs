@@ -19,14 +19,19 @@ function team(t, answers = {}, overrides = {}) {
   return {window, $: context.$, api, context, panel: createTeam(context)};
 }
 const live = () => new AbortController().signal;
-const reports = ($, id) => $(`#reports-${id}`).children.map((item) => item.querySelector(".role-subtitle").textContent);
+const reports = ($, id) => $(`#reports-${id}`).children.map((item) => item.querySelector(".role-path").textContent);
 const branch = ($, id) => $(`#reports-${id}`).parentElement;
 
 test("roles render as a reporting tree from the snapshot without another request", async (t) => {
   const {$, panel, api} = team(t);
   await panel.update(snapshot(), live());
   assert.deepEqual(api.calls, []);
-  assert.deepEqual($("#roles").querySelector(".role-tree").children.map((item) => item.querySelector(".role-subtitle").textContent), ["founder"]);
+  assert.deepEqual($("#roles").querySelector(".role-tree").children.map((item) => item.querySelector(".role-path").textContent), ["founder"]);
+  // A role whose name is its path shows it once; another shows its name over its path.
+  const heading = (id) => branch($, id).querySelector(".role-card .role-heading");
+  assert.equal(heading("e1").querySelectorAll(".role-identity").length, 0);
+  assert.equal(heading("e2").querySelector(".role-identity").textContent, "a");
+  assert.equal(heading("e2").querySelector(".role-name").classList.contains("stacked"), true);
   assert.deepEqual(reports($, "e1"), ["founder/a", "founder/b"]);
   assert.deepEqual(reports($, "e2"), ["founder/a/x"]);
   assert.equal($("#role-count").textContent, "4");
@@ -138,6 +143,37 @@ test("execution facts show the configured model only when the reported model dif
   await panel.update(snapshot({roles: [role("e1", "founder", {execution: {model: "gpt", resolved_model: "gpt-2026"}}), role("e2", "founder/a")]}), live());
   assert.ok(labels("e1").includes("Configured model"));
   assert.ok(!labels("e2").includes("Configured model"));
+});
+
+test("the mandate and the execution details are sibling disclosures; the mandate loads only when its own opens", async (t) => {
+  const {$, panel, api} = team(t, {"/api/roles/e3": {documents: {mandate: {text: "Do it"}}, continuation: null}});
+  await panel.update(snapshot(), live());
+  const disclosures = branch($, "e3").querySelector(".role-disclosures").children;
+  assert.deepEqual(disclosures.map((node) => node.querySelector("summary").textContent), ["Mandate", "Execution details"]);
+  disclosures[1].open = true;
+  await settle();
+  assert.equal(api.calls.length, 0);
+  disclosures[0].open = true;
+  await settle();
+  assert.equal(branch($, "e3").querySelector(".role-mandate").textContent, "Do it");
+});
+
+test("execution details list facts with values, then one None row and one Unavailable row", async (t) => {
+  const {$, panel} = team(t);
+  await panel.update(snapshot(), live());
+  const facts = branch($, "e3").querySelector(".role-facts");
+  const labels = facts.querySelectorAll("dt").map((node) => node.childNodes[0].textContent);
+  assert.ok(labels.includes("Provider") && !labels.includes("Effort") && !labels.includes("Tokens") && !labels.includes("Hold"));
+  assert.deepEqual(labels.slice(-2), ["None", "Unavailable"]);
+  assert.equal(facts.querySelectorAll("dd").at(-2).textContent, "Hold, Retry, Blockers");
+  const last = facts.querySelectorAll("dd").at(-1);
+  assert.match(last.textContent, /^\d+ facts/);
+  // A fact about an unreported level or guidance is itself unreported, not an empty None.
+  assert.match(last.querySelector(".info-content").textContent, /Effort, Level, Level reason, Guidance, Guidance source, Guidance reason, Tokens/);
+  assert.ok(facts.querySelectorAll("dd").every((node) => !/^Unavailable/.test(node.firstElementChild.textContent)));
+  const row = facts.querySelectorAll("dd").at(-1);
+  await panel.update(snapshot(), live());
+  assert.equal(facts.querySelectorAll("dd").at(-1), row);
 });
 
 test("freshness reports only the sources the current view used", async (t) => {

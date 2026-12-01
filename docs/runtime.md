@@ -3,7 +3,7 @@
 > **Quick Reference — Operating a Firm**
 > * **Configuration (`firm.toml` & `sandbox.toml`):** Put `mandate.md`, `firm.toml` (provider profiles, accounts, and optional `[staffing]` / `[github]`), and `sandbox.toml` (VM sizing and `[network]` policy) in the firm's directory.
 > * **Dedicated Credentials (`~/.config/firm-runtime/credentials/`):** Use a dedicated login per account (`firm start` wizard or `firm save-credentials`) so OAuth refresh-token rotation never signs out your everyday host CLI.
-> * **Console & CLI Parity:** Everything in the local Owner Console (`http://127.0.0.1:8766/`) has an equivalent JSON CLI command (`firm status`, `firm analyze`, `firm send`, `firm requests`, `firm network`, `firm stop`).
+> * **Console & CLI Parity:** Everything in the local Owner Console (`http://127.0.0.1:8766/`) has an equivalent JSON CLI command (`firm status`, `firm analyze`, `firm send`, `firm reply`, `firm done`, `firm requests`, `firm network`, `firm stop`); attaching files to owner mail is console-only.
 > * **CLI invocation:** Once installed via `uv tool install`, run commands directly as `firm <subcommand> ...`. Inside a source checkout of this repository, you can equivalently run `uv run firm ...`, which the examples below show.
 
 Install first — see [installation](installation.md), the [Linux VM guide](linux-vm.md),
@@ -974,11 +974,21 @@ narrow screens. The browser's Back button returns to the previous destination or
 
 | Destination | Contents |
 | --- | --- |
-| Overview | The founder's mandate, current status, Needs your decision, Latest results, From the firm, Team now, and Ask or instruct |
-| Inbox | Owner mail by conversation, with New, Everything and Done views, replies and Mark done; an option includes mail between roles |
+| Overview | The first sentence of the founder's mandate (the whole mandate is on Team), current status, Needs your decision, Latest results, From the firm, Team now, and Ask or instruct |
+| Inbox | Owner mail by conversation, each read oldest first, with New, Everything and Done views, replies, Mark done and New message; an option includes mail between roles |
 | Results | Files attached to messages sent to you, a reader and follow-up composer, and Browse folders for shared deliverables and role workspaces |
 | Team | The role tree and search, each role's mandate and status, and details for model, effort, tokens, context and holds |
 | System | Health and observation ages, Web access, Accounts and capacity, Diagnostics and History |
+
+Secondary details (identifiers, where a reading came from, standing caveats) sit behind a
+small **i** beside the line they belong to: hovering or focusing shows them, and a click or
+tap keeps them open so they can be copied. Hovering an age or a time shows its exact date
+and time.
+
+Roles often have similar names, so where a role heads a row or card the console shows its
+friendly name with its address path beside it in smaller type, or the path alone when the
+two are the same. Where a role is only mentioned, in a sentence, a recipient list or a
+menu, the console uses its path.
 
 The status headline describes current work, not progress toward the mandate:
 
@@ -997,7 +1007,7 @@ account or profile incident with no end time. This includes authentication and c
 holds and indefinite quota or outage holds. Timed holds and pending mail do not count.
 The Overview badge and browser tab title count decisions; Inbox separately counts pending
 mail to you. A request explains who asked, their stated purpose, why it is waiting and
-what allowing or declining does. Declining requires a reason.
+what approving or declining does. Declining requires a reason.
 
 Incident cards give recovery steps. An authentication card states the recorded cause. For a
 rejected or unrenewable login it shows the `firm login` command for that account; for an
@@ -1009,9 +1019,20 @@ work period is admitted on that account; it does not claim sign-in succeeded. If
 provider refuses the account again with a recognized error, a new card appears with the
 current cause.
 
-Reading mail changes nothing. **Mark done** sets aside that pending delivery to you; it
+Overview's **From the firm** lists the ten newest new messages, one line each, and says
+how many more wait; a line opens that message in the Inbox, where **Reply** and
+**Mark done** are. Reading mail changes nothing. **Mark done** sets aside that pending delivery to you; it
 does not complete the role's work or decide a request. Sending a reply also marks the
-replied-to message done. **Ask or instruct** sends a new message to the selected role.
+replied-to message done; other messages in the conversation stay new. **Ask or instruct**
+sends a new message to the selected role. Runtime notices take no reply; mark them done.
+
+From the CLI, `firm analyze <dir> --section inbox` lists the mail waiting for you with
+each `message_id`. `firm reply <dir> <message_id> --body TEXT --request-id ID` answers in
+that message's thread and marks it done, as **Reply** does (replying to your own message
+marks nothing); `firm done <dir>
+<message_id>... --request-id ID` marks messages done without replying, as **Mark done**
+does (the result says `dismissed`), and changes nothing unless every one is still new.
+`firm send` sends a new message: it answers nothing and marks nothing done.
 Failed sends retain the draft and reuse the same in-memory `operation_id` when the
 unchanged message is resubmitted in that tab, so the server deduplicates interrupted
 sends without creating a second message. Runtime
@@ -1026,8 +1047,9 @@ have no scheduling effect. The choice belongs to that one message and is never i
 from the thread or an earlier message. Receipts label each recipient Action or FYI; a
 message that is read shows the reader's own designation and who else was asked to act;
 `peek` entries show Action when any unread message in the thread asks the reader to act. Owner notifications are unchanged. In group console replies, select who
-should act; none selected means all FYI. `firm send` supports repeatable `--action-to`
-or `--fyi`.
+should act; none selected means all FYI. `firm send` and `firm reply` support repeatable
+`--action-to` or `--fyi`; a `firm reply` without either asks a sole other participant to
+act and leaves a group thread all FYI.
 
 When the firm is running with no active work periods and no admissible ordinary work,
 an eligible role can receive an `idle_inbox_review` for previously unoffered pending mail.
@@ -1056,8 +1078,10 @@ in an isolated frame; other types can be downloaded. HTML can run its own script
 no console access, cookies, local storage or network; Markdown and text run no scripts.
 **About this file** shows its folder and delivering messages. **Write a follow-up** replies
 in the delivering thread with the file attached. Attachments refer to the current
-file, not a saved version. Browse folders remains available below the reader, but reading
-guest files requires the Linux VM to be running and never starts it automatically.
+file, not a saved version. Browse folders remains available below the reader; its
+**Read** links open the same reader, without a follow-up when no message delivered the
+file. Reading guest files requires the Linux VM to be running and never starts it
+automatically.
 
 The **Firm** menu is on every page. **Stop after current work** closes admission, lets
 current work finish and shuts down the VMs. **Force stop now** interrupts work.
@@ -1217,7 +1241,8 @@ Interpret the evidence by its scope:
 - The inbox section is your own waiting mail: every delivery to you still pending now, oldest
   first, with author, age and full body. It is sampled at `sampled_at`, so the window does not
   bound it and read or dismissed mail is not in it; a role filter selects mail from that
-  author. Reading it changes no disposition. `pending_requests` lists what roles are waiting
+  author. Reading it changes no disposition; `firm reply` or `firm done` takes a message out
+  of it. `pending_requests` lists what roles are waiting
   on you for, each with its kind, resource and cause, and `needs_owner_count` is mail plus
   requests.
 - The network section is current, like the inbox: the mode, whether egress is on, the

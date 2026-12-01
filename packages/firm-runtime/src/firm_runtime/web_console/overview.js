@@ -1,35 +1,37 @@
-import {age, time, authLabel, authRecovery, incidentTitle, vmState, runtimeState, needsYou, readinessPhrase, statusHeadline, statusSentence, mailTitle, mailText} from "./format.js";
+import {authRecovery, incidentKindLabel, incidentTitle, vmState, runtimeState, needsYou, readinessPhrase, readinessTime, statusHeadline, statusSentence, waitingUntil, mailTitle, missionSentence, findRole, humanise, roleHandle, roleName} from "./format.js";
 import {resultCard} from "./results.js";
+import {exactTime} from "./dom.js";
 
 export const founderTemplate = "Continue the work from your saved notes.";
 
-export function createOverview({$, api, post, element, button, mutationButton, refresh, reply, instruct, sourceText, connected, notice, syncChildren, technicalDetails, rememberResult}) {
+export function createOverview({$, api, post, element, button, mutationButton, refresh, instruct, sourceText, connected, notice, syncChildren, info, stamp, roleTitle, rememberResult}) {
   let snapshot = null;
   let requestPage = {pending: [], recent: []};
   let incidents = {open: [], recent: []};
-  let mail = [];
-  let mailLimit = 100;
-  let mailCursor = null;
+  const mailLimit = 10;
+  let mail = null;
   let network = null;
   let resultsSignature = null;
   let mandateKey = null;
   const cards = new Map();
   const mailRows = new Map();
-  const mailGroups = new Map();
-  let mailLoaded = false;
   const founder = () => snapshot?.roles.find((role) => role.address === "founder");
-  const name = (id, fallback) => snapshot?.readiness?.rows.find((row) => row.employee_id === id)?.identity || fallback || id;
+  const role = (person) => findRole(snapshot, {employee_id: person.employee_id, address: person.address});
 
   function requestCard(request) {
-    const who = name(request.employee_id, request.address);
+    // The heading and its prose use the friendly name; the meta line carries the path.
+    const asker = role(request);
+    const who = roleName(asker);
     const resource = request.resource || request.repository || request.station || request.kind;
     const kind = {network_host: "website access", github_repository: "GitHub repository", mac_station: "Mac station"}[request.kind] || "request";
     const card = element("article", "request-card decision-card");
     card.dataset.requestId = request.request_id;
-    card.append(element("p", "eyebrow", `Decision · ${kind}`), element("h3", "", `${who} asks for ${resource}`));
-    const asked = element("p", "role-meta", "Asked ");
-    const stamp = element("span", "", age(request.created_at)); stamp.dataset.observedAt = request.created_at;
-    asked.append(stamp); card.append(asked);
+    const eyebrow = element("p", "eyebrow", `Decision · ${kind}`);
+    eyebrow.append(info(`Request: ${request.request_id} · Kind: ${request.kind}`, "Request details"));
+    card.append(eyebrow, element("h3", "", `${who} asks for ${resource}`));
+    // When the name is the path, the heading already shows it.
+    const asked = element("p", "role-meta", who === roleHandle(asker) ? "Asked " : `${roleHandle(asker)} · asked `);
+    asked.append(stamp(request.created_at, "age")); card.append(asked);
     card.append(element("p", "", `Their reason, in their words: “${request.purpose || "No purpose given."}”`));
     const causes = {
       network_host_not_allowed: "the site is not on this firm's approved list",
@@ -41,7 +43,7 @@ export function createOverview({$, api, post, element, button, mutationButton, r
       mac_not_enrolled: "the Mac station is not enrolled",
       mac_session_not_ready: "the Mac session is not ready",
     };
-    card.append(element("p", "role-meta", `Waiting because ${causes[request.cause] || request.cause || "this request needs your approval"}.`));
+    card.append(element("p", "role-meta", `Waiting because ${causes[request.cause] || (request.cause ? humanise(request.cause) : "this request needs your approval")}.`));
     const consequences = element("div", "consequences");
     const allow = request.kind === "network_host" ? `Every role in this firm can reach ${resource} until you revoke it. ${who} is told and can try again.`
       : request.kind === "github_repository" ? request.create
@@ -57,9 +59,9 @@ export function createOverview({$, api, post, element, button, mutationButton, r
       const box = element("div", "consequence"); box.append(element("strong", "", title), element("p", "", text)); consequences.append(box);
     }
     card.append(consequences);
-    if (request.kind === "network_host") card.append(element("p", "role-meta", "Allowing a site permits any traffic to it, uploads included. It does not authorize sign-ups, purchases, outreach or sharing private data; those still need your approval."));
+    if (request.kind === "network_host") card.append(element("p", "role-meta", "Approving a site permits any traffic to it, uploads included. It does not authorize sign-ups, purchases, outreach or sharing private data; those still need your approval."));
     const controls = element("div", "owner-controls");
-    const approve = request.kind === "network_host" ? `Allow ${resource}` : request.kind === "github_repository" && request.create ? "Approve and create" : "Approve";
+    const approve = request.kind === "network_host" ? `Approve ${resource}` : request.kind === "github_repository" && request.create ? "Approve and create" : "Approve";
     controls.append(mutationButton(approve, async () => {
       await post("/api/requests/decide", {request_id: request.request_id, action: "grant"}, `firm-request:${request.request_id}:grant`);
       notice(`Approved ${resource}.`); await refresh(true);
@@ -83,18 +85,19 @@ export function createOverview({$, api, post, element, button, mutationButton, r
     });
     reason.addEventListener("input", () => reason.setCustomValidity(""));
     controls.append(mutationButton("Decline…", () => { form.hidden = false; reason.focus(); }));
-    card.append(controls, form, technicalDetails(`Request: ${request.request_id} · Kind: ${request.kind}`));
+    card.append(controls, form);
     return card;
   }
 
   function incidentCard(incident) {
     const card = element("article", "incident-card decision-card");
     card.dataset.incidentId = incident.incident_id;
-    card.append(element("p", "eyebrow", "Needs your decision"), element("h3", "", incidentTitle(incident)));
+    const eyebrow = element("p", "eyebrow", "Needs your decision");
+    eyebrow.append(info(`Incident: ${incident.incident_id} · Kind: ${incident.kind}${incident.code ? ` · Code: ${incident.code}` : ""}`, "Incident details"));
+    card.append(eyebrow, element("h3", "", incidentTitle(incident)));
     const opened = element("p", "role-meta", "Opened ");
-    const stamp = element("span", "", age(incident.created_at)); stamp.dataset.observedAt = incident.created_at;
-    opened.append(stamp); card.append(opened);
-    const blocked = (incidents.open.find((item) => item.incident_id === incident.incident_id)?.blocked_roles || []).map((role) => role.identity || role.address);
+    opened.append(stamp(incident.created_at, "age")); card.append(opened);
+    const blocked = (incidents.open.find((item) => item.incident_id === incident.incident_id)?.blocked_roles || []).map(roleHandle);
     card.append(element("p", "", blocked.length ? `Waiting on it: ${blocked.join(", ")}. Their conversations are kept.` : "Work that needs this dependency is paused."));
     const recovery = incident.kind === "auth" ? authRecovery(incident) : null;
     if (recovery) {
@@ -115,8 +118,7 @@ export function createOverview({$, api, post, element, button, mutationButton, r
     }, "primary"));
     card.append(element("p", "role-meta", incident.kind === "auth"
       ? "This clears the hold. The next work period on this account shows whether the provider accepts it; a new failure brings the card back."
-      : "This clears the hold. A new failure brings the card back."),
-      technicalDetails(`Incident: ${incident.incident_id} · Kind: ${incident.kind}${incident.code ? ` · Code: ${incident.code}` : ""}`));
+      : "This clears the hold. A new failure brings the card back."));
     return card;
   }
 
@@ -129,7 +131,7 @@ export function createOverview({$, api, post, element, button, mutationButton, r
       const account = snapshot.accounts.accounts.find((a) => a.account_id === item.dependency);
       const blocked = incidents.open.find((i) => i.incident_id === id)?.blocked_roles;
       const signature = JSON.stringify({...detail, age_seconds: undefined,
-        identity: name(item.employee_id, item.address),
+        role: role(item),
         auth: account ? [account.auth_file, account.default_auth_file, account.provider] : null, blocked});
       if (cards.get(id)?.signature !== signature) cards.set(id, {signature, node: item.type === "request" ? requestCard(detail) : incidentCard(detail)});
       return cards.get(id).node;
@@ -139,63 +141,43 @@ export function createOverview({$, api, post, element, button, mutationButton, r
     for (const incident of incidents.recent.filter((item) => item.resolved_by === "owner" && item.until_at == null).slice(0, 5)) {
       if (snapshot.accounts.incidents.some((item) => item.scope === incident.scope && item.dependency === incident.dependency)) continue;
       const card = element("article", "recovery-card");
-      card.append(element("strong", "", `Hold cleared at ${time(incident.resolved_at)} · ${incident.dependency}`));
+      const cleared = element("strong", "", "Hold cleared at ");
+      cleared.append(stamp(incident.resolved_at), ` · ${incident.dependency}`);
+      card.append(cleared);
       const account = incident.scope === "account" && snapshot.accounts.accounts.find((item) => item.account_id === incident.dependency);
-      if (account) card.append(element("p", "", account.last_started_at != null && account.last_started_at >= incident.resolved_at
-        ? `Work started on ${incident.dependency} at ${time(account.last_started_at)}`
-        : `Waiting for the next work period on ${incident.dependency}.`));
+      if (account?.last_started_at != null && account.last_started_at >= incident.resolved_at) {
+        const started = element("p", "", `Work started on ${incident.dependency} at `);
+        started.append(stamp(account.last_started_at));
+        card.append(started);
+      } else if (account) card.append(element("p", "", `Waiting for the next work period on ${incident.dependency}.`));
       nodes.push(card);
     }
     // Reorder existing cards without replacing focused controls.
     syncChildren($("#decision-list"), nodes);
   }
 
+  // One line per new message, newest first; Reply and Mark done live in the Inbox.
   function renderMail() {
-    const groups = new Map();
-    const nodes = [];
-    for (const message of mail) {
-      const runtime = message.author.employee_id === "runtime";
-      let parent;
-      if (runtime && message.regarding?.kind === "incident") {
-        const key = message.regarding.id;
-        parent = groups.get(key);
-        if (!parent) {
-          parent = mailGroups.get(key) || element("article", "mail-card runtime-notice");
-          mailGroups.set(key, parent); groups.set(key, parent); nodes.push(parent);
-          if (!parent.firstElementChild) parent.append(element("strong"), technicalDetails(`Incident: ${key}`));
-          const incident = [...(snapshot?.accounts.incidents || []), ...incidents.recent].find((item) => item.incident_id === key);
-          parent.firstElementChild.textContent = `${incident ? incidentTitle(incident) : "Execution hold"} · ${message.regarding.status}${message.regarding.resolved_at ? ` ${time(message.regarding.resolved_at)}` : ""}`;
-        }
-      } else {
-        parent = mailGroups.get(message.message_id) || element("article", runtime ? "mail-card runtime-notice" : "mail-card");
-        mailGroups.set(message.message_id, parent); nodes.push(parent);
+    const nodes = (mail || []).map((message) => {
+      if (!mailRows.has(message.message_id)) {
+        const link = element("a", "mail-line");
+        link.href = `#inbox?message=${encodeURIComponent(message.message_id)}`;
+        const sent = stamp(message.created_at, "age"); sent.className = "role-meta";
+        link.append(element("span", "role-meta", message.author.employee_id === "runtime" ? "Runtime notice" : roleHandle(role(message.author))),
+          element("span", "mail-title", mailTitle(message)), sent);
+        const row = element("li"); row.append(link);
+        mailRows.set(message.message_id, row);
       }
-      if (mailRows.has(message.message_id)) continue;
-      const row = element("div", "mail-item"); row.dataset.messageId = message.message_id;
-      const meta = element("p", "role-meta", `${runtime ? "Runtime notice" : name(message.author.employee_id, message.author.address)} · `);
-      const stamp = element("span", "", age(message.created_at)); stamp.dataset.observedAt = message.created_at;
-      meta.append(stamp);
-      row.append(meta, element("h3", "", mailTitle(message)));
-      const body = element("details"); body.append(element("summary", "", "Read message"), element("p", "message-body", mailText(message))); row.append(body);
-      const controls = element("div", "owner-controls");
-      if (!runtime) controls.append(mutationButton("Reply", () => reply(message)));
-      controls.append(mutationButton("Mark done", async () => {
-        await post("/api/messages/dismiss", {message_ids: [message.message_id]}, `firm-dismiss:${message.message_id}`); await refresh(true);
-      }));
-      row.append(controls); mailRows.set(message.message_id, row);
+      return mailRows.get(message.message_id);
+    });
+    for (const id of mailRows.keys()) if (!mail?.some((message) => message.message_id === id)) mailRows.delete(id);
+    if (!mail) nodes.push(element("li", "empty-state", "Owner mail unavailable; waiting for a sample."));
+    else if (!mail.length) nodes.push(element("li", "empty-state", "No new mail from the firm."));
+    const more = (snapshot?.needs_you.owner_mail ?? 0) - (mail?.length ?? 0);
+    if (mail && more > 0) {
+      const link = element("a", "", `${more} more in the Inbox`); link.href = "#inbox";
+      const row = element("li", "mail-more"); row.append(link); nodes.push(row);
     }
-    for (const parent of nodes) {
-      const ids = mail.filter((message) => message.author.employee_id === "runtime" && message.regarding?.kind === "incident"
-        ? mailGroups.get(message.regarding.id) === parent : mailGroups.get(message.message_id) === parent);
-      const children = ids.map((message) => mailRows.get(message.message_id));
-      if (parent.firstElementChild?.tagName === "STRONG") children.unshift(parent.firstElementChild, parent.children[1]);
-      syncChildren(parent, children);
-    }
-    const present = new Set(mail.map((message) => message.message_id));
-    for (const id of mailRows.keys()) if (!present.has(id)) mailRows.delete(id);
-    for (const [id, group] of mailGroups) if (!nodes.includes(group)) mailGroups.delete(id);
-    if (!nodes.length) nodes.push(element("p", "empty-state", mailLoaded ? "No new mail from the firm." : "Owner mail unavailable; waiting for a sample."));
-    if (mailCursor && mailLimit < 200) nodes.push(button("Load more owner mail", async () => { mailLimit = 200; await loadMail(); renderMail(); }));
     syncChildren($("#owner-mail"), nodes);
   }
 
@@ -208,34 +190,35 @@ export function createOverview({$, api, post, element, button, mutationButton, r
     if (!snapshot.accounts.accounts.length) facts.push(["Accounts", "No named accounts configured", "/api/snapshot"]);
     for (const account of snapshot.accounts.accounts) {
       const hold = snapshot.accounts.incidents.find((i) => i.scope === "account" && i.dependency === account.account_id);
-      facts.push([account.account_id, `${hold ? {auth: authLabel(hold), config: "Configuration needs repair", quota: "Allowance hold", outage: "Outage hold"}[hold.kind] || "Paused" : "Available"} · ${account.active} of ${account.max_active} slots`, "/api/snapshot"]);
+      facts.push([account.account_id, `${hold ? incidentKindLabel(hold) : "Available"} · ${account.active} of ${account.max_active} slots`, "/api/snapshot"]);
     }
     facts.push(["Web access", !network ? "Unavailable" : !network.live ? "Live status unavailable" : network.enabled ? `${network.allowed_hosts.length} hosts listed` : "Disabled", "/api/analysis/network"]);
     $("#facts").replaceChildren(...facts.map(([title, text, source]) => {
-      const stamp = element("dd", "source-age", sourceText(source)); stamp.dataset.source = source;
-      const item = element("div"); item.append(element("dt", "", title), element("dd", "", text), stamp); return item;
+      const measured = element("dd", "source-age", sourceText(source)); measured.dataset.source = source;
+      const item = element("div"); item.append(element("dt", "", title), element("dd", "", text), measured); return item;
     }));
   }
   function render() {
-    $("#status-title").textContent = statusHeadline(snapshot, connected());
+    const headline = statusHeadline(snapshot, connected());
+    $("#status-title").textContent = headline;
+    exactTime($("#status-title"), headline.startsWith("Waiting until") ? waitingUntil(snapshot) : null);
     $("#status-sentence").textContent = statusSentence(snapshot, connected());
     if (!snapshot) return;
     $("#instruct-founder").hidden = statusHeadline(snapshot, connected()) !== "Idle, nothing scheduled" || !founder();
     renderFacts(); renderDecisions();
     $("#team-now").replaceChildren(...(snapshot.readiness?.rows || []).filter((row) => row.activity !== "retired").map((row) => {
-      const li = element("li"); li.append(element("strong", "", row.identity || row.address), element("span", "role-meta", readinessPhrase(row, snapshot))); return li;
+      const title = element("strong"); title.append(roleTitle(row));
+      const phrase = exactTime(element("span", "role-meta", readinessPhrase(row, snapshot)), readinessTime(row, snapshot));
+      const li = element("li"); li.append(title, phrase); return li;
     }));
     if (!snapshot.readiness?.rows) $("#team-now").append(element("li", "", "Readiness unavailable"));
     freshness();
   }
 
   function freshness() {
-    $("#status-age").textContent = sourceText("/api/snapshot");
-    $("#team-age").textContent = sourceText("/api/snapshot");
     const details = [["Decisions", "/api/snapshot"], ["Request details", "/api/requests"], ["Incidents", "/api/incidents"]]
       .map(([label, path]) => sourceText(path) ? `${label}: ${sourceText(path)}` : "").filter(Boolean).join(" · ");
     $("#decisions-age").textContent = details;
-    $("#owner-mail-age").textContent = sourceText("/api/inbox");
     if (founder()) $("#mandate-age").textContent = sourceText(`/api/roles/${founder().employee_id}`);
   }
 
@@ -244,25 +227,17 @@ export function createOverview({$, api, post, element, button, mutationButton, r
     if (!role) { $("#mandate-text").textContent = "Founder’s mandate unavailable."; return; }
     const key = `${snapshot.firm.console_scope}:${role.employee_id}:${role.mandate_revision}`;
     if (mandateKey === key) return;
-    let cursor = null; let text = ""; let doc;
-    do {
-      const page = await api(`/api/roles/${encodeURIComponent(role.employee_id)}?section=mandate${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, signal);
-      doc = page.documents.mandate; text += doc.text; cursor = page.continuation;
-    } while (cursor);
+    // The first page holds the opening sentence; the whole mandate is on the Team page.
+    const page = await api(`/api/roles/${encodeURIComponent(role.employee_id)}?section=mandate`, signal);
     if (signal?.aborted) return;
+    const doc = page.documents.mandate;
     mandateKey = key;
     $("#mandate-title").textContent = `Mandate${doc.revision != null ? ` · revision ${doc.revision}` : ""}${doc.author_id === "owner" ? " · set by you" : ""}`;
-    $("#mandate-text").textContent = text ? text.length > 360 ? `${text.slice(0, 360)}…` : text : "No mandate recorded.";
-    $("#full-mandate").hidden = text.length <= 360;
-    $("#full-mandate p").textContent = text;
+    $("#mandate-text").textContent = missionSentence(doc.text) || "No mandate recorded.";
   }
   async function loadMail(signal) {
-    const incoming = []; let cursor = null;
-    do {
-      const page = await api(`/api/inbox?view=new&limit=100${cursor ? `&before=${encodeURIComponent(cursor)}` : ""}`, signal);
-      incoming.push(...page.messages); cursor = page.next_cursor;
-    } while (cursor && incoming.length < mailLimit);
-    mail = incoming.slice(0, mailLimit); mailCursor = cursor; mailLoaded = true;
+    const page = await api(`/api/inbox?view=new&limit=${mailLimit}`, signal);
+    if (!signal?.aborted) mail = page.messages;
   }
   $("#instruct-founder").addEventListener("click", () => instruct(founder(), founderTemplate));
   return {
@@ -277,7 +252,7 @@ export function createOverview({$, api, post, element, button, mutationButton, r
           if (resultsSignature === signature) return;
           resultsSignature = signature;
           $("#latest-results").replaceChildren(...(page.results.length
-            ? page.results.map((result) => resultCard(result, {element, rememberResult}))
+            ? page.results.map((result) => resultCard(result, {element, stamp, rememberResult}))
             : [element("p", "empty-state", "No files have been sent to you yet.")]));
         }).catch((error) => {
           if (!signal?.aborted && resultsSignature === null) $("#latest-results").textContent = `Results unavailable: ${error.message}`;

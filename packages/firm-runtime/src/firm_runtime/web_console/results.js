@@ -1,4 +1,4 @@
-import {bytes, time, filePreviewable, fileFolder, fileDeliveries, resultHref, mailTitle} from "./format.js";
+import {bytes, filePreviewable, fileFolder, fileDeliveries, resultHref, mailTitle, roleHandle} from "./format.js";
 
 function readLink(result, {element, rememberResult}, label = "Read") {
   const link = element("a", "button-link", label);
@@ -23,12 +23,11 @@ export function attachmentChip(file, message, context) {
 }
 
 export function resultCard(result, context) {
-  const {element} = context;
+  const {element, stamp} = context;
   const card = element("article", "result-card");
   const title = element("div", "file-title");
-  const stamp = element("span", "", time(result.created_at)); stamp.dataset.timestamp = result.created_at;
-  const meta = element("p", "role-meta", `${result.author.identity || result.author.address} · `);
-  meta.append(stamp);
+  const meta = element("p", "role-meta", `${roleHandle(result.author)} · `);
+  meta.append(stamp(result.created_at));
   title.append(element("strong", "file-name", result.name), element("p", "", mailTitle(result)), meta);
   const actions = element("div", "file-actions");
   actions.append(readLink(result, context), downloadLink(result, element));
@@ -37,7 +36,7 @@ export function resultCard(result, context) {
 }
 
 export function createResults(context) {
-  const {$, api, element, button, mutationButton, reply, technicalDetails, rememberResult, syncChildren, placeComposer} = context;
+  const {$, api, element, button, mutationButton, reply, info, stamp, rememberResult, syncChildren, placeComposer} = context;
   let fileRoots = [];
   let currentPath = null;
   let controller;
@@ -111,9 +110,8 @@ export function createResults(context) {
       const li = element("li");
       const link = element("a", "", mailTitle(item));
       link.href = `#inbox?message=${encodeURIComponent(item.message_id)}`;
-      const meta = element("p", "role-meta", `${item.author.identity || item.author.address} · `);
-      const stamp = element("span", "", time(item.created_at)); stamp.dataset.timestamp = item.created_at;
-      meta.append(stamp);
+      const meta = element("p", "role-meta", `${roleHandle(item.author)} · `);
+      meta.append(stamp(item.created_at));
       li.append(link, meta);
       sent.append(li);
     }
@@ -121,14 +119,11 @@ export function createResults(context) {
     const signature = JSON.stringify([file, history, truncated]);
     if (about.dataset.signature !== signature || about.dataset.path !== path) {
       about.dataset.signature = signature; about.dataset.path = path;
-      about.replaceChildren(element("strong", "", "Folder"), element("p", "", fileFolder(path)),
+      const folder = element("p", "", fileFolder(path));
+      folder.append(info([`Path: ${path}/${name}`, ...history.map((item) => `Message: ${item.message_id} · Conversation: ${item.conversation_id}`)].join("\n"), "File details"));
+      about.replaceChildren(element("strong", "", "Folder"), folder,
         element("strong", "", "Sent with"), history.length ? sent : element("p", "role-meta", "No delivery in the loaded results."));
       if (truncated) about.append(element("p", "role-meta", "Delivery history covers the latest 200 attachments sent to you."));
-      const details = technicalDetails(`Path: ${path}/${name}`);
-      for (const item of history) {
-        details.append(element("p", "role-meta", `Message: ${item.message_id} · Conversation: ${item.conversation_id}`));
-      }
-      about.append(details);
     }
     placeComposer();
   }
@@ -173,7 +168,7 @@ export function createResults(context) {
       const occurrence = occurrences.get(identity) || 0;
       occurrences.set(identity, occurrence + 1);
       const key = `${identity}:${occurrence}`;
-      if (!cards.has(key)) cards.set(key, resultCard(item, {element, rememberResult}));
+      if (!cards.has(key)) cards.set(key, resultCard(item, context));
       return cards.get(key);
     });
     for (const [key, node] of cards) if (!nodes.includes(node)) cards.delete(key);
@@ -247,14 +242,9 @@ export function createResults(context) {
           actions.append(button("Open", () => browseFiles(`${path}/${entry.name}`)));
         } else if (entry.type === "file") {
           sizes.set(sizeKey(path, entry.name), entry.size);
-          const params = new URLSearchParams({path, name: entry.name});
-          const download = element("a", "button-link", "Download");
-          download.href = `/api/files/read?${params}`;
-          download.setAttribute("download", entry.name);
-          if (filePreviewable(entry.name, entry.size)) {
-            actions.append(button("Preview", () => previewArtifact(path, entry.name)));
-          }
-          actions.append(download);
+          const file = {path, name: entry.name};
+          if (filePreviewable(entry.name, entry.size)) actions.append(readLink(file, context));
+          actions.append(downloadLink(file, element));
         }
         row.append(title, actions);
         rows.push(row);
@@ -266,19 +256,8 @@ export function createResults(context) {
     }
   }
 
-  function previewArtifact(path, name) {
-    const params = new URLSearchParams({path, name});
-    $("#artifact-title").textContent = name;
-    const frame = $("#artifact-frame");
-    frame.setAttribute("sandbox", /\.html$/i.test(name) ? "allow-scripts" : "");
-    frame.src = `/api/files/preview?${params}`;
-    $("#artifact-dialog").showModal();
-  }
-
-  $("#browse-files").addEventListener("click", () => void refreshFileRoots());
+  $("#refresh-files").addEventListener("click", () => void refreshFileRoots());
   $("#file-root").addEventListener("change", () => void browseFiles());
-  $("#artifact-close").addEventListener("click", () => $("#artifact-dialog").close());
-  $("#artifact-dialog").addEventListener("close", () => { $("#artifact-frame").src = "about:blank"; });
   return {
     open() { renderReader(); return refreshFileRoots(); },
     close() { if (readerKey !== null) resetReaderFrame(); readerKey = null; },

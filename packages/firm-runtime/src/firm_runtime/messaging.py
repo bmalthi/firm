@@ -273,7 +273,9 @@ class Messaging:
     def reply_as_owner(self, db, message_id, body, *, attachments=None,
                        action_recipients=None) -> dict:
         """The owner's reply in the caller's transaction; a sole other participant acts."""
-        _, _, audience = self._thread(db, OWNER, message_id)
+        source, _, audience = self._thread(db, OWNER, message_id)
+        if source["author_id"] == OPERATIONS:
+            raise FirmError("a runtime notice takes no reply; mark it done instead")
         others = [p for p in audience if p["employee_id"] != OWNER]
         actions = action_recipients
         if actions is None:

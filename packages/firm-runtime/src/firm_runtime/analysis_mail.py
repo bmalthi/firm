@@ -317,6 +317,8 @@ def inbox(db, now, employee_id, cutoff):
         "pending_request_count": len(requests),
         "needs_owner_count": len(rows) + len(requests),
         "semantics": "Mail pending for the owner right now, oldest first, with full bodies; "
-        "use limit and the cursor to page through it. pending_requests are what roles asked "
-        "the owner for and are waiting on: decide them with firm requests.",
+        "use limit and the cursor to page through it. Answer a message with firm reply, which "
+        "marks it done, or mark it done without replying with firm done; runtime notices "
+        "(author_id runtime) take no reply, only firm done. pending_requests are "
+        "what roles asked the owner for and are waiting on: decide them with firm requests.",
     }

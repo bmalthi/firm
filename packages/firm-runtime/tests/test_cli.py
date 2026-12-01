@@ -128,6 +128,87 @@ def test_owner_cli_initializes_and_queues_without_execution(tmp_path, monkeypatc
     assert "sandbox_state" not in status
 
 
+def test_owner_cli_replies_in_thread_and_marks_mail_done(tmp_path, monkeypatch, capsys):
+    from firm_runtime.lifecycle import FOUNDER_ID
+    from firm_runtime.runtime import Runtime
+    from firm_runtime.store import OWNER, Store
+
+    directory = _init_firm(tmp_path, monkeypatch, capsys, "demo")
+    mail = Runtime(Store(FirmDirectory(directory))).messaging
+    question, update, other = (
+        mail.send(FOUNDER_ID, [OWNER], [], body, subject=subject, request_id=body)["message_id"]
+        for body, subject in (("Which client?", "Clients"), ("Status", "Clients"),
+                              ("Weekly note", None))
+    )
+
+    def invoke(*args):
+        return _invoke(monkeypatch, capsys, *args)
+
+    def pending():
+        with mail.store.read() as db:
+            return [r[0] for r in db.execute(
+                "SELECT message_id FROM message_deliveries JOIN messages USING(message_id) "
+                "WHERE employee_id=? AND disposition='pending' ORDER BY sequence", (OWNER,)
+            )]
+
+    assert pending() == [question, update, other]
+    reply = ("reply", directory, question, "--body", "Acme", "--request-id", "answer")
+    answer = invoke(*reply)
+    assert invoke(*reply) == answer
+    with mail.store.read() as db:
+        row = db.execute(
+            "SELECT conversation_id,reply_to FROM messages WHERE message_id=?",
+            (answer["message_id"],),
+        ).fetchone()
+        thread = db.execute(
+            "SELECT conversation_id FROM messages WHERE message_id=?", (question,)
+        ).fetchone()[0]
+    assert (row["conversation_id"], row["reply_to"]) == (thread, question)
+    assert pending() == [update, other]
+    note = invoke("reply", directory, question, "--body", "No rush", "--fyi",
+                  "--request-id", "note")
+
+    def asked_to_act(message_id, employee_id=FOUNDER_ID):
+        with mail.store.read() as db:
+            return db.execute(
+                "SELECT action_required FROM message_deliveries "
+                "WHERE message_id=? AND employee_id=?", (message_id, employee_id),
+            ).fetchone()[0]
+
+    assert (asked_to_act(answer["message_id"]), asked_to_act(note["message_id"])) == (1, 0)
+
+    done = ("done", directory, update, other, "--request-id", "done")
+    assert invoke(*done) == {"status": "dismissed", "message_ids": [update, other]}
+    assert invoke(*done) == {"status": "dismissed", "message_ids": [update, other]}
+    assert pending() == []
+
+    # In a group thread the default asks nobody to act; --action-to names who does.
+    runtime = Runtime(Store(FirmDirectory(directory)))
+    analyst = runtime.lifecycle.hire(
+        FOUNDER_ID, "analyst", "Own analysis.", "controlled", request_id="hire-analyst",
+    )["employee_id"]
+    group = mail.send(FOUNDER_ID, [OWNER, analyst], [], "Plan", subject="Plan",
+                      request_id="group")["message_id"]
+    assigned = invoke("reply", directory, group, "--body", "Analyst, take it",
+                      "--action-to", "founder/analyst", "--request-id", "assign")
+    assert asked_to_act(assigned["message_id"]) == 0
+    assert asked_to_act(assigned["message_id"], analyst) == 1
+
+    with runtime.store.transaction() as db:
+        notice = runtime.messaging.notice(db, [OWNER], "Body", subject="Title", wake=False)
+    for args, error_text in (
+        (("done", directory, update, "--request-id", "again"), "must be pending"),
+        (("reply", directory, "m-missing", "--body", "x", "--request-id", "missing"), "firm: "),
+        (("reply", directory, notice["message_id"], "--body", "x", "--request-id", "notice"),
+         "mark it done"),
+    ):
+        monkeypatch.setattr(sys, "argv", ["firm", *map(str, args)])
+        with pytest.raises(SystemExit) as error:
+            main()
+        assert error.value.code == 2
+        assert error_text in capsys.readouterr().err
+
+
 def test_status_does_not_create_an_unknown_firm(tmp_path, monkeypatch, capsys):
     directory = tmp_path / "missing"
     monkeypatch.setattr(sys, "argv", ["firm", "status", str(directory)])

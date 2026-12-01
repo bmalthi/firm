@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  age, authCause, authLabel, authRecovery, bytes, clockTime, decisionStatus, fileDeliveries, fileFolder,
+  age, authCause, authLabel, authRecovery, bytes, clockTime, decisionState, decisionStatus, fileDeliveries, fileFolder,
   filePreviewable, fileReplyMatches, firmMenuLabel, inboxGroups, inboxWindow, incidentStatus, incidentTitle,
-  machineName, mailText, mailTitle, needsYou, operationFor, ownerMailState, pageTitle, parseJsonSafe,
-  readinessPhrase, recipientDesignation, replyActionSelection, resultHref, runtimeState, seconds, statusHeadline,
+  machineName, mailText, mailTitle, measurements, missionSentence, needsYou, number, operationFor, ownerMailState, pageTitle, parseJsonSafe,
+  findRole, humanise, readinessPhrase, readinessTime, codeLabel, incidentKindLabel, waitingUntil, recipientDesignation, roleHandle, roleName, replyActionSelection, resultHref, runtimeState, seconds, statusHeadline,
   statusSentence, subscriptionQuotaDetail, time, vmState,
 } from "../../src/firm_runtime/web_console/format.js";
 
@@ -120,7 +120,8 @@ test("Firm menu uses the same sentence pattern in every lifecycle state", () => 
   for (const state of ["running", "stopped", "draining", "stopping", "future", undefined]) {
     assert.equal(firmMenuLabel(state), `Firm: ${runtimeState(state).toLowerCase()}`);
   }
-  assert.equal(firmMenuLabel("stopped"), "Firm: not accepting work");
+  assert.equal(firmMenuLabel("stopped"), "Firm: stopped");
+  assert.equal(firmMenuLabel("running"), "Firm: accepting work");
 });
 
 test("unmeasured counters stay distinct from measured zero", () => {
@@ -134,6 +135,14 @@ test("unmeasured counters stay distinct from measured zero", () => {
   assert.equal(bytes(120), "120 B");
   assert.equal(bytes(0), "0 B");
   assert.equal(seconds(125), "2m 5s");
+});
+
+test("missing values say Unavailable, and a line of measurements names its missing ones once", () => {
+  for (const format of [bytes, seconds, number, (value) => time(value), (value) => age(value)]) assert.equal(format(null), "Unavailable");
+  assert.equal(measurements([["input", 1200], ["cached input", null], ["output", 0], ["compactions", undefined]]),
+    `input ${(1200).toLocaleString()} · output 0 · unavailable: cached input, compactions`);
+  assert.equal(measurements([["input", 5]]), "input 5");
+  assert.equal(measurements([["input", null], ["output", null]]), "Unavailable: input, output");
 });
 
 test("durations change unit at each boundary", () => {
@@ -193,7 +202,9 @@ test("status ladder: stopped, draining and force stop take precedence over work"
   for (const [state, expected] of [["stopped", "Stopped"], ["draining", "Stopping after current work"], ["stopping", "Force stopping"]]) {
     const value = sample([row("running")], {firm: {state}, infrastructure_state: "stopping"});
     assert.equal(statusHeadline(value), expected);
-    assert.match(statusSentence(value), /Linux VM: Stopping/);
+    assert.equal(statusHeadline(value), runtimeState(state));
+    // The Linux VM fact below the sentence carries the VM state; the sentence explains.
+    assert.doesNotMatch(statusSentence(value), /Linux VM/);
   }
 });
 
@@ -231,7 +242,7 @@ test("status ladder: indefinite nondecision owner/manager holds precede timed wa
   for (const reason of ["refusal", "attempts_exhausted", "temporary_exhausted", "owner_paused", "level_pending", "guidance_pending", "profile_config_hold"]) {
     const value = sample([row(reason, {actionable_by: "owner_or_manager"}), row("scheduled_wake", {employee_id: "e2", next_check_at: 5000})]);
     assert.equal(statusHeadline(value), "Held");
-    assert.ok(statusSentence(value).includes(`Founder: ${readinessPhrase(row(reason))}.`));
+    assert.ok(statusSentence(value).includes(`founder: ${readinessPhrase(row(reason))}.`));
     assert.ok(!statusSentence(value).includes(reason));
   }
   assert.equal(statusHeadline(sample([row("refusal", {next_check_at: 5000, reasons: ["refusal", "scheduled_wake"]})])), "Held");
@@ -258,7 +269,7 @@ test("a timed incident does not hide a separately reported account or profile co
     const value = blocked("outage", scope, 5000);
     value.readiness.rows[0].reasons.push(`${scope}_config_hold`);
     assert.equal(statusHeadline(value), "Held");
-    assert.equal(statusSentence(value), `0 of 1 roles are working now. Founder: Paused · ${scope} configuration needs repair.`);
+    assert.equal(statusSentence(value), `0 of 1 roles are working now. founder: Paused · ${scope} configuration needs repair.`);
     value.accounts.incidents[0].kind = "config";
     assert.equal(statusHeadline(value), `Waiting until ${clockTime(5000)}`);
   }
@@ -268,7 +279,7 @@ test("Held names the indefinite role blocker before a timed incident, without ra
   const value = blocked("outage", "account", 5000);
   value.readiness.rows[0].reasons.push("refusal", "account_hold");
   assert.equal(statusHeadline(value), "Held");
-  assert.equal(statusSentence(value), "0 of 1 roles are working now. Founder: Held · work refused.");
+  assert.equal(statusSentence(value), "0 of 1 roles are working now. founder: Held · work refused.");
   assert.equal(readinessPhrase(value.readiness.rows[0], value), "Held · work refused");
   assert.equal(statusHeadline(sample([row("future_reason", {actionable_by: "owner_or_manager"})])), "Not working");
 });
@@ -279,12 +290,12 @@ test("status ladder: post-restart running firm with all idle roles is idle, not 
   assert.match(statusSentence(value), /does not mean the mandate is finished/);
   value.readiness.rows[0].reasons.push("future_reason");
   assert.equal(statusHeadline(value), "Not working");
-  assert.match(statusSentence(value), /Founder: idle_no_wake, future_reason/);
+  assert.match(statusSentence(value), /founder: Idle · nothing scheduled, Future reason/);
 });
 
-test("status ladder: unknown reasons stay raw and unavailable readiness is never healthy", () => {
+test("status ladder: unknown reasons are humanised and unavailable readiness is never healthy", () => {
   assert.equal(statusHeadline(sample([row("new_reason")])), "Not working");
-  assert.equal(statusSentence(sample([row("new_reason")])), "Founder: new_reason.");
+  assert.equal(statusSentence(sample([row("new_reason")])), "founder: New reason.");
   for (const readiness of [null, undefined, {}]) {
     const value = sample([], {readiness});
     assert.equal(statusHeadline(value), "Status unknown");
@@ -293,14 +304,25 @@ test("status ladder: unknown reasons stay raw and unavailable readiness is never
   assert.equal(statusHeadline(sample([])), "Not working");
 });
 
-test("status sentence counts roles once and lists at most two exceptions with identities", () => {
+test("status sentence counts roles once and lists at most two exceptions by path", () => {
   const value = sample([
-    row("running"), row("running", {employee_id: "e2", identity: "Investigator"}),
-    row("owner_request_pending", {employee_id: "e3", identity: "Reviewer", blockers: [{request_ids: ["q1"]}]}),
-    row("scheduled_wake", {employee_id: "e4", identity: "Researcher", next_check_at: 5000}),
-    row("idle_no_wake", {employee_id: "e5", identity: "Archivist"}),
+    row("running"), row("running", {employee_id: "e2", identity: "Investigator", address: "founder/investigator"}),
+    row("owner_request_pending", {employee_id: "e3", identity: "Reviewer", address: "founder/reviewer", blockers: [{request_ids: ["q1"]}]}),
+    row("scheduled_wake", {employee_id: "e4", identity: "Researcher", address: "founder/researcher", next_check_at: 5000}),
+    row("idle_no_wake", {employee_id: "e5", identity: "Archivist", address: "founder/archivist"}),
   ], {active: [{employee_id: "e1", state: "running"}], needs_you: {requests: [{request_id: "q1", kind: "network_host"}]}});
-  assert.equal(statusSentence(value), `2 of 5 roles are working now. Reviewer is waiting on your decision. Researcher: Idle · next check ${clockTime(5000)}.`);
+  assert.equal(statusSentence(value), `2 of 5 roles are working now. founder/reviewer is waiting on your decision. founder/researcher: Idle · next check ${clockTime(5000)}.`);
+});
+
+test("roles are found by id or path, titled by name and mentioned by path", () => {
+  const snapshot = {readiness: {rows: [{employee_id: "e2", address: "founder/analyst", identity: "Maya Chen"}]}, roles: [{employee_id: "e3", address: "founder/b", identity: "founder/b"}]};
+  assert.equal(findRole(snapshot, {employee_id: "e2"}).address, "founder/analyst");
+  assert.equal(findRole(snapshot, {address: "founder/b"}).employee_id, "e3");
+  assert.deepEqual(findRole(snapshot, {employee_id: "gone", address: "founder/gone"}), {employee_id: "gone", address: "founder/gone"});
+  assert.equal(roleHandle(findRole(snapshot, {employee_id: "e2"})), "founder/analyst");
+  assert.equal(roleName(findRole(snapshot, {employee_id: "e2"})), "Maya Chen");
+  assert.equal(roleName({address: "founder/x"}), "founder/x");
+  assert.equal(roleHandle({}), "Unknown");
 });
 
 test("readiness phrases cover running age, scheduled wakes, retries and owner requests", () => {
@@ -309,13 +331,18 @@ test("readiness phrases cover running age, scheduled wakes, retries and owner re
   assert.equal(readinessPhrase(row("admitted"), sample()), "Working");
   assert.equal(readinessPhrase(row("scheduled_wake", {next_check_at: 4000})), `Idle · next check ${clockTime(4000)}`);
   assert.equal(readinessPhrase(row("retry_wait", {next_check_at: 3000, blockers: [{retry_at: 4000}]})), `Retrying at ${clockTime(4000)}`);
-  for (const [kind, phrase] of [["network_host", "website access"], ["github_repository", "repository request"], ["mac_station", "Mac station"], ["new_kind", "new_kind"]]) {
+  for (const [kind, phrase] of [["network_host", "website access"], ["github_repository", "repository request"], ["mac_station", "Mac station"], ["new_kind", "new kind"]]) {
     const current = row("owner_request_pending", {blockers: [{request_ids: ["q1"]}]});
     assert.equal(readinessPhrase(current, sample([current], {needs_you: {requests: [{request_id: "q1", kind}]}})), `Waiting on you · ${phrase}`);
   }
   assert.equal(readinessPhrase(row("owner_request_pending")), "Waiting on you · request pending");
+  // The one time each phrase names is available for its exact-time title.
+  assert.equal(readinessTime(row("scheduled_wake", {next_check_at: 4000})), 4000);
+  assert.equal(readinessTime(row("retry_wait", {next_check_at: 3000, blockers: [{retry_at: 4000}]})), 4000);
+  assert.equal(readinessTime(row("idle_no_wake")), null);
+  assert.equal(waitingUntil(sample([row("scheduled_wake", {next_check_at: 4000}), row("scheduled_wake", {employee_id: "e2", next_check_at: 3500})])), 3500);
   assert.equal(readinessPhrase(null), "Readiness unavailable");
-  assert.equal(readinessPhrase(row("new_reason")), "new_reason");
+  assert.equal(readinessPhrase(row("new_reason")), "New reason");
 });
 
 test("readiness dependency phrases name the incident and respect timing and alternatives", () => {
@@ -331,7 +358,7 @@ test("readiness dependency phrases name the incident and respect timing and alte
   assert.equal(readinessPhrase(value.readiness.rows[0], value), "Idle · nothing scheduled");
 });
 
-test("every other readiness reason has a phrase; unrecognized reasons remain visible", () => {
+test("every other readiness reason has a phrase; unrecognized reasons are humanised, never raw", () => {
   const expected = {
     ready: "Starting soon", firm_capacity: "Queued for a slot", account_capacity: "Queued for an account slot",
     reminder_due: "Reminder due · starting soon", owner_paused: "Paused by you", idle_no_wake: "Idle · nothing scheduled",
@@ -346,27 +373,32 @@ test("every other readiness reason has a phrase; unrecognized reasons remain vis
   };
   assert.equal(new Set(Object.values(expected)).size, Object.keys(expected).length);
   for (const [reason, phrase] of Object.entries(expected)) assert.equal(readinessPhrase(row(reason)), phrase);
-  assert.equal(readinessPhrase(row("unknown")), "unknown");
+  assert.equal(readinessPhrase(row("unknown")), "Unknown");
+  assert.equal(codeLabel("idle_no_wake"), readinessPhrase(row("idle_no_wake")));
+  for (const [code, label] of [["attempts_exhausted", "Held · retry attempts exhausted"], ["new_code", "New code"]]) assert.equal(codeLabel(code), label);
+  assert.equal(incidentKindLabel({kind: "quota"}), "Allowance hold");
+  assert.equal(incidentKindLabel({kind: "new_kind"}), "New kind");
+  assert.equal(humanise("owner_review"), "owner review");
   // A configuration hold outranks the idle reason listed before it.
   assert.equal(readinessPhrase(row("idle_no_wake", {reasons: ["idle_no_wake", "profile_config_hold"]})), "Paused · profile configuration needs repair");
 });
 
 test("a row without listed reasons falls back to its primary reason, then to unknown", () => {
   assert.equal(readinessPhrase(row("refusal", {reasons: []})), readinessPhrase(row("refusal")));
-  assert.equal(readinessPhrase(row(undefined, {reasons: [], primary_reason: undefined})), "unknown");
+  assert.equal(readinessPhrase(row(undefined, {reasons: [], primary_reason: undefined})), "Unknown");
 });
 
 test("ages distinguish missing, future, zero and elapsed samples without rounded overclaims", () => {
-  assert.equal(age(null, 100), "Age unavailable");
-  assert.equal(age(undefined, 100), "Age unavailable");
-  assert.equal(age(NaN, 100), "Age unavailable");
+  assert.equal(age(null, 100), "Unavailable");
+  assert.equal(age(undefined, 100), "Unavailable");
+  assert.equal(age(NaN, 100), "Unavailable");
   assert.equal(age(200, 100), "0 s ago");
   assert.equal(age(0, 59), "59 s ago");
   assert.equal(age(0, 60), "1 min ago");
   assert.equal(age(0, 3599), "59 min ago");
   assert.equal(age(0, 3600), "1 h ago");
   assert.equal(age(0, 86400), "1 d ago");
-  assert.equal(clockTime(null), "time unavailable");
+  assert.equal(clockTime(null), "Unavailable");
   assert.match(clockTime(0), /^\d{2}:\d{2}$/);
 });
 
@@ -384,7 +416,8 @@ test("incident chips use recorded resolution, duration and explicit owner attrib
 });
 
 test("decision rows name only known decision makers", () => {
-  for (const [status, label] of [["granted", "Allowed"], ["denied", "Declined"], ["withdrawn", "Withdrawn"], ["new_status", "new_status"]]) {
+  for (const [status, label] of [["granted", "Approved"], ["denied", "Declined"], ["withdrawn", "Withdrawn"], ["new_status", "New status"]]) {
+    assert.equal(decisionState(status), label);
     const request = {status, decided_at: 100};
     assert.equal(decisionStatus(request), `${label} ${time(100)}`);
     assert.equal(decisionStatus({...request, decided_by: "owner"}), `${label} ${time(100)} · by you`);
@@ -398,8 +431,8 @@ test("timestamps use local calendar days and change from time to date at midnigh
   assert.equal(time(at, at), "23:59");
   assert.equal(time(at, new Date(2026, 9, 30, 0, 0).getTime() / 1000), `${date.toLocaleDateString()} 23:59`);
   assert.equal(time(at, new Date(2025, 9, 29, 23, 59).getTime() / 1000), `${date.toLocaleDateString()} 23:59`);
-  for (const invalid of [null, undefined, NaN, Infinity]) assert.equal(time(invalid, at), "time unavailable");
-  assert.equal(time(at, null), "time unavailable");
+  for (const invalid of [null, undefined, NaN, Infinity]) assert.equal(time(invalid, at), "Unavailable");
+  assert.equal(time(at, null), "Unavailable");
 });
 
 test("incident titles describe both scopes and each cause in plain words", () => {
@@ -426,7 +459,7 @@ test("an authentication hold says whether signing in can help", () => {
     const value = blocked();
     value.accounts.incidents[0].repair = repair;
     assert.equal(readinessPhrase(value.readiness.rows[0], value), `Paused · codex-main ${cause}`);
-    assert.equal(statusSentence(value), "0 of 1 roles are working now. Founder is waiting on your decision.");
+    assert.equal(statusSentence(value), "0 of 1 roles are working now. founder is waiting on your decision.");
   }
   assert.equal(authCause(undefined), "can't sign in");
   assert.equal(incidentTitle({scope: "account", dependency: "main", kind: "quota", repair: "organization"}), "Account main has an allowance hold");
@@ -457,10 +490,10 @@ test("an authentication card asks for sign-in only when that can repair the hold
 
 test("VM and runtime labels share state wording without hiding unknown states", () => {
   for (const [state, label] of Object.entries({running: "Running", stopped: "Stopped", starting: "Starting", stopping: "Stopping", failed: "Failed", unknown: "Unknown", not_configured: "Not configured"})) assert.equal(vmState(state), label);
-  for (const [state, label] of Object.entries({running: "Accepting work", stopped: "Not accepting work", draining: "Stopping after current work", stopping: "Force stopping"})) assert.equal(runtimeState(state), label);
+  for (const [state, label] of Object.entries({running: "Accepting work", stopped: "Stopped", draining: "Stopping after current work", stopping: "Force stopping"})) assert.equal(runtimeState(state), label);
   for (const format of [vmState, runtimeState]) {
     assert.equal(format(undefined), "Unknown");
-    assert.equal(format("future_state"), "future_state");
+    assert.equal(format("future_state"), "Future state");
   }
 });
 
@@ -476,9 +509,9 @@ test("Inbox groups only by conversation or incident references and orders decisi
   const before = JSON.stringify(messages);
   const groups = inboxGroups(messages, decisions);
   assert.deepEqual(groups.map((group) => group.key), ["conversation:c1", "decision:q2", "incident:i1"]);
-  assert.deepEqual(groups[0].messages.map((item) => item.message_id), ["m2", "m5", "m1"]);
+  assert.deepEqual(groups[0].messages.map((item) => item.message_id), ["m1", "m5", "m2"]);
   assert.equal(groups[0].decisions[0].request_id, "q1");
-  assert.deepEqual(groups[2].messages.map((item) => item.message_id), ["m3", "m4"]);
+  assert.deepEqual(groups[2].messages.map((item) => item.message_id), ["m4", "m3"]);
   assert.equal(JSON.stringify(messages), before);
   assert.deepEqual(inboxGroups([]), []);
 });
@@ -533,6 +566,16 @@ test("mail titles use nullable thread subjects and separate one-line previews", 
   assert.equal(mailTitle({subject: null, preview: "Saved preview"}), "Saved preview");
   assert.equal(mailTitle({subject: null, body: "x".repeat(100)}).length, 80);
   assert.equal(mailTitle({subject: null, body: "  \n "}), "No subject");
+});
+
+test("the mission sentence is the mandate's first sentence, skipping headings and capped in length", () => {
+  assert.equal(missionSentence("Find a business to buy. Then run it."), "Find a business to buy.");
+  assert.equal(missionSentence("# Mandate\n\nGrow revenue in 2026! Hire slowly."), "Grow revenue in 2026!");
+  assert.equal(missionSentence("Version 1.5 ships first"), "Version 1.5 ships first");
+  const long = missionSentence(`${"word ".repeat(60)}end.`);
+  assert.ok(long.length <= 160 && long.endsWith("…"));
+  assert.equal(missionSentence("# Only a heading"), "Only a heading");
+  assert.equal(missionSentence(""), "");
 });
 
 test("generated context precedes the author's body with explicit attribution", () => {

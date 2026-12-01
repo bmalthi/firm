@@ -176,6 +176,20 @@ def _synthetic_firm(root: Path, allowed_host: str, exfil_url: str):
         "default",
         request_id="browser-hire-analyst",
     )["employee_id"]
+    researcher = runtime.lifecycle.hire(
+        analyst,
+        "researcher",
+        "Synthetic researcher three levels deep, named apart from its address.",
+        "default",
+        request_id="browser-hire-researcher",
+    )["employee_id"]
+    # Friendly names that differ from their address paths, as published profiles give them.
+    with runtime.store.transaction() as db:
+        for employee_id, name in ((analyst, "Maya Chen"), (researcher, "Sam Ortiz")):
+            db.execute(
+                "UPDATE roles SET public_profile=?, identity=? WHERE employee_id=?",
+                (f"Public name: {name}", name, employee_id),
+            )
     with runtime.store.transaction() as db:
         db.execute(
             "INSERT INTO execution_host(singleton,sandbox_root,sandbox_firm_id,sandbox_identity,"
@@ -337,15 +351,20 @@ CHECKS = (
     "narrow_bottom_scroll_clears_tabs",
     "first_owner_mail_failure_is_unavailable",
     "stalled_gets_timeout_without_freezing_polling_or_ages",
+    "roles_titled_by_name_and_path_mentioned_by_path",
+    "info_reveal_pins_fits_phone_and_closes",
+    "overview_right_column_sticks_on_desktop",
     "lifecycle_cancel_restores_firm_menu_focus",
+    "firm_menu_closes_like_a_menu",
     "disconnected_banner_and_disabled_actions",
-    "mail_disclosure_and_focus_survive_poll",
-    "overview_reply_keeps_composer_focus_after_navigation",
+    "overview_mail_line_opens_message_in_inbox",
     "owner_mail_dismiss_and_atomic_reply",
     "incident_clear_and_recovery",
     "inbox_incident_group_and_live_resolution_attribution",
     "inbox_mark_done_inline_reply_and_views",
     "include_mail_between_roles",
+    "inbox_new_message_reaches_the_one_composer",
+    "ages_and_times_carry_exact_time",
     "inbox_reply_focus_survives_feed_refresh",
     "send_reply_same_conversation",
     "composer_retry_replays_recorded_send",
@@ -353,6 +372,8 @@ CHECKS = (
     "grant_and_deny_visible",
     "decision_record_navigation_reveals_requested_id",
     "inbox_decision_records",
+    "inbox_authors_titled_recipients_by_path",
+    "inbox_header_time_on_first_line_at_390",
     "team_mandate_and_persistent_role_disclosure",
     "stopped_resume_control",
     "force_stop_dialog_confirmation",
@@ -365,11 +386,12 @@ CHECKS = (
     "result_delivery_link_and_reader_back_navigation",
     "file_navigation_download",
     "isolated_inline_preview",
-    "back_from_preview_closes_modal_and_clears_frame",
+    "back_from_folder_file_closes_reader_and_clears_frame",
     "adversarial_preview_boundaries",
     "close_dialog_confirmation",
     "request_notice_status_outside_recent_decisions",
-    "keyboard_overview_reply_long_feed_focus_and_viewport",
+    "keyboard_overview_mail_line_reveals_inbox_message",
+    "keyboard_inbox_reply_long_feed_focus_and_viewport",
     "reply_target_leaves_new_preserves_editor_and_viewport",
     "retained_message_timestamp_refreshes_across_midnight",
     "inbox_loaded_window_replaced_and_long_body_persists",
@@ -503,12 +525,40 @@ def main(argv: list[str] | None = None) -> None:
                     page.wait_for_load_state("networkidle")
 
                 expect(page.locator("#route-overview")).to_be_visible()
-                expect(page.locator("#mandate-text")).to_contain_text(
-                    "Synthetic browser acceptance"
+                expect(page.locator("#mandate-text")).to_have_text(
+                    "Synthetic browser acceptance fixture."
                 )
+                expect(page.locator('#mandate a[href="#team"]')).to_be_visible()
+                assert page.locator("#mandate").evaluate(
+                    "node => node.getBoundingClientRect().height"
+                ) < 40, "The mandate takes more than one line on desktop"
                 expect(page.locator("#decision-list")).to_contain_text("synthetic/resource-1")
                 expect(page.locator("#owner-mail")).to_contain_text("A question for the owner")
                 expect(page.locator("#team-now")).to_contain_text("founder")
+                # A role is titled by its friendly name with its path; plain text uses the path.
+                analyst_now = page.locator("#team-now li").filter(
+                    has=page.locator(".role-path", has_text=re.compile(r"^founder/analyst$"))
+                )
+                expect(analyst_now.locator(".role-identity")).to_have_text("Maya Chen")
+                expect(page.locator("#team-now .role-path").filter(
+                    has_text="founder/analyst/researcher"
+                )).to_have_count(1)
+                founder_now = page.locator("#team-now li").first
+                expect(founder_now.locator(".role-identity")).to_have_count(0)
+                expect(founder_now.locator(".role-path")).to_have_text("founder")
+                request_card = page.locator(".request-card").first
+                expect(request_card.locator("h3")).to_contain_text("Maya Chen asks for")
+                expect(request_card.locator(".role-meta").first).to_contain_text(
+                    "founder/analyst · asked"
+                )
+                expect(page.locator("#send-recipients option").filter(
+                    has_text=re.compile(r"^founder/analyst$")
+                )).to_have_count(1)
+                page.locator("#send-recipients").select_option(analyst)
+                expect(page.locator("#send-role-name")).to_have_text("Maya Chen")
+                page.locator("#send-recipients").select_option(index=0)
+                expect(page.locator("#send-role-name")).to_be_hidden()
+                report.check("roles_titled_by_name_and_path_mentioned_by_path", True)
                 for destination in ("inbox", "results", "team", "system", "overview"):
                     navigate(destination)
                 page.go_back()
@@ -520,11 +570,13 @@ def main(argv: list[str] | None = None) -> None:
                 expect(page.locator("#freshness")).to_contain_text("Live · updated")
                 expect(page.locator("#status-age")).to_be_hidden()
                 expect(page.locator("#decisions-age")).to_be_hidden()
-                expect(page.locator("#facts")).to_contain_text("Not accepting work")
-                expect(page.locator("#facts")).to_contain_text("Stopped")
-                expect(page.locator("#firm-menu summary")).to_have_text(
-                    "Firm: not accepting work"
-                )
+                expect(page.locator("#status-title")).to_have_text("Stopped")
+                expect(page.locator("#status-sentence")).not_to_contain_text("Linux VM")
+                for fact in ("Firm runtime", "Linux VM"):
+                    expect(page.locator("#facts > div").filter(has_text=fact)).to_contain_text(
+                        "Stopped"
+                    )
+                expect(page.locator("#firm-menu summary")).to_have_text("Firm: stopped")
                 expect(page.locator("#latest-results")).to_contain_text(
                     "opportunity-shortlist.md"
                 )
@@ -536,11 +588,31 @@ def main(argv: list[str] | None = None) -> None:
                         "data-incident-id"
                     )
                     assert identifier not in card.inner_text()
-                    details = card.locator(".technical-details")
-                    details.locator("summary").click()
-                    expect(details).to_contain_text(identifier)
-                    details.locator("summary").click()
+                    reveal = card.locator(".info")
+                    height = card.bounding_box()["height"]
+                    reveal.hover()
+                    expect(reveal.locator(".info-content")).to_be_visible()
+                    expect(reveal.locator(".info-content")).to_contain_text(identifier)
+                    assert card.bounding_box()["height"] == height, "The reveal shifted layout"
+                    page.mouse.move(0, 0)
+                    expect(reveal.locator(".info-content")).to_be_hidden()
                 report.check("plain_copy_and_exception_only_freshness", True)
+
+                # The reveal pins on tap, stays inside a phone's width and closes on Escape.
+                page.set_viewport_size({"width": 390, "height": 1000})
+                reveal = page.locator("#decision-list .decision-card .info").first
+                reveal.locator("button").click()
+                expect(reveal.locator("button")).to_have_attribute("aria-expanded", "true")
+                page.mouse.move(0, 0)
+                expect(reveal.locator(".info-content")).to_be_visible()
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                box = reveal.locator(".info-content").bounding_box()
+                assert box["x"] >= 0 and box["x"] + box["width"] <= 390, box
+                page.keyboard.press("Escape")
+                expect(reveal.locator(".info-content")).to_be_hidden()
+                expect(reveal.locator("button")).to_be_focused()
+                page.set_viewport_size({"width": 1440, "height": 1000})
+                report.check("info_reveal_pins_fits_phone_and_closes", True)
 
                 page.set_viewport_size({"width": 390, "height": 1000})
                 page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
@@ -554,6 +626,14 @@ def main(argv: list[str] | None = None) -> None:
                 page.set_viewport_size({"width": 1440, "height": 1000})
                 page.evaluate("window.scrollTo(0, 0)")
                 report.check("narrow_bottom_scroll_clears_tabs", True)
+
+                page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
+                assert page.evaluate(
+                    "window.scrollY > 0 && Math.abs(document.querySelector('.overview-secondary')"
+                    ".getBoundingClientRect().top - 16) < 2"
+                ), "The Overview's right column does not stay in view on desktop"
+                page.evaluate("window.scrollTo(0, 0)")
+                report.check("overview_right_column_sticks_on_desktop", True)
 
                 screenshot_destination("overview")
 
@@ -616,6 +696,16 @@ def main(argv: list[str] | None = None) -> None:
                 page.keyboard.press("Escape")
                 expect(page.locator("#firm-menu summary")).to_be_focused()
                 report.check("lifecycle_cancel_restores_firm_menu_focus", True)
+                page.locator("#firm-menu summary").click()
+                page.locator("#stop-firm").focus()
+                page.keyboard.press("Escape")
+                expect(page.locator("#firm-menu")).not_to_have_attribute("open", "")
+                expect(page.locator("#firm-menu summary")).to_be_focused()
+                page.locator("#firm-menu summary").click()
+                page.locator("#main").click(position={"x": 5, "y": 5})
+                expect(page.locator("#firm-menu")).not_to_have_attribute("open", "")
+                expect(page.locator("#freshness")).not_to_have_attribute("role", re.compile("."))
+                report.check("firm_menu_closes_like_a_menu", True)
 
                 page.route("**/api/snapshot", lambda route: route.abort())
                 expect(page.locator("#banner")).to_contain_text(
@@ -626,8 +716,7 @@ def main(argv: list[str] | None = None) -> None:
                     "#send-form button[type=submit], #firm-menu button, #confirm-control, "
                     "#decision-list .owner-controls button, "
                     "#decision-list .deny-form button[type=submit], "
-                    "#decision-list .incident-card button.primary, "
-                    "#owner-mail .owner-controls button"
+                    "#decision-list .incident-card button.primary"
                 )
                 assert mutating_controls.count() >= 12
                 for action in mutating_controls.all():
@@ -643,36 +732,36 @@ def main(argv: list[str] | None = None) -> None:
                 navigate("overview")
                 report.check("disconnected_banner_and_disabled_actions", True)
 
-                owner_update = page.locator(".mail-item").filter(has_text="An update for the owner")
+                # Overview lists new mail one line each; the line opens the message in the Inbox.
+                expect(page.locator("#owner-mail .owner-controls")).to_have_count(0)
+                page.locator("#owner-mail a.mail-line").filter(
+                    has_text="An update for the owner"
+                ).click()
+                expect(page).to_have_url(re.compile(r"#inbox\?message="))
+                owner_update = page.locator("#messages .message-card").filter(
+                    has_text="This synthetic update can be marked done."
+                )
+                expect(owner_update).to_be_focused()
+                assert_in_viewport(owner_update)
+                report.check("overview_mail_line_opens_message_in_inbox", True)
                 with page.expect_response(
                     lambda r: r.url.endswith("/api/messages/dismiss")
                 ) as dismissed:
                     owner_update.get_by_role("button", name="Mark done").click()
                 assert dismissed.value.status == 200
-                expect(owner_update).to_have_count(0)
-                owner_question = page.locator(".mail-item").filter(
-                    has_text="A question for the owner"
+                expect(owner_update.locator(".badge")).to_have_text("Done")
+                owner_question = page.locator("#messages .message-card").filter(
+                    has_text="Read this synthetic owner mail."
                 )
-                disclosure = owner_question.locator("details")
-                summary = disclosure.locator("summary")
-                summary.click()
-                summary.focus()
-                refresh_overview()
-                expect(disclosure).to_have_attribute("open", "")
-                expect(summary).to_be_focused()
-                expect(disclosure).to_contain_text("Read this synthetic owner mail.")
-                report.check("mail_disclosure_and_focus_survive_poll", True)
                 owner_question.get_by_role("button", name="Reply", exact=True).click()
-                expect(page).to_have_url(f"{base}/#inbox")
-                page.wait_for_load_state("networkidle")
                 expect(page.locator("#send-body")).to_be_focused()
                 assert_in_viewport(page.locator("#send-body"))
-                report.check("overview_reply_keeps_composer_focus_after_navigation", True)
                 page.locator("#send-body").fill("Owner response to the synthetic question")
                 page.locator("#send-form button[type=submit]").click()
                 expect(page.locator("#send-status")).to_contain_text("Sent")
                 navigate("overview")
                 expect(page.locator("#owner-mail")).not_to_contain_text("A question for the owner")
+                expect(page.locator("#owner-mail")).not_to_contain_text("An update for the owner")
                 report.check("owner_mail_dismiss_and_atomic_reply", True)
 
                 incident = page.locator("#decision-list .incident-card").filter(has_text="default")
@@ -744,7 +833,7 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 page.locator('#inbox-views button[data-view="new"]').click()
                 inbox_update = page.locator(".message-card").filter(
-                    has_text="Inbox dismissal probe"
+                    has_text="An Inbox update to dismiss."
                 )
                 with page.expect_response(
                     lambda r: r.url.endswith("/api/messages/dismiss")
@@ -756,7 +845,9 @@ def main(argv: list[str] | None = None) -> None:
                 expect(inbox_update).to_be_visible()
                 expect(inbox_update.get_by_role("button", name="Mark done")).to_have_count(0)
                 page.locator('#inbox-views button[data-view="new"]').click()
-                inbox_question = page.locator(".message-card").filter(has_text="Inbox reply probe")
+                inbox_question = page.locator(".message-card").filter(
+                    has_text="An Inbox question for an inline reply."
+                )
                 inbox_question.get_by_role("button", name="Reply", exact=True).click()
                 expect(inbox_question.locator("#send-form")).to_be_visible()
                 page.locator("#send-body").fill("Inline response from the owner")
@@ -784,6 +875,17 @@ def main(argv: list[str] | None = None) -> None:
                     "This notice was delivered to a role, not to the owner."
                 )
                 report.check("include_mail_between_roles", True)
+                page.evaluate("window.scrollTo(0, 0)")
+                page.locator("#new-message").click()
+                expect(page.locator("#send-recipients")).to_be_focused()
+                assert_in_viewport(page.locator("#send-recipients"))
+                expect(page.locator("#inbox-composer #send-form")).to_have_count(1)
+                report.check("inbox_new_message_reaches_the_one_composer", True)
+                for stamp in (page.locator("#messages .message-card time").first,
+                              page.locator("#latest-results time, #owner-mail time").first):
+                    expect(stamp).to_have_attribute("datetime", re.compile(r"^\d{4}-\d{2}-\d{2}T"))
+                    expect(stamp).to_have_attribute("title", re.compile(r"\d"))
+                report.check("ages_and_times_carry_exact_time", True)
                 page.locator("#send-recipients").select_option(analyst)
                 page.locator("#send-subject").fill("Browser acceptance conversation")
                 page.locator("#send-body").fill("Synthetic first message")
@@ -898,6 +1000,7 @@ def main(argv: list[str] | None = None) -> None:
                 report.check("grant_and_deny_visible", True)
 
                 navigate("inbox")
+                expect(page.locator("#notice")).to_be_hidden()
                 page.locator('#inbox-views button[data-view="all"]').click()
                 decisions = page.locator("#messages .decision-row")
                 expect(decisions.filter(has_text="synthetic/resource-1")).to_contain_text("you")
@@ -935,10 +1038,55 @@ def main(argv: list[str] | None = None) -> None:
                 })
                 screenshot_destination("inbox")
                 report.check("inbox_decision_records", True)
+                author = page.locator("#messages .message-header .role-name").filter(
+                    has_text="Maya Chen"
+                ).first
+                expect(author.locator(".role-path")).to_have_text("founder/analyst")
+                header = author.locator("xpath=..")
+                assert header.bounding_box()["height"] < 40, header.bounding_box()
+                expect(page.locator("#messages .message-header").filter(
+                    has_text="to founder/analyst (Action)"
+                ).first).to_be_visible()
+                report.check("inbox_authors_titled_recipients_by_path", True)
+                page.set_viewport_size({"width": 390, "height": 1000})
+                layout = page.locator("#messages .message-header").evaluate_all(
+                    """headers => headers.map(header => {
+                        const top = (node) => node.getBoundingClientRect().top;
+                        const first = [...header.querySelector(".message-who").children]
+                            .find((node) => node.getClientRects().length);
+                        const when = header.querySelector(".message-when");
+                        return {
+                            first: top(first),
+                            time: top(when.querySelector("time")),
+                            info: top(when.querySelector(".info-button")),
+                            right: header.getBoundingClientRect().right,
+                        };
+                    })"""
+                )
+                assert layout, "no message headers"
+                for line in layout:
+                    # The time and its reveal share the header's first line (the author's,
+                    # or the badges' when they push the author down), inside the page.
+                    assert abs(line["time"] - line["first"]) <= 6, line
+                    assert abs(line["info"] - line["first"]) <= 6, line
+                    assert line["right"] <= 390, line
+                assert page.evaluate(
+                    "document.documentElement.scrollWidth <= innerWidth"
+                ), "horizontal overflow at 390 px"
+                page.set_viewport_size({"width": 1440, "height": 1000})
+                report.check("inbox_header_time_on_first_line_at_390", True, {
+                    "headers": len(layout),
+                })
 
                 navigate("team")
-                role = page.locator(".role-card").filter(has_text="founder/analyst")
-                disclosure = role.locator(".role-details")
+                analyst_path = page.locator(
+                    ".role-heading .role-path", has_text=re.compile(r"^founder/analyst$")
+                )
+                role = page.locator(".role-card").filter(has=analyst_path)
+                disclosure = role.locator(".mandate-details")
+                execution = role.locator(".execution-details")
+                summaries = role.locator(".role-disclosures summary")
+                assert summaries.nth(0).bounding_box()["y"] == summaries.nth(1).bounding_box()["y"]
                 with page.expect_response(
                     lambda r: f"/api/roles/{analyst}?section=mandate" in r.url
                 ) as mandate:
@@ -947,15 +1095,26 @@ def main(argv: list[str] | None = None) -> None:
                 expect(disclosure.locator(".role-mandate")).to_contain_text(
                     "Synthetic analyst for UI acceptance."
                 )
-                for fact in ("Model", "Effort", "Level", "Tokens", "Context", "Hold"):
-                    expect(disclosure.locator(".role-facts")).to_contain_text(
-                        re.compile(fact, re.IGNORECASE)
-                    )
+                execution.locator("summary").click()
+                # Rows with values, then one None row and one Unavailable row naming the rest.
+                labels = execution.locator(".role-facts dt").evaluate_all(
+                    "nodes => nodes.map(node => node.firstChild.textContent)"
+                )
+                for fact in ("Settings", "Profile", "Level", "Readiness reasons", "Joined"):
+                    assert fact in labels[:-2], labels
+                assert labels[-2:] == ["None", "Unavailable"], labels
+                values = execution.locator(".role-facts dd > span:first-child").all_inner_texts()
+                assert not any(value.startswith("Unavailable") for value in values), values
+                assert "Hold" in values[-2], values
+                unreported = execution.locator(".role-facts dd").last.locator(".info-content")
+                for fact in ("Model", "Effort", "Tokens", "Context"):
+                    assert fact in unreported.text_content(), unreported.text_content()
                 disclosure.locator("summary").focus()
                 with page.expect_response(lambda r: r.url.endswith("/api/snapshot")):
                     page.locator("#refresh").evaluate("node => node.click()")
                 page.wait_for_load_state("networkidle")
                 expect(disclosure).to_have_attribute("open", "")
+                expect(execution).to_have_attribute("open", "")
                 expect(disclosure.locator("summary")).to_be_focused()
                 screenshot_destination("team")
                 report.check("team_mandate_and_persistent_role_disclosure", True)
@@ -1036,7 +1195,7 @@ def main(argv: list[str] | None = None) -> None:
                 navigate("inbox")
                 page.locator('#inbox-views button[data-view="all"]').click()
                 delivery = page.locator("#messages .message-card").filter(
-                    has_text="Opportunity shortlist report delivered"
+                    has_text="The shortlist is ready to read."
                 )
                 chip = delivery.locator(".attachment-chip")
                 expect(chip.get_by_role("link", name="Download")).to_be_visible()
@@ -1071,11 +1230,12 @@ def main(argv: list[str] | None = None) -> None:
                 assert read_handle.evaluate("node => node === document.activeElement")
                 assert frame_handle.evaluate("node => node.isConnected")
                 about = page.locator("#reader-about")
-                expect(about.locator("details")).to_have_count(1)
-                expect(about.locator("summary")).to_have_text("Technical details")
-                details = about.locator("details")
-                expect(details).not_to_have_attribute("open")
-                details_text = details.text_content()
+                expect(about.locator(".info")).to_have_count(1)
+                expect(about.locator(".info button")).to_have_attribute(
+                    "aria-label", "File details"
+                )
+                expect(about.locator(".info-content")).to_be_hidden()
+                details_text = about.locator(".info-content").text_content()
                 assert "Path: org/founder/analyst/work/opportunity-shortlist.md" in details_text
                 deliveries = page.request.get(base + "/api/results").json()["results"]
                 assert len(deliveries) == 2
@@ -1131,7 +1291,7 @@ def main(argv: list[str] | None = None) -> None:
                 navigate("overview")
                 navigate("results")
                 page.locator("#file-root").select_option("org/founder/analyst/work")
-                page.locator("#browse-files").click()
+                page.locator("#refresh-files").click()
                 expect(page.locator("#file-list")).to_contain_text("inline.html")
                 screenshot_destination("results")
                 with page.expect_download() as download_info:
@@ -1146,27 +1306,35 @@ def main(argv: list[str] | None = None) -> None:
                     "download_name": download.suggested_filename,
                 })
 
-                inline = page.locator(".file-entry").filter(has_text="inline.html")
-                inline.get_by_role("button", name="Preview").click()
-                frame = page.frame_locator("#artifact-frame")
+                # Folder files open in the same isolated reader as delivered files.
+                def read_folder_file(name):
+                    page.locator(".file-entry").filter(has_text=name).get_by_role(
+                        "link", name="Read", exact=True
+                    ).click()
+                    expect(page.locator("#result-reader")).to_be_visible()
+                    expect(page.locator("#reader-title")).to_have_text(name)
+                    expect(page.locator("#reader-frame")).to_have_attribute(
+                        "sandbox", "allow-scripts"
+                    )
+                    return page.url, page.frame_locator("#reader-frame")
+
+                _, frame = read_folder_file("inline.html")
                 expect(frame.locator("#result")).to_have_text("inline script executed")
                 expect(frame.locator("body")).to_have_attribute("data-parent-blocked", "true")
                 expect(frame.locator("body")).to_have_attribute("data-storage-blocked", "true")
                 expect(frame.locator("body")).to_have_attribute("data-cookie-blocked", "true")
+                expect(page.locator("#reader-follow-up button")).to_have_count(0)
+                expect(page.locator("dialog")).to_have_count(1)
                 report.check("isolated_inline_preview", True)
                 page.go_back()
-                expect(page.locator("#route-overview")).to_be_visible()
-                expect(page.locator("dialog:modal")).to_have_count(0)
-                expect(page.locator("#artifact-frame")).to_have_attribute("src", "about:blank")
-                navigate("results")
-                report.check("back_from_preview_closes_modal_and_clears_frame", True)
+                expect(page.locator("#result-reader")).to_be_hidden()
+                expect(page.locator("#reader-frame")).not_to_have_attribute("src", re.compile("."))
+                report.check("back_from_folder_file_closes_reader_and_clears_frame", True)
 
-                hostile = page.locator(".file-entry").filter(has_text="adversarial.html")
-                hostile.get_by_role("button", name="Preview").click()
-                frame = page.frame_locator("#artifact-frame")
+                reader_url, frame = read_folder_file("adversarial.html")
                 expect(frame.locator("#attack")).to_have_text("adversarial preview")
                 page.wait_for_timeout(300)
-                assert page.url == base + "/#results", page.url
+                assert page.url == reader_url, page.url
                 assert not observed["popups"], observed["popups"]
                 expect(frame.locator("body")).not_to_have_attribute("data-external-script-ran")
                 assert not _TrapHandler.hits, _TrapHandler.hits
@@ -1187,12 +1355,12 @@ def main(argv: list[str] | None = None) -> None:
                 ]
                 frame.locator("#external-anchor").click()
                 page.wait_for_timeout(300)
-                assert page.url == base + "/#results", page.url
+                assert page.url == reader_url, page.url
                 assert not observed["popups"], observed["popups"]
                 assert not _TrapHandler.hits, _TrapHandler.hits
                 frame.locator("#self-anchor").click()
                 page.wait_for_timeout(300)
-                assert page.url == base + "/#results", page.url
+                assert page.url == reader_url, page.url
                 assert not observed["popups"], observed["popups"]
                 assert not _TrapHandler.hits, _TrapHandler.hits
                 assert observed["frame_navigations"][-1] == "chrome-error://chromewebdata/", (
@@ -1200,13 +1368,10 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 assert any("frame-src" in line for line in observed["console"]), observed["console"]
 
-                page.locator("#artifact-close").click()
-                meta = page.locator(".file-entry").filter(has_text="meta-refresh.html")
-                meta.get_by_role("button", name="Preview").click()
-                frame = page.frame_locator("#artifact-frame")
+                reader_url, frame = read_folder_file("meta-refresh.html")
                 expect(frame.locator("#meta")).to_have_text("meta refresh test")
                 page.wait_for_timeout(1300)
-                assert page.url == base + "/#results", page.url
+                assert page.url == reader_url, page.url
                 assert observed["frame_navigations"][-1] == "chrome-error://chromewebdata/", (
                     observed["frame_navigations"]
                 )
@@ -1244,14 +1409,10 @@ def main(argv: list[str] | None = None) -> None:
                     ),
                 })
                 if args.screenshot:
-                    if page.locator("#artifact-dialog").is_visible():
-                        page.locator("#artifact-close").click()
                     navigate("overview")
                     page.evaluate("window.scrollTo(0, 0)")
                     args.screenshot.parent.mkdir(parents=True, exist_ok=True)
                     page.screenshot(path=str(args.screenshot), full_page=True)
-                if page.locator("#artifact-dialog").is_visible():
-                    page.locator("#artifact-close").click()
                 with page.expect_response(lambda r: r.url.endswith("/api/control/close")) as closed:
                     control_action("close")
                 assert closed.value.status == 202
@@ -1293,7 +1454,9 @@ def main(argv: list[str] | None = None) -> None:
                                 )
                     page.locator("#refresh").evaluate("node => node.click()")
                     expect(request_notice.locator(".request-status")).to_have_text(
-                        f"Request now: {status.capitalize()}"
+                        "Request now: " + {
+                            "granted": "Approved", "denied": "Declined", "withdrawn": "Withdrawn",
+                        }[status]
                     )
                     expect(request_notice.locator(".message-body")).to_have_text(
                         "Old access status probe\n\nImmutable access notice."
@@ -1358,18 +1521,29 @@ def main(argv: list[str] | None = None) -> None:
                 window_page.goto(
                     f"{base}/unlock/{app.state.console_key}", wait_until="networkidle"
                 )
+                expect(window_page.locator("#owner-mail a.mail-line")).to_have_count(10)
+                overview_line = window_page.locator(
+                    '#owner-mail a[href="#inbox?message=window-005"]'
+                )
+                overview_line.focus()
+                overview_line.press("Enter")
+                window_page.wait_for_load_state("networkidle")
+                opened = window_page.locator('#messages [data-message-id="window-005"]')
+                expect(opened).to_be_focused()
+                assert_in_viewport(opened)
+                report.check("keyboard_overview_mail_line_reveals_inbox_message", True)
                 # Keyboard activation does not let Playwright scroll the editor for us.
-                overview_reply = window_page.locator(
-                    '#owner-mail [data-message-id="window-020"]'
+                inbox_reply = window_page.locator(
+                    '#messages [data-message-id="window-020"]'
                 ).get_by_role("button", name="Reply", exact=True)
-                overview_reply.focus()
-                overview_reply.press("Enter")
+                inbox_reply.focus()
+                inbox_reply.press("Enter")
                 window_page.wait_for_load_state("networkidle")
                 editor = window_page.locator("#send-body")
                 expect(editor).to_be_focused()
                 assert_in_viewport(editor)
                 assert window_page.evaluate("scrollY") > 1000
-                report.check("keyboard_overview_reply_long_feed_focus_and_viewport", True)
+                report.check("keyboard_inbox_reply_long_feed_focus_and_viewport", True)
                 window_page.locator("#cancel-reply").click()
                 window_page.locator('#inbox-views button[data-view="new"]').click()
                 target = window_page.locator('#messages [data-message-id="window-020"]')
@@ -1560,15 +1734,16 @@ def main(argv: list[str] | None = None) -> None:
                 account = configured_page.locator("#accounts .account-card").filter(
                     has_text="synthetic-account"
                 )
-                quota_details = account.locator(".technical-details")
-                quota_details.locator("summary").click()
-                quota_details.locator("summary").focus()
+                quota_details = account.locator(".info")
+                quota_details.locator("button").click()
+                quota_details.locator("button").focus()
                 quota = configured_snapshot["accounts"]["accounts"][0]["subscription_quota"]
                 quota["windows"][0]["used_percent"] = 45
                 configured_page.locator("#refresh").evaluate("node => node.click()")
                 expect(account.locator(".quota-windows")).to_contain_text("45% used")
-                expect(quota_details).to_have_attribute("open", "")
-                expect(quota_details.locator("summary")).to_be_focused()
+                expect(quota_details).to_have_attribute("data-pinned", "")
+                expect(quota_details.locator(".info-content")).to_be_visible()
+                expect(quota_details.locator("button")).to_be_focused()
                 hosts = configured_page.locator('#network-details [data-system-key="hosts"]')
                 hosts.locator("summary").click()
                 hosts.locator("summary").focus()

@@ -44,6 +44,16 @@ test("decisions show one card per pending request and indefinite incident, keyed
   assert.equal($("#decision-list").querySelectorAll(".empty-state").length, 1);
 });
 
+test("a decision card names the asker by name in its heading and by path on its meta line, once when they match", (t) => {
+  const {$, panel} = overview(t);
+  panel.update(snapshot({needs_you: {requests: [request], owner_mail: 0}}));
+  const meta = () => decisionCards($)[0].querySelector(".role-meta").textContent;
+  assert.match(decisionCards($)[0].querySelector("h3").textContent, /^Founder asks for/);
+  assert.match(meta(), /^founder · asked /);
+  panel.update(snapshot({needs_you: {requests: [request], owner_mail: 0}, readiness: {sampled_at: 1, rows: [{...idle, identity: "founder"}]}}));
+  assert.match(meta(), /^Asked /);
+});
+
 test("an unchanged poll keeps a decision card and its draft reason mounted; a changed request rebuilds it", (t) => {
   const {$, panel} = overview(t);
   const data = snapshot({needs_you: {requests: [request], owner_mail: 0}});
@@ -53,6 +63,10 @@ test("an unchanged poll keeps a decision card and its draft reason mounted; a ch
   panel.update(structuredClone(data));
   assert.equal(decisionCards($)[0], card);
   assert.equal(card.querySelector("textarea").value, "half-written reason");
+  // The asker's readiness changing is not a change to the request.
+  panel.update(snapshot({needs_you: {requests: [request], owner_mail: 0},
+    readiness: {sampled_at: 2, rows: [{...idle, activity: "blocked", reasons: ["owner_request_pending"], blockers: [{request_ids: ["q1"]}]}]}}));
+  assert.equal(decisionCards($)[0] === card, true);
   panel.update(snapshot({needs_you: {requests: [{...request, purpose: "Something else"}], owner_mail: 0}}));
   assert.notEqual(decisionCards($)[0], card);
 });
@@ -60,6 +74,7 @@ test("an unchanged poll keeps a decision card and its draft reason mounted; a ch
 test("approving a request sends a grant under its own action key, then refreshes", async (t) => {
   const {$, panel, context} = overview(t);
   panel.update(snapshot({needs_you: {requests: [request], owner_mail: 0}}));
+  assert.deepEqual(decisionCards($)[0].querySelectorAll(".owner-controls button").map((node) => node.textContent), ["Approve pypi.org", "Decline…"]);
   decisionCards($)[0].querySelector(".owner-controls button").click();
   await settle();
   assert.deepEqual(context.posts, [{path: "/api/requests/decide", body: {request_id: "q1", action: "grant"}, key: "firm-request:q1:grant"}]);
@@ -134,67 +149,66 @@ test("a hold the owner cleared reports whether work has started on that account 
   assert.equal(recovery().length, 0);
 });
 
-test("runtime notices about one incident share a card; role mail gets Reply and Mark done", async (t) => {
-  const {$, panel, context} = overview(t, {"/api/inbox": {messages: [message("m1"), notice("n1", "i9"), notice("n2", "i9")], next_cursor: null}});
-  panel.update(snapshot());
+const mailLines = ($) => $("#owner-mail").querySelectorAll("a.mail-line");
+
+test("new owner mail is one linked line per message; replying and marking done live in the Inbox", async (t) => {
+  const {$, panel, api} = overview(t, {"/api/inbox": {messages: [message("m1"), notice("n1", "i9")], next_cursor: null}});
+  panel.update(snapshot({needs_you: {requests: [], owner_mail: 2}}));
   await panel.refresh(live());
-  const cards = $("#owner-mail").querySelectorAll(".mail-card");
-  assert.equal(cards.length, 2);
-  const runtime = cards.find((card) => card.classList.contains("runtime-notice"));
-  assert.deepEqual(runtime.querySelectorAll(".mail-item").map((item) => item.dataset.messageId), ["n1", "n2"]);
-  assert.equal(runtime.querySelectorAll("button").filter((node) => node.textContent === "Reply").length, 0);
-  const role = cards.find((card) => !card.classList.contains("runtime-notice"));
-  const [reply, done] = role.querySelectorAll(".owner-controls button");
-  reply.click();
-  done.click();
-  await settle();
-  assert.equal(context.replies[0][0].message_id, "m1");
-  assert.deepEqual(context.posts, [{path: "/api/messages/dismiss", body: {message_ids: ["m1"]}, key: "firm-dismiss:m1"}]);
+  assert.equal(new URLSearchParams(api.called("/api/inbox")[0].split("?")[1]).get("limit"), "10");
+  assert.deepEqual(mailLines($).map((link) => link.href), ["#inbox?message=m1", "#inbox?message=n1"]);
+  assert.equal(mailLines($)[0].children[0].textContent, "founder");
+  assert.equal(mailLines($)[0].children[1].textContent, "Subject m1");
+  assert.match(mailLines($)[1].textContent, /^Runtime notice/);
+  assert.equal($("#owner-mail").querySelectorAll("button").length, 0);
+  assert.equal($("#owner-mail").querySelectorAll(".mail-more").length, 0);
 });
 
-test("mail rows are reused across polls and dropped when the message leaves the view", async (t) => {
+test("the mail list says how many more new messages wait in the Inbox", async (t) => {
+  const {$, panel} = overview(t, {"/api/inbox": {messages: Array.from({length: 10}, (_, i) => message(`m${i}`)), next_cursor: "c10"}});
+  panel.update(snapshot({needs_you: {requests: [], owner_mail: 14}}));
+  await panel.refresh(live());
+  assert.equal(mailLines($).length, 10);
+  const more = $("#owner-mail .mail-more a");
+  assert.equal(more.textContent, "4 more in the Inbox");
+  assert.equal(more.href, "#inbox");
+});
+
+test("mail lines are reused across polls and dropped when the message leaves the view", async (t) => {
   const {$, panel, api} = overview(t, {"/api/inbox": {messages: [message("m1"), message("m2")], next_cursor: null}});
   panel.update(snapshot());
   await panel.refresh(live());
-  const row = $("#owner-mail [data-message-id=m1]");
+  const [line] = mailLines($);
   await panel.refresh(live());
-  assert.equal($("#owner-mail [data-message-id=m1]"), row);
+  assert.equal(mailLines($)[0], line);
   api.answers["/api/inbox"] = {messages: [message("m2")], next_cursor: null};
   await panel.refresh(live());
-  assert.equal($("#owner-mail [data-message-id=m1]"), null);
-  assert.ok($("#owner-mail [data-message-id=m2]"));
+  assert.deepEqual(mailLines($).map((link) => link.href), ["#inbox?message=m2"]);
 });
 
-test("owner mail loads one page at first and up to 200 messages on request", async (t) => {
-  const page = (offset) => ({messages: Array.from({length: 100}, (_, i) => message(`m${offset + i}`)), next_cursor: `c${offset + 100}`});
-  const {$, panel, api} = overview(t, {"/api/inbox": (params) => page(Number((params.get("before") || "c0").slice(1)))});
+test("mail that has never loaded is unavailable; an empty New view says nothing is new", async (t) => {
+  const {$, panel, api} = overview(t, {"/api/inbox": new Error("inbox down")});
   panel.update(snapshot());
   await panel.refresh(live());
-  assert.equal($("#owner-mail").querySelectorAll(".mail-item").length, 100);
-  const more = $("#owner-mail").querySelectorAll("button").find((node) => !node.closest(".mail-item"));
-  more.click();
-  await settle();
-  assert.equal($("#owner-mail").querySelectorAll(".mail-item").length, 200);
-  assert.deepEqual(api.called("/api/inbox").slice(-2).map((path) => new URLSearchParams(path.split("?")[1]).get("before")), [null, "c100"]);
-  assert.equal($("#owner-mail").querySelectorAll("button").filter((node) => !node.closest(".mail-item")).length, 0);
+  assert.match($("#owner-mail").textContent, /unavailable/);
+  api.answers["/api/inbox"] = {messages: [], next_cursor: null};
+  await panel.refresh(live());
+  assert.equal($("#owner-mail").textContent, "No new mail from the firm.");
 });
 
-test("the founder's mandate is read across pages, truncated with the full text available, and cached by revision", async (t) => {
-  const text = "x".repeat(300);
-  const {$, panel, api} = overview(t, {"/api/roles/e1": (params) => params.get("cursor")
-    ? {documents: {mandate: {text, revision: 1, author_id: "owner"}}, continuation: null}
-    : {documents: {mandate: {text, revision: 1, author_id: "owner"}}, continuation: "next"}});
+test("the Overview states the mandate's first sentence from its first page, cached by revision", async (t) => {
+  const text = "Build the thing. Then sell it.\n\nMore detail follows.";
+  const {$, panel, api} = overview(t, {"/api/roles/e1": {documents: {mandate: {text, revision: 1, author_id: "owner"}}, continuation: "next"}});
   panel.update(snapshot());
   await panel.refresh(live());
-  assert.equal(api.called("/api/roles/e1").length, 2);
-  assert.equal($("#full-mandate").hidden, false);
-  assert.equal($("#full-mandate p").textContent.length, 600);
-  assert.ok($("#mandate-text").textContent.length < 600);
+  assert.equal(api.called("/api/roles/e1").length, 1);
+  assert.equal($("#mandate-text").textContent, "Build the thing.");
+  assert.equal($("#mandate a").href, "#team");
   await panel.refresh(live());
-  assert.equal(api.called("/api/roles/e1").length, 2);
+  assert.equal(api.called("/api/roles/e1").length, 1);
   panel.update(snapshot({roles: [{...founder, mandate_revision: 2}]}));
   await panel.refresh(live());
-  assert.equal(api.called("/api/roles/e1").length, 4);
+  assert.equal(api.called("/api/roles/e1").length, 2);
 });
 
 test("results that fail before any loaded say so; a later failure keeps the loaded cards", async (t) => {

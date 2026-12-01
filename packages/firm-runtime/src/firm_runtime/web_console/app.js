@@ -1,5 +1,6 @@
 // Owner console application shell and polling loop.
-import {age, time, firmMenuLabel, needsYou, pageTitle, resultHref, fileReplyMatches, replyActionSelection, parseJsonSafe, operationFor} from "./format.js";
+import {age, time, findRole, roleHandle, roleName, firmMenuLabel, needsYou, pageTitle, resultHref, fileReplyMatches, replyActionSelection, parseJsonSafe, operationFor} from "./format.js";
+import {createDom, exactTime, writeText} from "./dom.js";
 import {createOverview} from "./overview.js";
 import {createInbox} from "./inbox.js";
 import {createTeam} from "./team.js";
@@ -21,24 +22,23 @@ export function createApp(env = globalThis) {
   let replyTarget = null;
   let replyAttachments = [];
   let replyAudience = [];
+  let replyMarksDone = false;
   let sending = false;
   let control = null;
   let pendingControl = null;
   let route = "overview";
   const sources = new Map();
   const sourceKey = (path) => path.split("?")[0];
-  function element(tag, className, text) {
-    const node = document.createElement(tag);
-    if (className) node.className = className;
-    if (text !== undefined) node.textContent = text;
-    return node;
-  }
-  const number = (value) => value == null ? "unavailable" : Number(value).toLocaleString();
+  const {element, button, info, stamp, roleTitle} = createDom(document, {onError: (error) => notice(error.message, true), afterAction: () => updateActions()});
   const total = (tokens = {}) => tokens.input_tokens == null && tokens.output_tokens == null ? null : (tokens.input_tokens || 0) + (tokens.output_tokens || 0);
 
+  // A notice stays until the owner leaves the page or another replaces it; one raised
+  // by a failed refresh also clears when a later refresh succeeds.
+  let refreshNotice = false;
   function notice(text = "", error = false) {
+    refreshNotice = false;
     $("#notice").hidden = !text;
-    $("#notice").textContent = text;
+    writeText($("#notice"), text);
     $("#notice").classList.toggle("error", error);
   }
 
@@ -113,16 +113,6 @@ export function createApp(env = globalThis) {
     if (firmStorageScope) operations.delete(scopedKey(key));
   }
 
-  function button(label, action, className = "") {
-    const node = element("button", className, label);
-    node.type = "button";
-    node.addEventListener("click", async () => {
-      node.dataset.busy = "true"; node.disabled = true;
-      try { await action(); } catch (error) { notice(error.message, true); }
-      finally { delete node.dataset.busy; node.disabled = node.hasAttribute("data-mutation") && !connected; updateActions(); }
-    });
-    return node;
-  }
   function mutationButton(label, action, className = "") {
     const node = button(label, action, className); node.dataset.mutation = ""; node.disabled = !connected; return node;
   }
@@ -131,11 +121,6 @@ export function createApp(env = globalThis) {
     nodes.forEach((node, index) => { if (root.children[index] !== node) root.insertBefore(node, root.children[index] || null); });
     while (root.children.length > nodes.length) root.lastElementChild.remove();
     if (focused?.isConnected && document.activeElement !== focused) focused.focus({preventScroll: true});
-  }
-  function technicalDetails(text) {
-    const details = element("details", "technical-details");
-    details.append(element("summary", "", "Technical details"), element("p", "role-meta", text));
-    return details;
   }
 
   function updateActions() {
@@ -156,9 +141,15 @@ export function createApp(env = globalThis) {
   function renderFreshness() {
     $("#freshness").textContent = `${connected ? "Live" : "Disconnected"} · ${sourceText("/api/snapshot", true)}`;
     $("#banner").hidden = connected;
-    $("#banner").textContent = `Can't reach the firm${disconnectedAt ? ` since ${time(disconnectedAt)}` : ""}. Showing what was true then; it may have changed. Retrying every 3 seconds. Buttons that change the firm are off until the connection returns. ${sourceText("/api/snapshot")}.`;
+    // The header line carries the ticking age; the alert's text changes only with the outage.
+    writeText($("#banner"), connected ? "" : `Can't reach the firm${disconnectedAt ? ` since ${time(disconnectedAt)}` : ""}. Showing what was true then; it may have changed. Retrying every 3 seconds. Buttons that change the firm are off until the connection returns.`);
     $("#sampled-at").textContent = sourceText("/api/snapshot");
-    for (const node of document.querySelectorAll("[data-source]")) node.textContent = sourceText(node.dataset.source);
+    exactTime($("#freshness"), sources.get("/api/snapshot")?.sampledAt);
+    exactTime($("#sampled-at"), sources.get("/api/snapshot")?.sampledAt);
+    for (const node of document.querySelectorAll("[data-source]")) {
+      node.textContent = sourceText(node.dataset.source);
+      exactTime(node, sources.get(sourceKey(node.dataset.source))?.sampledAt);
+    }
     for (const node of document.querySelectorAll("[data-observed-at]")) node.textContent = age(Number(node.dataset.observedAt));
     for (const node of document.querySelectorAll("[data-timestamp]")) node.textContent = time(Number(node.dataset.timestamp));
     overview.freshness(); inbox.freshness(); team.freshness(); system.freshness();
@@ -169,7 +160,7 @@ export function createApp(env = globalThis) {
       control = await api("/api/control/status", signal);
       $("#lifecycle-state").textContent = firmMenuLabel(control.firm_state);
       $("#startup-error").hidden = !control.startup_error;
-      $("#startup-error").textContent = control.startup_error || "";
+      writeText($("#startup-error"), control.startup_error || "");
     } catch (error) {
       if (!signal?.aborted) $("#lifecycle-state").textContent = "Firm: status unavailable";
     }
@@ -200,20 +191,20 @@ export function createApp(env = globalThis) {
     await refresh(true);
     return result;
   }
-  function selectRecipient(value) {
+  // The "To" options name roles by path; the line below names the selected role.
+  function recipientOption(role) {
+    const option = element("option", "", roleHandle(role));
+    option.value = role.employee_id; option.dataset.name = roleName(role) === roleHandle(role) ? "" : roleName(role);
+    return option;
+  }
+  function selectRecipient(id) {
     const select = $("#send-recipients");
-    const role = snapshot?.readiness?.rows.find((r) => r.employee_id === value || r.address === value)
-      || snapshot?.roles.find((r) => r.employee_id === value || r.address === value);
-    const id = role?.employee_id || value;
-    if (![...select.options].some((option) => option.value === id)) {
-      const option = element("option", "", role?.identity || value); option.value = id; select.append(option);
-    }
+    if (![...select.options].some((option) => option.value === id)) select.append(recipientOption(findRole(snapshot, {employee_id: id})));
     select.value = id;
     recipientLabel();
   }
   function recipientLabel() {
-    const selected = $("#send-recipients").selectedOptions[0];
-    $("#send-address").textContent = selected?.dataset.address || "";
+    $("#send-role-name").textContent = $("#send-recipients").selectedOptions[0]?.dataset.name || "";
   }
   function populateRecipients(data) {
     const select = $("#send-recipients");
@@ -222,7 +213,7 @@ export function createApp(env = globalThis) {
     const signature = JSON.stringify(roles.map((r) => [r.employee_id, r.identity, r.address]));
     if (select.dataset.roles !== signature) {
       select.dataset.roles = signature;
-      select.replaceChildren(...roles.map((r) => { const option = element("option", "", r.identity || r.address); option.value = r.employee_id; option.dataset.address = r.address; return option; }));
+      select.replaceChildren(...roles.map(recipientOption));
       if (previous) selectRecipient(previous);
     }
     recipientLabel();
@@ -235,7 +226,7 @@ export function createApp(env = globalThis) {
       const label = element("label", "switch-label");
       const input = document.createElement("input"); input.type = "checkbox";
       input.value = person.employee_id || person.reference; input.checked = defaults.includes(input.value);
-      label.append(input, document.createTextNode(person.identity || person.address || person.reference || person.employee_id));
+      label.append(input, document.createTextNode(person.address || person.reference || person.employee_id));
       return label;
     }));
     $("#reply-actions").hidden = false;
@@ -258,9 +249,10 @@ export function createApp(env = globalThis) {
     $("#send-recipients").disabled = true;
     $("#send-subject").disabled = true;
     $("#send-subject").value = message.subject || "";
-    const role = snapshot?.readiness?.rows.find((item) => item.employee_id === message.author.employee_id);
-    $("#ask-title").textContent = `Reply to ${role?.identity || message.author.address || "this conversation"}`;
-    $("#send-status").textContent = "Sending marks this message done.";
+    // Replying to the owner's own message adds to its conversation; there is nothing to mark done.
+    replyMarksDone = Boolean(message.owner_delivery);
+    $("#ask-title").textContent = message.author.employee_id === "owner" ? "Reply in this conversation" : `Reply to ${roleHandle(findRole(snapshot, message.author))}`;
+    $("#send-status").textContent = replyMarksDone ? "Sending marks this message done." : "";
     if (!attachment) inbox.prepareReply(message);
     // pushState avoids a second, queued hash navigation scrolling away the editor.
     const destination = attachment ? resultHref({...message, ...attachment}) : "#inbox";
@@ -292,6 +284,12 @@ export function createApp(env = globalThis) {
     if (sending || uncertainDraft()) return;
     resetComposer();
     $("#send-status").textContent = "";
+  }
+  // The Inbox's composer sits below every conversation; bring the owner to it.
+  function newMessage() {
+    if (replyTarget) cancelReply();
+    $("#send-form").scrollIntoView({block: "center"});
+    (replyTarget ? $("#send-body") : $("#send-recipients")).focus({preventScroll: true});
   }
   function instruct(role, text) {
     if (sending || uncertainDraft()) return;
@@ -330,6 +328,7 @@ export function createApp(env = globalThis) {
     try {
       updateActions(); placeComposer();
       const isReply = Boolean(replyTarget);
+      const marksDone = replyMarksDone;
       const attached = replyAttachments.length > 0;
       const payload = isReply
         ? {message_id: replyTarget, body: $("#send-body").value, attachments: replyAttachments, action_recipients: selectedReplyActions()}
@@ -352,8 +351,7 @@ export function createApp(env = globalThis) {
         return;
       }
       resetComposer();
-      if (!isReply) $("#send-recipients").value = "";
-      status.textContent = isReply ? "Sent. This message is marked done." : "Sent.";
+      status.textContent = isReply && marksDone ? "Sent. This message is marked done." : "Sent.";
       if (attached && route === "results") notice("Follow-up sent with the file attached. The delivering message is marked done.");
     } finally {
       sending = false; placeComposer(); updateActions();
@@ -361,7 +359,7 @@ export function createApp(env = globalThis) {
     }
   }
 
-  const context = {$, api, post, element, button, mutationButton, number, total, time, syncChildren, technicalDetails, refresh, reply, instruct, placeComposer, sourceText, connected: () => connected, notice, rememberResult: (result) => results.remember(result)};
+  const context = {$, api, post, element, button, mutationButton, total, time, syncChildren, info, stamp, roleTitle, refresh, reply, instruct, placeComposer, sourceText, connected: () => connected, notice, rememberResult: (result) => results.remember(result)};
   const overview = createOverview(context);
   const inbox = createInbox(context);
   const team = createTeam(context);
@@ -371,8 +369,13 @@ export function createApp(env = globalThis) {
     const hash = location.hash;
     const [requested, query] = hash.slice(1).split("?");
     const message = new URLSearchParams(query).get("message");
+    const previous = route;
     route = ["overview", "inbox", "results", "team", "system"].includes(requested) ? requested : "overview";
-    if (route !== "results" && $("#artifact-dialog").open) $("#artifact-dialog").close();
+    if (route !== previous) {
+      notice();
+      // A finished send's status stays behind; a reply or an unsent draft keeps its own.
+      if (!replyTarget && $("#new-message-draft").hidden) $("#send-status").textContent = "";
+    }
     if (route !== "results") results.close();
     for (const panel of document.querySelectorAll(".route")) panel.hidden = panel.id !== `route-${route}`;
     for (const a of document.querySelectorAll("#destinations a")) {
@@ -435,11 +438,13 @@ export function createApp(env = globalThis) {
       if (snapshot && route === "system") jobs.push(system.update(snapshot, current.signal));
       const outcomes = await Promise.allSettled(jobs);
       if (current.signal.aborted) return;
-      for (const outcome of outcomes) if (outcome.status === "rejected") notice(outcome.reason.message, true);
+      const failed = outcomes.find((outcome) => outcome.status === "rejected");
+      if (failed) { notice(failed.reason.message, true); refreshNotice = true; } else if (refreshNotice) notice();
       renderFreshness(); updateActions();
     } finally { if (secondaryController === current) secondaryController = null; }
   }
   $("#refresh").addEventListener("click", () => void refresh(true));
+  $("#new-message").addEventListener("click", newMessage);
   $("#send-form").addEventListener("submit", (event) => { event.preventDefault(); void sendComposer(); });
   $("#send-recipients").addEventListener("change", recipientLabel);
   $("#new-message-draft").addEventListener("click", beginNewDraft);
@@ -460,17 +465,28 @@ export function createApp(env = globalThis) {
   $("#cancel-control").addEventListener("click", () => $("#control-dialog").close());
   $("#control-dialog").addEventListener("close", () => $("#firm-menu summary").focus());
 
+  // The Firm menu is a disclosure; close it like a menu, on a click outside or on Escape.
+  const onMenuClick = (event) => { if ($("#firm-menu").open && !$("#firm-menu").contains(event.target)) $("#firm-menu").open = false; };
+  const onMenuKey = (event) => {
+    if (event.key !== "Escape" || !$("#firm-menu").open) return;
+    $("#firm-menu").open = false;
+    $("#firm-menu summary").focus();
+  };
   const onHashChange = () => navigate();
   const timers = [];
   return {
     // Follow hash navigation, poll the snapshot every 3 seconds and re-render ages every second.
     start() {
       env.addEventListener("hashchange", onHashChange);
+      document.addEventListener("click", onMenuClick);
+      document.addEventListener("keydown", onMenuKey);
       timers.push(env.setInterval(() => { void refresh(); }, 3000), env.setInterval(renderFreshness, 1000));
       return navigate();
     },
     stop() {
       env.removeEventListener("hashchange", onHashChange);
+      document.removeEventListener("click", onMenuClick);
+      document.removeEventListener("keydown", onMenuKey);
       for (const timer of timers.splice(0)) env.clearInterval(timer);
       controller?.abort(); secondaryController?.abort();
     },

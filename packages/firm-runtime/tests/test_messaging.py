@@ -667,6 +667,17 @@ def test_owner_reply_and_exact_dismiss_touch_only_target_with_receipts(mailroom)
     assert states(store, OWNER)[sent[0]["message_id"]] == "pending"
 
 
+def test_owner_reply_to_a_runtime_notice_is_refused_and_changes_nothing(mailroom):
+    store, mail, *_ = mailroom
+    with store.transaction() as db:
+        notice = mail.notice(db, [OWNER], "Notice body", subject="Notice title", wake=False)
+    messages = scalar(store, "SELECT COUNT(*) FROM messages")
+    with store.transaction() as db, pytest.raises(FirmError, match="mark it done"):
+        mail.reply_as_owner(db, notice["message_id"], "Thanks")
+    assert states(store, OWNER)[notice["message_id"]] == "pending"
+    assert scalar(store, "SELECT COUNT(*) FROM messages") == messages
+
+
 def test_retirement_only_bounces_unread_and_notifies_with_preview(mailroom, monkeypatch):
     store, mail, founder, (alice, *_), _ = mailroom
     notified = []
