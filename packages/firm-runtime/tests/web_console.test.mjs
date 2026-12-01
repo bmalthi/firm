@@ -2,6 +2,7 @@
 // the fake DOM loads first so no module boots itself against a test's globals.
 import "./web_console_fake_dom.mjs";
 import "./web_console/format.test.mjs";
+import "./web_console/dom.test.mjs";
 import "./web_console/role_tree.test.mjs";
 import "./web_console/system.test.mjs";
 import "./web_console/overview.test.mjs";

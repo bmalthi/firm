@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {FakeWindow, fakeWindow, installGlobals, json, settle} from "../web_console_fake_dom.mjs";
+import {FakeEvent, FakeWindow, fakeWindow, installGlobals, json, settle} from "../web_console_fake_dom.mjs";
 import {createApp} from "../../src/firm_runtime/web_console/app.js";
 import {founderTemplate} from "../../src/firm_runtime/web_console/overview.js";
 
@@ -272,6 +272,39 @@ test("replying from the Inbox puts the composer in the message and sends a reply
   assert.ok(!$("#send-form").classList.contains("reply-mode"));
 });
 
+test("New message brings the owner to the Inbox's one composer, leaving a reply first", async (t) => {
+  const {window, app, $} = await boot(t, {hash: "#inbox", setup: (server) => { server.inbox = [message("m1")]; }});
+  $("#messages [data-message-id=m1] .reply-button").click();
+  await settle();
+  $("#new-message").click();
+  assert.equal(app.state().replyTarget, null);
+  assert.equal($("#send-form").parentElement, $("#inbox-composer"));
+  assert.equal(window.document.querySelectorAll("form.message-composer").length, 1);
+  assert.equal(window.document.activeElement, $("#send-recipients"));
+  assert.ok($("#send-form").scrolledIntoView > 0);
+});
+
+test("after a send the last recipient stays selected for the next message", async (t) => {
+  const {$} = await boot(t);
+  $("#send-recipients").value = "e2";
+  await send($, "Hello");
+  assert.equal($("#send-status").textContent, "Sent.");
+  assert.equal($("#send-recipients").value, "e2");
+});
+
+test("replying to the owner's own message joins its conversation without claiming to mark it done", async (t) => {
+  const sent = message("s1", {author: {employee_id: "owner"}, recipients: [{employee_id: "e2"}], owner_delivery: undefined});
+  const {$} = await boot(t, {hash: "#inbox", setup: (server) => { server.inbox = [sent]; }});
+  $("#inbox-views [data-view=all]").click();
+  await settle();
+  $("#messages [data-message-id=s1] .reply-button").click();
+  await settle();
+  assert.equal($("#ask-title").textContent, "Reply in this conversation");
+  assert.equal($("#send-status").textContent, "");
+  await send($, "One more thing");
+  assert.equal($("#send-status").textContent, "Sent.");
+});
+
 test("cancelling a reply returns to a blank new message", async (t) => {
   const {app, $} = await boot(t, {hash: "#inbox", setup: (server) => { server.inbox = [message("m1")]; }});
   $("#messages [data-message-id=m1] .reply-button").click();
@@ -308,6 +341,64 @@ test("a page source that fails is reported without dropping the connection", asy
   assert.equal($("#banner").hidden, true);
   assert.equal($("#notice").hidden, false);
   assert.ok($("#notice").classList.contains("error"));
+});
+
+test("a notice is cleared by leaving its page, and a failed refresh's notice by the next good one", async (t) => {
+  const {window, server, $} = await boot(t, {hash: "#system"});
+  server.failing.add("/api/requests");
+  await window.clock.advance(3000);
+  assert.equal($("#notice").hidden, false);
+  server.failing.delete("/api/requests");
+  await window.clock.advance(3000);
+  assert.equal($("#notice").hidden, true);
+  // An action's own notice outlives an ordinary poll on the same page.
+  $("#stop-firm").click();
+  $("#confirm-control").click();
+  await settle();
+  assert.equal($("#notice").hidden, false);
+  await window.clock.advance(3000);
+  assert.equal($("#notice").hidden, false);
+  await go(window, "#team");
+  assert.equal($("#notice").hidden, true);
+});
+
+test("a sent message's status clears on leaving the page; a reply in progress keeps its own", async (t) => {
+  const {window, $} = await boot(t, {setup: (server) => { server.inbox = [message("m1")]; }});
+  await send($, "Hello");
+  assert.equal($("#send-status").textContent, "Sent.");
+  await go(window, "#team");
+  assert.equal($("#send-status").textContent, "");
+  await go(window, "#inbox");
+  $("#messages [data-message-id=m1] .reply-button").click();
+  await settle();
+  const replying = $("#send-status").textContent;
+  await go(window, "#team");
+  assert.equal($("#send-status").textContent, replying);
+});
+
+test("live regions carry no ticking age, so they announce only real changes", async (t) => {
+  const {window, server, $} = await boot(t);
+  assert.equal($("#freshness").hasAttribute("role"), false);
+  server.snapshotError = new TypeError("Failed to fetch");
+  await window.clock.advance(3000);
+  const banner = $("#banner").textContent;
+  assert.match(banner, /^Can't reach the firm/);
+  await window.clock.advance(5000);
+  assert.equal($("#banner").textContent, banner);
+});
+
+test("the Firm menu closes on a click outside it and on Escape, which returns focus to it", async (t) => {
+  const {window, $} = await boot(t);
+  $("#firm-menu").open = true;
+  $("#firm-menu .firm-menu-items").click();
+  assert.equal($("#firm-menu").open, true);
+  $("#main").click();
+  assert.equal($("#firm-menu").open, false);
+  $("#firm-menu").open = true;
+  $("#stop-firm").focus();
+  $("#stop-firm").dispatchEvent(new FakeEvent("keydown", {key: "Escape", bubbles: true}));
+  assert.equal($("#firm-menu").open, false);
+  assert.equal(window.document.activeElement, $("#firm-menu summary"));
 });
 
 test("firm controls ask for confirmation only when the firm's state allows them", async (t) => {

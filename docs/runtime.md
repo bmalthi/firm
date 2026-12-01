@@ -974,11 +974,21 @@ narrow screens. The browser's Back button returns to the previous destination or
 
 | Destination | Contents |
 | --- | --- |
-| Overview | The founder's mandate, current status, Needs your decision, Latest results, From the firm, Team now, and Ask or instruct |
-| Inbox | Owner mail by conversation, with New, Everything and Done views, replies and Mark done; an option includes mail between roles |
+| Overview | The first sentence of the founder's mandate (the whole mandate is on Team), current status, Needs your decision, Latest results, From the firm, Team now, and Ask or instruct |
+| Inbox | Owner mail by conversation, each read oldest first, with New, Everything and Done views, replies, Mark done and New message; an option includes mail between roles |
 | Results | Files attached to messages sent to you, a reader and follow-up composer, and Browse folders for shared deliverables and role workspaces |
 | Team | The role tree and search, each role's mandate and status, and details for model, effort, tokens, context and holds |
 | System | Health and observation ages, Web access, Accounts and capacity, Diagnostics and History |
+
+Secondary details (identifiers, where a reading came from, standing caveats) sit behind a
+small **i** beside the line they belong to: hovering or focusing shows them, and a click or
+tap keeps them open so they can be copied. Hovering an age or a time shows its exact date
+and time.
+
+Roles often have similar names, so where a role heads a row or card the console shows its
+friendly name with its address path beside it in smaller type, or the path alone when the
+two are the same. Where a role is only mentioned, in a sentence, a recipient list or a
+menu, the console uses its path.
 
 The status headline describes current work, not progress toward the mandate:
 
@@ -997,7 +1007,7 @@ account or profile incident with no end time. This includes authentication and c
 holds and indefinite quota or outage holds. Timed holds and pending mail do not count.
 The Overview badge and browser tab title count decisions; Inbox separately counts pending
 mail to you. A request explains who asked, their stated purpose, why it is waiting and
-what allowing or declining does. Declining requires a reason.
+what approving or declining does. Declining requires a reason.
 
 Incident cards give recovery steps. An authentication card states the recorded cause. For a
 rejected or unrenewable login it shows the `firm login` command for that account; for an
@@ -1009,7 +1019,9 @@ work period is admitted on that account; it does not claim sign-in succeeded. If
 provider refuses the account again with a recognized error, a new card appears with the
 current cause.
 
-Reading mail changes nothing. **Mark done** sets aside that pending delivery to you; it
+Overview's **From the firm** lists the ten newest new messages, one line each, and says
+how many more wait; a line opens that message in the Inbox, where **Reply** and
+**Mark done** are. Reading mail changes nothing. **Mark done** sets aside that pending delivery to you; it
 does not complete the role's work or decide a request. Sending a reply also marks the
 replied-to message done. **Ask or instruct** sends a new message to the selected role.
 Failed sends retain the draft and reuse the same in-memory `operation_id` when the
@@ -1056,8 +1068,10 @@ in an isolated frame; other types can be downloaded. HTML can run its own script
 no console access, cookies, local storage or network; Markdown and text run no scripts.
 **About this file** shows its folder and delivering messages. **Write a follow-up** replies
 in the delivering thread with the file attached. Attachments refer to the current
-file, not a saved version. Browse folders remains available below the reader, but reading
-guest files requires the Linux VM to be running and never starts it automatically.
+file, not a saved version. Browse folders remains available below the reader; its
+**Read** links open the same reader, without a follow-up when no message delivered the
+file. Reading guest files requires the Linux VM to be running and never starts it
+automatically.
 
 The **Firm** menu is on every page. **Stop after current work** closes admission, lets
 current work finish and shuts down the VMs. **Force stop now** interrupts work.

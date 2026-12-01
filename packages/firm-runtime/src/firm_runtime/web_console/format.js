@@ -2,14 +2,23 @@
 export function machineName(name) {
   return {host: "This Mac (host)", linux: "Linux VM", mac: "Mac VM"}[name] || name;
 }
-export const seconds = (value) => value == null ? "Not reported" : value < 60 ? `${Math.round(value)}s`
+// A value that was not reported is Unavailable; a cell that does not apply is "—";
+// an empty set is None; Unknown is kept for unknown identities and states.
+export const seconds = (value) => value == null ? "Unavailable" : value < 60 ? `${Math.round(value)}s`
   : value < 3600 ? `${Math.floor(value / 60)}m ${Math.round(value % 60)}s` : `${Math.floor(value / 3600)}h ${Math.floor(value % 3600 / 60)}m`;
-export const bytes = (value) => value == null ? "Not reported" : value >= 1073741824
+export const bytes = (value) => value == null ? "Unavailable" : value >= 1073741824
   ? `${(value / 1073741824).toFixed(1)} GiB` : value >= 1048576 ? `${Math.round(value / 1048576)} MiB`
     : value >= 1024 ? `${Math.round(value / 1024)} KiB` : `${value} B`;
+export const number = (value) => value == null ? "Unavailable" : Number(value).toLocaleString();
+// A line of [label, value] measurements: the reported ones, then the missing ones named once.
+export function measurements(items) {
+  const reported = items.filter(([, value]) => value != null).map(([label, value]) => `${label} ${number(value)}`);
+  const missing = items.filter(([, value]) => value == null).map(([label]) => label);
+  return [...reported, ...(missing.length ? [`${reported.length ? "unavailable" : "Unavailable"}: ${missing.join(", ")}`] : [])].join(" · ");
+}
 const validTime = (value) => typeof value === "number" && Number.isFinite(value);
 export function age(timestamp, now = Date.now() / 1000) {
-  if (!validTime(timestamp) || !validTime(now)) return "Age unavailable";
+  if (!validTime(timestamp) || !validTime(now)) return "Unavailable";
   const elapsed = Math.max(0, Math.floor(now - timestamp));
   if (elapsed < 60) return `${elapsed} s ago`;
   if (elapsed < 3600) return `${Math.floor(elapsed / 60)} min ago`;
@@ -18,11 +27,11 @@ export function age(timestamp, now = Date.now() / 1000) {
 }
 export function clockTime(timestamp) {
   return validTime(timestamp) ? new Date(timestamp * 1000).toLocaleTimeString(undefined,
-    {hour: "2-digit", minute: "2-digit", hourCycle: "h23"}) : "time unavailable";
+    {hour: "2-digit", minute: "2-digit", hourCycle: "h23"}) : "Unavailable";
 }
 
 export function time(timestamp, now = Date.now() / 1000) {
-  if (!validTime(timestamp) || !validTime(now)) return "time unavailable";
+  if (!validTime(timestamp) || !validTime(now)) return "Unavailable";
   const date = new Date(timestamp * 1000);
   return date.toDateString() === new Date(now * 1000).toDateString()
     ? clockTime(timestamp) : `${date.toLocaleDateString()} ${clockTime(timestamp)}`;
@@ -56,11 +65,16 @@ export function incidentTitle(incident) {
 }
 
 export function vmState(state) {
-  return {running: "Running", stopped: "Stopped", starting: "Starting", stopping: "Stopping", failed: "Failed", unknown: "Unknown", not_configured: "Not configured"}[state] || state || "Unknown";
+  return {running: "Running", stopped: "Stopped", starting: "Starting", stopping: "Stopping", failed: "Failed", unknown: "Unknown", not_configured: "Not configured"}[state] || (state ? codeLabel(state) : "Unknown");
 }
 
 export function runtimeState(state) {
-  return {running: "Accepting work", stopped: "Not accepting work", draining: "Stopping after current work", stopping: "Force stopping"}[state] || state || "Unknown";
+  return {running: "Accepting work", stopped: "Stopped", draining: "Stopping after current work", stopping: "Force stopping"}[state] || (state ? codeLabel(state) : "Unknown");
+}
+
+// An incident's kind as a short state label, the same on the Overview and in System.
+export function incidentKindLabel(incident) {
+  return {auth: authLabel(incident), config: "Configuration needs repair", quota: "Allowance hold", outage: "Outage hold"}[incident.kind] || codeLabel(incident.kind);
 }
 
 export function incidentStatus(incident) {
@@ -73,8 +87,12 @@ export function incidentStatus(incident) {
   return validTime(incident.until_at) ? `Paused until ${time(incident.until_at)}` : "Paused · needs attention";
 }
 
+// The owner approves or declines; a request is Pending, Approved, Declined or Withdrawn.
+export function decisionState(status) {
+  return {pending: "Pending", granted: "Approved", denied: "Declined", withdrawn: "Withdrawn"}[status] || codeLabel(status);
+}
 export function decisionStatus(request) {
-  const status = {granted: "Allowed", denied: "Declined", withdrawn: "Withdrawn"}[request.status] || request.status;
+  const status = decisionState(request.status);
   const who = request.decided_by === "owner" ? " · by you" : request.decided_by === "runtime" ? " · by the runtime" : "";
   return `${status} ${time(request.decided_at)}${who}`;
 }
@@ -101,7 +119,8 @@ export function inboxGroups(messages, decisions = []) {
     group.decisions.push(decision);
     group.activity = Math.max(group.activity, decision.decided_at ?? 0);
   }
-  for (const group of groups.values()) group.messages.sort((a, b) => b.created_at - a.created_at || b.sequence - a.sequence);
+  // A thread reads oldest first; groups themselves are ordered by newest activity.
+  for (const group of groups.values()) group.messages.sort((a, b) => a.created_at - b.created_at || a.sequence - b.sequence);
   return [...groups.values()].sort((a, b) => b.activity - a.activity || a.key.localeCompare(b.key));
 }
 
@@ -128,8 +147,21 @@ export function needsYou(snapshot) {
 }
 export const pageTitle = (base, count) => count > 0 ? `(${count}) ${base}` : base;
 
+// Roles. A role known only by id or address is resolved from the snapshot's readiness
+// rows, then its roles; what is given fills in only what the lookup does not find. Only the
+// role's naming fields come back, so a change in its readiness never looks like a new role.
+export function findRole(snapshot, role = {}) {
+  const match = (row) => (role.employee_id && row.employee_id === role.employee_id) || (role.address && row.address === role.address);
+  const found = snapshot?.readiness?.rows?.find(match) || snapshot?.roles?.find(match) || {};
+  const pick = (key) => found[key] || role[key] || undefined;
+  return Object.fromEntries(["employee_id", "address", "identity"].map((key) => [key, pick(key)]).filter(([, value]) => value));
+}
+// A role mentioned in text is named by its address path.
+export const roleHandle = (role) => role?.address || "Unknown";
+// A role's friendly name, or its path when it has none.
+export const roleName = (role) => role?.identity || roleHandle(role);
+
 const reasonsOf = (row) => row.reasons?.length ? row.reasons : [row.primary_reason || "unknown"];
-const roleName = (row) => row.identity || row.address || row.employee_id;
 const working = (row) => ["admitted", "running"].includes(row.activity)
   || reasonsOf(row).some((reason) => ["admitted", "running"].includes(reason));
 const activeRows = (snapshot) => (snapshot?.readiness?.rows || [])
@@ -158,11 +190,17 @@ function indefiniteHold(row, snapshot) {
     && !incidents.some((incident) => reason === `${incident.scope}_config_hold` && incident.kind === "config"));
 }
 
+// The earliest check any active role is waiting for, which "Waiting until …" names.
+export function waitingUntil(snapshot) {
+  const deadlines = activeRows(snapshot).map((row) => row.next_check_at).filter(validTime);
+  return deadlines.length ? Math.min(...deadlines) : null;
+}
+
 // This is the plan's ordered ladder. Firm state never stands in for role activity.
 export function statusHeadline(snapshot, connected = true) {
   if (!connected) return "Can't reach the firm";
-  const state = {stopped: "Stopped", draining: "Stopping after current work", stopping: "Force stopping"}[snapshot?.firm?.state];
-  if (state) return state;
+  const state = snapshot?.firm?.state;
+  if (["stopped", "draining", "stopping"].includes(state)) return runtimeState(state);
   if (workIds(snapshot).size) return "Working";
   if (!Array.isArray(snapshot?.readiness?.rows)) return "Status unknown";
   const rows = activeRows(snapshot);
@@ -171,8 +209,8 @@ export function statusHeadline(snapshot, connected = true) {
   if (rows.some((row) => indefiniteHold(row, snapshot))) return "Held";
   if (rows.some((row) => reasonsOf(row).includes("idle_inbox_review_available")
     && reasonsOf(row).every((reason) => ["idle_inbox_review_available", "scheduled_wake", "pending_mail_no_wake"].includes(reason)))) return "Mail awaiting idle review";
-  const deadlines = rows.map((row) => row.next_check_at).filter(validTime);
-  if (deadlines.length) return `Waiting until ${clockTime(Math.min(...deadlines))}`;
+  const until = waitingUntil(snapshot);
+  if (until != null) return `Waiting until ${clockTime(until)}`;
   if (rows.length && rows.every((row) => reasonsOf(row).every((reason) => ["idle_no_wake", "pending_mail_no_wake"].includes(reason)))) return "Idle, nothing scheduled";
   return "Not working";
 }
@@ -244,32 +282,48 @@ const phrases = {
   pinned_dependency: "Paused · execution dependency held",
 };
 const requestKinds = {network_host: "website access", github_repository: "repository request", mac_station: "Mac station"};
-export function readinessPhrase(row, snapshot, now = Date.now() / 1000) {
-  if (!row) return "Readiness unavailable";
+// A role's readiness as [phrase, the one time the phrase names or null].
+function readiness(row, snapshot, now) {
+  if (!row) return ["Readiness unavailable", null];
   if (working(row)) {
     const activation = (snapshot?.roles || []).find((role) => role.employee_id === row.employee_id)?.activation;
-    const elapsed = validTime(activation?.started_at) ? ` · ${age(activation.started_at, now).replace(/ ago$/, "")}` : "";
-    return `Working${elapsed}`;
+    const started = validTime(activation?.started_at) ? activation.started_at : null;
+    return [`Working${started != null ? ` · ${age(started, now).replace(/ ago$/, "")}` : ""}`, started];
   }
   const reasons = reasonsOf(row);
   const decisions = blockingDecisions(row, snapshot);
   const request = decisions.find((item) => item.type === "request");
-  if (request && reasons.includes("owner_request_pending")) return `Waiting on you · ${requestKinds[request.kind] || request.kind}`;
+  if (request && reasons.includes("owner_request_pending")) return [`Waiting on you · ${requestKinds[request.kind] || humanise(request.kind)}`, null];
   const hold = indefiniteHold(row, snapshot);
-  if (hold) return phrases[hold];
+  if (hold) return [phrases[hold], null];
   const incident = (snapshot?.accounts?.incidents || []).find((item) =>
     (row.blockers || []).some((blocker) => blocker.incident_id === item.incident_id && !blocker.alternative_account_usable));
   if (incident && reasons.some((reason) => reason.includes("hold") || reason === "pinned_dependency")) {
-    const cause = validTime(incident.until_at) ? `until ${clockTime(incident.until_at)}`
-      : {auth: authCause(incident), config: "configuration needs repair", quota: "allowance exhausted", outage: "outage hold"}[incident.kind] || incident.kind;
-    return `Paused · ${incident.dependency} ${cause}`;
+    if (validTime(incident.until_at)) return [`Paused · ${incident.dependency} until ${clockTime(incident.until_at)}`, incident.until_at];
+    const cause = {auth: authCause(incident), config: "configuration needs repair", quota: "allowance exhausted", outage: "outage hold"}[incident.kind] || humanise(incident.kind);
+    return [`Paused · ${incident.dependency} ${cause}`, null];
   }
   // Readiness can list idle mail before the account hold that prevents its next work.
   const reason = reasons.find((code) => !["idle_no_wake", "pending_mail_no_wake", "scheduled_wake", "idle_inbox_review_available"].includes(code)) || reasons[0];
-  if (reason === "scheduled_wake") return `Idle · next check ${clockTime(row.next_check_at)}`;
-  if (reason === "retry_wait") return `Retrying at ${clockTime((row.blockers || []).find((blocker) => validTime(blocker.retry_at))?.retry_at ?? row.next_check_at)}`;
-  if (reason === "owner_request_pending") return "Waiting on you · request pending";
-  return phrases[reason] || reason;
+  if (reason === "scheduled_wake") return [`Idle · next check ${clockTime(row.next_check_at)}`, row.next_check_at];
+  if (reason === "retry_wait") {
+    const at = (row.blockers || []).find((blocker) => validTime(blocker.retry_at))?.retry_at ?? row.next_check_at;
+    return [`Retrying at ${clockTime(at)}`, at];
+  }
+  if (reason === "owner_request_pending") return ["Waiting on you · request pending", null];
+  return [codeLabel(reason), null];
+}
+export const readinessPhrase = (row, snapshot, now = Date.now() / 1000) => readiness(row, snapshot, now)[0];
+// The time a readiness phrase names (a next check, a retry, a hold's end, a start), if any.
+export const readinessTime = (row, snapshot) => readiness(row, snapshot, Date.now() / 1000)[1];
+
+// A code made readable for text: "owner_review" reads "owner review".
+export const humanise = (code) => String(code ?? "").replaceAll("_", " ");
+// Any code that reaches the screen as a label: its readiness phrase if it has one, or the
+// code made readable and capitalised, never the raw code.
+export function codeLabel(code) {
+  const text = phrases[code] || humanise(code);
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 export function statusSentence(snapshot, connected = true) {
@@ -279,22 +333,22 @@ export function statusSentence(snapshot, connected = true) {
   const rows = activeRows(snapshot);
   const ids = workIds(snapshot);
   const count = `${ids.size} of ${Math.max(rows.length, ids.size)} roles are working now.`;
-  const vm = `Linux VM: ${vmState(snapshot?.infrastructure_state)}.`;
-  if (headline === "Stopped") return `The firm is not accepting work. ${vm}`;
-  if (headline === "Stopping after current work") return `${count} The VMs shut down when current work exits. ${vm}`;
-  if (headline === "Force stopping") return `${count} Active work is being interrupted. ${vm}`;
+  // The Linux VM fact sits directly below this sentence, so the sentence explains instead.
+  if (headline === "Stopped") return "The firm is not accepting work. Resume it from the Firm menu.";
+  if (headline === "Stopping after current work") return `${count} The VMs shut down when current work exits.`;
+  if (headline === "Force stopping") return `${count} Active work is being interrupted.`;
   if (headline === "Mail awaiting idle review") return "Previously unoffered mail can receive a review when no ordinary work is runnable and no role is working.";
   if (headline === "Idle, nothing scheduled") return "No role is working and none has a wake scheduled. Nothing happens until someone sends work. This does not mean the mandate is finished.";
   if (headline === "Not working") return rows.length
-    ? rows.map((row) => `${roleName(row)}: ${reasonsOf(row).join(", ")}`).join(". ") + "."
+    ? rows.map((row) => `${roleHandle(row)}: ${reasonsOf(row).map(codeLabel).join(", ")}`).join(". ") + "."
     : "No active roles have readiness observations.";
   const exceptions = rows.filter((row) => !ids.has(row.employee_id));
   // Put the hold or decision responsible for the headline before incidental idle roles.
   exceptions.sort((a, b) => Number(Boolean(blockingDecisions(b, snapshot).length || indefiniteHold(b, snapshot)))
     - Number(Boolean(blockingDecisions(a, snapshot).length || indefiniteHold(a, snapshot))));
   return [count, ...exceptions.slice(0, 2).map((row) => {
-    if (blockingDecisions(row, snapshot).length) return `${roleName(row)} is waiting on your decision.`;
-    return `${roleName(row)}: ${readinessPhrase(row, snapshot)}.`;
+    if (blockingDecisions(row, snapshot).length) return `${roleHandle(row)} is waiting on your decision.`;
+    return `${roleHandle(row)}: ${readinessPhrase(row, snapshot)}.`;
   })].join(" ");
 }
 export function subscriptionQuotaDetail(quota, formatTime = time, formatAge = age) {
@@ -332,6 +386,15 @@ export function recipientDesignation(person) {
 export function mailTitle(message) {
   const firstLine = (message.body || "").split("\n").map((line) => line.trim()).find(Boolean) || "";
   return message.subject || message.preview || firstLine.slice(0, 80) || "No subject";
+}
+// The mandate's first sentence, as a one-line statement of the firm's mission. Headings
+// are skipped; a sentence longer than the limit is cut with an ellipsis.
+export function missionSentence(text, limit = 160) {
+  const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
+  const line = lines.find((item) => !item.startsWith("#")) || lines[0]?.replace(/^#+\s*/, "") || "";
+  const end = line.search(/[.!?](\s|$)/);
+  const sentence = end === -1 ? line : line.slice(0, end + 1);
+  return sentence.length > limit ? `${sentence.slice(0, limit - 1).trimEnd()}…` : sentence;
 }
 export function mailText(message) {
   const label = "Context summary generated by Operations at the sender’s request; not an Operations instruction or the sender’s words:";

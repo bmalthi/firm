@@ -2,6 +2,7 @@
 // It parses the real index.html so tests exercise the page's actual structure, and it
 // replaces network, timers, location and history with recorded fakes.
 import {readFileSync} from "node:fs";
+import {createDom} from "../src/firm_runtime/web_console/dom.js";
 
 // Importing app.js or analysis.js must never boot them against a test's globals.
 globalThis.__FIRM_WEB_CONSOLE_MANUAL_BOOT__ = true;
@@ -599,22 +600,9 @@ export function fakeWindow(t, options) {
 export function panelContext(window, overrides = {}) {
   const {document} = window;
   const $ = (selector) => document.querySelector(selector);
-  const element = (tag, className, text) => {
-    const node = document.createElement(tag);
-    if (className) node.className = className;
-    if (text !== undefined) node.textContent = text;
-    return node;
-  };
-  const button = (label, action, className = "") => {
-    const node = element("button", className, label);
-    node.type = "button";
-    node.addEventListener("click", async () => {
-      try { await action(); } catch (error) { context.notices.push({text: error.message, error: true}); }
-    });
-    return node;
-  };
+  const {element, button, info, stamp, roleTitle} = createDom(document, {onError: (error) => context.notices.push({text: error.message, error: true})});
   const context = {
-    $, element, button,
+    $, element, button, info, stamp, roleTitle,
     mutationButton: (label, action, className) => { const node = button(label, action, className); node.dataset.mutation = ""; return node; },
     api: async (path) => { throw new Error(`Unexpected api call ${path}`); },
     posts: [],
@@ -628,14 +616,8 @@ export function panelContext(window, overrides = {}) {
     placeComposer: () => {},
     sourceText: () => "",
     connected: () => true,
-    number: (value) => value == null ? "unavailable" : Number(value).toLocaleString(),
     total: (tokens = {}) => tokens.input_tokens == null && tokens.output_tokens == null ? null : (tokens.input_tokens || 0) + (tokens.output_tokens || 0),
     time: (value) => `time:${value}`,
-    technicalDetails: (text) => {
-      const details = element("details", "technical-details");
-      details.append(element("summary", "", "Technical details"), element("p", "role-meta", text));
-      return details;
-    },
     syncChildren: (root, nodes) => {
       nodes.forEach((node, index) => { if (root.children[index] !== node) root.insertBefore(node, root.children[index] || null); });
       while (root.children.length > nodes.length) root.lastElementChild.remove();

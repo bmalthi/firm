@@ -49,7 +49,11 @@ test("opening Diagnostics loads the overview and the activity timeline once", as
   assert.equal(fetched("timeline").length, 1);
   assert.equal(fetched("timeline")[0].params.get("row_type"), "activation");
   assert.equal(bodyRows($).length, 1);
-  assert.equal(cells(bodyRows($)[0])[0], "Founder · founder");
+  const role = bodyRows($)[0].querySelector("td .role-name");
+  assert.deepEqual([role.querySelector(".role-identity").textContent, role.querySelector(".role-path").textContent], ["Founder", "founder"]);
+  // Stacked on phones, each cell carries its column heading.
+  const headings = $("#analysis-content").querySelectorAll("th").map((cell) => cell.textContent);
+  assert.deepEqual(bodyRows($)[0].querySelectorAll("td").map((cell) => cell.dataset.label), headings);
   assert.equal($("#analysis-status").classList.contains("error"), false);
   assert.deepEqual($("#analysis-role").options.map((option) => option.value), ["", "e1", "e2"]);
   $("#analysis").open = false;
@@ -234,6 +238,7 @@ test("conversation details load stored messages on request and stay open across 
   await settle();
   assert.equal(window.requests.at(-1).path, "/api/analysis/conversations/c1");
   assert.equal(details.querySelectorAll(".message-card").length, 1);
+  assert.equal(details.querySelector(".message-card strong .role-identity").textContent, "Founder");
   $("#analysis-tabs [data-section=conversations]").click();
   await settle();
   assert.equal($("#analysis-content .analysis-detail").open, true);

@@ -42,16 +42,13 @@ test("account freshness updates last recorded allowance age while retaining the 
   assert.equal(quota.observed_at, 880);
 });
 
-test("hidden System page keeps its ages current without rebuilding its records", async (t) => {
-  let label = "updated 1s ago";
-  const {$, panel} = system(t, {}, {sourceText: () => label});
+test("hidden System page leaves its source labels to the shell and does not rebuild its records", async (t) => {
+  const {$, panel} = system(t);
   await panel.update(snapshot(), live());
+  assert.deepEqual(["#system-age", "#network-age"].map((id) => $(id).dataset.source), ["/api/snapshot", "/api/analysis/network"]);
   $("#route-system").hidden = true;
   const health = $("#health-rows").firstElementChild;
-  label = "Stale · updated 40s ago";
   panel.freshness();
-  assert.equal($("#system-age").textContent, label);
-  assert.equal($("#network-age").textContent, label);
   assert.equal($("#health-rows").firstElementChild, health);
   $("#route-system").hidden = false;
   panel.freshness();
@@ -73,6 +70,17 @@ test("a decision link opens its history disclosures and focuses the record", asy
   assert.equal(panel.revealDecision("missing"), false);
 });
 
+test("every measured age is a stamp and every history line carries its record's exact time", async (t) => {
+  const failure = {activation_id: "a1", employee_id: "e1", address: "founder", finished_at: 5, failure_category: "provider_error"};
+  const {$, panel} = system(t, {"/api/analysis/resources": {disk: {}, sampled_at: 9}});
+  await panel.update(snapshot({sampled_at: 7, failure_history: [failure]}), live());
+  const measured = $("#health-rows").querySelectorAll("tr").map((row) => row.children[2].querySelector("time"));
+  assert.ok(measured.length >= 3 && measured.every(Boolean));
+  assert.equal(measured[0].title, new Date(7000).toLocaleString());
+  const line = $("#failure-history").querySelector("[data-record-id=a1] .role-meta span");
+  assert.equal(line.title, new Date(5000).toLocaleString());
+});
+
 test("history records keep their nodes while unchanged and empty lists say so", async (t) => {
   const failure = {activation_id: "a1", employee_id: "e1", address: "founder", finished_at: 5, failure_category: "provider_error"};
   const {$, panel} = system(t);
@@ -80,6 +88,12 @@ test("history records keep their nodes while unchanged and empty lists say so", 
   const row = $("#failure-history").querySelector("[data-record-id=a1]");
   await panel.update(snapshot({failure_history: [failure]}), live());
   assert.equal($("#failure-history").querySelector("[data-record-id=a1]"), row);
+  // The role's readiness changing is not a change to its history record.
+  const readiness = (activity) => ({rows: [{employee_id: "e1", address: "founder", identity: "Founder", activity, reasons: [activity]}]});
+  await panel.update(snapshot({failure_history: [failure], readiness: readiness("running")}), live());
+  const named = $("#failure-history").querySelector("[data-record-id=a1]");
+  await panel.update(snapshot({failure_history: [failure], readiness: readiness("idle")}), live());
+  assert.equal($("#failure-history").querySelector("[data-record-id=a1]") === named, true);
   await panel.update(snapshot({failure_history: [{...failure, failure_category: "host_restart"}]}), live());
   assert.notEqual($("#failure-history").querySelector("[data-record-id=a1]"), row);
   for (const id of ["drain-history", "github-history"]) {
@@ -144,9 +158,4 @@ test("disk readings are fetched at most once a minute and mark low or stale disk
   await panel.update(snapshot(), live());
   assert.equal(resources(), 2);
   assert.match(disk().textContent, /stale reading/);
-});
-
-test("the firm controls summary is written once when the panel is built", (t) => {
-  const {$} = system(t);
-  assert.equal($("#firm-actions").children.length, 4);
 });

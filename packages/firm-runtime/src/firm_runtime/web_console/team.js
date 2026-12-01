@@ -1,7 +1,8 @@
 import {buildRoleForest} from "./role_tree.js";
-import {readinessPhrase} from "./format.js";
+import {measurements, number, readinessPhrase, readinessTime, codeLabel, roleHandle} from "./format.js";
+import {exactTime} from "./dom.js";
 
-export function createTeam({$, api, element, button, number, total, time, syncChildren, refresh, sourceText}) {
+export function createTeam({$, api, element, button, info, stamp, roleTitle, total, time, syncChildren, refresh, sourceText}) {
   const records = new Map();
   const tree = element("ul", "role-tree");
   tree.setAttribute("aria-label", "Role reporting hierarchy");
@@ -9,39 +10,41 @@ export function createTeam({$, api, element, button, number, total, time, syncCh
   let snapshot;
   let scope;
 
+  // Each fact's value: "None" for an empty set, null when it was not reported.
   function facts(role, readiness) {
     const execution = role.execution || {};
     const context = role.context || {};
+    const tokens = role.tokens || {};
     return [
-      ["Settings", execution.source === "retained_session" ? "Retained session" : execution.source === "configured_profile" ? "Configured profile" : "Unavailable"],
-      ["Profile", execution.profile || role.execution_profile || "Unavailable"],
-      ["Provider", execution.provider || "Unavailable"],
-      ["Model", execution.resolved_model || execution.model || "Unavailable"],
+      ["Settings", {retained_session: "Retained session", configured_profile: "Configured profile"}[execution.source] || null],
+      ["Profile", execution.profile || role.execution_profile || null],
+      ["Provider", execution.provider || null],
+      ["Model", execution.resolved_model || execution.model || null],
       ...(execution.resolved_model && execution.resolved_model !== execution.model
-        ? [["Configured model", execution.model || "Unavailable"]] : []),
-      ["Effort", execution.effort || "Unavailable"],
-      ["Level", role.level ? `${role.level.model_class || "unclassified"} class · ${role.level.effort || "unknown"} effort · ${role.level.state}` : "Unavailable"],
-      ["Level reason", role.level?.reason || "None recorded"],
-      ["Guidance", role.guidance ? [role.guidance.scope, ...role.guidance.functions].filter(Boolean).join(", ") || "None" : "Unavailable"],
-      ["Guidance source", (role.guidance?.source || "None").replace("_", " ")],
-      ["Guidance reason", role.guidance?.reason || "None recorded"],
-      ["Tokens", `${number(total(role.tokens))} total · input ${number(role.tokens?.input_tokens)} · cached input ${number(role.tokens?.cached_input_tokens)} (included in input) · output ${number(role.tokens?.output_tokens)}`],
-      ["Context", context.current_context_tokens == null ? "Unavailable" : `${number(context.current_context_tokens)} tokens · reported ${time(context.observed_at)}`],
-      ["Soft window", `${number(execution.context_window)} tokens`],
-      ["Advisory", execution.context_advisory_fraction == null ? "Unavailable" : `${Math.round(execution.context_advisory_fraction * 100)}%`],
-      ["Handoff reserve", `${number(execution.handoff_reserve)} tokens`],
-      ["Hold", role.hold_reason || "No role hold recorded"],
-      ["Retry", role.retry_at ? time(role.retry_at) : "None scheduled"],
-      ["Readiness reasons", readiness?.reasons?.join(", ") || readiness?.primary_reason || "Unavailable"],
+        ? [["Configured model", execution.model || null]] : []),
+      ["Effort", execution.effort || null],
+      ["Level", role.level ? [`${role.level.model_class || "unclassified"} class`, role.level.effort ? `${role.level.effort} effort` : "effort unavailable", role.level.state].join(" · ") : null],
+      ["Level reason", role.level ? role.level.reason || "None" : null],
+      ["Guidance", role.guidance ? [role.guidance.scope, ...role.guidance.functions].filter(Boolean).join(", ") || "None" : null],
+      ["Guidance source", role.guidance ? role.guidance.source ? codeLabel(role.guidance.source) : "None" : null],
+      ["Guidance reason", role.guidance ? role.guidance.reason || "None" : null],
+      ["Tokens", total(tokens) == null && tokens.cached_input_tokens == null ? null : measurements([["total", total(tokens)], ["input", tokens.input_tokens], ["cached input", tokens.cached_input_tokens], ["output", tokens.output_tokens]])],
+      ["Context", context.current_context_tokens == null ? null : [`${number(context.current_context_tokens)} tokens · reported `, stamp(context.observed_at)]],
+      ["Soft window", execution.context_window == null ? null : `${number(execution.context_window)} tokens`],
+      ["Advisory", execution.context_advisory_fraction == null ? null : `${Math.round(execution.context_advisory_fraction * 100)}%`],
+      ["Handoff reserve", execution.handoff_reserve == null ? null : `${number(execution.handoff_reserve)} tokens`],
+      ["Hold", role.hold_reason ? codeLabel(role.hold_reason) : "None"],
+      ["Retry", role.retry_at ? stamp(role.retry_at) : "None"],
+      ["Readiness reasons", (readiness?.reasons?.length ? readiness.reasons : [readiness?.primary_reason].filter(Boolean)).map(codeLabel).join(", ") || null],
       ["Blockers", readiness?.blockers?.length ? readiness.blockers.map((blocker) => [
         blocker.incident_id && `incident ${blocker.incident_id}`,
         blocker.request_ids?.length && `requests ${blocker.request_ids.join(", ")}`,
-        blocker.hold_reason,
+        blocker.hold_reason && codeLabel(blocker.hold_reason),
         blocker.retry_at && `retry ${time(blocker.retry_at)}`,
         blocker.alternative_account_usable != null && `alternative account ${blocker.alternative_account_usable ? "usable" : "unavailable"}`,
-      ].filter(Boolean).join(" · ")).join("; ") : "None recorded"],
-      ["Mail waiting", number(role.pending_messages)],
-      ["Joined", time(role.created_at)],
+      ].filter(Boolean).join(" · ")).join("; ") : "None", readiness?.blockers?.find((blocker) => blocker.retry_at)?.retry_at],
+      ["Mail waiting", role.pending_messages == null ? null : number(role.pending_messages)],
+      ["Joined", role.created_at == null ? null : stamp(role.created_at)],
       ["Role ID", role.employee_id],
     ];
   }
@@ -77,38 +80,41 @@ export function createTeam({$, api, element, button, number, total, time, syncCh
     children.id = `reports-${role.employee_id}`;
     const record = {role, item, card, children};
     const heading = element("div", "role-heading");
-    const title = element("div", "role-title");
-    record.identity = element("strong");
-    record.address = element("span", "role-subtitle");
-    title.append(record.identity, record.address);
-    record.toggle = button("▾", () => {
+    record.title = element("strong", "role-title");
+    record.toggle = button("", () => {
       children.hidden = !children.hidden;
       updateToggle(record);
     }, "role-toggle");
     record.toggle.setAttribute("aria-controls", children.id);
-    heading.append(record.toggle, title);
+    heading.append(record.toggle, record.title);
     record.readiness = element("p", "role-readiness");
     record.reports = element("p", "role-meta");
     record.browse = button("Browse reports", () => changeView({query: "", root: record.role.employee_id, pages: 1}));
-    record.details = element("details", "role-details");
-    record.summary = element("summary", "", "Mandate and technical details");
+    // Two sibling disclosures: the mandate loads only when its own opens.
+    record.details = element("details", "role-details mandate-details");
     record.mandate = element("p", "role-mandate message-body");
-    record.facts = element("dl", "role-facts");
     const freshness = element("p", "source-age");
     freshness.dataset.source = `/api/roles/${encodeURIComponent(role.employee_id)}`;
-    record.details.append(record.summary, element("h3", "", "Mandate"), record.mandate, freshness,
-      element("h3", "", "Execution details"), record.facts,
-      element("p", "role-meta", "Token usage is reported usage, not a quota reading. During a Claude turn, context can omit the latest response’s output until the turn completes."));
+    record.details.append(element("summary", "", "Mandate"), record.mandate, freshness);
     record.details.addEventListener("toggle", () => { if (record.details.open) void loadMandate(record); });
-    card.append(heading, record.readiness, record.reports, record.browse, record.details);
+    const execution = element("details", "role-details execution-details");
+    record.facts = element("dl", "role-facts");
+    execution.append(element("summary", "", "Execution details"), record.facts);
+    const disclosures = element("div", "role-disclosures");
+    disclosures.append(record.details, execution);
+    // Fact rows are kept across polls so a reveal stays open and focused.
+    record.rows = new Map();
+    record.notes = {Tokens: info("Token usage is reported usage, not a quota reading; cached input is included in input. During a Claude turn, context can omit the latest response’s output until the turn completes.", "About token usage")};
+    record.missing = info("", "Unavailable facts");
+    card.append(heading, record.readiness, record.reports, record.browse, disclosures);
     item.append(card, children);
     return record;
   }
 
   function updateToggle(record) {
     record.toggle.setAttribute("aria-expanded", String(!record.children.hidden));
-    record.toggle.setAttribute("aria-label", `${record.children.hidden ? "Expand" : "Collapse"} reports for ${record.role.identity}`);
-    record.toggle.textContent = record.children.hidden ? "▸" : "▾";
+    record.toggle.setAttribute("aria-label", `${record.children.hidden ? "Expand" : "Collapse"} reports for ${roleHandle(record.role)}`);
+    record.toggle.textContent = record.children.hidden ? "▶" : "▼";
   }
 
   function renderRoles(roles, continuation) {
@@ -119,16 +125,38 @@ export function createTeam({$, api, element, button, number, total, time, syncCh
       let record = records.get(role.employee_id);
       if (!record) { record = createRecord(role); records.set(role.employee_id, record); }
       record.role = role;
-      record.identity.textContent = role.identity || role.address;
-      record.address.textContent = role.address;
+      record.title.replaceChildren(roleTitle(role, {stacked: true}));
       record.readiness.textContent = readinessPhrase(readiness.get(role.employee_id), roleSnapshot);
+      exactTime(record.readiness, readinessTime(readiness.get(role.employee_id), roleSnapshot));
       record.toggle.hidden = !node.children.length;
       updateToggle(record);
       record.reports.hidden = !role.direct_report_count;
       record.reports.textContent = `${role.direct_report_count} direct report${role.direct_report_count === 1 ? "" : "s"}`;
       record.browse.hidden = !(role.direct_report_count > node.children.length);
-      record.facts.replaceChildren(...facts(role, readiness.get(role.employee_id)).flatMap(([label, value]) =>
-        [element("dt", "", label), element("dd", "", value)]));
+      const all = facts(role, readiness.get(role.employee_id));
+      const missing = all.filter(([, value]) => value == null).map(([label]) => label);
+      const empty = all.filter(([, value]) => value === "None").map(([label]) => label);
+      const row = (label, value, note, at) => {
+        if (!record.rows.has(label)) {
+          const term = element("dt", "", label);
+          const detail = element("dd");
+          detail.append(element("span"));
+          if (note) (label === "Unavailable" ? detail : term).append(note);
+          record.rows.set(label, [term, detail]);
+        }
+        const [term, detail] = record.rows.get(label);
+        detail.firstElementChild.replaceChildren(...[value].flat());
+        exactTime(detail.firstElementChild, at);
+        return [term, detail];
+      };
+      // Facts with a value get rows; empty ones share a None row naming them; unreported ones
+      // are counted once, named behind the reveal.
+      syncChildren(record.facts, [
+        ...all.filter(([, value]) => value != null && value !== "None").flatMap(([label, value, at]) => row(label, value, record.notes[label], at)),
+        ...(empty.length ? row("None", empty.join(", ")) : []),
+        ...(missing.length ? row("Unavailable", `${missing.length} ${missing.length === 1 ? "fact" : "facts"}`, record.missing) : []),
+      ]);
+      record.missing.querySelector(".info-content").textContent = missing.join(", ");
       if (record.details.open) void loadMandate(record);
       syncChildren(record.children, node.children.map(branch));
       return record.item;

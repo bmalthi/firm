@@ -1,8 +1,9 @@
-import {decisionStatus, incidentStatus, incidentTitle, inboxGroups, inboxWindow, recipientDesignation, mailTitle, mailText, ownerMailState} from "./format.js";
+import {decisionState, decisionStatus, incidentStatus, incidentTitle, inboxGroups, inboxWindow, recipientDesignation, mailTitle, mailText, ownerMailState, findRole, roleHandle} from "./format.js";
 import {attachmentChip} from "./results.js";
+import {exactTime} from "./dom.js";
 
-export function createInbox({$, api, post, element, button, mutationButton, time, reply, refresh,
-  syncChildren, technicalDetails, placeComposer, sourceText, rememberResult}) {
+export function createInbox({$, api, post, element, button, mutationButton, stamp, reply, refresh,
+  syncChildren, info, roleTitle, placeComposer, sourceText, rememberResult}) {
   let view = "new";
   let loaded = 50;
   let messages = [];
@@ -10,15 +11,17 @@ export function createInbox({$, api, post, element, button, mutationButton, time
   let incidents = new Map();
   let hasMore = false;
   let generation = 0;
-  let names = new Map();
+  let snapshot = null;
   let renderedDay = new Date().toDateString();
   const rows = new Map();
   const groups = new Map();
   const decisionRows = new Map();
-  const who = (person) => person.employee_id === "owner" ? "You" : person.employee_id === "runtime" ? "Runtime notice"
-    : names.get(person.employee_id) || person.identity || person.address || "Role";
+  const person = (who) => findRole(snapshot, {employee_id: who.employee_id, address: who.address});
+  // A mentioned person: You, the runtime, or a role by its path.
+  const who = (someone) => someone.employee_id === "owner" ? "You" : someone.employee_id === "runtime" ? "Runtime notice"
+    : roleHandle(person(someone));
 
-  function messageRow(message) {
+  function messageRow(message, heading) {
     let row = rows.get(message.message_id);
     if (!row) {
       const runtime = message.author.employee_id === "runtime";
@@ -29,15 +32,22 @@ export function createInbox({$, api, post, element, button, mutationButton, time
       const requestStatus = element("span", "request-status role-meta");
       const author = element("strong");
       const recipients = element("span", "role-meta", `to ${message.recipients.map((r) => (r.employee_id === "owner" ? "you" : who(r)) + (recipientDesignation(r) ? ` (${recipientDesignation(r)})` : "")).join(", ")}`);
-      const stamp = element("time", "message-meta", time(message.created_at));
-      stamp.dataset.timestamp = message.created_at;
-      header.append(state, requestStatus, author, recipients, stamp);
+      const sent = stamp(message.created_at);
+      sent.className = "message-meta";
+      // Who and to whom wrap among themselves; the time and its reveal stay together top right.
+      const people = element("div", "message-who");
+      people.append(state, requestStatus, author, recipients);
+      const when = element("span", "message-when");
+      when.append(sent, info(`Message: ${message.message_id} · Conversation: ${message.conversation_id || "unavailable"}${message.regarding ? ` · ${message.regarding.kind}: ${message.regarding.id}` : ""}`, "Message details"));
+      header.append(people, when);
       const body = element("p", "message-body");
       const full = mailText(message);
       const long = full.length > 600 || full.split("\n").length > 8;
       const excerpt = full.slice(0, 600).split("\n").slice(0, 8).join("\n");
       body.textContent = long ? `${excerpt}…` : full;
-      card.append(header, element("h3", "", mailTitle(message)), body);
+      // The conversation heading states the title; a message repeats it only when its own differs.
+      const title = element("h3", "", mailTitle(message));
+      card.append(header, title, body);
       if (long) {
         const toggle = button("Show full message", () => {
           const expanded = toggle.getAttribute("aria-expanded") !== "true";
@@ -56,12 +66,15 @@ export function createInbox({$, api, post, element, button, mutationButton, time
         await refresh(true);
       });
       actions.append(done);
-      card.append(actions, technicalDetails(`Message: ${message.message_id} · Conversation: ${message.conversation_id || "unavailable"}${message.regarding ? ` · ${message.regarding.kind}: ${message.regarding.id}` : ""}`));
-      row = {card, state, requestStatus, author, done, message};
+      card.append(actions);
+      row = {card, title, state, requestStatus, author, actions, done, message};
       rows.set(message.message_id, row);
     }
     row.message = message;
-    row.author.textContent = who(message.author);
+    // A subjectless message is titled by its own first line, which its body already shows.
+    row.title.hidden = !message.subject || message.subject === heading;
+    const author = message.author;
+    row.author.replaceChildren(["owner", "runtime"].includes(author.employee_id) ? who(author) : roleTitle(person(author)));
     const pending = message.owner_delivery?.disposition === "pending";
     row.state.textContent = ownerMailState(message);
     row.state.classList.toggle("new-mail", pending);
@@ -69,8 +82,10 @@ export function createInbox({$, api, post, element, button, mutationButton, time
     row.requestStatus.hidden = regarding?.kind !== "request";
     // Current envelope state is independent of the bounded recent-decisions page.
     row.requestStatus.textContent = regarding?.kind === "request"
-      ? `Request now: ${{granted: "Granted", denied: "Denied", withdrawn: "Withdrawn", pending: "Pending"}[regarding.status] || regarding.status}` : "";
+      ? `Request now: ${decisionState(regarding.status)}` : "";
     row.done.hidden = !pending;
+    // A runtime notice that is no longer new has no action; its row takes no line.
+    row.actions.hidden = !pending && message.author.employee_id === "runtime";
     return row.card;
   }
 
@@ -84,6 +99,7 @@ export function createInbox({$, api, post, element, button, mutationButton, time
       row = {card, text}; decisionRows.set(item.request_id, row);
     }
     row.text.textContent = `${decisionStatus(item)} · ${item.resource || item.kind} for ${who(item)}${item.decision_note ? ` · ${item.decision_note}` : ""}`;
+    exactTime(row.text, item.decided_at);
     return row.card;
   }
 
@@ -106,28 +122,34 @@ export function createInbox({$, api, post, element, button, mutationButton, time
         const title = element("h2");
         const status = element("span", "badge incident-status");
         const caption = element("p", "role-meta");
+        const count = element("span");
+        caption.append(count);
+        if (group.type === "incident") caption.append(info("Notice text is shown unchanged; the status above is the incident's status now.", "About these notices"));
         const content = element("div");
         header.append(title, status);
         card.append(header, caption, content);
-        row = {card, title, status, caption, content}; groups.set(group.key, row);
+        row = {card, title, status, count, content}; groups.set(group.key, row);
       }
-      const first = group.messages[0];
+      // Messages run oldest first, so the newest carries the current title and envelope.
+      const latest = group.messages.at(-1);
       row.status.hidden = group.type !== "incident";
       if (group.type === "incident") {
-        const incident = incidents.get(first.regarding.id);
+        const incident = incidents.get(latest.regarding.id);
         row.title.textContent = incident ? incidentTitle(incident) : "Execution incident";
         // The envelope stays current even when the incident is older than recent history.
-        row.status.textContent = incidentStatus({...incident, ...first.regarding});
-        row.status.classList.toggle("live", first.regarding.status === "resolved");
-        row.caption.textContent = `${group.messages.length} runtime ${group.messages.length === 1 ? "notice" : "notices"} about this incident. Their text is shown unchanged; the status above is the incident's status now.`;
+        const envelope = {...incident, ...latest.regarding};
+        row.status.textContent = incidentStatus(envelope);
+        exactTime(row.status, envelope.resolved_at ?? envelope.until_at);
+        row.status.classList.toggle("live", latest.regarding.status === "resolved");
+        row.count.textContent = `${group.messages.length} runtime ${group.messages.length === 1 ? "notice" : "notices"} about this incident`;
       } else {
-        row.title.textContent = first ? mailTitle(first) : "No subject";
-        row.caption.textContent = `${group.messages.length} ${group.messages.length === 1 ? "message" : "messages"}${group.decisions.length ? ` · ${group.decisions.length} decisions` : ""}`;
+        row.title.textContent = latest ? mailTitle(latest) : "No subject";
+        row.count.textContent = `${group.messages.length} ${group.messages.length === 1 ? "message" : "messages"}${group.decisions.length ? ` · ${group.decisions.length} decisions` : ""}`;
       }
       const entries = [
-        ...group.messages.map((message) => ({at: message.created_at, node: messageRow(message)})),
+        ...group.messages.map((message) => ({at: message.created_at, node: messageRow(message, row.title.textContent)})),
         ...group.decisions.map((item) => ({at: item.decided_at, node: decisionRow(item)})),
-      ].sort((a, b) => b.at - a.at);
+      ].sort((a, b) => a.at - b.at);
       syncChildren(row.content, entries.map((entry) => entry.node));
       return row.card;
     });
@@ -185,7 +207,7 @@ export function createInbox({$, api, post, element, button, mutationButton, time
         render();
       }
     },
-    async refresh(signal, snapshot) {
+    async refresh(signal, data) {
       const version = generation;
       const include = $("#include-role-mail").checked;
       const results = await Promise.allSettled([
@@ -200,7 +222,7 @@ export function createInbox({$, api, post, element, button, mutationButton, time
       hasMore = Boolean(owner.cursor || roles.cursor || owner.messages.length + roles.messages.length > loaded);
       if (results[2].status === "fulfilled") decisions = results[2].value.recent;
       if (results[3].status === "fulfilled") incidents = new Map([...results[3].value.open, ...results[3].value.recent].map((item) => [item.incident_id, item]));
-      names = new Map((snapshot?.readiness?.rows || snapshot?.roles || []).map((role) => [role.employee_id, role.identity || role.address]));
+      snapshot = data;
       render();
     },
     freshness() {

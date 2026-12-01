@@ -124,17 +124,17 @@ test("polling unchanged delivery metadata keeps the reader's disclosures and fra
   open(window, delivery());
   await panel.refresh(live());
   await settle();
-  const details = $("#reader-about").querySelector("details");
+  const details = $("#reader-about").querySelector(".info");
   const frame = $("#reader-frame");
-  details.open = true;
+  details.querySelector("button").click();
   await panel.refresh(live());
-  assert.equal($("#reader-about").querySelector("details"), details);
-  assert.equal(details.open, true);
+  assert.equal($("#reader-about").querySelector(".info"), details);
+  assert.equal(details.hasAttribute("data-open"), true);
   assert.equal($("#reader-frame"), frame);
   assert.equal(previews(window).length, 1);
   api.answers["/api/results"] = {results: [delivery({subject: "Report v2", message_id: "m2"}), delivery()], truncated: false};
   await panel.refresh(live());
-  assert.notEqual($("#reader-about").querySelector("details"), details);
+  assert.notEqual($("#reader-about").querySelector(".info"), details);
   assert.equal($("#reader-frame"), frame);
 });
 
@@ -177,10 +177,10 @@ test("folders browse from the chosen root, with breadcrumbs and previews only fo
   assert.equal($("#file-root").options.length, 2);
   const rows = $("#file-list").querySelectorAll(".file-entry");
   const entry = (name) => rows.find((row) => row.querySelector(".file-name").textContent === name);
-  const actions = (name) => entry(name).querySelectorAll("button").map((node) => node.textContent);
-  assert.deepEqual(actions("a.md"), ["Preview"]);
-  assert.deepEqual(actions("big.md"), []);
-  assert.deepEqual(actions("b.pdf"), []);
+  const actions = (name) => entry(name).querySelectorAll(".file-actions > *").map((node) => node.textContent);
+  assert.deepEqual(actions("a.md"), ["Read", "Download"]);
+  assert.deepEqual(actions("big.md"), ["Download"]);
+  assert.deepEqual(actions("b.pdf"), ["Download"]);
   assert.equal(entry("b.pdf").querySelectorAll("a[download]").length, 1);
   entry("reports").querySelector("button").click();
   await settle();
@@ -210,21 +210,27 @@ test("unavailable file roots disable browsing and clear the old listing", async 
   await panel.open();
   assert.ok($("#file-list").children.length > 0);
   api.answers["/api/files/roots"] = {available: false, roots: roots.roots, reason: "Linux VM is stopped."};
-  $("#browse-files").click();
+  assert.equal($("#refresh-files").textContent, "Refresh");
+  $("#refresh-files").click();
   await settle();
   assert.equal($("#file-root").disabled, true);
   assert.equal($("#file-status").textContent, "Linux VM is stopped.");
   assert.equal($("#file-list").children.length, 0);
 });
 
-test("a folder preview opens in the dialog and closing it unloads the document", async (t) => {
-  const {$, panel} = results(t, {"/api/files/roots": roots, "/api/files/list": (params) => listing(params.get("path"))});
+test("a folder file opens in the same isolated reader as a delivered file, with no delivering message", async (t) => {
+  const {window, $, panel, context} = results(t, {"/api/files/roots": roots, "/api/files/list": (params) => listing(params.get("path")), "/api/results": {results: [], truncated: false}});
   await panel.open();
-  $("#file-list").querySelectorAll("button").find((node) => node.textContent === "Preview").click();
-  assert.equal($("#artifact-dialog").open, true);
-  assert.equal($("#artifact-title").textContent, "a.md");
-  assert.equal($("#artifact-frame").src.split("?")[0], "/api/files/preview");
-  $("#artifact-close").click();
-  assert.equal($("#artifact-dialog").open, false);
-  assert.equal($("#artifact-frame").src, "about:blank");
+  const read = $("#file-list").querySelectorAll("a").find((node) => node.textContent === "Read");
+  assert.equal(read.href, resultHref({path: "shared", name: "a.md"}));
+  read.click();
+  assert.deepEqual(context.remembered, [{path: "shared", name: "a.md"}]);
+  open(window, {path: "shared", name: "a.md"});
+  await panel.refresh(live());
+  await settle();
+  assert.equal($("#reader-title").textContent, "a.md");
+  assert.equal($("#reader-frame").getAttribute("sandbox"), "");
+  assert.equal($("#reader-frame").src.split("?")[0], "/api/files/preview");
+  assert.equal($("#reader-follow-up").querySelectorAll("button").length, 0);
+  assert.equal(window.document.querySelectorAll("dialog").length, 1);
 });
