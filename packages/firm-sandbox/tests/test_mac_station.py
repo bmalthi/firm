@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
+from sandbox_test_support import AWAKE, FakeMacVM, FakeRelay
 
 from firm_sandbox.file_server import Credentials
 from firm_sandbox.mac_station import (
@@ -24,9 +25,6 @@ LEASE = "0" * 31 + "1"
 OTHER = "0" * 31 + "2"
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyMaterial firm-mac-lease"
 GIB = 1 << 30
-# What the guest reads back from a desktop that will neither lock nor sleep.
-AWAKE = {"screen_lock": "screenLock is off", "screen_saver_idle": 0, "relock_at_login": False,
-         "power": {"displaysleep": 0, "sleep": 0, "disksleep": 0}}
 BASELINE = {
     "processes": [[100, "Mon Sep 15 10:00:00 2026"]],
     "services": ["com.apple.Finder"],
@@ -35,126 +33,71 @@ BASELINE = {
 }
 
 
-class FakeVM:
-    """Guest controller replies for the station operations, all clean by default."""
+def station_vm(root, tmp_path):
+    """Two enrolled stations on a running Mac whose guest answers every station call cleanly.
 
-    def __init__(self, root, tmp_path):
-        self.root = root
-        self.stations = (1, 2)
-        self.firm_locks = tmp_path / "locks"
-        self.network = SimpleNamespace(ready=lambda: True)
-        self.running = True
-        self.ssh_config = root / "lima" / "mac" / "ssh.config"
-        self.socket_root = root / "lima" / "mac"
-        self.paths = SimpleNamespace(verify_runtime=lambda: None)
-        self.settings = SimpleNamespace(firm_id="test-firm")
-        self.image = tmp_path / "image"
-        self.image.mkdir()
-        (self.image / "image.json").write_text(
-            json.dumps({"enrollment": {"stations": 2}})
-        )
-        (self.image / "image.json").chmod(0o600)
-        self.enrolled = lambda: True
-        self.calls = []
-        self.replies = {
-            "station-account": {"present": True},
-            "station-session-ensure": {
-                "station": 1, "user": "firmstation1", "uid": 502,
-                "ready": True, "created": False, "helper": {"ready": True},
-            },
-            "station-session-reset": {
-                "station": 1, "user": "firmstation1", "uid": 502,
-                "ready": True, "created": True, "helper": {"ready": True},
-                "reset": True,
-            },
-            "station-baseline": BASELINE,
-            "station-reclaim": {
-                "refused": False, "completed": True, "timed_out": False,
-                "categories": {},
-                "kept": {"home": [], "entries": {}, "outside_categories": []},
-                "scratch": "/Users/firmstation1/scratch",
-            },
-            "station-mount": {"mounted": True, "point": "/Users/firmstation1/drive",
-                              "scratch": "/Users/firmstation1/scratch"},
-            "station-key-install": {"installed": True},
-            "station-key-remove": {"present": False},
-            "station-kill-sessions": {"remaining": []},
-            "station-sweep": {
-                "ok": True, "remaining_seconds": 360,
-                "processes": {"extra": [], "tolerated": []},
-                "services": {"extra": []},
-                "launch_agents": {"extra": []},
-                "crontab": {"empty": True},
-            },
-            "station-unmount": {"mounted": False},
-            "station-command-log": {"data": "MjAyNiBjbWQK"},
-            "station-keep-awake": AWAKE,
-            "station-awake-status": AWAKE,
-            "sample": {"disk_used_bytes": 40 * GIB, "disk_total_bytes": 100 * GIB},
-        }
-        self.failures = {}
-
-    def _running(self):
-        return self.running
-
-    def _rpc(self, operation, **payload):
-        self.calls.append((operation, payload))
-        if operation in self.failures:
-            failure = self.failures[operation]
-            if isinstance(failure, list):
-                failure = failure.pop(0)
-                if not self.failures[operation]:
-                    del self.failures[operation]
-            raise RuntimeError(failure)
-        if operation == "station-verify" and operation not in self.replies:
-            # Verification observes the current fake guest state.  Keep an explicit
-            # reply available for tests that need an unreadable or otherwise special
-            # final read, but do not carry an earlier sweep failure into a later read.
-            sweep = self.replies["station-sweep"]
-            key = self.replies["station-key-remove"]
-            sessions = self.replies["station-kill-sessions"]
-            mounted = self.replies["station-unmount"]
-            return {
-                **sweep,
-                "key_present": key.get("present", False),
-                "sessions": sessions.get("remaining", []),
-                "drive_mounted": mounted.get("mounted", False),
-            }
-        reply = self.replies[operation]
-        if isinstance(reply, list):
-            reply = reply.pop(0)
-            if not self.replies[operation]:
-                self.replies[operation] = reply
-        return reply
+    Verification reads back the current sweep, key, session and mount replies; an explicit
+    ``station-verify`` reply stands in for an unreadable or otherwise special final read.
+    """
+    image = tmp_path / "image"
+    image.mkdir()
+    (image / "image.json").write_text(json.dumps({"enrollment": {"stations": 2}}))
+    (image / "image.json").chmod(0o600)
+    vm = FakeMacVM(
+        SimpleNamespace(root=root, firm_locks=tmp_path / "locks", firm_id="test-firm"), image
+    )
+    vm.stations = (1, 2)
+    vm.running = True
+    vm.network = SimpleNamespace(ready=lambda: True)
+    vm.socket_root = root / "lima" / "mac"
+    vm.replies = {
+        "station-account": {"present": True},
+        "station-session-ensure": {
+            "station": 1, "user": "firmstation1", "uid": 502,
+            "ready": True, "created": False, "helper": {"ready": True},
+        },
+        "station-session-reset": {
+            "station": 1, "user": "firmstation1", "uid": 502,
+            "ready": True, "created": True, "helper": {"ready": True},
+            "reset": True,
+        },
+        "station-baseline": BASELINE,
+        "station-reclaim": {
+            "refused": False, "completed": True, "timed_out": False,
+            "categories": {},
+            "kept": {"home": [], "entries": {}, "outside_categories": []},
+            "scratch": "/Users/firmstation1/scratch",
+        },
+        "station-mount": {"mounted": True, "point": "/Users/firmstation1/drive",
+                          "scratch": "/Users/firmstation1/scratch"},
+        "station-key-install": {"installed": True},
+        "station-key-remove": {"present": False},
+        "station-kill-sessions": {"remaining": []},
+        "station-sweep": {
+            "ok": True, "remaining_seconds": 360,
+            "processes": {"extra": [], "tolerated": []},
+            "services": {"extra": []},
+            "launch_agents": {"extra": []},
+            "crontab": {"empty": True},
+        },
+        "station-unmount": {"mounted": False},
+        "station-command-log": {"data": "MjAyNiBjbWQK"},
+        "station-keep-awake": AWAKE,
+        "station-awake-status": AWAKE,
+        "sample": {"disk_used_bytes": 40 * GIB, "disk_total_bytes": 100 * GIB},
+    }
+    return vm
 
 
 def tunnel_closed(lease_id):
     return {"tunnel_closed": True}
 
 
-class FakeRelay:
-    def __init__(self, state, apps):
-        self.state, self.apps = state, apps
-        self.calls = []
-        self.closed = False
-
-    def request(self, op, **arguments):
-        self.calls.append(op)
-        if op == "status":
-            return {**self.state, "status": "ok"}
-        if op == "list_apps":
-            return {"apps": self.apps, "status": "ok"}
-        return {"clean": True, "status": "ok"}
-
-    def close(self):
-        self.closed = True
-
-
 @pytest.fixture
 def station(tmp_path, monkeypatch):
     root = tmp_path / "vm"
     root.mkdir(mode=0o700)
-    vm = FakeVM(root, tmp_path)
+    vm = station_vm(root, tmp_path)
     station = MacStation(vm, 1, revoke=tunnel_closed)
     helper = {
         "state": {"ready": True, "clean": True, "environment": "vm-session"},
@@ -786,7 +729,7 @@ def test_the_sandbox_revocation_hook_is_part_of_access_revoked(tmp_path, monkeyp
     root.mkdir(mode=0o700)
     revoked = []
     outcome = {"tunnel_closed": True}
-    station = MacStation(FakeVM(root, tmp_path), 1, revoke=lambda lease_id: (
+    station = MacStation(station_vm(root, tmp_path), 1, revoke=lambda lease_id: (
         revoked.append(lease_id) or outcome
     ))
     monkeypatch.setattr(station, "_relay", lambda binding, **options: FakeRelay(
@@ -1026,7 +969,7 @@ def test_each_station_locks_and_publishes_its_own_lease_endpoint(tmp_path, monke
             lease_ssh_port(invalid)
     root = tmp_path / "vm2"
     root.mkdir(mode=0o700)
-    vm = FakeVM(root, tmp_path)
+    vm = station_vm(root, tmp_path)
     vm.replies["station-session-ensure"] = {
         "station": 2, "user": "firmstation2", "uid": 503,
         "ready": True, "created": False, "helper": {"ready": True},
@@ -1057,7 +1000,7 @@ def test_station_rejects_symlink_lock(tmp_path):
     (tmp_path / "locks").mkdir(mode=0o700)
     (tmp_path / "locks" / "mac-station-1").symlink_to(tmp_path / "victim")
     (tmp_path / "vm").mkdir(mode=0o700)
-    vm = FakeVM(tmp_path / "vm", tmp_path)
+    vm = station_vm(tmp_path / "vm", tmp_path)
     with pytest.raises(OSError):
         acquire(MacStation(vm, 1, revoke=tunnel_closed))
     assert not (tmp_path / "victim").exists()
@@ -1072,7 +1015,7 @@ def test_station_rejects_unbounded_deadline(station, seconds):
 def test_relay_argv_keeps_control_account_keys_and_sudo_out_of_the_guest(tmp_path, monkeypatch):
     root = tmp_path / "vm"
     root.mkdir(mode=0o700)
-    station = MacStation(FakeVM(root, tmp_path), 1, revoke=tunnel_closed)
+    station = MacStation(station_vm(root, tmp_path), 1, revoke=tunnel_closed)
     captured = []
 
     class Connected:
@@ -1177,7 +1120,7 @@ def test_no_relay_is_opened_through_a_runtime_the_mac_refuses(tmp_path, monkeypa
     """ssh.config is in the Mac's runtime; a helper there may be another firm's."""
     root = tmp_path / "vm"
     root.mkdir(mode=0o700)
-    station = MacStation(FakeVM(root, tmp_path), 1, revoke=tunnel_closed)
+    station = MacStation(station_vm(root, tmp_path), 1, revoke=tunnel_closed)
     opened = []
 
     def refuse():
@@ -1344,7 +1287,7 @@ def test_relay_connection_is_made_again_after_a_connection_failure(tmp_path, mon
     """Nothing has been asked of the helper before the relay connects."""
     root = tmp_path / "vm"
     root.mkdir(mode=0o700)
-    station = MacStation(FakeVM(root, tmp_path), 1, revoke=tunnel_closed)
+    station = MacStation(station_vm(root, tmp_path), 1, revoke=tunnel_closed)
     attempts = []
 
     class Flaky:
@@ -1377,7 +1320,7 @@ def test_relay_connection_is_made_again_after_a_connection_failure(tmp_path, mon
 def test_station_uses_the_normal_dated_firm_identifier_contract(tmp_path):
     root = tmp_path / "vm"
     root.mkdir(mode=0o700)
-    vm = FakeVM(root, tmp_path)
+    vm = station_vm(root, tmp_path)
     vm.settings.firm_id = "2026-09-14_mac-firm"
     assert MacStation(vm, 1, revoke=tunnel_closed).firm_id == "2026-09-14_mac-firm"
     vm.settings.firm_id = "different__contract"

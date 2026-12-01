@@ -73,15 +73,21 @@ def proxied(url, env, secrets, secret_env):
 
 
 class Sandbox:
-    """The firm's execution infrastructure, with one optional shared ``mac`` VM."""
+    """The firm's execution infrastructure, with one optional shared ``mac`` VM.
 
-    def __init__(self, config: Config):
+    ``linux_vm_factory(settings)`` and ``mac_vm_factory(settings, image)`` build the two
+    VMs; they default to ``LinuxVM`` and ``MacVM``.
+    """
+
+    def __init__(self, config: Config, *, linux_vm_factory=None, mac_vm_factory=None):
         self.config = config
         self._events = Events(config)
         private_directory(config.root)
         validate_firm_directories(config.root)
         ensure_runtime_id(config)
-        self.linux = LinuxVM(
+        linux_vm_factory = linux_vm_factory or LinuxVM
+        mac_vm_factory = mac_vm_factory or MacVM
+        self.linux = linux_vm_factory(
             VMSettings(
                 config.durable / "linux",
                 firm_locks=config.locks,
@@ -95,7 +101,7 @@ class Sandbox:
             )
         )
         self.mac = (
-            MacVM(
+            mac_vm_factory(
                 VMSettings(
                     config.durable / "mac",
                     firm_locks=config.locks,

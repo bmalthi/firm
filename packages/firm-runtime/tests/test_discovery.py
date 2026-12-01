@@ -2,7 +2,7 @@ import hashlib
 import json
 
 import pytest
-from linux_guest_sim import local_runner
+from runtime_test_support import local_runner
 
 from firm_runtime.discovery import (
     MAX_DISCOVERY_BYTES,

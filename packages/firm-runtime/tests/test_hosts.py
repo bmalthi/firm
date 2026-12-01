@@ -114,12 +114,23 @@ def test_a_half_applied_grant_never_counts_and_the_next_decision_removes_it(tmp_
 
 def test_concurrent_owner_decisions_take_turns_on_the_write_lock(tmp_path, clock):
     import threading
-    import time
+    from contextlib import contextmanager
 
     runtime, _ = request_firm(tmp_path, clock)
     runtime.hosts.allow(OWNER, "a.example.com")
     other = Runtime(Store.scratch(runtime.store.path, clock=clock))
     revoking = []
+    attempting, entered = threading.Event(), threading.Event()
+    begin = other.store.transaction
+
+    @contextmanager
+    def observed_transaction():
+        attempting.set()
+        with begin() as db:
+            entered.set()
+            yield db
+
+    other.store.transaction = observed_transaction
 
     class Observing(FakeNetwork):
         def set_allowed_hosts(self, hosts):
@@ -130,8 +141,10 @@ def test_concurrent_owner_decisions_take_turns_on_the_write_lock(tmp_path, clock
                 )
                 revoking.append(thread)
                 thread.start()
-                time.sleep(0.3)
-                assert len(revoking) == 1  # still waiting for the lock
+                assert attempting.wait(timeout=10)
+                # Its transaction cannot begin while this one holds the write lock.
+                assert not entered.wait(timeout=0.3)
+                assert len(revoking) == 1
             return super().set_allowed_hosts(hosts)
 
     net = Observing()

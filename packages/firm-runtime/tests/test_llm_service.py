@@ -8,9 +8,8 @@ from pathlib import Path
 
 import httpx
 import pytest
-from test_agy_credentials import account as agy_account
-from test_agy_provider import encode as agy_encode
-from test_agy_provider import stream as agy_stream
+from runtime_test_support import agy_account, agy_stream
+from runtime_test_support import encode as agy_encode
 
 from firm_runtime import accounts
 from firm_runtime import llm_service as llm_service_module

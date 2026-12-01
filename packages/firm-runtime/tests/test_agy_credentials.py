@@ -4,44 +4,17 @@ import json
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from runtime_test_support import agy_account as account
+from runtime_test_support import agy_bundle as bundle
+from runtime_test_support import fake_agy, wait_for_exit
 
 from firm_runtime import agy_auth, onboarding
 from firm_runtime.credential_files import CredentialFile
 from firm_runtime.credential_store import CredentialStore, guest_credentials
 from firm_runtime.provider_contract import ProviderSetupError
-
-
-def bundle(expiry=10000):
-    return {
-        "auth_method": "oauth-personal",
-        "email": "removed",
-        "unknown": "discard",
-        "token": {
-            "access_token": "synthetic-access",
-            "refresh_token": "synthetic-host-refresh",
-            "token_type": "Bearer",
-            "expiry": datetime.fromtimestamp(expiry, UTC).isoformat(),
-            "expires_in": 3600,
-            "unknown": "discard",
-        },
-    }
-
-
-def account(tmp_path, expiry=10000):
-    path = tmp_path / "profile/home" / agy_auth.TOKEN_PATH
-    CredentialStore("agy", path).save(json.dumps(bundle(expiry)).encode())
-    return path
-
-
-def fake_agy(tmp_path, body):
-    executable = tmp_path / "agy"
-    executable.write_text(f"#!{sys.executable}\n" + body)
-    executable.chmod(0o700)
-    return executable
 
 
 @pytest.mark.parametrize("arguments", [
@@ -526,8 +499,6 @@ else:
 
 
 def test_successful_native_renewal_leaves_no_helper_effects(tmp_path, monkeypatch):
-    import time
-
     path = account(tmp_path, 2000)
     native = fake_agy(tmp_path, """import json, os, time
 from pathlib import Path
@@ -537,6 +508,7 @@ data = json.loads(path.read_text())
 data['token']['expiry'] = '2100-01-01T00:00:00Z'
 path.write_text(json.dumps(data))
 if os.fork() == 0:
+    (home / 'helper-pid').write_text(str(os.getpid()))
     (home / 'helper-ready').touch()
     time.sleep(0.3)
     (home / 'late-helper-effect').touch()
@@ -547,9 +519,12 @@ os._exit(0)
 """)
     monkeypatch.setattr(agy_auth, "native_command", lambda: str(native))
     CredentialStore("agy", path, clock=lambda: 1000).snapshot()
-    assert (path.parents[2] / "helper-ready").exists()
-    time.sleep(0.4)
-    assert not (path.parents[2] / "late-helper-effect").exists()
+    home = path.parents[2]
+    assert (home / "helper-ready").exists()
+    # A helper left running touches its effect before it exits; one killed with its
+    # process group never does. Its death, not elapsed time, decides the assertion.
+    wait_for_exit(int((home / "helper-pid").read_text()))
+    assert not (home / "late-helper-effect").exists()
 
 
 def test_expiry_backup_io_failure_falls_back_without_config_hold(tmp_path, monkeypatch):

@@ -152,7 +152,7 @@ def test_documented_guest_tool_versions_match_linux_base():
 
 def _markdown_files() -> list[Path]:
     files = [ROOT / "README.md"]
-    for folder in ("docs", "design", "examples", "tools"):
+    for folder in ("docs", "design", "examples", "tools", "packages"):
         files.extend(sorted((ROOT / folder).rglob("*.md")))
     return files
 

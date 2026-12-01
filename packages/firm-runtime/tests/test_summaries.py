@@ -761,7 +761,8 @@ def test_failed_summary_retirement_retries_until_success():
 
 @pytest.mark.parametrize("kind", ["staffing", "summary"])
 def test_agy_thinking_keeps_answer_and_raw_usage(kind):
-    from test_agy_provider import encode, stream
+    from runtime_test_support import agy_stream as stream
+    from runtime_test_support import encode
 
     from firm_runtime.agy_provider import parse_summary
 

@@ -7,6 +7,7 @@ import json
 import threading
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime import guidance, levels
 from firm_runtime.errors import FirmError
@@ -33,8 +34,7 @@ CONFIG = {
 @pytest.fixture
 def system(tmp_path):
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize("test", "Build useful things.", copy.deepcopy(CONFIG))
+    runtime = make_runtime(tmp_path, copy.deepcopy(CONFIG), clock=lambda: now[0])
     return runtime, now
 
 

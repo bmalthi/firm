@@ -41,7 +41,7 @@ to interpret the evidence are in the [runtime guide](../../docs/runtime.md#analy
 Focused checks:
 
 ```sh
-uv run pytest -q packages/firm-runtime/tests/test_analysis.py
+uv run pytest -q packages/firm-runtime/tests/test_analysis*.py
 ```
 
 ## Experimental AGY

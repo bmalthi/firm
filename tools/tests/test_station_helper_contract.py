@@ -12,7 +12,7 @@ import pytest
 
 from firm_sandbox import mac_enrollment, mac_image, mac_station, mac_vm_guest
 
-REPOSITORY = Path(__file__).resolve().parents[3]
+REPOSITORY = Path(__file__).resolve().parents[2]
 HELPER = REPOSITORY / "station-helper"
 ASSETS = mac_station.ASSETS
 BUNDLE_ID = "dev.firm.station-helper"

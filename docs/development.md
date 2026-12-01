@@ -47,12 +47,19 @@ The independent developer-tools suite is not included by the root pytest paths:
 uv run pytest -q tools/tests
 ```
 
-Console formatting and role-tree tests use Node's built-in runner (verified with Node 26), with
-no npm dependencies. They execute the shared browser modules without a DOM:
+Console JS tests use Node's built-in runner (verified with Node 26), with no npm
+dependencies. One test module per console module lives in
+`packages/firm-runtime/tests/web_console/`; they run the real modules against the real
+`index.html` through a small fake DOM (`web_console_fake_dom.mjs`) with recorded
+`fetch`, a manual clock, and `location`/`history` fakes. The entrypoint runs them all:
 
 ```sh
 node --test packages/firm-runtime/tests/web_console.test.mjs
 ```
+
+`app.js` and `analysis.js` export `createApp(env)` and `createAnalysis(env)`. In a browser
+they boot themselves; tests set `__FIRM_WEB_CONSOLE_MANUAL_BOOT__` (the fake DOM does this
+on import) and build them over a fake window instead.
 
 For a targeted edit, run its test module and related boundary tests first. Run the
 full suite before handing over changes spanning components. The

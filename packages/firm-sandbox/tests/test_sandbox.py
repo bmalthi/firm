@@ -9,250 +9,34 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from sandbox_test_support import (
+    FakeFiles,
+    FakeLinux,
+    FakeMacVM,
+    FakeRelay,
+    FakeTunnel,
+    session_reply,
+)
 
-from firm_sandbox import Config, Layout, Organization, RunSpec, Sandbox, sandbox
-
-
-class FakeNetwork:
-    """A VM's filter and proxy: a confirmed boundary, a role's proxy URL, and what was asked."""
-
-    def __init__(self):
-        self.calls = []
-        self.timeouts = []
-        self.fail = None
-        self.live = True  # whether a filter runs to answer
-
-    def ready(self, **_):
-        return True
-
-    def proxy_url(self, role_id):
-        return f"http://{role_id}:token-{role_id}@192.168.5.2:23456"
-
-    def reload_hosts(self, timeout):
-        if not self.live:
-            return None
-        self.calls.append("hosts")
-        self.timeouts.append(timeout)
-        if self.fail:
-            raise RuntimeError(self.fail)
-        return {}
+from firm_sandbox import Config, Layout, Organization, Run, RunSpec, Sandbox, sandbox
 
 
-class FakeLinux:
-    """The Linux VM boots with the firm; the guest controller answers run requests."""
-
-    def __init__(self, settings):
-        root = self.root = settings.root
-        self.firm_locks = settings.firm_locks
-        self.settings = settings
-        self.commands = object()
-        self.ssh_config = root / "lima" / "linux" / "ssh.config"
-        self.paths = SimpleNamespace(verify_runtime=lambda: None)
-        self.socket_root = root
-        self.network = FakeNetwork()
-        self.calls = []
-        self.running = False
-        self.flushed = True
-        self.rows = []
-        self.logs = {}
-        self.generation = "a" * 32
-
-    def _state(self):
-        return {"generation": self.generation, "ready": True}
-
-    def _running(self):
-        return self.running
-
-    def _check_run(self, run):
-        if run.vm_generation != self.generation:
-            raise ValueError("Run belongs to a discarded VM generation")
-
-    def up(self, *, checkpoint=lambda: None):
-        checkpoint()
-        self.calls.append("up")
-        self.running = True
-        return {"running": True}
-
-    def down(self):
-        self.calls.append("down")
-        self.running = False
-
-    def force_down(self):
-        self.calls.append("force-down")
-        self.running = False
-
-    def flush(self, *, timeout=15):
-        self.calls.append("flush")
-        return self.flushed
-
-    def remove(self):
-        self.calls.append("remove")
-
-    def _rpc(self, operation, **payload):
-        self.calls.append((operation, payload))
-        if operation == "runs":
-            return self.rows
-        if operation == "start":
-            if not any(row["run_id"] == payload["run_id"] for row in self.rows):
-                self.rows.append(
-                    dict(role_id=payload["role_id"], run_id=payload["run_id"], running=True)
-                )
-            return {}
-        if operation in {"status", "stop"}:
-            row = next(row for row in self.rows if row["run_id"] == payload["run_id"])
-            if operation == "stop":
-                row.update(running=False, exit_code=137)
-            return row
-        if operation == "logs":
-            data = self.logs.get(payload["run_id"], b"")
-            chunk = data[payload["offset"] : payload["offset"] + payload["limit"]]
-            return {"data": base64.b64encode(chunk).decode()}
-        if operation == "write-credential":
-            return {"path": f"/run/firm/{payload['role_id']}/credentials/{payload['name']}"}
-        return {}
-
-    def storage(self, role_id=None):
-        from firm_sandbox.guest_control import GuestControl
-
-        return GuestControl.storage(self, role_id)
-
-    def dispose(self, role_id):
-        from firm_sandbox.guest_control import GuestControl
-
-        return GuestControl.dispose(self, role_id)
-
-    def rpc(self, operation, **payload):
-        return self._rpc(operation, **payload)
-
-
-class FakeMac:
-    def __init__(self, settings, image):
-        root = self.root = settings.root
-        self.image = image
-        self.stations = (1,)
-        self.firm_locks = settings.firm_locks
-        self.settings = settings
-        self.instance = root / "lima" / "mac"
-        self.commands = object()
-        self.ssh_config = root / "lima" / "mac" / "ssh.config"
-        self.paths = SimpleNamespace(verify_runtime=lambda: None)
-        self.socket_root = root
-        self.network = FakeNetwork()
-        self.calls = []
-        self.running = False
-        self.controller_intact = True
-
-    def _state(self):
-        return {
-            "generation": "m" * 32,
-            "ready": True,
-            "stations": len(self.stations),
-            "enrolled": self.enrolled(),
-        }
-
-    def enrolled(self):
-        image = self.image / "image.json" if self.image is not None else None
-        return bool(image and image.is_file() and "enrollment" in json.loads(image.read_text()))
-
-    def _running(self):
-        return self.running
-
-    def controller_installed(self):
-        return self.controller_intact
-
-    def boot_script_installed(self):
-        return True
-
-    def up(self, *, checkpoint=lambda: None):
-        checkpoint()
-        self.running = True
-
-    def down(self):
-        self.running = False
-
-    def force_down(self):
-        self.running = False
-
-    def remove(self):
-        self.calls.append("remove")
-
-    def ssh_port(self):
-        return 60022
-
-    def rpc(self, operation, **payload):
-        return self._rpc(operation, **payload)
-
-    def _rpc(self, operation, **payload):
-        self.calls.append((operation, payload))
-        if operation == "station-session-ensure":
-            station = payload["station"]
-            return {
-                "station": station,
-                "user": f"firmstation{station}",
-                "uid": 501 + station,
-                "ready": True,
-                "created": False,
-                "helper": {"ready": True},
-            }
-        if operation == "station-keep-awake":
-            # What the guest reads back from a desktop that will neither lock nor sleep.
-            return {"screen_lock": "screenLock is off", "screen_saver_idle": 0,
-                    "relock_at_login": False,
-                    "power": {"displaysleep": 0, "sleep": 0, "disksleep": 0}}
-        return {}
-
-
-class FakeFiles:
-    def __init__(self):
-        self.calls = []
-        self.ready = True
-
-    def start(self):
-        self.calls.append("start")
-
-    def stop(self):
-        self.calls.append("stop")
-
-    def reconnect(self):
-        self.calls.append("reconnect")
-
-    def require_ready(self):
-        if not self.ready:
-            raise RuntimeError("files-mac connection is unavailable")
-
-    def credentials(self, role_id):
-        from firm_sandbox.file_server import Credentials
-
-        return Credentials("firmfile-" + role_id, "secret-" + role_id, 4450)
-
-    def address(self, role_id):
-        return "founder/" + role_id
-
-    def retire_role(self, role_id):
-        self.calls.append(("retire", role_id))
-
-    def discard(self):
-        self.calls.append("discard")
-
-    def owner_access(self):
-        return {"url": "smb://firmowner@127.0.0.1:4450/firm"}
+def fake_sandbox(config, *, mac=FakeMacVM):
+    """A Sandbox over ``config`` whose VMs are the shared fakes."""
+    return Sandbox(config, linux_vm_factory=FakeLinux, mac_vm_factory=mac)
 
 
 @pytest.fixture
-def box(tmp_path, monkeypatch):
-    monkeypatch.setattr(sandbox, "LinuxVM", FakeLinux)
-    monkeypatch.setattr(sandbox, "MacVM", FakeMac)
-    box = Sandbox(Config(tmp_path, mac_image="/private/base"))
+def box(tmp_path):
+    box = fake_sandbox(Config(tmp_path, mac_image="/private/base"))
     box._file_server = FakeFiles()
     return box
 
 
 @pytest.fixture
-def two_stations(tmp_path, monkeypatch):
+def two_stations(tmp_path):
     """A firm whose one Mac holds two station accounts."""
-    monkeypatch.setattr(sandbox, "LinuxVM", FakeLinux)
-    monkeypatch.setattr(sandbox, "MacVM", FakeMac)
-    box = Sandbox(Config(tmp_path, mac_image="/private/base"))
+    box = fake_sandbox(Config(tmp_path, mac_image="/private/base"))
     box.mac.stations = (1, 2)
     box._file_server = FakeFiles()
     return box
@@ -346,10 +130,9 @@ def test_config_uses_shared_mac_resources_and_rejects_station_count(tmp_path):
 
 
 @pytest.fixture
-def linux_only(tmp_path, monkeypatch):
+def linux_only(tmp_path):
     """A firm whose sandbox.toml has no [mac]: one VM and no station."""
-    monkeypatch.setattr(sandbox, "LinuxVM", FakeLinux)
-    box = Sandbox(Config(tmp_path))
+    box = fake_sandbox(Config(tmp_path))
     box.linux.network.traffic = lambda: {"live": True, "egress": True}
     box.linux.network.egress_summary = lambda: {"live": True, "entries": [], "overflow": 0}
     return box
@@ -431,8 +214,7 @@ def test_resources_sample_running_vms_and_leave_out_the_rest(box, monkeypatch):
     def unreachable(operation, **payload):
         raise RuntimeError("VM network boundary is unavailable")
 
-    box.mac._rpc = unreachable
-    box.mac.rpc = unreachable
+    box.mac.respond = unreachable
     box.linux.rpc = lambda operation, **payload: {"operation": operation, **payload}
     observed = box.resources()
     assert observed["mac"] is None
@@ -455,24 +237,25 @@ def test_up_boots_both_vms_before_the_file_server(box):
     assert box.infrastructure_status()["state"] == "stopped"
 
 
-def test_file_forwards_start_only_after_both_vm_generations_exist(box, monkeypatch):
+def test_file_forwards_start_only_after_both_vm_generations_exist(tmp_path, monkeypatch):
     from firm_sandbox.tunnel import Tunnel
 
-    box._file_server = None
-    seen = []
-    mac_state = box.mac._state
+    class FirstBootMac(FakeMacVM):
+        """A Mac whose record, and so its generation, exists only once it has booted."""
 
-    def existing_mac_state():
-        if not box.mac.running:
-            raise FileNotFoundError(box.mac.root / "vm.json")
-        return mac_state()
+        def _state(self):
+            if not self.running:
+                raise FileNotFoundError(self.root / "vm.json")
+            return super()._state()
+
+    box = fake_sandbox(Config(tmp_path, mac_image="/private/base"), mac=FirstBootMac)
+    seen = []
 
     def start_files():
         for tunnel in box.file_server.forwards(4450):
             assert isinstance(tunnel, Tunnel)
             seen.append((tunnel.name, tunnel._identity()["generation"]))
 
-    monkeypatch.setattr(box.mac, "_state", existing_mac_state)
     monkeypatch.setattr(box.file_server, "start", start_files)
     box.up()
     assert seen == [("files-owner", "a" * 32), ("files-mac", "m" * 32)]
@@ -571,21 +354,25 @@ def test_disconnected_down_cancels_queued_launch_without_waiting_under_lock(box,
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
+    from firm_sandbox import guest_control
+
     checking_network, launch_queued = Event(), Event()
     box.linux.running = True
-    original_start = box._start
+    lifecycle_locked = guest_control.lifecycle_locked
 
     def disconnected():
         checking_network.set()
         assert launch_queued.wait(2)
         return False
 
-    def queued_start(spec):
-        launch_queued.set()
-        return original_start(spec)
+    def queued(root, *, exclusive=False, **options):
+        # The launch asks for the shared lock that the shutdown holds exclusively.
+        if not exclusive:
+            launch_queued.set()
+        return lifecycle_locked(root, exclusive=exclusive, **options)
 
     monkeypatch.setattr(box.linux.network, "ready", disconnected)
-    monkeypatch.setattr(box, "_start", queued_start)
+    monkeypatch.setattr(guest_control, "lifecycle_locked", queued)
     with ThreadPoolExecutor(max_workers=2) as pool:
         shutdown = pool.submit(box.down)
         assert checking_network.wait(2)
@@ -733,13 +520,18 @@ def test_a_vm_that_cannot_take_the_hosts_puts_every_vm_back_on_the_previous_list
 
 
 def test_a_restore_that_cannot_write_its_file_is_named_in_the_failure(box, monkeypatch):
+    from firm_sandbox.host_network import hosts_file
+
     box.set_allowed_hosts(["old.example"])
-    box.mac.network.fail = "Allowed hosts change was not confirmed"
-    restore = sandbox.Sandbox._restore_hosts
-    monkeypatch.setattr(
-        sandbox.Sandbox, "_restore_hosts",
-        staticmethod(lambda vm, content: vm is not box.mac and restore(vm, content)),
-    )
+    mac_hosts = hosts_file(box.mac.root)
+
+    def refuse(timeout):
+        # The proxy refuses, and the Mac's file can no longer be written back.
+        mac_hosts.unlink()
+        mac_hosts.mkdir()
+        raise RuntimeError("Allowed hosts change was not confirmed")
+
+    monkeypatch.setattr(box.mac.network, "reload_hosts", refuse)
     with pytest.raises(RuntimeError, match="could not be put back on mac"):
         box.set_allowed_hosts(["new.example"])
 
@@ -837,9 +629,8 @@ def test_network_status_reports_the_firm_and_each_vm(box):
         box.network_status()
 
 
-def test_configured_hosts_are_reported_once_by_their_first_source(tmp_path, monkeypatch):
-    monkeypatch.setattr(sandbox, "LinuxVM", FakeLinux)
-    box = Sandbox(Config(tmp_path, allow_hosts=("github.com", "docs.example")))
+def test_configured_hosts_are_reported_once_by_their_first_source(tmp_path):
+    box = fake_sandbox(Config(tmp_path, allow_hosts=("github.com", "docs.example")))
     box._file_server = FakeFiles()
     box.set_allowed_hosts(["docs.example", "granted.example"])
     rows = box.allowed_hosts()
@@ -927,7 +718,7 @@ def test_lost_start_reply_retries_the_same_run_identity(box, clean_up):
     from firm_sandbox.guest_control import ControlConnectionError
 
     calls = []
-    original = box.linux._rpc
+    original = box.linux.respond
 
     def rpc(operation, **payload):
         calls.append((operation, payload))
@@ -935,7 +726,7 @@ def test_lost_start_reply_retries_the_same_run_identity(box, clean_up):
             raise ControlConnectionError("reply lost after launch")
         return original(operation, **payload)
 
-    box.linux._rpc = rpc
+    box.linux.respond = rpc
     run = box.start(RunSpec("analyst", ("true",), clean_up=clean_up))
     # The same request, but each send carries the host's clock as of that send.
     times = [payload.pop("host_time") for _, payload in calls]
@@ -947,7 +738,7 @@ def test_lost_start_reply_retries_the_same_run_identity(box, clean_up):
     def lost(operation, **payload):
         raise TimeoutError("connection lost")
 
-    box.linux._rpc = lost
+    box.linux.respond = lost
     with pytest.raises(RuntimeError, match="run-known.*ps/stop or down"):
         box.start(RunSpec("analyst", ("true",), run_id="run-known"))
 
@@ -980,7 +771,7 @@ def test_emergency_shutdown_attempts_linux_even_if_the_mac_stop_fails(box):
 
     box.mac.force_down = fail
     box.linux.force_down = lambda: calls.append("linux")
-    box._close_runtime_tunnel = lambda: calls.append("runtime-tunnel")
+    box._runtime_tunnel = SimpleNamespace(close=lambda: calls.append("runtime-tunnel"))
     with pytest.raises(RuntimeError, match="macOS did not stop"):
         box.down(force=True)
     assert calls == ["mac", "linux", "runtime-tunnel"]
@@ -1006,8 +797,6 @@ def test_vm_generation_and_run_ids_are_preserved_in_inventory(box):
     assert box.runs() == [run]
     assert box.current("analyst") == run
     assert box.identity() == Sandbox(box.config).identity()
-    from firm_sandbox.models import Run
-
     with pytest.raises(ValueError, match="discarded VM generation"):
         box.status(Run("analyst", "run-old", "generation-old"))
 
@@ -1311,7 +1100,6 @@ def test_mac_replace_refuses_under_a_held_station_lock(box):
 
 
 def test_mac_replace_leaves_the_linux_record_and_disk_untouched(box):
-    box.mac._image_base = lambda image: None
     assert box.mac_replace() == {"replaced": True}
     assert box.linux.calls == []
     assert box._file_server.calls == []
@@ -1335,7 +1123,6 @@ def test_mac_replace_discards_lease_records_and_markers(box, monkeypatch):
     tunnel_record = box.linux.root / f"mac-lease-{lease_id}.json"
     tunnel_record.write_text(json.dumps({"generation": "a" * 32, "forward": forward}))
     tunnel_record.chmod(0o600)
-    box.mac._image_base = lambda image: None
     # The Mac's own ssh.config went with an earlier, interrupted attempt.
     box.mac.ssh_port = lambda: (_ for _ in ()).throw(FileNotFoundError("ssh.config"))
     assert box.mac_replace() == {"replaced": True}
@@ -1483,36 +1270,6 @@ STATION_REPLIES = {
 }
 
 
-class FakeRelay:
-    def request(self, op, **arguments):
-        return {"ready": True, "clean": True, "apps": [], "status": "ok",
-                "environment": "vm-session"}
-
-    def close(self):
-        pass
-
-
-class FakeTunnel:
-    """Records lifecycle; the socket file exists while the tunnel is open."""
-
-    log = []
-
-    def __init__(self, **options):
-        self.options = options
-        self.socket = Path(options["socket_root"]) / f"{options['name']}.sock"
-        self.record = Path(options["root"]) / f"{options['name']}.json"
-
-    def start(self):
-        FakeTunnel.log.append(("start", self.options["name"]))
-        self.socket.parent.mkdir(parents=True, exist_ok=True)
-        self.socket.touch()
-        self.record.write_text("{}")
-
-    def close(self):
-        FakeTunnel.log.append(("close", self.options["name"]))
-        self.socket.unlink(missing_ok=True)
-
-
 def leasable(box, monkeypatch):
     """A booted firm whose every station answers its guest RPCs and relays cleanly."""
     box.up()
@@ -1526,35 +1283,22 @@ def leasable(box, monkeypatch):
     vm.calls.clear()
     vm.root.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-    def rpc(operation, **payload):
-        vm.calls.append((operation, payload))
-        number = payload.get("station", 1)
-        if operation == "station-reclaim":
-            vm.last_reclaim = number
-            return {
-                **STATION_REPLIES["station-reclaim"],
-                "scratch": f"/Users/firmstation{number}/scratch",
-            }
-        if operation == "station-session-ensure":
-            return {
-                "station": number,
-                "user": f"firmstation{number}",
-                "uid": 501 + number,
-                "ready": True,
-                "created": False,
-                "helper": {"ready": True},
-            }
-        if operation == "station-mount":
-            return {"mounted": True, "point": f"/Users/firmstation{number}/drive",
-                    "scratch": f"/Users/firmstation{number}/scratch"}
-        return STATION_REPLIES.get(operation, {})
+    def reclaim(*, station, **_payload):
+        vm.last_reclaim = station
+        scratch = f"/Users/firmstation{station}/scratch"
+        return {**STATION_REPLIES["station-reclaim"], "scratch": scratch}
 
-    monkeypatch.setattr(vm, "_rpc", rpc)
+    def mount(*, station, **_payload):
+        return {"mounted": True, "point": f"/Users/firmstation{station}/drive",
+                "scratch": f"/Users/firmstation{station}/scratch"}
+
+    vm.replies = {**STATION_REPLIES, "station-reclaim": reclaim, "station-mount": mount}
+    # Every helper relay connects at once and answers cleanly.
+    monkeypatch.setattr(
+        "firm_sandbox.mac_station.StationConnection", lambda *args, **options: FakeRelay()
+    )
     for number in vm.stations:
         box.mac_station(number).root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        monkeypatch.setattr(
-            box.mac_station(number), "_relay", lambda binding, **options: FakeRelay()
-        )
     return box
 
 
@@ -1649,10 +1393,10 @@ def test_mac_recover_cli_revokes_the_stale_lease_tunnel(leased, monkeypatch, cap
     monkeypatch.setattr(FakeTunnel, "close", lambda self: None)
     assert box.mac_release(lease["lease_id"])["clean"] is False
     monkeypatch.setattr(FakeTunnel, "close", close)
-    monkeypatch.setitem(STATION_REPLIES, "station-verify", {
+    box.mac.replies["station-verify"] = {
         **STATION_REPLIES["station-sweep"], "key_present": False, "sessions": [],
         "drive_mounted": False,
-    })
+    }
     monkeypatch.setattr(cli.Config, "load", lambda path: box.config)
     monkeypatch.setattr(cli, "Sandbox", lambda config: box)
     monkeypatch.setattr(
@@ -1678,14 +1422,14 @@ def test_mac_recover_cli_revokes_the_stale_lease_tunnel(leased, monkeypatch, cap
 
 def test_mac_acquire_releases_the_lease_when_the_key_cannot_reach_the_role(leased, monkeypatch):
     box = leased
-    original = box.linux._rpc
+    original = box.linux.respond
 
     def rpc(operation, **payload):
         if operation == "write-credential":
             raise RuntimeError("no active run")
         return original(operation, **payload)
 
-    monkeypatch.setattr(box.linux, "_rpc", rpc)
+    monkeypatch.setattr(box.linux, "respond", rpc)
     with pytest.raises(RuntimeError, match="no active run"):
         box.mac_acquire("r-e1", "activation-1")
     assert [kind for kind, _ in FakeTunnel.log] == ["start", "close"]
@@ -1709,7 +1453,9 @@ def test_mac_status_on_a_stopped_mac_reports_stopped_desktops_without_probing(
     box = leased
     box.mac.running = False
     monkeypatch.setattr(box.mac_station(1), "probe", lambda: pytest.fail("relayed to a stopped VM"))
-    monkeypatch.setattr(box.mac, "_rpc", lambda *args, **kwargs: pytest.fail("stopped guest RPC"))
+    monkeypatch.setattr(
+        box.mac, "respond", lambda *args, **kwargs: pytest.fail("stopped guest RPC")
+    )
     monkeypatch.setattr(cli.Config, "load", lambda path: box.config)
     monkeypatch.setattr(cli, "Sandbox", lambda config: box)
     monkeypatch.setattr(
@@ -1729,7 +1475,7 @@ def test_mac_acquire_on_a_mac_without_the_station_account_refuses_before_any_lea
     from firm_sandbox.mac_station import StationNotEnrolled
 
     box = leased
-    monkeypatch.setitem(STATION_REPLIES, "station-account", {"present": False})
+    box.mac.replies["station-account"] = {"present": False}
     with pytest.raises(StationNotEnrolled):
         box.mac_acquire("r-e1", "activation-1")
     assert [operation for operation, _ in box.mac.calls] == ["station-account"]
@@ -1797,31 +1543,24 @@ def test_a_station_needing_recovery_does_not_hide_the_other(leased_pair):
         box.mac_acquire("r-e2", "activation-2")
 
 
-def low_disk(monkeypatch, station):
+def low_disk(station):
     """Have shared free space remain low after this account's reclaim attempt."""
-    original = station._station_rpc
     vm = station.vm
-    sample = vm._rpc
+    sample = vm.replies["sample"]
 
-    def rpc(operation, **payload):
-        if operation == "sample" and getattr(vm, "last_reclaim", None) == station.station:
+    def reply(**payload):
+        if getattr(vm, "last_reclaim", None) == station.station:
             return {"disk_used_bytes": 99 * GIB, "disk_total_bytes": 100 * GIB}
-        return sample(operation, **payload)
+        return sample(**payload) if callable(sample) else sample
 
-    def reclaim(operation, **payload):
-        if operation == "station-reclaim":
-            vm.last_reclaim = station.station
-        return original(operation, **payload)
-
-    monkeypatch.setattr(vm, "_rpc", rpc)
-    monkeypatch.setattr(station, "_station_rpc", reclaim)
+    vm.replies["sample"] = reply
 
 
 def test_a_full_station_moves_to_the_next_and_refuses_with_evidence(leased_pair, monkeypatch):
     from firm_sandbox.mac_station import StationDiskFull
 
     box = leased_pair
-    low_disk(monkeypatch, box.mac_station(1))
+    low_disk(box.mac_station(1))
     lease = box.mac_acquire("r-e1", "activation-1")
     assert lease["station"] == 2
     # Station 1's refusal is not lost to the grant that followed it.
@@ -1830,7 +1569,7 @@ def test_a_full_station_moves_to_the_next_and_refuses_with_evidence(leased_pair,
     assert box.mac_station(1).status()["dirty"] is False
     assert box.mac_release(lease["lease_id"])["clean"] is True
     # Now both stations are full.
-    low_disk(monkeypatch, box.mac_station(2))
+    low_disk(box.mac_station(2))
     with pytest.raises(StationDiskFull) as excinfo:
         box.mac_acquire("r-e2", "activation-2")
     assert excinfo.value.station == 2
@@ -1848,7 +1587,7 @@ def test_busy_is_preferred_over_a_full_station_which_may_lease_elsewhere(
     from firm_sandbox.mac_station import StationBusy
 
     box = leased_pair
-    low_disk(monkeypatch, box.mac_station(1))
+    low_disk(box.mac_station(1))
     box.mac_acquire("r-e1", "activation-1")  # lands on station 2; station 1 stays full
     with pytest.raises(StationBusy) as excinfo:
         box.mac_acquire("r-e2", "activation-2")
@@ -1861,15 +1600,15 @@ def test_a_full_stations_refusal_survives_a_later_station_losing_its_connection(
 ):
     """Not only the three refusals: whatever ends the acquire carries what was found."""
     box = leased_pair
-    low_disk(monkeypatch, box.mac_station(1))
-    original = box.mac._rpc
+    low_disk(box.mac_station(1))
+    baseline = box.mac.replies["station-baseline"]
 
-    def lost(operation, **payload):
-        if operation == "station-baseline" and payload["station"] == 2:
+    def lost(*, station, **_payload):
+        if station == 2:
             raise OSError("guest control connection failed")
-        return original(operation, **payload)
+        return baseline
 
-    monkeypatch.setattr(box.mac, "_rpc", lost)
+    box.mac.replies["station-baseline"] = lost
     with pytest.raises(OSError, match="connection failed") as excinfo:
         box.mac_acquire("r-e1", "activation-1")
     assert [refusal["station"] for refusal in excinfo.value.disk_refusals] == [1]
@@ -1879,7 +1618,7 @@ def test_needing_recovery_is_preferred_over_a_full_station(leased_pair, monkeypa
     from firm_sandbox.mac_station import DIRTY_MARKER, StationNeedsRecovery
 
     box = leased_pair
-    low_disk(monkeypatch, box.mac_station(1))
+    low_disk(box.mac_station(1))
     (box.mac_station(2).root / DIRTY_MARKER).write_text("unverified")
     with pytest.raises(StationNeedsRecovery) as excinfo:
         box.mac_acquire("r-e1", "activation-1")
@@ -1900,7 +1639,7 @@ def test_release_after_a_restart_routes_by_the_station_holding_the_record(
     station._held = None
     box.mac_release(box.mac_station(1)._held["lease_id"])
     # A fresh Sandbox over the same firm remembers no lease; the records answer.
-    reopened = Sandbox(box.config)
+    reopened = fake_sandbox(box.config)
     reopened.mac.stations = box.mac.stations
     reopened._file_server = box._file_server
     leasable(reopened, monkeypatch)
@@ -1911,7 +1650,6 @@ def test_release_after_a_restart_routes_by_the_station_holding_the_record(
 
 def test_replace_refuses_while_either_station_is_leased(leased_pair, monkeypatch):
     box = leased_pair
-    box.mac._image_base = lambda image: None
     box.mac.remove = lambda: box.mac.calls.append("remove")
     first = box.mac_acquire("r-e1", "activation-1")
     second = box.mac_acquire("r-e2", "activation-2")
@@ -1933,15 +1671,13 @@ def test_replace_refuses_while_either_station_is_leased(leased_pair, monkeypatch
 
 def test_up_reports_unready_account_and_restates_awake_for_every_account(two_stations):
     box = two_stations
-    original = box.mac._rpc
 
-    def rpc(operation, **payload):
-        if operation == "station-session-ensure" and payload["station"] == 1:
-            box.mac.calls.append((operation, payload))
+    def ensure(*, station, **_payload):
+        if station == 1:
             return {"station": 1, "ready": False, "failure": "login_failed"}
-        return original(operation, **payload)
+        return session_reply(station)
 
-    box.mac._rpc = rpc
+    box.mac.replies["station-session-ensure"] = ensure
     result = box.up()
     assert [row["ready"] for row in result["mac"]["stations"]] == [False, True]
     assert box.linux.running and box.mac.running
@@ -1952,14 +1688,13 @@ def test_up_reports_unready_account_and_restates_awake_for_every_account(two_sta
 
 def test_acquire_passes_an_unready_session_without_creating_a_lease(leased_pair, monkeypatch):
     box = leased_pair
-    original = box.mac._rpc
 
-    def rpc(operation, **payload):
-        if operation == "station-session-ensure" and payload["station"] == 1:
+    def ensure(*, station, **_payload):
+        if station == 1:
             return {"station": 1, "ready": False, "failure": "helper_not_ready"}
-        return original(operation, **payload)
+        return session_reply(station)
 
-    monkeypatch.setattr(box.mac, "_rpc", rpc)
+    box.mac.replies["station-session-ensure"] = ensure
     lease = box.mac_acquire("r-e1", "activation-1")
     assert lease["station"] == 2 and lease["user"] == "firmstation2"
     assert lease["drive"] == "/Users/firmstation2/drive"
@@ -2068,9 +1803,7 @@ def test_storage_rpc_and_sandbox_shape_without_run_checks(box, role):
     assert box.linux.calls == [("storage", payload)]
 
 
-def test_tooling_hosts_opt_out_reaches_both_vms_and_the_reported_baseline(tmp_path, monkeypatch):
-    monkeypatch.setattr(sandbox, "LinuxVM", FakeLinux)
-    monkeypatch.setattr(sandbox, "MacVM", FakeMac)
+def test_tooling_hosts_opt_out_reaches_both_vms_and_the_reported_baseline(tmp_path):
     path = tmp_path / "sandbox.toml"
     path.write_text('[firm]\nid = "demo"\n')
     assert Config.load(path).tooling_hosts is True
@@ -2078,7 +1811,7 @@ def test_tooling_hosts_opt_out_reaches_both_vms_and_the_reported_baseline(tmp_pa
                     "[network]\ntooling_hosts = false\n")
     config = Config.load(path)
     assert config.tooling_hosts is False
-    box = Sandbox(config)
+    box = fake_sandbox(config)
     assert box.linux.settings.tooling_hosts is False and box.mac.settings.tooling_hosts is False
     baseline = {row["host"] for row in box.allowed_hosts() if row["source"] == "baseline"}
     assert baseline == set(sandbox.PROVIDER_BASELINE_HOSTS) != set(sandbox.BASELINE_HOSTS)
@@ -2126,12 +1859,10 @@ def test_the_mac_boots_with_the_linux_vms_grants_and_cutoff(box):
         assert (box.mac.root / name).stat().st_mode & 0o777 == 0o600
 
 
-def test_mac_replacement_needs_the_configured_image(tmp_path, monkeypatch):
-    monkeypatch.setattr(sandbox, "LinuxVM", FakeLinux)
-    monkeypatch.setattr(sandbox, "MacVM", FakeMac)
+def test_mac_replacement_needs_the_configured_image(tmp_path):
     (tmp_path / "durable" / "mac").mkdir(parents=True, mode=0o700)
     (tmp_path / "durable" / "mac" / "vm.json").write_text("{}")
-    box = Sandbox(Config(tmp_path))  # The retained Mac outlived its [mac] table.
+    box = fake_sandbox(Config(tmp_path))  # The retained Mac outlived its [mac] table.
     box._file_server = FakeFiles()
     assert box.mac is not None and box.config.mac_image is None
     for operation in (box.replace, box.mac_replace):
@@ -2175,11 +1906,35 @@ def test_a_restored_hosts_file_is_owner_only_and_leaves_no_staging(box):
         assert sorted(p.name for p in vm.root.iterdir() if "hosts" in p.name) == ["hosts.json"]
 
 
-def test_sandbox_refuses_durable_symlink_before_identity_creation(tmp_path, monkeypatch):
+def test_sandbox_refuses_durable_symlink_before_identity_creation(tmp_path):
     external = tmp_path / "external"
     external.mkdir()
     (tmp_path / "durable").symlink_to(external)
-    monkeypatch.setattr(sandbox, "LinuxVM", lambda *_a, **_kw: pytest.fail("VM constructed"))
     with pytest.raises(ValueError, match="owner-controlled"):
-        Sandbox(Config(tmp_path))
+        Sandbox(
+            Config(tmp_path),
+            linux_vm_factory=lambda *_a, **_kw: pytest.fail("VM constructed"),
+        )
     assert not list(external.iterdir())
+
+
+def test_follow_drains_output_written_between_empty_read_and_exit(tmp_path):
+    # The guest writes the final result line and publishes exit while the host is
+    # between an empty log read and its status request.
+    result = b'{"duration_api_ms":1,"result":"' + b"x" * 2048 + b'","type":"result"}\n'
+    log = bytearray(b'{"type":"system","subtype":"init"}\n')
+
+    class Exiting(FakeLinux):
+        def respond(self, operation, **payload):
+            if operation == "status":
+                log.extend(result)
+            return super().respond(operation, **payload)
+
+    box = Sandbox(Config(tmp_path), linux_vm_factory=Exiting)
+    box.linux.logs["run-1"] = log
+    box.linux.rows.append({"role_id": "s-1", "run_id": "run-1", "running": False, "exit_code": 0})
+
+    output = b"".join(box.follow(Run("s-1", "run-1", "a" * 32)))
+
+    assert output == bytes(log)
+    assert output.endswith(result)

@@ -16,7 +16,7 @@ from firm_runtime.runtime import Runtime
 from firm_runtime.sandbox_dispatcher import SandboxDispatcher, _MappingProviderPool
 from firm_runtime.store import Store
 from firm_runtime.summaries import SandboxSummaryRunner, SummaryLaunch, SummaryOutput
-from firm_sandbox import Run, RunSpec, Sandbox
+from firm_sandbox import Config, Run, RunSpec, Sandbox
 
 
 class SummarySandbox(FakeSandbox):
@@ -112,15 +112,10 @@ def setup(tmp_path):
 
 
 def test_real_sandbox_facade_supports_summary_stream_and_cleanup(tmp_path):
-    box = object.__new__(Sandbox)
-    box.config = SimpleNamespace(locks=tmp_path / "locks", egress_mode="enforce", allow_hosts=())
-    # Keep the facade's launch bookkeeping identical to Sandbox.__init__;
-    # summary start/stop uses this condition while reconciling VM launches.
-    box._launch_condition = threading.Condition()
-    box._pending_launches = 0
-    box._force_stopped = threading.Event()
-    box._host = SimpleNamespace(
-        ready=lambda: True, host_network=SimpleNamespace(ready=lambda: True)
+    # A real facade, with its own launch bookkeeping, over a Linux VM that never boots.
+    box = Sandbox(
+        Config(tmp_path / "firm"),
+        linux_vm_factory=lambda settings: SimpleNamespace(root=settings.root, commands=None),
     )
     retired = threading.Event()
     run = Run("s-123", "summary-123", "a" * 64)

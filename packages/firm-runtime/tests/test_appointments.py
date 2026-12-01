@@ -1,4 +1,5 @@
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime.errors import FirmError
 from firm_runtime.provider_support import render_invocation
@@ -10,13 +11,12 @@ from firm_sandbox import Layout
 
 @pytest.fixture
 def system(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test",
-        "Build",
+    runtime = make_runtime(
+        tmp_path,
         {"max_active": 2, "staffing": False, "founder_profile": "d", "profiles": {"d": {}}},
+        mandate="Build",
+        start=True,
     )
-    runtime.start()
     founder = runtime.admit()
     runtime.mark_started(founder.activation_id)
     return runtime, founder, runtime.tools(founder.token)

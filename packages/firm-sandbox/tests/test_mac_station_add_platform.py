@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import shutil
 import signal
@@ -189,6 +190,12 @@ SLEEPER = "import os, time; open({path!r}, 'w').write(str(os.getpid())); time.sl
 
 def test_a_download_past_its_deadline_is_stopped_and_nothing_of_it_is_left(installer, tmp_path):
     pid_file = tmp_path / "pid"
+
+    def monotonic():
+        # The deadline passes the moment the download is running, whenever that is.
+        return math.inf if pid_file.exists() and pid_file.read_text() else 0.0
+
+    installer.time = SimpleNamespace(monotonic=monotonic, sleep=time.sleep)
     with pytest.raises(SystemExit, match="passed its deadline"):
         installer.supervise(
             [sys.executable, "-c", SLEEPER.format(path=str(pid_file))], deadline=2
@@ -459,9 +466,8 @@ def test_seal_pins_the_bytes_the_installer_writes(installer, seal):
 
 @pytest.mark.parametrize("fault", [
     None, "none", "file", "directory", "app", "world", "symlink", "symlinked-app", "other-app",
-    pytest.param("acl", marks=pytest.mark.skipif(sys.platform != "darwin", reason="macOS ACL")),
-    pytest.param("deny-acl",
-                 marks=pytest.mark.skipif(sys.platform != "darwin", reason="macOS ACL")),
+    pytest.param("acl", marks=pytest.mark.darwin),
+    pytest.param("deny-acl", marks=pytest.mark.darwin),
 ])
 def test_seal_refuses_an_xcode_with_a_group_or_world_writable_entry(
     seal, tmp_path, monkeypatch, fault

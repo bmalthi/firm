@@ -718,7 +718,7 @@ def test_apple_agents_outside_system_and_the_helper_launcher_are_trusted_roots()
                        for root in guest.TRUSTED_PROGRAM_ROOTS)
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS extended ACLs")
+@pytest.mark.darwin  # macOS extended ACLs
 def test_a_write_acl_disqualifies_a_program_but_a_deny_entry_does_not(tmp_path, monkeypatch):
     program = tmp_path / "tool"
     program.write_text("binary")

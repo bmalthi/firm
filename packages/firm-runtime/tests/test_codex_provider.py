@@ -5,6 +5,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from runtime_test_support import sample_invocation as invocation
 
 from firm_runtime import codex_launch
 from firm_runtime.codex_provider import (
@@ -22,7 +23,6 @@ from firm_runtime.provider_contract import (
     SubscriptionObservation,
 )
 from firm_runtime.provider_support import standing
-from firm_runtime.runtime import Invocation
 from firm_runtime.summaries import SummaryLaunch
 from firm_sandbox import Layout
 
@@ -37,39 +37,6 @@ def restore_launcher_umask():
         yield
     finally:
         os.umask(previous)
-
-
-def invocation(*, context=None, token="activation-secret", session_id=None):
-    if context is not None:
-        context = {
-            "mandate": {"body": "Build the firm.", "author_id": "owner", "revision": 0},
-            **context,
-        }
-    return Invocation(
-        activation_id=str(uuid4()),
-        employee_id="founder",
-        token=token,
-        session_id=session_id or str(uuid4()),
-        context=context
-        or {
-            "employee_id": "founder",
-            "address": "founder",
-            "manager_id": "owner",
-            "mandate_revision": 0,
-            "mandate": {"revision": 0, "author_id": "owner", "body": "Build the firm."},
-            "birth": True,
-            "fresh_session": True,
-            "workspace_references": {
-                "private": "/home/agent", "scratch": "/home/agent/scratch",
-                "workspace": "/work",
-                "shared": "/shared",
-                "drive": "/drive",
-                "organization": "/org",
-            },
-            "execution_profiles": ["codex-heavy", "claude-heavy"],
-            "inbox": {"messages": [], "count": 0},
-        },
-    )
 
 
 def provider(tmp_path, *, auth=b'{"tokens":{"access_token":"host-secret"}}'):

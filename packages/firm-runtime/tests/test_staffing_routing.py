@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime.levels import CLASSES
 from firm_runtime.runtime import Runtime
@@ -39,9 +40,7 @@ def system(tmp_path):
             },
         },
     }
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize("test", "Build.", config)
-    runtime.start()
+    runtime = make_runtime(tmp_path, config, mandate="Build.", clock=lambda: now[0], start=True)
     return runtime, now
 
 

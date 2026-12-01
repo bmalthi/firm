@@ -9,9 +9,10 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from test_agy_credentials import account
-from test_agy_provider import encode, stream
-from test_codex_provider import invocation
+from runtime_test_support import agy_account as account
+from runtime_test_support import agy_stream as stream
+from runtime_test_support import encode
+from runtime_test_support import sample_invocation as invocation
 
 from firm_runtime import agy_launch
 from firm_runtime.errors import FirmError
@@ -27,7 +28,7 @@ from firm_runtime.provider_support import MCP_TIMEOUT_SECONDS, render_invocation
 from firm_runtime.providers import Providers, provider_adapter
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import Store
-from firm_runtime.summaries import SummaryLaunch
+from firm_runtime.summaries import SummaryLaunch, summary_role_id
 from firm_sandbox import Layout
 
 
@@ -297,6 +298,43 @@ def test_retained_execution_uses_captured_model_and_only_matching_current_creden
     assert provider_implementation(name).parse_result(b"", 1).error.model is None
     expected_model = "gemini-4-hydrogen-high" if name == "agy" else "owner-model"
     assert retained.parse_result(b"", 1).error.model == expected_model
+
+
+@pytest.mark.parametrize("kind,records", [("summary", "summaries"), ("staffing", "staffing")])
+def test_summary_runner_builds_a_slot_bound_no_authority_spec_and_records_its_inputs(
+    tmp_path, real_provider, kind, records
+):
+    name, adapter, profile, settings = real_provider
+    runtime = provider_runtime(tmp_path, profile, settings)
+    layouts = []
+
+    class Sandbox:
+        def layout(self, role_id):
+            layouts.append(role_id)
+            return Layout()
+
+    runner = Providers(runtime).summary_runner(Sandbox(), mcp_url="http://firm.local/mcp")
+    # The runner's start() supplies its gate URL; the reservation supplies the token.
+    request = SummaryLaunch(
+        f"run-{kind}", "Sources to condense.", 30, provider=name, account_id="personal",
+        model=adapter.model, effort="high", kind=kind, stateless_slot=1,
+        instructions="Choose who to staff." if kind == "staffing" else None,
+        start_url=runner.start_url, start_token="summary-start-secret",
+    )
+    spec = runner.build_spec(request)
+
+    assert layouts == [summary_role_id(request.run_id, 1)] == [spec.role_id]
+    assert spec.stateless and spec.organization is None
+    assert "FIRM_ACTIVATION_TOKEN" not in {**spec.env, **spec.secret_env}
+    directory = tmp_path / "inputs" / records / request.run_id
+    assert (directory / "sources.txt").read_bytes() == (spec.stdin or b"")
+    provenance = json.loads((directory / "provenance.json").read_text())
+    assert {key: provenance[key] for key in ("run_id", "provider", "model")} == {
+        "run_id": request.run_id, "provider": name, "model": adapter.model,
+    }
+    assert provenance["offered_role_tools"] == []
+    assert [path.name for path in (tmp_path / "inputs").iterdir()] == [records]
+    assert all(b"summary-start-secret" not in path.read_bytes() for path in directory.iterdir())
 
 
 def test_stateless_summary_and_llm_parsing_survive_changed_accounts_and_credentials(

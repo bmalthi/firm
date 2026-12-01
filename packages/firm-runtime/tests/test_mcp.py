@@ -3,6 +3,7 @@ import json
 import os
 import sys
 
+import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -10,6 +11,7 @@ from firm_runtime import mcp_server
 from firm_runtime.mcp_server import build_server
 from firm_runtime.runtime import Runtime
 from firm_runtime.store import OWNER, Store
+from firm_sandbox import Config
 from firm_sandbox.file_server import FileServer
 
 
@@ -52,7 +54,7 @@ def test_stdio_server_checks_a_standalone_database_directory_like_store(
     _refused_store(standalone / "firm.sqlite3", monkeypatch, capsys)
 
 
-def test_mcp_stdio_authentication_and_real_tool_call(tmp_path, monkeypatch):
+def test_mcp_stdio_authentication_and_real_tool_call(tmp_path):
     runtime = Runtime(Store(tmp_path / "durable" / "firm.sqlite3"))
     founder = runtime.lifecycle.initialize(
         "test",
@@ -64,9 +66,11 @@ def test_mcp_stdio_authentication_and_real_tool_call(tmp_path, monkeypatch):
             "profiles": {"default": {}},
         },
     )["founder"]["employee_id"]
-    files = FileServer.__new__(FileServer)
-    monkeypatch.setattr(files, "browse_roots", lambda: [{"path": "shared"}])
-    runtime.messaging.files = files
+    # A file server with no roles yet browses only the shared deliverables, and checking an
+    # owner attachment never reaches the guest.
+    runtime.messaging.files = FileServer(
+        Config(tmp_path / "sandbox"), lambda request: pytest.fail(f"guest call: {request}")
+    )
     mail = runtime.owner.send_mail(
         OWNER, [founder], "Real MCP envelope", request_id="mail",
         attachments=[{"path": "shared/reports", "name": "findings.md"}],

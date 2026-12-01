@@ -77,12 +77,13 @@ def save(path: Path, value):
     atomic_write_json(path, value, indent=2)
 
 
-def control_request(vm, controller_argv, operation, *, timeout=120, **payload):
+def control_request(vm, controller_argv, operation, *, timeout=120, popen=None, **payload):
     """One JSON request on the guest controller's stdin, one ``ok``/``error`` reply on stdout.
 
     ``vm`` supplies the packet filter (``network``) and the command environment
     (``commands.env``); ``controller_argv`` launches the guest controller, independently of
-    any role command in ``payload["argv"]``.
+    any role command in ``payload["argv"]``. ``popen``, ``subprocess.Popen`` by default,
+    starts that process.
     """
     # Nothing is in flight yet, so one retry is the whole cost of surviving a contended
     # control socket; past that the call never starts, which is the cheap, safe failure.
@@ -98,7 +99,7 @@ def control_request(vm, controller_argv, operation, *, timeout=120, **payload):
     with tempfile.TemporaryFile() as input_file:
         input_file.write(message)
         input_file.seek(0)
-        process = subprocess.Popen(
+        process = (popen or subprocess.Popen)(
             controller_argv,
             stdin=input_file,
             stdout=subprocess.PIPE,
@@ -187,12 +188,24 @@ class GuestControl:
 
     A driver names its Lima instance and the guest command that runs its guest
     controller; everything else about reaching the guest controller is identical.
+
+    ``rpc_client(operation, *, timeout, **payload)`` stands in for the whole guest
+    controller call, and ``popen_factory`` for ``subprocess.Popen`` within it; both
+    default to the real channel.
     """
 
     guest_instance: str
     guest_controller_command: tuple[str, ...]
+    rpc_client = None
+    popen_factory = None
+
+    def __init__(self, *, rpc_client=None, popen_factory=None):
+        self.rpc_client = rpc_client
+        self.popen_factory = popen_factory
 
     def _rpc(self, operation, *, timeout=120, **payload):
+        if self.rpc_client is not None:
+            return self.rpc_client(operation, timeout=timeout, **payload)
         # Like the driver's own Lima commands, this one acts on whatever the runtime holds.
         self.paths.verify_runtime()
         # An absolute sudo, on macOS and Ubuntu alike: the login shell Lima runs the
@@ -202,7 +215,9 @@ class GuestControl:
             "/usr/bin/sudo", "-n",
             *self.guest_controller_command,
         ]
-        return control_request(self, argv, operation, timeout=timeout, **payload)
+        return control_request(
+            self, argv, operation, timeout=timeout, popen=self.popen_factory, **payload
+        )
 
     @lifecycle()
     def rpc(self, operation, **payload):

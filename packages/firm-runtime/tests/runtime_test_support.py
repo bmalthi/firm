@@ -5,21 +5,306 @@ collection order or expose another test's private setup as an implicit API.
 """
 
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
-from linux_guest_sim import local_runner
+from starlette.testclient import TestClient
 
+from firm_runtime import agy_auth
+from firm_runtime.analysis import AnalysisReader
+from firm_runtime.console import build_console_app
+from firm_runtime.credential_store import CredentialStore
+from firm_runtime.lifecycle import FOUNDER_ID
 from firm_runtime.notify import OwnerNotifier
 from firm_runtime.provider_contract import ProviderUsage
-from firm_runtime.runtime import Runtime
+from firm_runtime.runtime import Invocation, Runtime
 from firm_runtime.store import Store
 from firm_runtime.summaries import select_context
 from firm_sandbox import Config, Layout, Run, RunSpec
+from firm_sandbox import linux_vm_guest as guest
 from firm_sandbox.file_server import FileServer
 from firm_sandbox.models import host_entries
+
+# Sanitized AGY protocol streams, shipped with this package's sdist.
+AGY_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "agy"
+
+
+class _LocalFilePrivileged(guest.Privileged):
+    """The guest's privileged steps recorded, never run, for file steps on a local tree.
+
+    Accounts a recorded ``useradd`` creates are visible to later lookups, ``mount`` and
+    ``umount`` decide what is mounted, ownership set through ``chown`` is what ``owner``
+    reports, and ``smbstatus`` reports no open session.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.accounts = {}
+        self.mounts = set()
+        self.owned = {}
+
+    def run(self, argv, *, input=None, env=None, check=True, timeout=None, pass_fds=()):
+        argv = [str(item) for item in argv]
+        self.commands.append(argv)
+        output = '{"sessions": {}}' if argv[0] == "smbstatus" else ""
+        if argv[0] == "useradd":
+            name = argv[-1]
+            uid = int(argv[argv.index("-u") + 1]) if "-u" in argv else 65533
+            self.accounts[name] = SimpleNamespace(pw_name=name, pw_uid=uid, pw_gid=uid, pw_dir="")
+        elif argv[0] == "mount":
+            self.mounts.add(argv[-1])
+        elif argv[0] == "umount":
+            self.mounts.discard(argv[-1])
+        return subprocess.CompletedProcess(argv, 0, output, output)
+
+    def lookup(self, *, name=None, uid=None):
+        for entry in self.accounts.values():
+            if entry.pw_name == name or entry.pw_uid == uid:
+                return entry
+        return None
+
+    def chown(self, fd, uid, gid):
+        self.owned[os.fstat(fd).st_ino] = uid
+
+    def owner(self, fd):
+        return self.owned.get(os.fstat(fd).st_ino, 0)
+
+    def mounted(self, point):
+        return point in self.mounts
+
+    @contextmanager
+    def as_user(self, info):
+        yield
+
+
+def local_runner(root: Path):
+    """A ``FileServer`` runner doing the guest controller's file steps on a local tree."""
+    recorder = _LocalFilePrivileged()  # Accounts persist across calls, as in a guest.
+
+    def run(request: dict) -> list[dict]:
+        previous, samba = guest.privileged, guest.SMB_CONF
+        guest.privileged, guest.SMB_CONF = recorder, Path(root) / "smb.conf"
+        try:
+            return guest.files({**request, "root": str(root)})
+        finally:
+            guest.privileged, guest.SMB_CONF = previous, samba
+
+    return run
+
+
+def wait_for_exit(pid, timeout=10.0):
+    """Return once ``pid`` no longer exists; fail if it outlives ``timeout`` seconds.
+
+    For a process this test did not start (an orphan its init reaps), so a killed one
+    disappears rather than lingering as this process's zombie.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        assert time.monotonic() < deadline, f"process {pid} is still running"
+        time.sleep(0.01)
+
+
+def agy_bundle(expiry=10000):
+    return {
+        "auth_method": "oauth-personal",
+        "email": "removed",
+        "unknown": "discard",
+        "token": {
+            "access_token": "synthetic-access",
+            "refresh_token": "synthetic-host-refresh",
+            "token_type": "Bearer",
+            "expiry": datetime.fromtimestamp(expiry, UTC).isoformat(),
+            "expires_in": 3600,
+            "unknown": "discard",
+        },
+    }
+
+
+def agy_account(tmp_path, expiry=10000):
+    """A saved AGY login under ``tmp_path``; returns its token path."""
+    path = tmp_path / "profile/home" / agy_auth.TOKEN_PATH
+    CredentialStore("agy", path).save(json.dumps(agy_bundle(expiry)).encode())
+    return path
+
+
+def fake_agy(tmp_path, body):
+    executable = tmp_path / "agy"
+    executable.write_text(f"#!{sys.executable}\n" + body)
+    executable.chmod(0o700)
+    return executable
+
+
+def agy_stream(*, status="SUCCESS", usage=None):
+    return [
+        {"event": "init", "conversation_id": "synthetic-id", "init": {}},
+        {
+            "event": "result",
+            "result": {
+                "conversation_id": "synthetic-id",
+                "status": status,
+                "response": "FIRM_OK",
+                "usage": usage,
+            },
+        },
+    ]
+
+
+def encode(events):
+    """AGY's newline-delimited JSON output for ``events``."""
+    return "\n".join(json.dumps(event) for event in events) + "\n"
+
+
+AGY_QUOTA_SENTENCE = (
+    "Individual quota reached. Please upgrade your subscription to increase your limits. "
+    "Resets in {wait}."
+)
+
+
+def agy_quota_stream(error=None, *, status="ERROR", response=""):
+    error = AGY_QUOTA_SENTENCE.format(wait="106h1m57s") if error is None else error
+    events = agy_stream(status=status)
+    events.insert(
+        1,
+        {
+            "event": "step_update",
+            "step_update": {"conversation_id": "synthetic-id", "step_type": "error_message"},
+        },
+    )
+    events[-1]["result"].update(
+        error=error, response=response, finished_reason="error", num_turns=1
+    )
+    return events
+
+
+def sample_invocation(*, context=None, token="activation-secret", session_id=None):
+    """A founder's birth invocation, or one carrying ``context`` with the mandate added."""
+    if context is not None:
+        context = {
+            "mandate": {"body": "Build the firm.", "author_id": "owner", "revision": 0},
+            **context,
+        }
+    return Invocation(
+        activation_id=str(uuid4()),
+        employee_id="founder",
+        token=token,
+        session_id=session_id or str(uuid4()),
+        context=context
+        or {
+            "employee_id": "founder",
+            "address": "founder",
+            "manager_id": "owner",
+            "mandate_revision": 0,
+            "mandate": {"revision": 0, "author_id": "owner", "body": "Build the firm."},
+            "birth": True,
+            "fresh_session": True,
+            "workspace_references": {
+                "private": "/home/agent", "scratch": "/home/agent/scratch",
+                "workspace": "/work",
+                "shared": "/shared",
+                "drive": "/drive",
+                "organization": "/org",
+            },
+            "execution_profiles": ["codex-heavy", "claude-heavy"],
+            "inbox": {"messages": [], "count": 0},
+        },
+    )
+
+
+CONSOLE_HOST = "127.0.0.1:8765"
+CONSOLE_ORIGIN = f"http://{CONSOLE_HOST}"
+
+
+def console_login(app):
+    """A console client unlocked with the app's key, holding a strict session cookie."""
+    client = TestClient(app, base_url=CONSOLE_ORIGIN)
+    response = client.get(f"/unlock/{app.state.console_key}", follow_redirects=False)
+    assert response.status_code == 303
+    assert "HttpOnly" in response.headers["set-cookie"]
+    assert "SameSite=strict" in response.headers["set-cookie"]
+    assert client.get("/api/session").status_code == 200
+    return client
+
+
+def console_system(tmp_path):
+    """A firm with its founder and one hired analyst, and a console app over it."""
+    runtime = make_runtime(tmp_path)
+    analyst = runtime.lifecycle.hire(
+        FOUNDER_ID, "analyst", "Own analyst tasks.", "default", request_id="hire-analyst"
+    )["employee_id"]
+    app = build_console_app(runtime, allowed_host=CONSOLE_HOST)
+    return runtime, FOUNDER_ID, analyst, app
+
+
+def console_post(client, path, value):
+    """A console mutation carrying the exact origin and fetch markers the console requires."""
+    return client.post(
+        path,
+        headers={
+            "Origin": CONSOLE_ORIGIN,
+            "Sec-Fetch-Site": "same-origin",
+            "X-Firm-Console": "same-origin",
+        },
+        json=value,
+    )
+
+
+def analysis_system(tmp_path):
+    """A four-slot codex firm on a settable clock, and an analysis reader on the same clock.
+
+    Returns ``(runtime, now, reader)``; assign ``now[0]`` to move both clocks.
+    """
+    now = [1000.0]
+    runtime = make_runtime(
+        tmp_path,
+        {
+            "max_active": 4,
+            "staffing": False,
+            "founder_profile": "main",
+            "accounts": {"a": {"provider": "codex", "max_active": 4, "auth_file": "/secret/auth"}},
+            "profiles": {
+                "main": {
+                    "provider": "codex",
+                    "model": "captured-model",
+                    "effort": "low",
+                    "accounts": ["a"],
+                    "context_window": 10000,
+                    "handoff_reserve": 5000,
+                }
+            },
+        },
+        name="analysis-test",
+        mandate="Build things",
+        store=Store(tmp_path / "durable" / "firm.sqlite3", clock=lambda: now[0]),
+    )
+    return runtime, now, AnalysisReader(runtime.store.path, clock=lambda: now[0])
+
+
+def start_and_admit(runtime):
+    """Start the firm and begin the next admitted activation."""
+    runtime.start()
+    return start_activation(runtime)
+
+
+def analysis_read(reader, section=None, **kwargs):
+    """One analysis section over a window wide enough for every test clock."""
+    return reader.read(section, from_at=0, until=10000, **kwargs)
+
+
+def store_dump(runtime):
+    with runtime.store.read() as db:
+        return list(db.iterdump())
 
 
 class FakeSandbox:
@@ -304,6 +589,31 @@ def summary_snapshot():
             "body": value["body"],
         },
     )
+
+
+def make_runtime(
+    tmp_path, config=None, *, name="test", mandate="Build useful things.", clock=time.time,
+    store=None, start=False,
+):
+    """An initialized firm on a scratch store under ``tmp_path``; ``start`` also starts it.
+
+    ``config`` defaults to one ``default`` profile with two active roles and no staffing.
+    ``store`` replaces the scratch store (which ``clock`` then no longer applies to).
+    """
+    if config is None:
+        config = {
+            "max_active": 2,
+            "staffing": False,
+            "founder_profile": "default",
+            "profiles": {"default": {}},
+        }
+    if store is None:
+        store = Store.scratch(tmp_path / "firm.sqlite3", clock=clock)
+    runtime = Runtime(store)
+    runtime.lifecycle.initialize(name, mandate, config)
+    if start:
+        runtime.start()
+    return runtime
 
 
 def telemetry_runtime(tmp_path, *, clock=lambda: 1000.0, context_window=10_000):

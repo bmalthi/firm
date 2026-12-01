@@ -92,13 +92,15 @@ class Commands:
         check: bool = True,
         timeout: float | None = 120,
         merge_output: bool = False,
+        env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess:
+        """Run ``argv`` in this runner's environment, with ``env`` added for this one call."""
         result = subprocess.run(
             list(argv),
             input=input,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if merge_output else subprocess.PIPE,
-            env=self.env,
+            env={**self.env, **env} if env else self.env,
             timeout=timeout,
         )
         if check and result.returncode:

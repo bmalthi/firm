@@ -479,7 +479,7 @@ def _start_selected(args, directory: Path, *, guided: bool = False) -> None:
             print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
-def main(argv=None):
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init", help="Create a stopped firm containing only its founder")
@@ -667,6 +667,11 @@ def main(argv=None):
     )
     export.add_argument("directory", type=Path)
     export.add_argument("destination", type=Path, nargs="?", help="Write the export here instead")
+    export.add_argument(
+        "--homes",
+        action="store_true",
+        help="Include each role's private work and provider sessions",
+    )
     discard = commands.add_parser(
         "discard-vms",
         help="Export a stopped, idle firm, then discard its VMs and guest disks for good; "
@@ -674,11 +679,6 @@ def main(argv=None):
     )
     discard.add_argument("directory", type=Path)
     discard.add_argument("--confirm", required=True, metavar="FIRM_ID")
-    export.add_argument(
-        "--homes",
-        action="store_true",
-        help="Include each role's private work and provider sessions",
-    )
     discard.add_argument(
         "--no-homes",
         dest="homes",
@@ -690,230 +690,326 @@ def main(argv=None):
     )
     delete.add_argument("directory", type=Path)
     delete.add_argument("--confirm", required=True, metavar="FIRM_ID")
+    return parser
+
+
+# A command that has written its own output, or wants none, returns this instead of a
+# result for `main` to print as JSON.
+_PRINTED = object()
+
+
+def _firm_database(args) -> Path:
+    """The existing firm database a command reads, after its directories are checked.
+
+    `analyze` also reads a firm export, which carries its own copy of the database.
+    """
+    database = args.directory / "durable" / "firm.sqlite3"
+    if args.command == "analyze" and (args.directory / exports.MANIFEST).is_file():
+        database = args.directory / exports.DATABASE
+    if not database.is_file():
+        raise FirmError("firm database does not exist")
+    from firm_sandbox.firm_paths import validate_firm_directories
+
+    validate_firm_directories(args.directory)
+    return database
+
+
+def _analysis_timestamp(value):
+    if value is None:
+        return None
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        raise ValueError("analysis timestamps require a timezone, e.g. 2026-09-10T00:00:00Z")
+    return parsed.timestamp()
+
+
+def _cmd_list(args):
+    return fleet.list_firms(args.firms_directory)
+
+
+def _cmd_start(args):
+    if args.directory is None:
+        if args.sandbox_config is not None:
+            raise FirmError("--sandbox-config requires an explicit firm directory")
+        _run_guided_start(args)
+        return _PRINTED
+    if args.data_dir is not None:
+        raise FirmError("--data-dir is only used by guided `firm start` without a directory")
+    _firm_database(args)
+    _start_selected(args, args.directory)
+    return _PRINTED
+
+
+def _cmd_login(args):
+    path = login_provider(args.provider, args.account,
+                          target_credentials_path=args.auth_file, force_login=True)
+    print(
+        "Saved. A firm that paused this account stays paused until you resume it from "
+        "its console or with `firm clear-hold DIRECTORY INCIDENT_ID`; "
+        "`firm accounts DIRECTORY` lists the incident.",
+        file=sys.stderr,
+    )
+    return {"account": args.account, "provider": args.provider, "auth_file": str(path)}
+
+
+def _cmd_save_credentials(args):
+    from .accounts import credentials_path
+    from .credential_store import CredentialStore
+
+    path = credentials_path(args.account, args.provider)
+    if sys.stdin.isatty():
+        print("Paste the credentials, then press Ctrl-D.", file=sys.stderr)
+    try:
+        CredentialStore(args.provider, path).save(sys.stdin.buffer.read())
+    except ProviderSetupError as exc:
+        raise FirmError(
+            f"stdin is not usable {args.provider} credentials ({exc.code})"
+        ) from None
+    return {"account": args.account, "provider": args.provider, "auth_file": str(path)}
+
+
+def _cmd_check(args):
+    from .setup_check import check_setup
+
+    result = check_setup(args.directory, mcp_port=args.mcp_port, console_port=args.console_port)
+    print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
+    for check in result["checks"]:
+        if check["status"] == "warning":
+            print(f"warning: {check['action']}", file=sys.stderr)
+    if not result["ok"]:
+        raise SystemExit(2)
+    return _PRINTED
+
+
+def _cmd_init(args):
+    result = _initialize_firm(
+        args.directory,
+        firm_id=args.firm_id,
+        mandate_path=args.mandate,
+        config_path=args.config,
+        terminal=sys.stdin.isatty(),
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return _PRINTED
+
+
+def _cmd_analyze(args):
+    database = _firm_database(args)
+
+    def network_status():
+        # An export has no sandbox; the network section then says so.
+        if database != args.directory / "durable" / "firm.sqlite3":
+            raise FirmError("an export carries no live sandbox")
+        return _sandbox(args.directory, None).network_status()
+
+    result = AnalysisReader(database, network_status=network_status).read(
+        args.section,
+        from_at=_analysis_timestamp(args.from_at),
+        until=_analysis_timestamp(args.until),
+        employee_id=args.employee_id,
+        row_type=args.row_type,
+        conversation_id=args.conversation_id,
+        limit=args.limit,
+        cursor=args.cursor,
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
+    return _PRINTED
+
+
+def _cmd_network(args, runtime):
+    if (args.host is None) != (args.mode in {"status", "on", "off"}):
+        raise FirmError("allow and revoke take one host; status, on and off take none")
+    sandbox = _sandbox(args.directory, args.sandbox_config)
+    runtime.hosts.sandbox = sandbox
+    try:
+        if args.mode == "status":
+            return sandbox.network_status()
+        if args.mode in {"on", "off"}:
+            return sandbox.set_network_enabled(args.mode == "on")
+        if args.mode == "allow":
+            return runtime.hosts.allow(OWNER, args.host)
+        return runtime.hosts.revoke(OWNER, args.host)
+    except RuntimeError as exc:
+        raise FirmError(str(exc)) from exc
+
+
+def _cmd_requests(args, runtime):
+    if (args.request_id is None) != (args.action == "list"):
+        raise FirmError("grant and deny take one request id; list takes none")
+    if args.action == "list":
+        return runtime.requests.listing(OWNER)
+    # A host decision rewrites the recorded grants to the sandbox.
+    runtime.hosts.sandbox = _sandbox(args.directory, args.sandbox_config)
+    try:
+        if args.action == "deny":
+            return runtime.requests.deny(OWNER, args.request_id, args.reason)
+        return runtime.requests.grant(OWNER, args.request_id)
+    except RuntimeError as exc:
+        raise FirmError(str(exc)) from exc
+
+
+def _cmd_send(args, runtime):
+    return runtime.owner.send_mail(
+        OWNER,
+        args.recipients,
+        args.body,
+        subject=args.subject,
+        action_recipients=[] if args.fyi else args.action_recipients,
+        request_id=args.request_id,
+    )
+
+
+def _cmd_stop(args, runtime):
+    return runtime.stop(args.force)
+
+
+def _cmd_configure(args, runtime):
+    config = _owner_config(args.config, runtime)
+    github.ensure_app(config, sys.stdin.isatty())
+    return runtime.owner.configure(OWNER, config)
+
+
+def _cmd_github(args, runtime):
+    operation = (
+        runtime.owner.revoke_github if args.action == "revoke" else runtime.owner.grant_github
+    )
+    return operation(OWNER, args.repo, args.address)
+
+
+def _cmd_accounts(args, runtime):
+    result = runtime.accounts.status()
+    for warning in result["warnings"]:
+        print(f"warning: {warning}", file=sys.stderr)
+    return result
+
+
+def _cmd_quota(args, runtime):
+    return runtime.accounts.observe(
+        OWNER,
+        args.account,
+        args.remaining_fraction,
+        observed_at=args.observed_at if args.observed_at is not None else runtime.store.clock(),
+        valid_for=args.valid_for,
+        source=args.source,
+    )
+
+
+def _cmd_hold(args, runtime):
+    return runtime.accounts.pause(OWNER, args.scope, args.dependency, args.kind, args.until)
+
+
+def _cmd_clear_hold(args, runtime):
+    return runtime.accounts.clear(OWNER, args.incident_id)
+
+
+def _cmd_stop_role(args, runtime):
+    return runtime.owner.stop_role(OWNER, args.employee_id, args.request_id)
+
+
+def _cmd_resume_role(args, runtime):
+    return runtime.owner.resume_role(OWNER, args.employee_id, args.request_id)
+
+
+def _cmd_route(args, runtime):
+    return runtime.owner.route(OWNER, args.employee_id, args.profile, args.request_id)
+
+
+def _cmd_guidance(args, runtime):
+    if args.automatic:
+        if args.scope or args.function:
+            raise FirmError("--scope and --function require --set")
+        return runtime.owner.automatic_guidance(OWNER, args.employee_id, args.request_id)
+    return runtime.owner.set_guidance(
+        OWNER, args.employee_id, args.scope, args.function, args.request_id
+    )
+
+
+def _cmd_retry(args, runtime):
+    return runtime.retry(
+        OWNER, args.employee_id, args.episode, args.request_id, immediate=args.immediate
+    )
+
+
+def _cmd_export(args, runtime):
+    return fleet.export(args.directory, runtime, destination=args.destination, homes=args.homes)
+
+
+def _cmd_discard_vms(args, runtime):
+    return fleet.discard_vms(args.directory, args.confirm, runtime, homes=args.homes)
+
+
+def _cmd_delete(args, runtime):
+    return fleet.delete(args.directory, args.confirm, runtime)
+
+
+def _cmd_status(args, runtime):
+    from .foreground import startup_error
+
+    result = runtime.status()
+    error = startup_error(args.directory)
+    if error is not None:
+        result["startup_error"] = error
+    sandbox_config = args.directory / "sandbox.toml"
+    if sandbox_config.is_file():
+        state, error = fleet.sandbox_status(sandbox_config)
+        result["sandbox_state"] = state
+        if error is not None:
+            result["sandbox_error"] = error
+    return result
+
+
+# Commands that need no firm database, or find and check it themselves.
+_COMMANDS = {
+    "list": _cmd_list,
+    "start": _cmd_start,
+    "login": _cmd_login,
+    "save-credentials": _cmd_save_credentials,
+    "check": _cmd_check,
+    "init": _cmd_init,
+    "analyze": _cmd_analyze,
+}
+
+# Commands on an existing firm, through a runtime over its checked database.
+_RUNTIME_COMMANDS = {
+    "network": _cmd_network,
+    "requests": _cmd_requests,
+    "send": _cmd_send,
+    "stop": _cmd_stop,
+    "configure": _cmd_configure,
+    "github": _cmd_github,
+    "accounts": _cmd_accounts,
+    "quota": _cmd_quota,
+    "hold": _cmd_hold,
+    "clear-hold": _cmd_clear_hold,
+    "stop-role": _cmd_stop_role,
+    "resume-role": _cmd_resume_role,
+    "route": _cmd_route,
+    "guidance": _cmd_guidance,
+    "retry": _cmd_retry,
+    "export": _cmd_export,
+    "discard-vms": _cmd_discard_vms,
+    "delete": _cmd_delete,
+    "status": _cmd_status,
+}
+
+
+def _run_command(args):
+    command = _COMMANDS.get(args.command)
+    if command is not None:
+        return command(args)
+    runtime = Runtime(Store(_firm_database(args)))
+    return _RUNTIME_COMMANDS[args.command](args, runtime)
+
+
+def main(argv=None):
+    parser = _build_parser()
     args = parser.parse_args(argv)
     try:
-        if args.command == "list":
-            result = fleet.list_firms(args.firms_directory)
-        elif args.command == "start" and args.directory is None:
-            if args.sandbox_config is not None:
-                raise FirmError("--sandbox-config requires an explicit firm directory")
-            _run_guided_start(args)
-            return
-        elif args.command == "start" and args.data_dir is not None:
-            raise FirmError("--data-dir is only used by guided `firm start` without a directory")
-        elif args.command == "login":
-            path = login_provider(args.provider, args.account,
-                                  target_credentials_path=args.auth_file, force_login=True)
-            print(
-                "Saved. A firm that paused this account stays paused until you resume it from "
-                "its console or with `firm clear-hold DIRECTORY INCIDENT_ID`; "
-                "`firm accounts DIRECTORY` lists the incident.",
-                file=sys.stderr,
-            )
-            result = {"account": args.account, "provider": args.provider, "auth_file": str(path)}
-        elif args.command == "save-credentials":
-            from .accounts import credentials_path
-            from .credential_store import CredentialStore
-
-            path = credentials_path(args.account, args.provider)
-            if sys.stdin.isatty():
-                print("Paste the credentials, then press Ctrl-D.", file=sys.stderr)
-            try:
-                CredentialStore(args.provider, path).save(sys.stdin.buffer.read())
-            except ProviderSetupError as exc:
-                raise FirmError(
-                    f"stdin is not usable {args.provider} credentials ({exc.code})"
-                ) from None
-            result = {"account": args.account, "provider": args.provider, "auth_file": str(path)}
-        elif args.command == "check":
-            from .setup_check import check_setup
-
-            result = check_setup(
-                args.directory, mcp_port=args.mcp_port, console_port=args.console_port
-            )
-            print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
-            for check in result["checks"]:
-                if check["status"] == "warning":
-                    print(f"warning: {check['action']}", file=sys.stderr)
-            if not result["ok"]:
-                raise SystemExit(2)
-            return
-        elif args.command == "init":
-            result = _initialize_firm(
-                args.directory,
-                firm_id=args.firm_id,
-                mandate_path=args.mandate,
-                config_path=args.config,
-                terminal=sys.stdin.isatty(),
-            )
-            print(json.dumps(result, indent=2, ensure_ascii=False))
-            return
-        else:
-            database = args.directory / "durable" / "firm.sqlite3"
-            if args.command == "analyze" and (args.directory / exports.MANIFEST).is_file():
-                database = args.directory / exports.DATABASE
-            if not database.is_file():
-                raise FirmError("firm database does not exist")
-            from firm_sandbox.firm_paths import validate_firm_directories
-
-            validate_firm_directories(args.directory)
-            if args.command == "analyze":
-
-                def timestamp(value):
-                    if value is None:
-                        return None
-                    parsed = datetime.fromisoformat(value)
-                    if parsed.tzinfo is None:
-                        raise ValueError(
-                            "analysis timestamps require a timezone, e.g. 2026-09-10T00:00:00Z"
-                        )
-                    return parsed.timestamp()
-
-                def network_status():
-                    # An export has no sandbox; the network section then says so.
-                    if database != args.directory / "durable" / "firm.sqlite3":
-                        raise FirmError("an export carries no live sandbox")
-                    return _sandbox(args.directory, None).network_status()
-
-                result = AnalysisReader(database, network_status=network_status).read(
-                    args.section,
-                    from_at=timestamp(args.from_at),
-                    until=timestamp(args.until),
-                    employee_id=args.employee_id,
-                    row_type=args.row_type,
-                    conversation_id=args.conversation_id,
-                    limit=args.limit,
-                    cursor=args.cursor,
-                )
-                print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
-                return
-            if args.command == "start":
-                _start_selected(args, args.directory)
-                return
-            runtime = Runtime(Store(database))
-            if args.command == "network":
-                if (args.host is None) != (args.mode in {"status", "on", "off"}):
-                    raise FirmError("allow and revoke take one host; status, on and off take none")
-                sandbox = _sandbox(args.directory, args.sandbox_config)
-                runtime.hosts.sandbox = sandbox
-                try:
-                    if args.mode == "status":
-                        result = sandbox.network_status()
-                    elif args.mode in {"on", "off"}:
-                        result = sandbox.set_network_enabled(args.mode == "on")
-                    elif args.mode == "allow":
-                        result = runtime.hosts.allow(OWNER, args.host)
-                    else:
-                        result = runtime.hosts.revoke(OWNER, args.host)
-                except RuntimeError as exc:
-                    raise FirmError(str(exc)) from exc
-            elif args.command == "requests":
-                if (args.request_id is None) != (args.action == "list"):
-                    raise FirmError("grant and deny take one request id; list takes none")
-                if args.action == "list":
-                    result = runtime.requests.listing(OWNER)
-                else:
-                    # A host decision rewrites the recorded grants to the sandbox.
-                    runtime.hosts.sandbox = _sandbox(args.directory, args.sandbox_config)
-                    try:
-                        result = (
-                            runtime.requests.deny(OWNER, args.request_id, args.reason)
-                            if args.action == "deny"
-                            else runtime.requests.grant(OWNER, args.request_id)
-                        )
-                    except RuntimeError as exc:
-                        raise FirmError(str(exc)) from exc
-            elif args.command == "send":
-                result = runtime.owner.send_mail(
-                    OWNER,
-                    args.recipients,
-                    args.body,
-                    subject=args.subject,
-                    action_recipients=[] if args.fyi else args.action_recipients,
-                    request_id=args.request_id,
-                )
-            elif args.command == "stop":
-                result = runtime.stop(args.force)
-            elif args.command == "configure":
-                config = _owner_config(args.config, runtime)
-                github.ensure_app(config, sys.stdin.isatty())
-                result = runtime.owner.configure(OWNER, config)
-            elif args.command == "github":
-                operation = (
-                    runtime.owner.revoke_github
-                    if args.action == "revoke"
-                    else runtime.owner.grant_github
-                )
-                result = operation(OWNER, args.repo, args.address)
-            elif args.command == "accounts":
-                result = runtime.accounts.status()
-                for warning in result["warnings"]:
-                    print(f"warning: {warning}", file=sys.stderr)
-            elif args.command == "quota":
-                result = runtime.accounts.observe(
-                    OWNER,
-                    args.account,
-                    args.remaining_fraction,
-                    observed_at=args.observed_at
-                    if args.observed_at is not None
-                    else runtime.store.clock(),
-                    valid_for=args.valid_for,
-                    source=args.source,
-                )
-            elif args.command == "hold":
-                result = runtime.accounts.pause(
-                    OWNER, args.scope, args.dependency, args.kind, args.until
-                )
-            elif args.command == "clear-hold":
-                result = runtime.accounts.clear(OWNER, args.incident_id)
-            elif args.command == "stop-role":
-                result = runtime.owner.stop_role(OWNER, args.employee_id, args.request_id)
-            elif args.command == "resume-role":
-                result = runtime.owner.resume_role(OWNER, args.employee_id, args.request_id)
-            elif args.command == "route":
-                result = runtime.owner.route(OWNER, args.employee_id, args.profile, args.request_id)
-            elif args.command == "guidance":
-                if args.automatic:
-                    if args.scope or args.function:
-                        raise FirmError("--scope and --function require --set")
-                    result = runtime.owner.automatic_guidance(
-                        OWNER, args.employee_id, args.request_id
-                    )
-                else:
-                    result = runtime.owner.set_guidance(
-                        OWNER, args.employee_id, args.scope, args.function, args.request_id
-                    )
-            elif args.command == "retry":
-                result = runtime.retry(
-                    OWNER, args.employee_id, args.episode, args.request_id,
-                    immediate=args.immediate,
-                )
-            elif args.command == "export":
-                result = fleet.export(
-                    args.directory, runtime, destination=args.destination, homes=args.homes
-                )
-            elif args.command == "discard-vms":
-                result = fleet.discard_vms(args.directory, args.confirm, runtime, homes=args.homes)
-            elif args.command == "delete":
-                result = fleet.delete(args.directory, args.confirm, runtime)
-            elif args.command == "status":
-                from .foreground import startup_error
-
-                result = runtime.status()
-                error = startup_error(args.directory)
-                if error is not None:
-                    result["startup_error"] = error
-                sandbox_config = args.directory / "sandbox.toml"
-                if sandbox_config.is_file():
-                    state, error = fleet.sandbox_status(sandbox_config)
-                    result["sandbox_state"] = state
-                    if error is not None:
-                        result["sandbox_error"] = error
-            else:
-                result = runtime.status()
+        result = _run_command(args)
     except (FirmError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         parser.exit(2, f"firm: {exc}\n")
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    if result is not _PRINTED:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

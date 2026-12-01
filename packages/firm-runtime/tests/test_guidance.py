@@ -2,23 +2,24 @@
 
 import json
 import shutil
-from pathlib import Path
+from importlib.resources import as_file, files
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime import guidance
 from firm_runtime.errors import FirmError
-from firm_runtime.runtime import Runtime
-from firm_runtime.store import OWNER, Store, encoded
+from firm_runtime.store import OWNER, encoded
 
 
 @pytest.fixture
 def system(tmp_path):
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize(
-        "test", "Build things.",
+    runtime = make_runtime(
+        tmp_path,
         {"max_active": 4, "staffing": False, "founder_profile": "main", "profiles": {"main": {}}},
+        mandate="Build things.",
+        clock=lambda: now[0],
     )
     return runtime, now
 
@@ -46,6 +47,12 @@ def hire(runtime, manager="founder", slug="worker", **kwargs):
     ]
 
 
+def copy_packaged_guidance(target):
+    """Copy the installed package's guidance resources to ``target``."""
+    with as_file(files("firm_runtime").joinpath("prompts/guidance")) as source:
+        shutil.copytree(source, target)
+
+
 def test_packaged_catalog_and_all_bodies():
     assert len(guidance.catalog()) == 22
     assert len(guidance.chooser_entries()) == 20
@@ -57,9 +64,8 @@ def test_packaged_catalog_and_all_bodies():
     "org_chart", "title", "applies", "keys", "not_list",
 ])
 def test_catalog_refuses_packaging_errors(tmp_path, monkeypatch, defect):
-    source = Path(__file__).parents[1] / "src/firm_runtime/prompts/guidance"
     target = tmp_path / "prompts/guidance"
-    shutil.copytree(source, target)
+    copy_packaged_guidance(target)
     entries = json.loads((target / "catalog.json").read_text())
     if defect == "encoding":
         (target / "legal.md").write_bytes(b"\xff")
@@ -97,9 +103,8 @@ def test_catalog_refuses_packaging_errors(tmp_path, monkeypatch, defect):
 
 
 def test_catalog_ignores_dotfiles_beside_the_bodies(tmp_path, monkeypatch):
-    source = Path(__file__).parents[1] / "src/firm_runtime/prompts/guidance"
     target = tmp_path / "prompts/guidance"
-    shutil.copytree(source, target)
+    copy_packaged_guidance(target)
     (target / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
     monkeypatch.setattr(guidance, "files", lambda _: tmp_path)
     guidance.catalog.cache_clear()
@@ -324,12 +329,14 @@ def test_setup_and_host_start_refuse_invalid_catalog(system, tmp_path, monkeypat
 
 
 def test_guidance_resource_directory_contains_only_catalog_bodies():
-    directory = Path(__file__).parents[1] / "src/firm_runtime/prompts"
+    directory = files("firm_runtime").joinpath("prompts")
     assert (
-        (directory / "guidance-introduction.md").read_text().startswith("## Guidance for your role")
+        directory.joinpath("guidance-introduction.md")
+        .read_text()
+        .startswith("## Guidance for your role")
     )
     assert {
-        f.name for f in (directory / "guidance").iterdir() if not f.name.startswith(".")
+        f.name for f in directory.joinpath("guidance").iterdir() if not f.name.startswith(".")
     } == {
         "catalog.json", *(entry["id"] + ".md" for entry in guidance.catalog())
     }

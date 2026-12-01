@@ -5,8 +5,15 @@ import hashlib
 import json
 
 import pytest
-from test_agy_credentials import account
-from test_agy_provider import encode, stream
+from runtime_test_support import (
+    CONSOLE_HOST,
+    FakeSandbox,
+    agy_quota_stream,
+    console_login,
+    encode,
+)
+from runtime_test_support import agy_account as account
+from runtime_test_support import agy_stream as stream
 
 from firm_runtime import accounts, levels
 from firm_runtime.agy_provider import AgyProvider
@@ -191,8 +198,6 @@ def test_validation_does_not_mutate_callers_staffing_input(tmp_path):
 
 
 def test_console_shows_reported_native_variant_separately_from_configured_base(tmp_path):
-    from test_console import HOST, _login
-
     from firm_runtime.agy_provider import parse_usage
     from firm_runtime.console import build_console_app
 
@@ -202,8 +207,8 @@ def test_console_shows_reported_native_variant_separately_from_configured_base(t
     events = stream()
     events[0]["init"]["model"] = "gemini-4-carbon-high"
     runtime.record_usage(invocation.activation_id, parse_usage(encode(events)))
-    app = build_console_app(runtime, allowed_host=HOST)
-    with _login(app) as client:
+    app = build_console_app(runtime, allowed_host=CONSOLE_HOST)
+    with console_login(app) as client:
         roles = client.get("/api/snapshot").json()["roles"]
     founder = next(role for role in roles if role["employee_id"] == "founder")
     assert founder["execution"]["model"] == "gemini-4-hydrogen"
@@ -211,8 +216,6 @@ def test_console_shows_reported_native_variant_separately_from_configured_base(t
 
 
 def test_transient_build_failure_retries_without_shared_hold(tmp_path, monkeypatch):
-    from runtime_test_support import FakeSandbox
-
     from firm_runtime.provider_contract import ProviderSetupError
     from firm_runtime.sandbox_dispatcher import SandboxDispatcher
 
@@ -237,13 +240,11 @@ def test_transient_build_failure_retries_without_shared_hold(tmp_path, monkeypat
 
 
 def test_llm_model_quota_refusal_settles_only_the_run(tmp_path):
-    from test_agy_provider import quota_stream
-
     runtime = runtime_for(tmp_path)
     runtime.start()
     call = runtime.admit()
     runtime.mark_started(call.activation_id)
-    logs = encode(quota_stream())
+    logs = encode(agy_quota_stream())
 
     def notices():
         with runtime.store.read() as db:

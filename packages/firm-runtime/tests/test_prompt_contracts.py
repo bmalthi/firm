@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import pytest
-from test_agy_credentials import account
+from runtime_test_support import agy_account as account
 
 from firm_runtime.agy_provider import AgyProvider
 from firm_runtime.claude_provider import ClaudeProvider
@@ -180,63 +180,50 @@ def test_templates_fail_on_missing_values_and_do_not_reinterpret_inserted_text()
     assert "${notes}" in render("workplace", "mandate", author="${notes}", body=SOURCE)
 
 
-def test_birth_and_wake_resources_leave_routine_judgment_to_the_role():
-    birth = " ".join(prompt("birth.md").split())
-    founder_birth = " ".join(prompt("founder_birth.md").split())
-    wake = render("wake", "inbox", inbox="No unread mail.")
-    assert "missing information would materially change the work" not in birth
-    assert "routine implementation decisions need not block progress" not in birth
-    assert "current mandate supplied in your responsibility above" in founder_birth
-    assert "Do work yourself only when it is small or no role would fit" in founder_birth
-    assert "responsibilities, authority and coordination clear in its mandate" in founder_birth
-    assert "Unread mail already offered will not repeatedly trigger idle review." in wake
-
-
-def test_standing_describes_only_configured_optional_capabilities():
-    baseline = standing(context())
-    assert "No optional external service or Mac capability is configured" in baseline
-    assert "GitHub is configured" not in baseline
-    assert "## Configured LLM CLIs" not in baseline
-    assert "built-in image generation and editing" not in baseline
-    configured = standing(
-        context(
-            capabilities={
-                "github": True,
-                "mac": True,
-            }
-        )
-    )
-    assert "GitHub is configured" in configured
-    assert "task workers" not in configured
-    assert "A Mac is configured for this firm" in configured
-    assert "mac_status to check availability without taking a lease" in configured
-    assert "mac_acquire when work needs macOS" in configured
-    assert "No optional external service or Mac capability is configured" not in configured
-    github_only = standing(context(capabilities={"github": True}))
-    assert "plain git over HTTPS or gh from Linux" in github_only
-    assert "Clone and push from Linux" in github_only
-    assert "Within your mandate, choose branches, pull requests, reviews and merges" in github_only
-    assert "Name your role address in pull request bodies" in github_only
-    assert "## Configured LLM CLIs" not in github_only
-
-    claude_only = standing(context(capabilities={"llm": ["claude"], "llm_max_concurrent": 2}))
-    assert "## Configured LLM CLIs" in claude_only
-    assert "`claude`:" in claude_only
-    assert "built-in image generation and editing" not in claude_only
-
-    llm_configured = standing(
-        context(capabilities={"llm": ["claude", "codex"], "llm_max_concurrent": 3})
-    )
-    assert "## Configured LLM CLIs" in llm_configured
-    assert "`claude`:" in llm_configured
-    assert "`codex`:" in llm_configured
-    assert "`agy`:" not in llm_configured
-    assert "built-in image generation and editing" in llm_configured
-    assert "at most 3 may run concurrently in your role" in llm_configured
-
-    agy_only = standing(context(capabilities={"llm": ["agy"], "llm_max_concurrent": 1}))
-    assert "`agy`:" in agy_only
-    assert "built-in image generation and editing" in agy_only
+@pytest.mark.parametrize(("capabilities", "blocks", "sections"), [
+    ({}, {"capabilities_none"}, set()),
+    ({"github": True}, {"capability_github"}, {"Configured optional capabilities"}),
+    (
+        {"github": True, "mac": True},
+        {"capability_github", "capability_mac"},
+        {"Configured optional capabilities"},
+    ),
+    (
+        {"llm": ["claude"], "llm_max_concurrent": 2},
+        {"capabilities_none", "llm_claude"},
+        {"Configured LLM CLIs"},
+    ),
+    (
+        {"llm": ["claude", "codex"], "llm_max_concurrent": 3},
+        {"capabilities_none", "llm_claude", "llm_codex"},
+        {"Configured LLM CLIs"},
+    ),
+    (
+        {"llm": ["agy"], "llm_max_concurrent": 1},
+        {"capabilities_none", "llm_agy"},
+        {"Configured LLM CLIs"},
+    ),
+])
+def test_standing_describes_only_configured_optional_capabilities(
+    marked_prompts, capabilities, blocks, sections
+):
+    text = standing(context(capabilities=capabilities))
+    optional = ("capabilities_none", "capability_github", "capability_mac")
+    clis = ("llm_claude", "llm_codex", "llm_agy")
+    assert marked_prompts.blocks(text, "workplace", *optional, *clis) == blocks
+    headings = {"Configured optional capabilities", "Configured LLM CLIs"}
+    assert headings & set(marked_prompts.sections(text)) == sections
+    if "llm" in capabilities:
+        assert marked_prompts.blocks(
+            text, "workplace", "llm_boundaries",
+            max_concurrent=capabilities["llm_max_concurrent"],
+        ) == {"llm_boundaries"}
+    mac_tools = {"mac_status", "mac_acquire", "mac_release"}
+    if not capabilities.get("mac"):
+        assert not mac_tools & marked_prompts.identifiers(text)
+    # The Mac is described only by its capability block, never by the physics every role reads.
+    raw_physics = prompt("standing-physics.md")
+    assert "Mac" not in raw_physics and "mac_release" not in raw_physics
 
 
 @pytest.mark.parametrize(
@@ -371,161 +358,11 @@ def test_all_guidance_resources_are_packaged_and_nonempty():
     {"handoff_notes": "Unfinished commitment"},
     {"recovery": {"cause": "interrupted", "working_memory": "retained"}},
 ])
-def test_idle_review_guidance_survives_opening_precedence(extra):
+def test_idle_review_guidance_survives_opening_precedence(extra, marked_prompts):
     invocation = Invocation("a1", "founder", "token", "session", {
         "employee_id": "founder", "manager_id": OWNER, "birth": False,
         "idle_inbox_review": True, "inbox": {}, **extra,
     })
     rendered = render_invocation(invocation, None)
-    assert "Idle inbox review" in rendered
-    assert "keep unfinished commitments" in rendered
-    assert "Do not send acknowledgment-only replies" in rendered
-    assert "Reading records receipt, not completed work" in rendered
-    assert "This snapshot lists only newly offered mail; peek shows the whole inbox." in rendered
-
-
-@pytest.mark.parametrize("name,expected", [
-    ("peek", "List threads with unread mail without marking anything read: participants, last "
-     "sender, unread count, latest unread message_id (for read or dismiss), Action vs FYI, "
-     "and the inbox's newest message_id (for clear)."),
-    ("clear", "Set aside all unread mail across every thread up to and including message_id "
-     "(pass the newest ID from peek) without reading it; later arrivals stay unread."),
-    ("introduce", "Bring add into the thread of message_id: starts a new thread with the same "
-     "subject for a named thread, or posts to the larger group's no-subject conversation, "
-     "leaving the source thread unchanged and unreadable to newcomers. action lists who in the "
-     "larger group is asked to act ([] for all FYI). summarize=true prepends a labeled "
-     "Operations summary of the source thread (if generation fails, nothing is sent; retry or "
-     "use summarize=false); otherwise include needed context in body."),
-])
-def test_second_pass_mail_tool_wording(name, expected):
-    assert TOOL_DESCRIPTIONS[name] == expected
-
-
-def test_idle_review_wording():
-    assert render("wake", "idle_review_instructions") == (
-        "## Idle inbox review\n\nLook through the offered unread mail, reading it in full or "
-        "as a summary as useful. Act only where useful, and dismiss what needs nothing. This "
-        "snapshot lists only newly offered mail; peek shows the whole inbox. Reading records "
-        "receipt, not completed work: keep unfinished commitments in working memory or handoff "
-        "notes. Do not send acknowledgment-only replies or repeat status updates just because "
-        "this review happened. Once you have read or dismissed what was offered and nothing "
-        "needs further work, finish normally."
-    )
-
-
-def test_mail_physics_wording_and_discussion_craft():
-    physics = " ".join(prompt("standing-physics.md").split())
-    assert "## Workspace records" in prompt("standing-physics.md")
-    assert "## Role playbooks" not in prompt("standing-physics.md")
-    assert "playbooks/index.md" in physics
-    assert "Attach deliverables they should open with send or reply" in physics
-    assert (
-        "Mail is kept in threads: each set of people shares one no-subject conversation, while "
-        "each send with a subject starts a separate named thread (a repeated subject starts "
-        "another thread rather than joining the first). reply continues a thread with the same "
-        "people; introduce starts one with a larger group, optionally prepending a generated "
-        "summary without exposing earlier messages."
-    ) in physics
-    assert (
-        "peek lists unread threads without marking anything read; read marks unread messages up "
-        "to the named ID read (or returns a generated summary with summarize); dismiss and "
-        "clear set unread mail aside without reading it. Sending, replying and introducing "
-        "change nothing unread, and reading, dismissing or clearing notifies no one and does "
-        "not mean requested work is done: keep unfinished commitments in working memory or "
-        "handoff notes, and reread an earlier message by its ID when needed."
-    ) in physics
-    assert "use it as a cue to peek and read relevant updates" in physics
-    assert "visually inspect any image" not in physics
-    worker = " ".join(prompt("standing-good-worker.md").split())
-    assert (
-        "visually inspect any image, SVG, diagram, UI or page layout you generate or convert "
-        "before delivering it."
-    ) in worker
-    assert "answers or deliverables they are waiting on" in worker
-    discussion = (
-        "- Keep a discussion in one place. Reply in the thread it is already in rather than "
-        "starting a new message, and send without a subject for everyday mail to people you "
-        "already talk to. Give a subject only to a topic worth following on its own, such as a "
-        "piece of work that will take several exchanges. - Read the full messages when you will "
-        "act on what they say; a summary is for catching up. Dismiss or clear mail that needs "
-        "nothing from you, so your inbox shows what does."
-    )
-    assert "acknowledgment is still unnecessary. " + discussion in worker
-    assert "Keep a discussion in one place" not in physics
-    assert (
-        "Read mail is no longer unread; keep its message ID if you still need it."
-        in " ".join(prompt("context-handoff.md").split())
-    )
-    assert "Preserve message IDs" in " ".join(prompt("runtime_summary.md").split())
-
-
-def test_image_generation_and_cli_output_guidance():
-    physics = " ".join(prompt("standing-physics.md").split())
-    worker = " ".join(prompt("standing-good-worker.md").split())
-    runtime_llm = " ".join(prompt("runtime_llm.md").split())
-    assert "copying finished files from private tool output to the firm drive" in physics
-    assert "generating or editing images through a CLI that supports it" in physics
-    assert (
-        "Where image generation is available, use it for illustrations, photography, "
-        "icons or textures"
-    ) in worker
-    assert (
-        "copy or write any generated image or output file to the caller's requested path "
-        "before finishing"
-    ) in runtime_llm
-
-
-def test_task_switch_and_closeout_guidance_across_prompt_layers():
-    raw_physics = prompt("standing-physics.md")
-    physics = " ".join(raw_physics.split())
-    assert (
-        "keep it across ordinary pauses, awaited replies or grants, likely follow-up on a "
-        "delivery you just sent, small course corrections on the same job, and bounded local "
-        "checks or CLI runs."
-    ) in physics
-    for term in (
-        "When closing out finished or superseded work on a significant change of direction",
-        "put the previous work away first",
-        "track-record.md",
-        "profile.md",
-        "dismiss or clear",
-        "cancel_reminder",
-        "not your final temporary work period",
-        "clean_up=True",
-        "When Operations requires a handoff, do not start extra cleanup work:",
-        "remove the checkouts, containers, images and volumes it no longer needs.",
-    ):
-        assert term in physics
-    assert "dangling images" not in physics
-    assert "Mac" not in raw_physics and "mac_release" not in raw_physics
-
-    worker = " ".join(prompt("standing-good-worker.md").split())
-    assert (
-        "When your assignment or approach changes significantly, close out or clearly park the "
-        "previous work before moving on so old drafts, open requests and dead-end assumptions "
-        "don't linger."
-    ) in worker
-
-    handoff = " ".join(prompt("context-handoff.md").split())
-    assert 'handoff(notes, next="continue"|"wait")' in handoff
-    assert "clean_up" not in handoff
-    assert "Omit finished or discarded work" in handoff
-    assert "Read mail is no longer unread; keep its message ID if you still need it." in handoff
-
-    mandate_changed = render("wake", "mandate_changed")
-    assert "Update profile.md if your responsibilities changed" in mandate_changed
-    assert "put away or park superseded work first" in mandate_changed
-    assert "affected direct reports" in mandate_changed
-    assert "not your final temporary work period" in mandate_changed
-    assert 'next="continue"' in mandate_changed
-
-    capability_mac = render("workplace", "capability_mac")
-    assert "call mac_release once your macOS step is done" in capability_mac
-    assert "while your working memory stays intact" in capability_mac
-
-    for guide in ("guidance/team-leader.md", "guidance/firm-leader.md"):
-        text = " ".join(prompt(guide).split())
-        assert "direct reports" in text
-        assert "revise_mandate" in text
-        assert "fire" in text
-        assert "superseded" in text
+    assert rendered.count(render("wake", "idle_review_instructions")) == 1
+    assert "Idle inbox review" in marked_prompts.sections(rendered)

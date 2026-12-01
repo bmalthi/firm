@@ -7,7 +7,6 @@ import stat
 import subprocess
 import sys
 import time
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -135,10 +134,10 @@ def test_starter_configuration_initializes_using_directory_defaults(
     from firm_runtime.onboarding import generated_files
 
     monkeypatch.setattr(accounts, "CREDENTIALS_DIR", tmp_path / "credentials")
-    examples = Path(__file__).resolve().parents[3] / "examples" / "miniature-city"
     directory = tmp_path / "2026-09-22_miniature-city"
     directory.mkdir()
-    files = generated_files(directory, provider, (examples / "mandate.md").read_text())
+    mandate = "# Miniature city\n\nBuild a small, playable city simulation.\n"
+    files = generated_files(directory, provider, mandate)
     for name in ("firm.toml", "mandate.md"):
         path = directory / name
         path.write_text(files[path])

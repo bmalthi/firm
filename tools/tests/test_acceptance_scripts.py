@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-REPOSITORY = Path(__file__).resolve().parents[3]
+REPOSITORY = Path(__file__).resolve().parents[2]
 ACCEPTANCE = REPOSITORY / "tools" / "acceptance"
 ENTRYPOINTS = sorted(
     path for path in ACCEPTANCE.rglob("*.py")
@@ -15,8 +15,6 @@ ENTRYPOINTS = sorted(
 
 
 def test_acceptance_entrypoints_are_found():
-    if not ACCEPTANCE.is_dir():
-        pytest.skip("tools/acceptance is not present")
     assert ENTRYPOINTS
 
 

@@ -3,8 +3,13 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from test_agy_credentials import account
-from test_codex_provider import invocation
+from runtime_test_support import AGY_FIXTURES as FIXTURES
+from runtime_test_support import AGY_QUOTA_SENTENCE as QUOTA_SENTENCE
+from runtime_test_support import agy_account as account
+from runtime_test_support import agy_quota_stream as quota_stream
+from runtime_test_support import agy_stream as stream
+from runtime_test_support import encode, fake_agy
+from runtime_test_support import sample_invocation as invocation
 
 from firm_runtime import agy_launch
 from firm_runtime.agy_provider import (
@@ -21,27 +26,6 @@ from firm_runtime.provider_contract import ProviderSetupError, RoleLaunchRequest
 from firm_runtime.provider_support import render_invocation, standing, summary_instructions
 from firm_runtime.summaries import SummaryLaunch
 from firm_sandbox import Layout
-
-FIXTURES = Path(__file__).resolve().parents[3] / "tools/tests/fixtures/agy"
-
-
-def stream(*, status="SUCCESS", usage=None):
-    return [
-        {"event": "init", "conversation_id": "synthetic-id", "init": {}},
-        {
-            "event": "result",
-            "result": {
-                "conversation_id": "synthetic-id",
-                "status": status,
-                "response": "FIRM_OK",
-                "usage": usage,
-            },
-        },
-    ]
-
-
-def encode(events):
-    return "\n".join(json.dumps(event) for event in events) + "\n"
 
 
 @pytest.mark.parametrize("fixture", sorted(FIXTURES.glob("*.json")), ids=lambda p: p.stem)
@@ -95,28 +79,6 @@ def test_native_error_prose_is_not_classified_or_leaked():
     assert result.error.category == "unknown"
     assert result.error.code is None
     assert "synthetic-private" not in str(result)
-
-
-QUOTA_SENTENCE = (
-    "Individual quota reached. Please upgrade your subscription to increase your limits. "
-    "Resets in {wait}."
-)
-
-
-def quota_stream(error=None, *, status="ERROR", response=""):
-    error = QUOTA_SENTENCE.format(wait="106h1m57s") if error is None else error
-    events = stream(status=status)
-    events.insert(
-        1,
-        {
-            "event": "step_update",
-            "step_update": {"conversation_id": "synthetic-id", "step_type": "error_message"},
-        },
-    )
-    events[-1]["result"].update(
-        error=error, response=response, finished_reason="error", num_turns=1
-    )
-    return events
 
 
 def test_model_quota_refusal_is_a_quota_failure_with_the_stated_wait():
@@ -678,8 +640,6 @@ def test_fake_native_launch_persists_session_and_removes_secrets(tmp_path, mode)
     import os
     import subprocess
     import sys
-
-    from test_agy_credentials import fake_agy
 
     native = fake_agy(
         tmp_path,

@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime import accounts, owner
 from firm_runtime.errors import AuthError, FirmError, InvalidLlmTokenError
@@ -43,9 +44,7 @@ def configuration():
 @pytest.fixture
 def system(tmp_path):
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    runtime.lifecycle.initialize("test", "Build useful things.", configuration())
-    runtime.start()
+    runtime = make_runtime(tmp_path, configuration(), clock=lambda: now[0], start=True)
     return runtime, now
 
 

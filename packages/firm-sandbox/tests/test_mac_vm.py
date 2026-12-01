@@ -1,4 +1,8 @@
-"""Focused no-VM checks for the Mac station's VM: clone policy, boot, guest controller install."""
+"""Focused no-VM checks for the Mac station's VM: clone policy, boot, guest controller install.
+
+The MacVM under test is real; its Lima commands go to ``FakeLima`` and its guest controller
+calls to ``GuestRPC``, both injected through the constructor.
+"""
 
 from __future__ import annotations
 
@@ -16,12 +20,15 @@ from uuid import uuid4
 
 import pytest
 import yaml
+from sandbox_test_support import FakeFiles, FakeLinux, guest_reply
 
 from firm_sandbox import Config, Sandbox, guest_control, host_paths, mac_vm, mac_vm_guest, sandbox
 from firm_sandbox.guest_control import save
 from firm_sandbox.host_network import policy_id
 from firm_sandbox.models import VMSettings
 from firm_sandbox.release import image_identity
+
+LIMACTL = "/opt/homebrew/bin/limactl"
 
 
 def settings(root, tmp_path):
@@ -32,100 +39,198 @@ def marked_image(**fields):
     return image_identity() | fields
 
 
-class MockRPC:
-    def __init__(self, result=None):
+class FakeLima:
+    """``limactl`` for a real MacVM (``commands=``), and the ``/bin/cp`` its clone runs.
+
+    Each Lima command is recorded in ``calls`` (the argv after ``limactl``). ``status`` is
+    what ``list`` reports for each instance; ``start`` and ``stop`` move the ``mac`` one,
+    and ``delete`` removes ``instance`` unless ``deletes`` is false. The boot steps an
+    ordering check reads go to ``events``, which a test may share with its own stubs.
+    ``handler(*args, **kwargs)``, when set, answers instead of the default unless it
+    returns None.
+    """
+
+    def __init__(self):
+        self.env = {}
+        self.status = {"mac": "Stopped", "base": "Stopped"}
         self.calls = []
-        self.result = result
+        self.events = []
+        self.copies = []
+        self.env_overrides = []
+        self.instance = None
+        self.deletes = True
+        self.handler = None
 
-    def __call__(self, operation, **payload):
-        self.calls.append((operation, payload))
-        if self.result is not None:
-            return self.result
-        if operation == "station-session-ensure":
-            station = payload["station"]
-            return {
-                "station": station,
-                "user": f"firmstation{station}",
-                "uid": 501 + station,
-                "ready": True,
-                "created": False,
-                "helper": {"ready": True},
-            }
-        if operation == "station-keep-awake":
-            return {
-                "screen_lock": "screenLock is off",
-                "screen_saver_idle": 0,
-                "relock_at_login": False,
-                "power": {"displaysleep": 0, "sleep": 0, "disksleep": 0},
-            }
-        return {}
+    @property
+    def issued(self):
+        """Every Lima command but the status reads."""
+        return [args for args in self.calls if args[0] != "list"]
+
+    def run(self, argv, **kwargs):
+        if argv[0] == "/bin/cp":
+            shutil.copyfile(argv[-2], argv[-1])
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        args = tuple(argv[1:])
+        self.calls.append(args)
+        if "env" in kwargs:
+            self.env_overrides.append((args, kwargs["env"]))
+        verb = args[0]
+        if verb == "start":
+            self.status["mac"] = "Running"
+            self.events.append("start")
+        elif verb == "stop":
+            self.status["mac"] = "Stopped"
+            self.events.append("stop")
+        elif verb == "delete":
+            self.events.append("delete")
+            if self.deletes and self.instance is not None:
+                shutil.rmtree(self.instance, ignore_errors=True)
+        elif verb == "copy":
+            self.copies.append((args[-1], Path(args[1]).read_text()))
+            if args[-1].endswith("/firm-controller.py"):
+                self.events.append("install-controller")
+        elif verb == "shell" and "FIRM_BOOT_SCRIPT" in args[-1]:
+            self.events.append("ensure-boot-script")
+        if self.handler is not None:
+            result = self.handler(*args, **kwargs)
+            if result is not None:
+                return result
+        stdout = b""
+        if verb == "list":
+            stdout = json.dumps({"name": args[-1], "status": self.status[args[-1]]}).encode()
+        return subprocess.CompletedProcess(argv, 0, stdout, b"")
 
 
-class FakeLinux:
-    def __init__(self, settings):
-        root = self.root = settings.root
+def guest_shell(answer):
+    """A FakeLima handler passing each guest shell command, as ``MacVM._shell`` got it, to
+    ``answer(*command, **kwargs)``."""
+
+    def handler(*args, **kwargs):
+        if args[0] == "shell":
+            return answer(*args[4:], **kwargs)
+        return None
+
+    return handler
+
+
+class GuestRPC:
+    """The guest controller call for a real MacVM (``rpc_factory=lambda vm: guest``).
+
+    Records each call's payload in ``calls`` and its whole-second budget in ``timeouts``,
+    then answers through ``handler`` when set, else as a booted Mac does.
+    """
+
+    def __init__(self):
         self.calls = []
-        self.running = True
-        self.settings = settings
-        self.ssh_config = root / "ssh.config"
-        self.paths = SimpleNamespace(verify_runtime=lambda: None)
-        self.socket_root = root
-        self.commands = object()
-        self.network = SimpleNamespace(ready=lambda: True)
+        self.timeouts = []
+        self.handler = None
 
-    def _state(self):
-        return {"generation": "linux-generation", "ready": True}
-
-    def _running(self):
-        return self.running
-
-    def up(self, *, checkpoint=lambda: None):
-        checkpoint()
-        self.calls.append("up")
-        return {}
-
-    def down(self):
-        self.calls.append("down")
-        self.running = False
-
-    def force_down(self):
-        self.calls.append("force-down")
-        self.running = False
-
-    def remove(self):
-        self.calls.append("remove")
-
-    def rpc(self, operation, **payload):
+    def __call__(self, operation, *, timeout, **payload):
         self.calls.append((operation, payload))
-        return []
+        self.timeouts.append(round(timeout))
+        if self.handler is not None:
+            return self.handler(operation, timeout=timeout, **payload)
+        return guest_reply(operation, payload)
+
+
+def make_image(image, *, stations=1):
+    """A stopped, owner-only macOS image with its clone assets and control keys."""
+    base, keys = image / "lima" / "base", image / "lima" / "_config"
+    for directory in (image, image / "lima", base, keys):
+        directory.mkdir(parents=True, exist_ok=True)
+        directory.chmod(0o700)
+    for name in ("disk", "disk.patched", "vz-aux", "vz-hwmodel", "lima-version"):
+        (base / name).write_bytes(b"image asset")
+        (base / name).chmod(0o600)
+    for name in ("user", "user.pub"):
+        (keys / name).write_text("image key")
+        (keys / name).chmod(0o600)
+    (base / "lima.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "os": "Darwin",
+                "arch": "aarch64",
+                "vmType": "vz",
+                "images": [],
+                "disk": "64GiB",
+                "user": {"name": "firmvm"},
+            }
+        )
+    )
+    metadata = marked_image(control_user=mac_vm.CONTROL_USER)
+    if stations:
+        metadata["enrollment"] = {"stations": stations}
+    save(image / "image.json", metadata)
+    return metadata
+
+
+def _compliant_lima_config(**overrides):
+    cfg = {
+        "os": "Darwin",
+        "vmType": "vz",
+        "networks": [{"lima": "user-v2"}],
+        "mounts": [],
+        "additionalDisks": [],
+        "plain": True,
+        "propagateProxyEnv": False,
+        "ssh": {
+            "loadDotSSHPubKeys": False,
+            "forwardAgent": False,
+            "forwardX11": False,
+            "forwardX11Trusted": False,
+        },
+        "cpus": 6,
+        "memory": "12GiB",
+    }
+    cfg.update(overrides)
+    return cfg
+
+
+def write_instance(vm, **overrides):
+    """A cloned Lima instance whose definition keeps the isolation contract."""
+    vm.instance.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (vm.instance / "lima.yaml").write_text(yaml.safe_dump(_compliant_lima_config(**overrides)))
 
 
 @pytest.fixture
-def firm(tmp_path, monkeypatch):
-    monkeypatch.setattr(mac_vm.shutil, "which", lambda _: "/opt/homebrew/bin/limactl")
-    monkeypatch.setattr(sandbox, "LinuxVM", FakeLinux)
+def lima():
+    return FakeLima()
+
+
+@pytest.fixture
+def guest():
+    return GuestRPC()
+
+
+@pytest.fixture
+def open_sandbox(monkeypatch, lima, guest):
+    """Open a Sandbox whose Linux VM is fake and whose Mac is a real MacVM on the fakes."""
+    monkeypatch.setattr(mac_vm.shutil, "which", lambda _: LIMACTL)
+
+    def mac(settings, image):
+        vm = mac_vm.MacVM(settings, image, commands=lima, rpc_factory=lambda _vm: guest)
+        lima.instance = vm.instance
+        return vm
+
+    return lambda config: Sandbox(config, linux_vm_factory=FakeLinux, mac_vm_factory=mac)
+
+
+@pytest.fixture
+def firm(tmp_path, open_sandbox):
     root = Path("/tmp").resolve() / f"fv-{uuid4().hex[:10]}"
     root.mkdir()
     root.chmod(0o700)
     image = tmp_path / "image"
-    image.mkdir()
-    metadata = marked_image(enrollment={"stations": 1})
-    save(image / "image.json", metadata)
-    box = Sandbox(
-        Config(
-            root,
-            mac_image=str(tmp_path / "image"),
-            mac_cpus=6,
-            mac_memory_gib=12,
-        )
-    )
+    metadata = make_image(image)
+    box = open_sandbox(Config(root, mac_image=str(image), mac_cpus=6, mac_memory_gib=12))
+    box.linux.running = True
     vm = box.mac
     vm.root.mkdir(mode=0o700, parents=True)
     vm.record.write_text(
         json.dumps(
             {
                 "firm_id": "firm",
-                "image": str(tmp_path / "image"),
+                "image": str(image),
                 "created_with_release": metadata["created_with_release"],
                 "image_id": metadata["image_id"],
                 "generation": "generation-new",
@@ -138,15 +243,7 @@ def firm(tmp_path, monkeypatch):
         )
     )
     vm.record.chmod(0o600)
-    vm._rpc = MockRPC()
-    box._file_server = SimpleNamespace(
-        config=box.config,
-        start=lambda: None,
-        stop=lambda: None,
-        require_ready=lambda: None,
-        discard=lambda: None,
-        retire_role=lambda role: None,
-    )
+    box._file_server = FakeFiles()
     yield box
     shutil.rmtree(root)
 
@@ -156,14 +253,14 @@ def test_constructor_rejects_owner_root_symlink(tmp_path, monkeypatch):
     target.mkdir()
     link = tmp_path / "link"
     link.symlink_to(target, target_is_directory=True)
-    monkeypatch.setattr(mac_vm.shutil, "which", lambda _: "/opt/homebrew/bin/limactl")
+    monkeypatch.setattr(mac_vm.shutil, "which", lambda _: LIMACTL)
     with pytest.raises(ValueError, match="must not be a symlink"):
         mac_vm.MacVM(settings(link, tmp_path))
 
 
 @pytest.mark.parametrize("tooling_hosts", [True, False])
 def test_the_mac_proxy_follows_the_firms_tooling_hosts_choice(tmp_path, monkeypatch, tooling_hosts):
-    monkeypatch.setattr(mac_vm.shutil, "which", lambda _: "/opt/homebrew/bin/limactl")
+    monkeypatch.setattr(mac_vm.shutil, "which", lambda _: LIMACTL)
     chosen = VMSettings(
         tmp_path / "mac", firm_locks=tmp_path / "locks", firm_id="firm", cpus=4, memory_gib=12,
         tooling_hosts=tooling_hosts,
@@ -186,7 +283,9 @@ def test_mac_vm_is_the_mac_instance_under_its_own_root_sharing_the_firm_lifecycl
 
 
 @pytest.mark.parametrize("removed", [False, True])
-def test_replace_clears_lease_quarantine_only_after_removing_old_guest(firm, monkeypatch, removed):
+def test_replace_clears_lease_quarantine_only_after_removing_old_guest(
+    firm, lima, monkeypatch, removed
+):
     from firm_sandbox.mac_station import DIRTY_MARKER
 
     marker = firm.mac_station(1).root / DIRTY_MARKER
@@ -194,17 +293,10 @@ def test_replace_clears_lease_quarantine_only_after_removing_old_guest(firm, mon
     marker.write_text("unverified launch")
     for name in ("down", "up"):
         monkeypatch.setattr(firm, name, lambda *_args: None)
-    monkeypatch.setattr(firm.mac, "_image_base", lambda *_args: None)
     monkeypatch.setattr(firm.mac, "down", lambda: None)
-    monkeypatch.setattr(firm.mac, "_running", lambda: False)
-    monkeypatch.setattr(firm.mac.paths, "prepare", lambda: None)
-    monkeypatch.setattr(firm.mac, "_lima", lambda *_args, **_kwargs: None)
     firm.mac.paths.instance.mkdir(parents=True, exist_ok=True)
+    lima.deletes = removed
     if removed:
-        monkeypatch.setattr(
-            firm.mac, "_lima", lambda *_args, **_kwargs: firm.mac.paths.instance.rmdir()
-        )
-        monkeypatch.setattr(firm.mac.paths, "remove_instance", lambda: None)
         firm.replace()
         assert not marker.exists()
         assert firm.linux.calls == ["remove"]
@@ -216,8 +308,6 @@ def test_replace_clears_lease_quarantine_only_after_removing_old_guest(firm, mon
 
 
 def test_replace_refuses_active_mac_lease(firm):
-    import os
-
     from firm_sandbox.mac_station import station_lock
 
     descriptor = station_lock(firm.firm_locks, 1)
@@ -229,11 +319,9 @@ def test_replace_refuses_active_mac_lease(firm):
 
 
 def test_mac_replace_refuses_active_mac_lease_and_a_running_firm(firm):
-    import os
-
     from firm_sandbox.mac_station import station_lock
 
-    # FakeLinux reports running from construction, so mac_replace refuses at once.
+    # The Linux VM is running from the start, so mac_replace refuses at once.
     with pytest.raises(RuntimeError, match="Stop the firm"):
         firm.mac_replace()
     # Once the firm is stopped, a held station lock is its own, separate refusal.
@@ -246,73 +334,43 @@ def test_mac_replace_refuses_active_mac_lease_and_a_running_firm(firm):
         os.close(descriptor)
 
 
-def test_replace_uses_configured_image_across_sandbox_reopen(firm, tmp_path, monkeypatch):
+def test_replace_uses_configured_image_across_sandbox_reopen(
+    firm, open_sandbox, lima, tmp_path, monkeypatch
+):
     image = tmp_path / "replacement-image"
-    image.mkdir()
-    metadata = marked_image(enrollment={"stations": 1})
-    guest_control.save(image / "image.json", metadata)
+    metadata = make_image(image)
     config_path = firm.config.root / "sandbox.toml"
     config_path.write_text(f'[mac]\nimage = "{image}"\ncpus = 6\nmemory_gib = 12\n')
     original = firm.mac._state()
-    configured = Sandbox(Config.load(config_path))
+    # The old guest was never booted here; the fresh clone comes up already running.
+    lima.status["mac"] = "Running"
+    configured = open_sandbox(Config.load(config_path))
     configured._file_server = firm._file_server
-    cloned = []
-
-    def ready(box):
-        vm = box.mac
-        monkeypatch.setattr(vm, "_image_base", lambda selected: None)
-        monkeypatch.setattr(vm, "_validate_config", lambda: None)
-        monkeypatch.setattr(vm, "_running", lambda: True)
-        monkeypatch.setattr(vm.network, "ready", lambda: True)
-        monkeypatch.setattr(vm, "_install_controller", lambda: None)
-        monkeypatch.setattr(vm, "_ensure_boot_script", lambda: None)
-        monkeypatch.setattr(vm, "_rpc", MockRPC())
-        monkeypatch.setattr(vm.paths, "prepare", lambda: None)
-        monkeypatch.setattr(vm.paths, "synchronize", lambda: None)
-
-    ready(configured)
     monkeypatch.setattr(configured, "down", lambda: None)
     monkeypatch.setattr(configured.mac, "down", lambda: None)
-    monkeypatch.setattr(configured.mac, "_lima", lambda *args: None)
-    monkeypatch.setattr(configured.mac.paths, "remove_instance", lambda: None)
-    # The old guest is stopped for removal; the fresh clone boots.
-    monkeypatch.setattr(configured.mac, "_running", lambda: bool(cloned))
-
-    def clone(selected):
-        cloned.append(selected)
-        guest_control.save(
-            configured.mac.record,
-            {
-                **original,
-                "image": str(selected),
-                "created_with_release": metadata["created_with_release"],
-                "image_id": metadata["image_id"],
-                "generation": "replacement-generation",
-            },
-        )
-
-    monkeypatch.setattr(configured.mac, "_clone", clone)
+    monkeypatch.setattr(configured.mac.network, "ready", lambda: True)
     configured.replace()
-    assert cloned == [image]
+    state = configured.mac._state()
+    assert (state["image"], state["image_id"]) == (str(image), metadata["image_id"])
     assert configured.mac.image == image
     assert configured.mac_status()["configured"] is True
     assert configured.mac_status()["enrolled"] is True
 
-    reopened = Sandbox(Config.load(config_path))
+    reopened = open_sandbox(Config.load(config_path))
     reopened._file_server = firm._file_server
-    ready(reopened)
+    monkeypatch.setattr(reopened.mac.network, "ready", lambda: True)
     reopened.up()
     assert reopened.mac._state()["image"] == str(image)
     assert reopened.mac._state()["generation"] != original["generation"]
 
 
-def test_up_rejects_record_bound_to_different_firm(firm):
+def test_up_rejects_record_bound_to_different_firm(firm, guest):
     record = firm.mac._state()
     record["firm_id"] = "another-firm"
     guest_control.save(firm.mac.record, record)
     with pytest.raises(ValueError, match="another firm identity"):
         firm.up()
-    assert firm.mac._rpc.calls == []
+    assert guest.calls == []
     assert firm.linux.calls == ["up", "force-down"]
 
 
@@ -343,113 +401,78 @@ def test_lifecycle_allows_exclusive_to_shared_but_rejects_shared_to_exclusive(tm
 
 def test_clone_rejects_running_source_image_before_copy(tmp_path, monkeypatch):
     image = tmp_path / "image"
-    base = image / "lima" / "base"
-    base.mkdir(parents=True)
-    image.chmod(0o700)
-    (image / "lima").chmod(0o700)
-    base.chmod(0o700)
-    save(image / "image.json", marked_image(control_user="firmvm"))
+    make_image(image, stations=0)
+    lima = FakeLima()
+    lima.status["base"] = "Running"
     root = Path("/tmp").resolve() / f"fv-{uuid4().hex[:10]}"
-    monkeypatch.setattr(mac_vm.shutil, "which", lambda _: "/opt/homebrew/bin/limactl")
-    box = mac_vm.MacVM(settings(root, tmp_path), image=image)
-
-    def running_source(_commands, argv, **kwargs):
-        return SimpleNamespace(
-            returncode=0, stdout=b'{"name":"base","status":"Running"}\n', stderr=b""
-        )
-
-    monkeypatch.setattr(mac_vm.Commands, "run", running_source)
+    monkeypatch.setattr(mac_vm.shutil, "which", lambda _: LIMACTL)
+    box = mac_vm.MacVM(settings(root, tmp_path), image=image, commands=lima)
     with pytest.raises(ValueError, match="stopped"):
         box._clone(image)
     assert not box.instance.exists()
+    # The base is listed in the image's own Lima home, through the VM's one runner.
+    assert lima.env_overrides == [(("list", "--json", "base"), {"LIMA_HOME": str(image / "lima")})]
     shutil.rmtree(root, ignore_errors=True)
 
 
-
-
-def test_down_uses_vz_stop_when_filter_is_unavailable(firm, monkeypatch):
-    running = iter([True, False])
-    firm.mac._running = lambda: next(running)
+def test_down_uses_vz_stop_when_filter_is_unavailable(firm, lima):
     firm.mac.instance.mkdir(parents=True)
-    monkeypatch.setattr(firm.mac, "_validate_config", lambda: None)
-    calls = []
-    firm.mac._lima = lambda *args, **kwargs: calls.append(args)
+    lima.status["mac"] = "Running"
     firm.mac.network = SimpleNamespace(
         paths={"pid": firm.mac.root / "filter.pid"},
         ready=lambda: False,
-        stop=lambda: calls.append(("filter-stop",)),
+        stop=lambda: lima.events.append("filter-stop"),
     )
     assert firm.down() == {"running": False}
-    assert calls == [("stop", "--force", "--tty=false", "mac"), ("filter-stop",)]
+    assert lima.issued == [("stop", "--force", "--tty=false", "mac")]
+    assert lima.events == ["stop", "filter-stop"]
     assert firm.linux.calls == [("runs", {}), "down"]
 
 
 @pytest.mark.parametrize("operation", ["down", "force_down"])
-def test_broken_vm_can_be_force_stopped_without_losing_disk(firm, monkeypatch, operation):
-    firm.mac.instance.mkdir(parents=True, exist_ok=True)
+def test_broken_vm_can_be_force_stopped_without_losing_disk(firm, lima, monkeypatch, operation):
+    write_instance(firm.mac)
     disk = firm.mac.instance / "diffdisk"
     disk.write_bytes(b"retained guest data")
-    state = "Broken"
-    calls = []
-
-    def lima(*args, **kwargs):
-        nonlocal state
-        calls.append(args)
-        if args[0] == "stop":
-            state = "Stopped"
-        return SimpleNamespace(stdout=json.dumps({"name": "mac", "status": state}).encode())
-
-    monkeypatch.setattr(firm.mac, "_validate_config", lambda: None)
-    monkeypatch.setattr(firm.mac, "_lima", lima)
+    lima.status["mac"] = "Broken"
     monkeypatch.setattr(firm.mac.network, "stop", lambda: None)
     assert getattr(firm, operation)() == {"running": False}
-    assert ("stop", "--force", "--tty=false", "mac") in calls
+    assert ("stop", "--force", "--tty=false", "mac") in lima.calls
     assert disk.read_bytes() == b"retained guest data"
 
 
 @pytest.mark.parametrize(
     ("status", "expected"), [("running", True), ("Running", True), ("STOPPED", False)]
 )
-def test_running_check_normalizes_lima_status_case(firm, monkeypatch, status, expected):
+def test_running_check_normalizes_lima_status_case(firm, lima, status, expected):
     firm.mac.instance.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(
-        firm.mac,
-        "_lima",
-        lambda *a, **k: SimpleNamespace(
-            stdout=json.dumps({"name": "mac", "status": status}).encode()
-        ),
-    )
+    lima.status["mac"] = status
     assert firm.mac._running() is expected
 
 
-def test_status_reports_broken_instance_without_guest_rpc(firm, monkeypatch):
-    def broken():
-        raise mac_vm.VMStateError("Broken")
-
-    monkeypatch.setattr(firm.mac, "_running", broken)
+def test_status_reports_broken_instance_without_guest_rpc(firm, lima, guest):
+    firm.mac.instance.mkdir(parents=True, exist_ok=True)
+    lima.status["mac"] = "Broken"
     result = firm.infrastructure_status()
     assert result["state"] == "recovery_required" and result["running"] is None
-    assert "Broken" in result["errors"]["mac"] and firm.mac._rpc.calls == []
+    assert "Broken" in result["errors"]["mac"] and guest.calls == []
 
 
 @pytest.mark.parametrize("live", [False, True])
-def test_replace_persistent_broken_vm_only_after_host_shutdown(firm, monkeypatch, live):
+def test_replace_persistent_broken_vm_only_after_host_shutdown(firm, lima, monkeypatch, live):
     from firm_sandbox import lima_paths as paths_module
 
-    firm.mac.instance.mkdir(parents=True, exist_ok=True)
+    write_instance(firm.mac)
     disk = firm.mac.instance / "diffdisk"
     disk.write_bytes(b"retained guest data")
-    calls = []
 
-    def lima(*args, **kwargs):
-        calls.append(args)
-        if args[0] == "delete":
-            shutil.rmtree(firm.mac.paths.instance)
-        return SimpleNamespace(stdout=b'{"name":"mac","status":"Broken"}')
+    def broken(*args, **kwargs):
+        # Lima reports the instance Broken however often it is stopped.
+        if args[0] == "list" and args[-1] == "mac":
+            return SimpleNamespace(stdout=b'{"name":"mac","status":"Broken"}')
+        return None
 
-    for name in ("_validate_config", "_image_base"):
-        monkeypatch.setattr(firm.mac, name, lambda *args: None)
-    monkeypatch.setattr(firm.mac, "_lima", lima)
+    lima.handler = broken
     monkeypatch.setattr(firm, "up", lambda: {"replaced": True})
     monkeypatch.setattr(firm.mac.network, "stop", lambda: None)
     processes = f"12345 limactl hostagent {firm.mac.paths.instance}" if live else "12345 /bin/other"
@@ -462,33 +485,28 @@ def test_replace_persistent_broken_vm_only_after_host_shutdown(firm, monkeypatch
         with pytest.raises(RuntimeError, match="host process is still running"):
             firm.replace()
         assert disk.read_bytes() == b"retained guest data"
-        assert not any(call[0] == "delete" for call in calls)
+        assert not any(call[0] == "delete" for call in lima.calls)
     else:
         assert firm.replace() == {"replaced": True}
         assert not disk.exists()
         # The firm's shutdown stops the VM, and removal confirms it stopped again.
-        assert [call[0] for call in calls if call[0] != "list"] == ["stop", "stop", "delete"]
+        assert [call[0] for call in lima.issued] == ["stop", "stop", "delete"]
 
 
-def test_installed_sudoers_matches_actual_rpc_command(firm, monkeypatch):
-    scripts, commands = [], []
-
-    def lima(*args, **kwargs):
-        if args[0] == "copy" and args[-1].endswith("/install-controller.sh"):
-            scripts.append(Path(args[1]).read_text())
-
-    monkeypatch.setattr(firm.mac, "_lima", lima)
-    monkeypatch.setattr(firm.mac, "_shell", lambda *args, **kwargs: None)
+def test_installed_sudoers_matches_actual_rpc_command(firm, lima, monkeypatch):
+    commands = []
     firm.mac._install_controller()
+    scripts = [text for target, text in lima.copies if target.endswith("/install-controller.sh")]
     popen = guest_control.subprocess.Popen
 
     def request(argv, **kwargs):
         commands.append(argv)
         return popen([sys.executable, "-c", 'print(\'{"ok":true,"result":{}}\')'], **kwargs)
 
-    monkeypatch.setattr(guest_control.subprocess, "Popen", request)
-    monkeypatch.setattr(firm.mac.network, "boundary", lambda **_: guest_control.Boundary.ENFORCED)
-    mac_vm.MacVM._rpc(firm.mac, "status")
+    # The firm's own Mac, reached over the real guest controller channel.
+    vm = mac_vm.MacVM(firm.mac.settings, popen_factory=request)
+    monkeypatch.setattr(vm.network, "boundary", lambda **_: guest_control.Boundary.ENFORCED)
+    vm._rpc("status")
     argv = commands[0]
     sudo = argv.index("/usr/bin/sudo")
     assert argv[sudo + 1] == "-n" and "mac" in argv[:sudo] and "sudo" not in argv
@@ -512,9 +530,9 @@ def test_installed_sudoers_matches_actual_rpc_command(firm, monkeypatch):
 
 
 @pytest.mark.parametrize("fails", [False, True])
-def test_vm_start_marker_identifies_filter_process_and_clears_after_start(firm, monkeypatch, fails):
-    import os
-
+def test_vm_start_marker_identifies_filter_process_and_clears_after_start(
+    firm, lima, monkeypatch, fails
+):
     from firm_sandbox import host_network
 
     network_pid = os.getpid() + 10000
@@ -528,33 +546,31 @@ def test_vm_start_marker_identifies_filter_process_and_clears_after_start(firm, 
             "failed": False,
         },
     )
-    for name in ("prepare", "synchronize", "mark_running"):
-        monkeypatch.setattr(firm.mac.paths, name, lambda: None)
-    monkeypatch.setattr(firm.mac, "_running", lambda: False)
-    monkeypatch.setattr(firm.mac, "_validate_config", lambda: None)
-    monkeypatch.setattr(firm.mac, "_install_controller", lambda: None)
-    monkeypatch.setattr(firm.mac, "_ensure_boot_script", lambda: None)
+    write_instance(firm.mac)
     monkeypatch.setattr(firm.mac, "info", lambda: {"ready": True})
     firm.mac.network.paths["config"].parent.mkdir(parents=True, mode=0o700)
-    started = []
+    marker = firm.mac.network.paths["pid"]
+    seen = []
 
-    def lima(*args, **_kwargs):
-        assert int(firm.mac.network.paths["pid"].read_text()) == network_pid
-        started.append(args[0])
-        if args[0] == "start" and fails:
-            raise RuntimeError("startup failed")
-        return SimpleNamespace(stdout=b"")
+    def lima_call(*args, **_kwargs):
+        if args[0] in ("start", "stop"):
+            seen.append((args[0], marker.exists() and int(marker.read_text())))
+            if args[0] == "start" and fails:
+                raise RuntimeError("startup failed")
+        return None
 
-    monkeypatch.setattr(firm.mac, "_lima", lima)
+    lima.handler = lima_call
     if fails:
         with pytest.raises(RuntimeError, match="startup failed"):
             firm.up()
-        assert started == ["start", "stop"]
+        # The boot's own power-off still sees the marker; the firm's later shutdown does not.
+        assert seen[:2] == [("start", network_pid), ("stop", network_pid)]
+        assert all(pid is False for _, pid in seen[2:])
     else:
         result = firm.up()
         assert result["mac"]["stations"][0]["ready"] is True
-        assert started == ["start"]
-    assert not firm.mac.network.paths["pid"].exists()
+        assert seen == [("start", network_pid)]
+    assert not marker.exists()
 
 
 def test_mac_vm_owns_the_linux_vm_lifecycle_and_leaves_runs_to_the_sandbox():
@@ -581,26 +597,20 @@ def test_mac_vm_owns_the_linux_vm_lifecycle_and_leaves_runs_to_the_sandbox():
 
 
 @pytest.fixture
-def booting(firm, monkeypatch):
-    """A stopped, recorded Mac VM whose boot steps are recorded instead of run."""
-    vm, calls = firm.mac, []
-    for name in ("prepare", "synchronize", "mark_running"):
-        monkeypatch.setattr(vm.paths, name, lambda: None)
+def booting(firm, lima, monkeypatch):
+    """A stopped, recorded Mac VM whose boot steps are recorded in order."""
+    vm, calls = firm.mac, lima.events
+    write_instance(vm)
     monkeypatch.setattr(vm.paths, "preserve_logs", lambda: calls.append("preserve-logs"))
-    monkeypatch.setattr(vm, "_running", lambda: False)
-    monkeypatch.setattr(vm, "_validate_config", lambda: None)
-    monkeypatch.setattr(vm, "_install_controller", lambda: calls.append("install-controller"))
-    monkeypatch.setattr(vm, "_ensure_boot_script", lambda: calls.append("ensure-boot-script"))
     monkeypatch.setattr(vm, "info", lambda: {"ready": True})
     monkeypatch.setattr(vm.network, "ready", lambda: True)
     monkeypatch.setattr(vm.network, "stop", lambda: calls.append("filter-stop"))
     monkeypatch.setattr(vm.network, "start", lambda: calls.append("filter-start"))
     monkeypatch.setattr(vm.network, "publish_lima_pid", lambda: calls.append("publish"))
-    monkeypatch.setattr(vm, "_lima", lambda *args, **kwargs: calls.append(args[0]))
     return vm, calls
 
 
-def test_up_boots_behind_the_filter_then_initializes_the_guest(booting):
+def test_up_boots_behind_the_filter_then_initializes_the_guest(booting, guest):
     vm, calls = booting
     save(vm.record, {**vm._state(), "ready": False})  # a fresh clone
     checks = []
@@ -621,16 +631,17 @@ def test_up_boots_behind_the_filter_then_initializes_the_guest(booting):
     # MacVM owns machine initialization; Sandbox owns the recorded account sessions.
     # Then any password change an earlier call left half done is finished, and a fresh
     # clone is given its own control password, both through the controller's sudo rule.
-    assert vm._rpc.calls == [
+    assert guest.calls == [
         ("initialize", {"firm_id": "firm", "proxy": proxy_setting(vm)}),
-        ("settle-credentials", {"timeout": 400}),
-        ("rotate-control-password", {"timeout": 400}),
+        ("settle-credentials", {}),
+        ("rotate-control-password", {}),
     ]
+    assert guest.timeouts == [120, 400, 400]
     assert vm._state()["ready"] is True
     # A VM that was ready before keeps its password across boots.
-    vm._rpc.calls.clear()
+    guest.calls.clear()
     vm.up()
-    assert [op for op, _ in vm._rpc.calls] == ["initialize", "settle-credentials"]
+    assert [op for op, _ in guest.calls] == ["initialize", "settle-credentials"]
     # The host network's reconstructible files sit in the VM's own directory.
     assert json.loads(vm.network.paths["config"].read_text())["scratch"] == str(
         vm.settings.root / "scratch"
@@ -639,8 +650,7 @@ def test_up_boots_behind_the_filter_then_initializes_the_guest(booting):
 
 def test_a_resized_mac_keeps_its_disk_and_records_the_new_definition(booting):
     vm, _ = booting
-    vm.instance.mkdir(mode=0o700, parents=True)
-    (vm.instance / "lima.yaml").write_text("vmType: vz\ncpus: 2\nmemory: 4GiB\ndisk: 120GiB\n")
+    write_instance(vm, cpus=2, memory="4GiB", disk="120GiB")
     record = json.loads(vm.record.read_text())
     save(vm.record, {**record, "cpus": 2, "memory_gib": 4})
 
@@ -654,15 +664,15 @@ def test_a_resized_mac_keeps_its_disk_and_records_the_new_definition(booting):
     assert (state["cpus"], state["memory_gib"]) == (6, 12)
 
 
-def test_up_ensures_boot_script_even_when_already_running(booting, monkeypatch):
+def test_up_ensures_boot_script_even_when_already_running(booting, lima):
     vm, calls = booting
-    monkeypatch.setattr(vm, "_running", lambda: True)
+    lima.status["mac"] = "Running"
     vm.up()
     assert calls == ["install-controller", "ensure-boot-script"]
 
 
 @pytest.mark.parametrize("installed", ["current", "old", "missing", "owner", "group", "mode"])
-def test_ensure_boot_script_checks_guest_digest_and_metadata(firm, monkeypatch, installed):
+def test_ensure_boot_script_checks_guest_digest_and_metadata(firm, lima, installed):
     vm, calls = firm.mac, []
     content = vm._boot_script_source()
     digest = mac_vm.hashlib.sha256(content).hexdigest()
@@ -679,7 +689,7 @@ def test_ensure_boot_script_checks_guest_digest_and_metadata(firm, monkeypatch, 
             stdout=f"{metadata}\n{'old' if installed == 'old' else digest}  path\n".encode(),
         )
 
-    monkeypatch.setattr(vm, "_shell", shell)
+    lima.handler = guest_shell(shell)
     vm._ensure_boot_script()
     assert "/usr/bin/stat" in calls[0][0][-1] and "/usr/bin/shasum" in calls[0][0][-1]
     assert len(calls) == (1 if installed == "current" else 2)
@@ -727,7 +737,9 @@ sleep() {{
 
 
 @pytest.mark.parametrize("failure", [None, "command", "timeout"])
-def test_boot_watcher_gives_ready_guest_grace_and_attempts_only_once(firm, monkeypatch, failure):
+def test_boot_watcher_gives_ready_guest_grace_and_attempts_only_once(
+    firm, lima, monkeypatch, failure
+):
     vm, clock, calls = firm.mac, [0], []
 
     class Finished:
@@ -749,7 +761,7 @@ def test_boot_watcher_gives_ready_guest_grace_and_attempts_only_once(firm, monke
         return SimpleNamespace(returncode=255 if clock[0] == 2 else int(clock[0] == 4))
 
     monkeypatch.setattr(mac_vm.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(vm, "_shell", shell)
+    lima.handler = guest_shell(shell)
     vm._watch_boot(Finished())
     recoveries = [(at, args, kw) for at, args, kw in calls if "fake-cloud-init" in args[-1]]
     assert len(recoveries) == 1
@@ -765,7 +777,9 @@ def test_boot_watcher_gives_ready_guest_grace_and_attempts_only_once(firm, monke
 
 
 @pytest.mark.parametrize("condition", ["ssh-timeout", "not-ready", "normal-boot", "finished"])
-def test_boot_watcher_does_not_rescue_without_sustained_readiness(firm, monkeypatch, condition):
+def test_boot_watcher_does_not_rescue_without_sustained_readiness(
+    firm, lima, monkeypatch, condition
+):
     clock, calls = [0], []
 
     class Finished:
@@ -785,139 +799,112 @@ def test_boot_watcher_does_not_rescue_without_sustained_readiness(firm, monkeypa
         return SimpleNamespace(returncode=int(condition == "not-ready" or clock[0] >= 10))
 
     monkeypatch.setattr(mac_vm.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(firm.mac, "_shell", shell)
+    lima.handler = guest_shell(shell)
     firm.mac._watch_boot(Finished())
     assert calls
 
 
-def test_lost_race_is_recovered_while_lima_start_is_waiting(booting, monkeypatch):
+def test_lost_race_is_recovered_while_lima_start_is_waiting(booting, lima, monkeypatch):
     vm, calls = booting
     recovered = threading.Event()
     monkeypatch.setattr(mac_vm, "BOOT_POLL", 0.001)
     monkeypatch.setattr(mac_vm, "BOOT_GRACE", 0.002)
     attempts = []
 
-    def shell(*args, **kwargs):
-        if "fake-cloud-init" in args[-1]:
-            attempts.append(args)
-            recovered.set()
-        return SimpleNamespace(returncode=0)
+    def lima_call(*args, **kwargs):
+        if args[0] == "shell":
+            # The rescue, not the boot script install whose body names the same command.
+            if "fake-cloud-init" in args[-1] and "FIRM_BOOT_SCRIPT" not in args[-1]:
+                attempts.append(args)
+                recovered.set()
+            return SimpleNamespace(returncode=0, stdout=b"")
+        if args[0] == "start":
+            assert args == ("start", "--tty=false", "mac") and kwargs == {"timeout": 180}
+            assert recovered.wait(2), "Lima cannot complete until the watcher recovers init"
+        return None
 
-    def lima(*args, **kwargs):
-        assert args == ("start", "--tty=false", "mac") and kwargs == {"timeout": 180}
-        assert recovered.wait(2), "Lima cannot complete until the watcher recovers init"
-        calls.append("start")
-
-    monkeypatch.setattr(vm, "_shell", shell)
-    monkeypatch.setattr(vm, "_lima", lima)
+    lima.handler = lima_call
     vm.up()
     assert len(attempts) == 1 and calls[-1] == "ensure-boot-script"
     assert not any(thread.name == "mac-boot" for thread in threading.enumerate())
 
 
 @pytest.mark.parametrize("fails", [False, True])
-def test_start_always_joins_watcher_before_returning(firm, monkeypatch, fails):
-    watching, joined = threading.Event(), threading.Event()
+def test_start_always_joins_watcher_before_returning(firm, lima, monkeypatch, fails):
+    probed = threading.Event()
+    monkeypatch.setattr(mac_vm, "BOOT_POLL", 0.001)
 
-    def watch(finished):
-        watching.set()
-        assert finished.wait(2)
-        joined.set()
+    def lima_call(*args, **kwargs):
+        if args[0] == "shell":
+            probed.set()
+            return SimpleNamespace(returncode=1, stdout=b"")  # never ready: no rescue
+        if args[0] == "start":
+            assert probed.wait(2), "the watcher runs while Lima starts the VM"
+            if fails:
+                raise subprocess.TimeoutExpired("fake lima", 180)
+        return None
 
-    def lima(*args, **kwargs):
-        assert watching.wait(2)
-        if fails:
-            raise subprocess.TimeoutExpired("fake lima", 180)
-
-    monkeypatch.setattr(firm.mac, "_watch_boot", watch)
-    monkeypatch.setattr(firm.mac, "_lima", lima)
+    lima.handler = lima_call
     if fails:
         with pytest.raises(subprocess.TimeoutExpired):
             firm.mac._start()
     else:
         firm.mac._start()
-    assert joined.is_set()
+    assert not any(thread.name == "mac-boot" for thread in threading.enumerate())
 
 
-def test_a_running_mac_refuses_to_be_resized(booting, monkeypatch):
+def test_a_running_mac_refuses_to_be_resized(booting, lima):
     vm, _ = booting
-    vm.instance.mkdir(mode=0o700, parents=True)
-    (vm.instance / "lima.yaml").write_text("cpus: 2\nmemory: 4GiB\n")
+    write_instance(vm, cpus=2, memory="4GiB")
     save(vm.record, {**json.loads(vm.record.read_text()), "cpus": 2, "memory_gib": 4})
-    monkeypatch.setattr(vm, "_running", lambda: True)
+    lima.status["mac"] = "Running"
     with pytest.raises(mac_vm.VMStateError):
         vm.up()
     assert yaml.safe_load((vm.instance / "lima.yaml").read_text())["cpus"] == 2
-
-
-def _compliant_lima_config(**overrides):
-    cfg = {
-        "os": "Darwin",
-        "vmType": "vz",
-        "networks": [{"lima": "user-v2"}],
-        "mounts": [],
-        "additionalDisks": [],
-        "plain": True,
-        "propagateProxyEnv": False,
-        "ssh": {
-            "loadDotSSHPubKeys": False,
-            "forwardAgent": False,
-            "forwardX11": False,
-            "forwardX11Trusted": False,
-        },
-        "cpus": 6,
-        "memory": "12GiB",
-    }
-    cfg.update(overrides)
-    return cfg
 
 
 def test_validate_config_accepts_an_edited_but_still_compliant_lima_yaml(firm):
     # Unlike the retired digest check, an edit that keeps the isolation contract
     # (here, a resize) is not a reason to refuse the VM.
     vm = firm.mac
-    vm.instance.mkdir(mode=0o700, parents=True)
-    cfg = _compliant_lima_config(cpus=8, memory="16GiB")
-    (vm.instance / "lima.yaml").write_text(yaml.safe_dump(cfg))
+    write_instance(vm, cpus=8, memory="16GiB")
     vm._validate_config()
 
 
 def test_validate_config_refuses_a_noncompliant_lima_yaml(firm):
     vm = firm.mac
-    vm.instance.mkdir(mode=0o700, parents=True)
-    cfg = _compliant_lima_config(mounts=[{"location": "/tmp"}])
-    (vm.instance / "lima.yaml").write_text(yaml.safe_dump(cfg))
+    write_instance(vm, mounts=[{"location": "/tmp"}])
     with pytest.raises(ValueError, match="isolated network/storage contract"):
         vm._validate_config()
 
 
 def test_validate_config_refuses_ssh_forwarding_or_owner_key_loading(firm):
     vm = firm.mac
-    vm.instance.mkdir(mode=0o700, parents=True)
-    cfg = _compliant_lima_config(
+    write_instance(
+        vm,
         ssh={
             "loadDotSSHPubKeys": False,
             "forwardAgent": True,
             "forwardX11": False,
             "forwardX11Trusted": False,
-        }
+        },
     )
-    (vm.instance / "lima.yaml").write_text(yaml.safe_dump(cfg))
     with pytest.raises(ValueError, match="SSH forwarding or owner-key loading"):
         vm._validate_config()
 
 
-def test_vm_boot_initializes_the_machine_without_managing_station_sessions(booting):
+def test_vm_boot_initializes_the_machine_without_managing_station_sessions(booting, guest):
     vm, _ = booting
     # Sandbox owns station session and awake coordination under the account locks.
     assert vm.stations == (1,) and vm.enrolled()
     assert vm.up() == {"ready": True}
     # Then any password change an earlier call left half done is finished, before
     # anything asks for a recorded password.
-    assert vm._rpc.calls == [
+    assert guest.calls == [
         ("initialize", {"firm_id": "firm", "proxy": proxy_setting(vm)}),
-        ("settle-credentials", {"timeout": 400}),
+        ("settle-credentials", {}),
     ]
+    assert guest.timeouts == [120, 400]
 
 
 def test_the_mac_proxy_needs_no_credentials_and_its_settings_are_not_recorded(booting):
@@ -958,7 +945,7 @@ def proxy_setting(vm):
     ],
 )
 def test_a_failed_checkpoint_abandons_the_boot_and_powers_off_what_started(
-    booting, phase, expected
+    booting, guest, phase, expected
 ):
     # Logs are archived on the way down whenever the boot is abandoned.
     vm, calls = booting
@@ -972,52 +959,47 @@ def test_a_failed_checkpoint_abandons_the_boot_and_powers_off_what_started(
     with pytest.raises(RuntimeError, match="force-stopped"):
         vm.up(checkpoint=checkpoint)
     assert calls == expected
-    assert vm._rpc.calls == [] and not vm.network.paths["pid"].exists()
+    assert guest.calls == [] and not vm.network.paths["pid"].exists()
 
 
-def test_force_down_powers_off_before_cleanup_without_lifecycle_lock(firm, monkeypatch):
+def test_force_down_powers_off_before_cleanup_without_lifecycle_lock(firm, lima, monkeypatch):
     def forbidden_lock(*args, **kwargs):
         raise AssertionError("emergency shutdown must not take the ordinary lifecycle lock")
 
-    vm, calls = firm.mac, []
-    vm.instance.mkdir(parents=True)
+    vm = firm.mac
+    write_instance(vm)
     monkeypatch.setattr(guest_control, "lifecycle_locked", forbidden_lock)
-    monkeypatch.setattr(vm, "_validate_config", lambda: None)
-    monkeypatch.setattr(vm, "_running", lambda: False)
-    monkeypatch.setattr(vm, "_lima", lambda *args, **kwargs: calls.append(args))
-    monkeypatch.setattr(vm.network, "stop", lambda: calls.append("filter-stop"))
+    monkeypatch.setattr(vm.network, "stop", lambda: lima.events.append("filter-stop"))
     assert vm.force_down() == {"running": False}
-    assert calls == [("stop", "--force", "--tty=false", "mac"), "filter-stop"]
+    assert lima.issued == [("stop", "--force", "--tty=false", "mac")]
+    assert lima.events == ["stop", "filter-stop"]
 
 
 @pytest.mark.parametrize("operation", ["force_down", "down"])
-def test_no_stop_is_sent_into_a_runtime_the_paths_refuse(firm, monkeypatch, operation):
+def test_no_stop_is_sent_into_a_runtime_the_paths_refuse(firm, lima, monkeypatch, operation):
     """test_lima_paths covers what is refused; a refusal must reach Lima as nothing at all."""
-    vm, calls = firm.mac, []
+    vm = firm.mac
     vm.instance.mkdir(parents=True)
 
     def refuse():
         raise RuntimeError("Short VM runtime is owned by another firm")
 
     monkeypatch.setattr(vm.paths, "verify_runtime", refuse)
-    monkeypatch.setattr(vm, "_lima", lambda *args, **kwargs: calls.append(args))
-    monkeypatch.setattr(vm.network, "stop", lambda: calls.append("filter-stop"))
+    monkeypatch.setattr(vm.network, "stop", lambda: lima.events.append("filter-stop"))
     with pytest.raises(RuntimeError, match="owned by another firm"):
         getattr(vm, operation)()
-    assert calls == []
+    assert lima.calls == [] and lima.events == []
 
 
 @pytest.mark.parametrize("operation", ["force_down", "down"])
 def test_a_filter_that_will_not_stop_does_not_cost_the_stopped_vms_logs(
-    firm, monkeypatch, operation
+    firm, lima, monkeypatch, operation
 ):
-    vm, calls = firm.mac, []
-    vm.instance.mkdir(parents=True)
-    running = iter([True, False]) if operation == "down" else iter([False])
-    monkeypatch.setattr(vm, "_validate_config", lambda: None)
-    monkeypatch.setattr(vm, "_running", lambda: next(running))
+    vm, calls = firm.mac, lima.events
+    write_instance(vm)
+    if operation == "down":
+        lima.status["mac"] = "Running"
     monkeypatch.setattr(vm.network, "ready", lambda: True)
-    monkeypatch.setattr(vm, "_lima", lambda *args, **kwargs: calls.append("lima-stop"))
     monkeypatch.setattr(vm.paths, "preserve_logs", lambda: calls.append("logs"))
     monkeypatch.setattr(vm.paths, "mark_stopped", lambda: calls.append("mark-stopped"))
 
@@ -1029,24 +1011,22 @@ def test_a_filter_that_will_not_stop_does_not_cost_the_stopped_vms_logs(
     with pytest.raises(RuntimeError, match="did not exit"):
         getattr(vm, operation)()
     # The running record stays, because the filter did; the logs were kept before that.
-    assert calls == ["lima-stop", "logs", "filter-stop"]
+    assert calls == ["stop", "logs", "filter-stop"]
 
 
 @pytest.mark.parametrize("operation", ["force_down", "down"])
 @pytest.mark.parametrize("answers", [True, False])
 def test_stopping_the_mac_closes_the_relay_master_every_station_shares(
-    firm, monkeypatch, operation, answers
+    firm, lima, monkeypatch, operation, answers
 ):
-    vm, calls = firm.mac, []
-    vm.instance.mkdir(parents=True)
+    vm, calls = firm.mac, lima.events
+    write_instance(vm)
     master = vm.socket_root / "relay.sock"
     master.touch()
-    running = iter([True, False]) if operation == "down" else iter([False])
-    monkeypatch.setattr(vm, "_validate_config", lambda: None)
-    monkeypatch.setattr(vm, "_running", lambda: next(running))
+    if operation == "down":
+        lima.status["mac"] = "Running"
     monkeypatch.setattr(vm.network, "ready", lambda: True)
     monkeypatch.setattr(vm.network, "stop", lambda: calls.append("filter-stop"))
-    monkeypatch.setattr(vm, "_lima", lambda *args, **kwargs: calls.append("lima-stop"))
     monkeypatch.setattr(
         vm.paths, "verify_stopped",
         lambda running: calls.append(("verify-stopped", os.path.lexists(master))),
@@ -1063,48 +1043,40 @@ def test_stopping_the_mac_closes_the_relay_master_every_station_shares(
     # After the guest stopped and before its host processes are checked; a master that
     # does not answer is still forgotten, and never stops the shutdown.
     assert calls[:3] == [
-        "lima-stop",
+        "stop",
         ["/usr/bin/ssh", "-F", "/dev/null", "-S", str(master), "-O", "exit", "lima-mac"],
         ("verify-stopped", False),
     ]
     assert not master.exists()
 
 
-def test_down_falls_back_to_force_stop_when_the_graceful_stop_fails(firm, monkeypatch):
-    vm, calls = firm.mac, []
-    running = iter([True, False])
-    monkeypatch.setattr(vm, "_running", lambda: next(running))
+def test_down_falls_back_to_force_stop_when_the_graceful_stop_fails(firm, lima, monkeypatch):
+    vm = firm.mac
+    vm.instance.mkdir(parents=True)
+    lima.status["mac"] = "Running"
     monkeypatch.setattr(vm.network, "ready", lambda: True)
-    monkeypatch.setattr(vm.network, "stop", lambda: calls.append("filter-stop"))
+    monkeypatch.setattr(vm.network, "stop", lambda: lima.events.append("filter-stop"))
 
-    def lima(*args, **kwargs):
-        calls.append(args)
-        if "--force" not in args:
+    def lima_call(*args, **kwargs):
+        if args[0] == "stop" and "--force" not in args:
             raise RuntimeError("guest did not answer")
+        return None
 
-    monkeypatch.setattr(vm, "_lima", lima)
+    lima.handler = lima_call
     assert vm.down() == {"running": False}
-    assert calls == [
+    assert lima.issued == [
         ("stop", "--tty=false", "mac"),
         ("stop", "--force", "--tty=false", "mac"),
-        "filter-stop",
     ]
+    assert lima.events == ["stop", "stop", "filter-stop"]
 
 
 @pytest.mark.parametrize("removed", [True, False])
-def test_remove_stops_then_discards_the_disk_and_record(firm, monkeypatch, removed):
-    vm, calls = firm.mac, []
+def test_remove_stops_then_discards_the_disk_and_record(firm, lima, monkeypatch, removed):
+    vm = firm.mac
     vm.paths.instance.mkdir(parents=True)
-    monkeypatch.setattr(vm, "down", lambda: calls.append("down"))
-    monkeypatch.setattr(vm, "_running", lambda: False)
-    monkeypatch.setattr(vm.paths, "prepare", lambda: None)
-
-    def lima(*args, **kwargs):
-        calls.append(args)
-        if removed:
-            vm.paths.instance.rmdir()
-
-    monkeypatch.setattr(vm, "_lima", lima)
+    monkeypatch.setattr(vm, "down", lambda: lima.events.append("down"))
+    lima.deletes = removed
     if removed:
         assert vm.remove() == {"removed": True}
         assert not vm.record.exists()
@@ -1112,44 +1084,33 @@ def test_remove_stops_then_discards_the_disk_and_record(firm, monkeypatch, remov
         with pytest.raises(RuntimeError, match="not removed"):
             vm.remove()
         assert vm.record.exists()
-    assert calls == ["down", ("delete", "--force", "--tty=false", "mac")]
+    assert lima.events == ["down", "delete"]
+    assert lima.issued == [("delete", "--force", "--tty=false", "mac")]
 
 
-def test_remove_of_a_never_cloned_mac_vm_succeeds_without_lima(firm, monkeypatch):
+def test_remove_of_a_never_cloned_mac_vm_succeeds_without_lima(firm, lima):
     vm = firm.mac
     vm.record.unlink()
-
-    def lima(*args, **kwargs):
-        raise AssertionError(f"no Lima instance to act on: {args}")
-
-    monkeypatch.setattr(vm, "_lima", lima)
     assert vm.remove() == {"removed": True}
     assert not vm.instance.exists() and not vm.record.exists()
+    assert lima.calls == []  # no Lima instance to act on
 
 
-def test_a_removal_interrupted_after_the_instance_went_is_finished_by_repeating_it(
-    firm, monkeypatch
-):
+def test_a_removal_interrupted_after_the_instance_went_is_finished_by_repeating_it(firm, lima):
     """The record is unlinked last, so it can outlive the lima.yaml its check would read."""
     vm = firm.mac
     assert vm.record.exists() and not vm.instance.exists()
-
-    def lima(*args, **kwargs):
-        raise AssertionError(f"no Lima instance to act on: {args}")
-
-    monkeypatch.setattr(vm, "_lima", lima)
     assert vm.remove() == {"removed": True}
     assert not vm.record.exists()
+    assert lima.calls == []  # no Lima instance to act on
 
 
-def test_replace_of_a_firm_whose_mac_was_never_cloned_starts_it_fresh(firm, monkeypatch):
-    firm.mac.image.mkdir(exist_ok=True)
-    save(firm.mac.image / "image.json", marked_image(enrollment={"stations": 1}))
+def test_replace_of_a_firm_whose_mac_was_never_cloned_starts_it_fresh(firm, lima, monkeypatch):
     firm.mac.record.unlink()
-    monkeypatch.setattr(firm.mac, "_image_base", lambda image: None)
-    monkeypatch.setattr(firm.mac, "_lima", lambda *args, **kwargs: pytest.fail(str(args)))
     monkeypatch.setattr(firm, "up", lambda: {"replaced": True})
     assert firm.replace() == {"replaced": True}
+    # Only the image's base was listed; nothing acted on a Mac instance.
+    assert lima.issued == []
     assert "remove" in firm.linux.calls and not firm.mac.record.exists()
 
 
@@ -1160,24 +1121,18 @@ def test_default_stop_timeout_exceeds_the_guest_settlement():
 
 
 def test_first_controller_install_changes_the_control_password_through_the_controller(
-    firm, monkeypatch
+    firm, lima
 ):
-    scripts = []
-
-    def lima(*args, **kwargs):
-        if args[0] == "copy" and args[-1].endswith("/install-controller.sh"):
-            scripts.append(Path(args[1]).read_text())
-
-    monkeypatch.setattr(firm.mac, "_lima", lima)
-    monkeypatch.setattr(firm.mac, "_shell", lambda *args, **kwargs: None)
     firm.mac._install_controller()
     state = firm.mac._state()
     state.update(ready=False, controller_digest=None)
     save(firm.mac.record, state)
     firm.mac._install_controller()
+    scripts = [text for target, text in lima.copies if target.endswith("/install-controller.sh")]
     # The install script is the last thing that needs the password file as it is; it
     # never changes the password itself, so an interrupted rotation cannot lock the
     # reinstall out. The rotation is up's, through the controller's passwordless sudo.
+    assert len(scripts) == 2
     for script in scripts:
         assert "rotate_control_password" not in script and "-passwd" not in script
     assert callable(runpy.run_path(mac_vm_guest.__file__)["rotate_control_password"])
@@ -1205,9 +1160,8 @@ def test_image_station_inventory_rejects_invalid_counts(firm, count):
         _ = vm.stations
 
 
-def test_mac_guest_busy_retry_keeps_the_original_deadline(firm, monkeypatch):
+def test_mac_guest_busy_retry_keeps_the_original_deadline(firm, guest, monkeypatch):
     vm = firm.mac
-    del vm._rpc  # exercise MacVM's transport instead of the fixture's reply stub
     clock = [0.0]
     calls = []
     monkeypatch.setattr(mac_vm.time, "monotonic", lambda: clock[0])
@@ -1215,22 +1169,21 @@ def test_mac_guest_busy_retry_keeps_the_original_deadline(firm, monkeypatch):
         mac_vm.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)
     )
 
-    def call(self, operation, *, timeout, **payload):
+    def call(operation, *, timeout, **payload):
         calls.append((operation, timeout, payload))
         clock[0] += 10
         if len(calls) < 3:
             raise RuntimeError("The Mac is busy with another operation; try again")
         return {"ready": True}
 
-    monkeypatch.setattr(guest_control.GuestControl, "_rpc", call)
+    guest.handler = call
     assert vm._rpc("station-session-ensure", station=2, timeout=75) == {"ready": True}
     assert [timeout for _, timeout, _ in calls] == [75, 64.75, 54.5]
     assert all(payload == {"station": 2} for _, _, payload in calls)
 
 
-def test_busy_retry_stops_at_the_call_deadline(firm, monkeypatch):
+def test_busy_retry_stops_at_the_call_deadline(firm, guest, monkeypatch):
     vm = firm.mac
-    del vm._rpc
     clock = [0.0]
     calls = []
     monkeypatch.setattr(mac_vm.time, "monotonic", lambda: clock[0])
@@ -1238,82 +1191,52 @@ def test_busy_retry_stops_at_the_call_deadline(firm, monkeypatch):
         mac_vm.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)
     )
 
-    def busy(self, operation, *, timeout, **payload):
+    def busy(operation, *, timeout, **payload):
         calls.append(timeout)
         clock[0] += timeout
         raise RuntimeError("The Mac is busy with another operation; try again")
 
-    monkeypatch.setattr(guest_control.GuestControl, "_rpc", busy)
+    guest.handler = busy
     with pytest.raises(TimeoutError, match="deadline"):
         vm._rpc("station-status", station=1, timeout=12)
     assert calls == [12]
 
 
-def test_non_busy_guest_error_is_not_retried(firm, monkeypatch):
+def test_non_busy_guest_error_is_not_retried(firm, guest):
     vm = firm.mac
-    del vm._rpc
     calls = []
 
-    def failure(self, operation, **payload):
+    def failure(operation, **payload):
         calls.append(operation)
         raise RuntimeError("wrong account")
 
-    monkeypatch.setattr(guest_control.GuestControl, "_rpc", failure)
+    guest.handler = failure
     with pytest.raises(RuntimeError, match="wrong account"):
         vm._rpc("station-status", station=1)
     assert calls == ["station-status"]
 
 
 @pytest.mark.parametrize("count", [0, 3, 8])
-def test_clone_records_the_image_account_inventory_once(firm, monkeypatch, count):
+def test_clone_records_the_image_account_inventory_once(firm, count):
     vm = firm.mac
     vm.record.unlink()
-    image = vm.image
-    base = image / "lima" / "base"
-    base.mkdir(parents=True, mode=0o700)
-    metadata = marked_image(control_user="firmvm")
-    if count:
-        metadata["enrollment"] = {"stations": count}
-    save(image / "image.json", metadata)
-    for name in ("disk", "disk.patched", "vz-aux", "vz-hwmodel", "lima-version"):
-        (base / name).write_bytes(b"image asset")
-        (base / name).chmod(0o600)
-    keys = image / "lima" / "_config"
-    keys.mkdir(mode=0o700)
-    for name in ("user", "user.pub"):
-        (keys / name).write_text("image key")
-        (keys / name).chmod(0o600)
-    (base / "lima.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "os": "Darwin",
-                "arch": "aarch64",
-                "vmType": "vz",
-                "images": [],
-                "disk": "64GiB",
-                "user": {"name": "firmvm"},
-            }
-        )
-    )
-    monkeypatch.setattr(vm, "_image_base", lambda selected: base)
-    monkeypatch.setattr(
-        vm.commands, "run", lambda argv, **kwargs: shutil.copyfile(argv[-2], argv[-1])
-    )
-    vm._clone(image)
+    make_image(vm.image, stations=count)
+    vm._clone(vm.image)
     assert vm._state()["stations"] == count
     assert vm._state()["enrolled"] is bool(count)
     assert vm.stations == tuple(range(1, count + 1))
     assert vm.instance == vm.root / "lima/mac"
-    save(image / "image.json", marked_image(enrollment={"stations": 1}))
+    assert (vm.instance / "disk").read_bytes() == b"image asset"
+    save(vm.image / "image.json", marked_image(enrollment={"stations": 1}))
     assert len(vm.stations) == count
 
 
-def test_a_mac_never_cloned_has_a_state_that_is_not_ready(firm, monkeypatch):
+def test_a_mac_never_cloned_has_a_state_that_is_not_ready(firm, lima):
     vm = firm.mac
     vm.record.unlink()
-    monkeypatch.setattr(vm, "_shell", lambda *args, **kwargs: pytest.fail(str(args)))
     assert vm._state() == {"ready": False}
     assert vm.controller_installed() is False
+    assert lima.calls == []  # nothing asked the guest
 
 
 @pytest.mark.parametrize("same_volume", [True, False])
@@ -1370,7 +1293,7 @@ def test_clone_refuses_invalid_image_identity_before_creating_guest(
     image.mkdir(mode=0o700)
     save(image / "image.json", marked_image(control_user="firmvm", image_id=identity))
     root = tmp_path / "firm"
-    monkeypatch.setattr(mac_vm.shutil, "which", lambda _: "/opt/homebrew/bin/limactl")
+    monkeypatch.setattr(mac_vm.shutil, "which", lambda _: LIMACTL)
     box = mac_vm.MacVM(settings(root, tmp_path), image=image)
     with pytest.raises(ValueError, match="image identity"):
         box._clone(image)

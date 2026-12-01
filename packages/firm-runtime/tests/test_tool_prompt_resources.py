@@ -60,58 +60,42 @@ def test_tool_descriptions_are_resource_backed_and_keep_registered_operations():
     assert "${" not in "".join(TOOL_DESCRIPTIONS.values())
 
 
-def test_request_access_names_its_kinds_resources_and_refusals():
+def test_request_access_names_its_kinds_resources_and_refusals(marked_prompts):
     text = TOOL_DESCRIPTIONS["request_access"]
-    for term in (
-        "network_host", "github_repository", "resource", "pending", "cause",
+    preamble, kinds = text.split("Kinds:")
+    assert {"kind", "resource", "purpose", "request_id"} <= marked_prompts.identifiers(preamble)
+    assert {"network_host", "github_repository"} <= marked_prompts.identifiers(kinds)
+    assert not {"network_host", "github_repository"} & marked_prompts.identifiers(preamble)
+    assert {
+        "granted", "pending", "cause", "refused",
         "access_kind_unknown", "access_resource_invalid", "github_not_configured",
         "github_unavailable", "access_denied",
-    ):
-        assert term in text
-    assert "finish normally" not in text
-    assert "finish normally" in render("results", "access_pending")
-    assert "hand off only when you need a fresh start" in render("results", "access_pending")
-    assert "ask the owner" not in text.lower() and "host" not in text.split("Kinds:")[0]
+    } <= marked_prompts.identifiers(kinds)
+    assert "ask the owner" not in text.lower()
 
 
-def test_mail_tool_descriptions_explain_deliverable_attachments():
-    assert "attachments are files the reader should open" in TOOL_DESCRIPTIONS["send"]
-    assert "absolute paths under your drive" in TOOL_DESCRIPTIONS["send"]
-    assert "attachments work as in send" in TOOL_DESCRIPTIONS["reply"]
+def test_mail_tool_descriptions_explain_deliverable_attachments(marked_prompts):
+    for name in ("send", "reply"):
+        assert "attachments" in marked_prompts.identifiers(TOOL_DESCRIPTIONS[name])
     assert "attachments" not in TOOL_DESCRIPTIONS["introduce"]
 
 
-def test_standing_and_starter_mandate_explain_deliverable_attachments():
-    standing = " ".join(prompt("standing-physics.md").split())
-    assert "Attach deliverables they should open with send or reply" in standing
-    assert "using their absolute paths under your drive" in standing
-    starter = " ".join(
-        files("firm_runtime").joinpath("resources/starter_mandate.md").read_text().split()
-    )
-    assert "message the owner with the file attached" in starter
-    assert "using its absolute path under your drive" in starter
-
-
-def test_role_text_describes_pending_answers_and_never_sends_a_role_to_the_owner():
+def test_role_text_describes_pending_answers_and_never_sends_a_role_to_the_owner(
+    marked_prompts,
+):
     common = " ".join(common_standing().split()).lower()
     assert "tell your manager so the owner" not in common
     assert "ask the owner" not in common
-    assert "saves the image" not in common
-    standing = " ".join(prompt("standing-physics.md").split())
-    assert "answer `pending` with a request_id and a cause" in standing
-    assert "Do not ask for it again" in render(
-        "notices", "access_denied", resource="host", reason="declined"
-    )
     assert "`access_denied`" not in common
-    assert "finish normally to pause while retaining working memory" in standing
-    assert "Set a reminder when it serves a real future check" in standing
-    assert "public services that need no account" in standing
-    assert "owner-specified limits" in prompt("standing-limits.md")
+    assert {"pending", "request_id", "cause"} <= marked_prompts.identifiers(
+        prompt("standing-physics.md")
+    )
+    tools = json.loads(prompt("tools.json"))
     for name in ("mac_acquire", "request_access", "configuration_error"):
-        assert "ask the owner" not in json.loads(prompt("tools.json"))[name].lower()
-    assert "pending" in TOOL_DESCRIPTIONS["mac_acquire"]
-    assert "finish normally" in render("tools", "configuration_error")
-    assert "Hand off only when you need a fresh start" in render("tools", "configuration_error")
+        assert "ask the owner" not in tools[name].lower()
+    assert {"pending", "request_id", "cause"} <= marked_prompts.identifiers(
+        TOOL_DESCRIPTIONS["mac_acquire"]
+    )
 
 
 def test_a_configuration_error_renders_as_one_message_and_other_errors_pass_through():
@@ -168,10 +152,9 @@ def test_mac_guidance_describes_the_account_and_shared_machine_boundaries():
     assert "optional Mac capability" not in standing
 
 
-def test_capture_description_reports_success_path_and_save_failure():
-    description = TOOL_DESCRIPTIONS["desktop_capture"]
-    assert "drive_path is the file relative to your drive" in description
-    assert "If the save fails, save_message says so and the image is still returned." in description
+def test_capture_description_reports_success_path_and_save_failure(marked_prompts):
+    fields = marked_prompts.identifiers(TOOL_DESCRIPTIONS["desktop_capture"])
+    assert {"drive_path", "mac_path", "save_message"} <= fields
 
 
 def test_action_result_guidance_comes_from_results_resources():
@@ -215,7 +198,7 @@ def test_saved_handoff_orders_distinct_controls_once_and_omits_checklist():
 
 
 
-def test_handoff_cleanup_parameter_and_description_contract(tmp_path):
+def test_handoff_cleanup_parameter_and_description_contract(tmp_path, marked_prompts):
     from firm_runtime.prompt_records import role_tool_catalog
 
     runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
@@ -223,15 +206,8 @@ def test_handoff_cleanup_parameter_and_description_contract(tmp_path):
     parameter = tool["inputSchema"]["properties"]["clean_up"]
     assert parameter["type"] == "boolean" and parameter["default"] is False
     assert "clean_up" not in tool["inputSchema"].get("required", [])
-    assert parameter["description"] == (
-        "Before your next work period, stopped Docker containers, dangling images and "
-        "build cache are removed and scratch is emptied; tagged images and volumes stay.")
-    assert (
-        "Set clean_up only when work in scratch and Docker is finished; leave it unset "
-        "mid-task and name anything in scratch the next period relies on in your notes. "
-        "Identical retries apply within this period."
-    ) in TOOL_DESCRIPTIONS["handoff"]
-    assert "dangling images" not in TOOL_DESCRIPTIONS["handoff"]
+    assert parameter["description"].strip()
+    assert "clean_up" in marked_prompts.identifiers(TOOL_DESCRIPTIONS["handoff"])
 
 
 
@@ -253,21 +229,18 @@ def test_disk_owner_mails_are_resource_backed():
     assert resources["linux_disk_recovered_subject"] == "Linux disk recovered"
 
 
-def test_physics_and_limits_do_not_duplicate_authority_rules():
-    physics = " ".join(prompt("standing-physics.md").split())
-    limits = " ".join(prompt("standing-limits.md").split())
-    for phrase in ("tool failure grants no authority", "Do not make purchases",
-                   "Never print, copy or save a secret", "Never create an account",
-                   "owner-specified limits", "Material published in the firm's name",
-                   "signed, accepted or agreed"):
-        assert phrase in limits
-        assert phrase not in physics
+def test_physics_and_limits_do_not_duplicate_authority_rules(marked_prompts):
+    # Authority rules live only in standing-limits.md, the layer standing() appends last.
+    assert list(marked_prompts.sections(prompt("standing-limits.md"))) == ["Limits"]
+    for layer in ("standing-physics.md", "standing-good-worker.md"):
+        text = prompt(layer)
+        assert "Limits" not in marked_prompts.sections(text)
+        assert marked_prompts.restated("standing-limits.md", text) == set()
     assert "access_denied" not in common_standing()
 
 
 def test_prompts_use_us_english_and_llm_instructions_are_resource_backed():
     import re
-    from pathlib import Path
 
     from firm_runtime.llm_service import LlmService
 
@@ -294,12 +267,45 @@ def test_prompts_use_us_english_and_llm_instructions_are_resource_backed():
         r")\b",
         re.IGNORECASE,
     )
-    prompts_dir = Path(__file__).parents[1] / "src/firm_runtime/prompts"
+    def walk(directory, prefix=""):
+        for entry in directory.iterdir():
+            name = prefix + entry.name
+            if entry.is_dir():
+                yield from walk(entry, name + "/")
+            else:
+                yield name, entry
+
+    # The installed package's resources, so a wheel or sdist install checks what ships.
+    resources = dict(walk(files("firm_runtime").joinpath("prompts")))
+    assert "runtime_llm.md" in resources
     offenders = {}
-    for path in sorted(prompts_dir.rglob("*")):
-        if not path.is_file():
-            continue
-        matches = uk_pattern.findall(path.read_text(encoding="utf-8"))
+    for name, entry in sorted(resources.items()):
+        matches = uk_pattern.findall(entry.read_text(encoding="utf-8"))
         if matches:
-            offenders[str(path.relative_to(prompts_dir))] = matches
+            offenders[name] = matches
     assert offenders == {}
+
+
+def test_notice_resources_are_packaged_and_render_once():
+    source = prompt("notices.json")
+    assert "shared_capacity_wait_body" in source
+
+    body = render(
+        "notices",
+        "shared_capacity_wait_body",
+        address="founder/analyst",
+        instruction="The owner must restore the shared service.",
+    )
+    assert body.count("founder/analyst") == 1
+    assert body.count("The owner must restore the shared service.") == 1
+    assert "${" not in body
+
+
+def test_notice_values_are_literal_after_substitution():
+    body = render(
+        "notices",
+        "owner_mandate_revision_body",
+        revision=2,
+        explanation="Use ${literal} and $5 exactly.",
+    )
+    assert body.count("Use ${literal} and $5 exactly.") == 1

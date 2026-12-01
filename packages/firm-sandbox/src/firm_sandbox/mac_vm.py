@@ -81,7 +81,12 @@ def copy_private_file(source: Path, destination: Path):
 
 
 class MacVM(GuestControl):
-    """One retained macOS VM holding the firm's station accounts."""
+    """One retained macOS VM holding the firm's station accounts.
+
+    ``commands`` runs Lima, ``network`` is the VM's host filter and proxy, and
+    ``rpc_factory(vm)`` returns the guest controller call (see ``GuestControl``); each
+    defaults to the real one. ``popen_factory`` starts the real call's process.
+    """
 
     guest_instance = INSTANCE
     guest_controller_command = CONTROLLER_COMMAND
@@ -92,6 +97,10 @@ class MacVM(GuestControl):
         image: Path | None = None,
         *,
         subnet="192.168.5.0/24",
+        commands=None,
+        network=None,
+        rpc_factory=None,
+        popen_factory=None,
     ):
         if settings.root.is_symlink():
             raise ValueError("VM root must not be a symlink")
@@ -110,14 +119,16 @@ class MacVM(GuestControl):
         self.lima = shutil.which("limactl")
         if not self.lima:
             raise RuntimeError("Lima is not installed")
-        env = {**os.environ, "LIMA_HOME": str(self.paths.home), "FIRM_REAL_LIMACTL": self.lima}
-        for key in tuple(env):
-            if "proxy" in key.lower():
-                env.pop(key)
-        self.commands = Commands(env)
+        if commands is None:
+            env = {**os.environ, "LIMA_HOME": str(self.paths.home), "FIRM_REAL_LIMACTL": self.lima}
+            for key in tuple(env):
+                if "proxy" in key.lower():
+                    env.pop(key)
+            commands = Commands(env)
+        self.commands = commands
         # Station sessions share one machine and one system proxy setting, so the proxy
         # attributes every Mac request to the Mac rather than asking for credentials.
-        self.network = HostNetwork(
+        self.network = network if network is not None else HostNetwork(
             settings,
             self.commands,
             socket_root=self.socket_root,
@@ -125,6 +136,10 @@ class MacVM(GuestControl):
             verify=self.paths.verify_runtime,
             proxy_role="mac",
             tooling_hosts=settings.tooling_hosts,
+        )
+        super().__init__(
+            rpc_client=rpc_factory(self) if rpc_factory is not None else None,
+            popen_factory=popen_factory,
         )
 
     def _lima(self, *args, **kwargs):
@@ -254,8 +269,9 @@ class MacVM(GuestControl):
         base = image / "lima" / "base"
         private_directory(image / "lima")
         private_directory(base)
-        source_commands = Commands({**self.commands.env, "LIMA_HOME": str(image / "lima")})
-        listing = source_commands.run([self.lima, "list", "--json", "base"])
+        listing = self.commands.run(
+            [self.lima, "list", "--json", "base"], env={"LIMA_HOME": str(image / "lima")}
+        )
         rows = parse_lima_list(listing.stdout)
         if len(rows) != 1 or rows[0].get("status") != "Stopped":
             raise ValueError("Base image must be stopped before cloning")

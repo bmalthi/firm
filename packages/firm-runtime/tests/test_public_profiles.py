@@ -2,22 +2,17 @@ import hashlib
 from types import SimpleNamespace
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime.errors import FirmError
 from firm_runtime.lifecycle import FOUNDER_ID
 from firm_runtime.public_profiles import ingest_public_profiles
-from firm_runtime.runtime import Runtime
-from firm_runtime.store import Store
 from firm_runtime.workspaces import sandbox_role_id
 
 
 @pytest.fixture
 def system(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
-    runtime.lifecycle.initialize("test", "Build", {
-        "max_active": 2, "staffing": False, "founder_profile": "default",
-        "profiles": {"default": {}},
-    })
+    runtime = make_runtime(tmp_path, mandate="Build")
     records = {}
     files = SimpleNamespace(profiles=lambda: dict(records))
     return runtime, records, files, files, tmp_path / "unmounted-guest"

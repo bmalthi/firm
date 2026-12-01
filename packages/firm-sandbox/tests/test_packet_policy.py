@@ -1,7 +1,6 @@
 import ipaddress
 import socket
 import struct
-import sys
 
 import pytest
 
@@ -219,7 +218,7 @@ def test_inbound_frames_must_target_the_bound_nic(policy):
     )
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="native macOS interface enumeration")
+@pytest.mark.darwin  # native macOS interface enumeration
 def test_native_host_addresses_include_loopback():
     assert socket.inet_aton("127.0.0.1") in host_ipv4()
 

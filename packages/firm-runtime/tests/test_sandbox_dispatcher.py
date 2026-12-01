@@ -7,7 +7,16 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from runtime_test_support import FakeProvider, FakeSandbox
+from runtime_test_support import (
+    AGY_FIXTURES,
+    AGY_QUOTA_SENTENCE,
+    FakeProvider,
+    FakeSandbox,
+    agy_quota_stream,
+    agy_stream,
+    encode,
+    make_runtime,
+)
 
 from firm_runtime.errors import FirmError
 from firm_runtime.provider_contract import (
@@ -28,16 +37,16 @@ from firm_sandbox import Layout, Organization, Run, RunSpec
 
 @pytest.fixture
 def system(tmp_path):
-    runtime = Runtime(Store.scratch(tmp_path / "runtime" / "firm.sqlite3"))
-    runtime.lifecycle.initialize(
-        "test",
-        "Do useful work",
+    runtime = make_runtime(
+        tmp_path,
         {
             "max_active": 2,
             "staffing": False,
             "founder_profile": "codex",
             "profiles": {"codex": {}},
         },
+        mandate="Do useful work",
+        store=Store.scratch(tmp_path / "runtime" / "firm.sqlite3"),
     )
     box = FakeSandbox(tmp_path / "sandbox")
     provider = FakeProvider()
@@ -2179,12 +2188,10 @@ def test_dispatcher_settles_llm_runs_when_vms_stopped(system, monkeypatch):
 
 
 def test_provider_yield_uses_retained_interruption_path(system):
-    from test_agy_provider import encode, stream
-
     from firm_runtime.agy_provider import parse_result
 
     runtime, box, provider = system
-    events = stream()
+    events = agy_stream()
     events[-1]["result"]["finished_reason"] = "print_timeout"
     provider.parse_result = lambda *_: parse_result(encode(events), 0)
     with host(system) as dispatcher:
@@ -2201,15 +2208,13 @@ def test_provider_yield_uses_retained_interruption_path(system):
 
 
 def test_agy_model_quota_refusal_pauses_the_profile_until_the_stated_reset(system, monkeypatch):
-    from test_agy_provider import encode, quota_stream
-
     from firm_runtime.agy_provider import parse_result
 
     runtime, box, provider = system
     with_account(runtime)
     clock = [runtime.store.clock()]
     monkeypatch.setattr(runtime.store, "clock", lambda: clock[0])
-    logs = encode(quota_stream())
+    logs = encode(agy_quota_stream())
     provider.parse_result = lambda *_: parse_result(logs, 0)
     started = clock[0]
     with host(system) as dispatcher:
@@ -2245,15 +2250,13 @@ def test_agy_model_quota_refusal_pauses_the_profile_until_the_stated_reset(syste
 def test_agy_model_quota_refused_again_after_its_reset_pauses_again_at_no_cost(
     system, monkeypatch
 ):
-    from test_agy_provider import QUOTA_SENTENCE, encode, quota_stream
-
     from firm_runtime.agy_provider import parse_result
 
     runtime, box, provider = system
     with_account(runtime)
     clock = [runtime.store.clock()]
     monkeypatch.setattr(runtime.store, "clock", lambda: clock[0])
-    logs = encode(quota_stream(QUOTA_SENTENCE.format(wait="5m0s")))
+    logs = encode(agy_quota_stream(AGY_QUOTA_SENTENCE.format(wait="5m0s")))
     provider.parse_result = lambda *_: parse_result(logs, 0)
     seen = []
     with host(system) as dispatcher:
@@ -2275,15 +2278,13 @@ def test_agy_model_quota_refused_again_after_its_reset_pauses_again_at_no_cost(
 
 
 def test_poisoned_agy_result_error_discards_session_for_fresh_retry(system, monkeypatch):
-    from test_agy_provider import FIXTURES, encode
-
     from firm_runtime.agy_provider import parse_result
     from firm_runtime.provider_contract import ProviderResult
 
     runtime, box, provider = system
     clock = [runtime.store.clock()]
     monkeypatch.setattr(runtime.store, "clock", lambda: clock[0])
-    fixture = json.loads((FIXTURES / "captured_expiry_resume_stale_error.json").read_text())
+    fixture = json.loads((AGY_FIXTURES / "captured_expiry_resume_stale_error.json").read_text())
     logs = encode(fixture["events"])
     parsed = parse_result(logs, 0)
     assert not parsed.success and not parsed.interrupted

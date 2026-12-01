@@ -1,6 +1,7 @@
 import json
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime.errors import FirmError
 from firm_runtime.reminders import cancel_for_role
@@ -11,14 +12,13 @@ from firm_runtime.store import ORDINARY_PRIORITY, Store
 @pytest.fixture
 def system(tmp_path):
     now = [1000.0]
-    store = Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0])
-    runtime = Runtime(store)
-    runtime.lifecycle.initialize(
-        "test",
-        "Build",
+    runtime = make_runtime(
+        tmp_path,
         {"max_active": 1, "staffing": False, "founder_profile": "d", "profiles": {"d": {}}},
+        mandate="Build",
+        clock=lambda: now[0],
+        start=True,
     )
-    runtime.start()
     first = runtime.admit()
     runtime.mark_started(first.activation_id)
     return runtime, first, now

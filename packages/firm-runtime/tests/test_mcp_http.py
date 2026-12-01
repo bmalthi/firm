@@ -674,6 +674,51 @@ def test_oversized_bearer_tokens_are_refused_without_a_lookup(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize(
+    "path,limit",
+    [("/llm/start", 64 * 1024), ("/llm/heartbeat", 16 * 1024), ("/llm/finish", 1024 * 1024)],
+)
+def test_llm_routes_refuse_malformed_or_oversized_bodies_before_the_service(
+    tmp_path, monkeypatch, path, limit
+):
+    """A guest's authenticated LLM call still cannot hand the service an unbounded or
+    non-object body: each is refused as an invalid request without reaching it."""
+    runtime, _, founder_run, _, _ = _runtime(tmp_path)
+    reached = []
+    for name in ("start", "heartbeat", "finish"):
+        monkeypatch.setattr(runtime.llm_service, name, lambda *a, **kw: reached.append(a))
+    app = build_http_app(runtime, **ALLOWED)
+
+    async def streamed(size):
+        for _ in range(size // 4096 + 1):
+            yield b" " * 4096
+
+    async def check():
+        transport = httpx.ASGITransport(app=app)
+        auth = {"Authorization": f"Bearer {founder_run.token}", "Origin": BASE_URL}
+        async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as client:
+            for label, content, headers in (
+                ("declared-oversize", b"{}", {"Content-Length": str(limit + 1)}),
+                ("unparseable-length", b"{}", {"Content-Length": "two"}),
+                ("streamed-oversize", streamed(limit), {}),
+                ("invalid-utf8", b"\xff", {}),
+                ("invalid-json", b"{", {}),
+                ("not-an-object", b"[]", {}),
+            ):
+                response = await client.post(
+                    path, content=content, headers={**auth, **headers}
+                )
+                assert response.status_code == 400, (path, label)
+                assert response.json() == {"error": "invalid_request"}, (path, label)
+                assert response.headers["cache-control"] == "no-store"
+            if path == "/llm/start":
+                response = await client.post(path, json={"provider": 7}, headers=auth)
+                assert response.status_code == 400
+
+    asyncio.run(asyncio.wait_for(check(), timeout=15))
+    assert reached == []
+
+
+@pytest.mark.parametrize(
     "failure, status",
     [
         ("contract", 400),

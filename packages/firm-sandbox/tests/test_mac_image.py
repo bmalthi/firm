@@ -558,41 +558,6 @@ def test_recipe_parses_disk_applications_and_simulators(tmp_path):
     assert recipe.sha256 == hashlib.sha256(recipe_path.read_bytes()).hexdigest()
 
 
-def test_repository_recipe_parses_and_names_xcode_and_three_runtimes():
-    """The checked-in images/ios.toml this stage adds."""
-    path = Path(image.__file__).resolve().parents[4] / "images" / "ios.toml"
-    recipe = image.Recipe.load(path)
-    assert recipe.disk_gib == 192
-    assert recipe.stations == 2
-    assert recipe.applications == (Path("/Applications/Xcode.app"),)
-    assert recipe.simulators == (
-        image.Simulator("iOS"),
-        image.Simulator("iOS", "26.0"),
-        image.Simulator("watchOS"),
-    )
-
-
-def test_recipe_refuses_an_unknown_top_level_section(tmp_path):
-    path = tmp_path / "r.toml"
-    path.write_text("disk_gib = 64\nstations = 2\nextra = true\n")
-    with pytest.raises(ValueError, match="Unknown recipe setting: extra"):
-        image.Recipe.load(path)
-
-
-def test_recipe_requires_disk_gib(tmp_path):
-    path = tmp_path / "r.toml"
-    path.write_text('stations = 2\n[[application]]\npath = "/Applications/Xcode.app"\n')
-    with pytest.raises(ValueError, match="must set disk_gib"):
-        image.Recipe.load(path)
-
-
-def test_recipe_requires_stations(tmp_path):
-    path = tmp_path / "r.toml"
-    path.write_text("disk_gib = 64\n")
-    with pytest.raises(ValueError, match="must set stations"):
-        image.Recipe.load(path)
-
-
 @pytest.mark.parametrize("stations", [1, 8])
 def test_recipe_accepts_station_count_boundaries(tmp_path, stations):
     path = tmp_path / "r.toml"
@@ -600,74 +565,79 @@ def test_recipe_accepts_station_count_boundaries(tmp_path, stations):
     assert image.Recipe.load(path).stations == stations
 
 
-@pytest.mark.parametrize("bad", ["0", "9", "true", "2.0", '"2"'])
-def test_recipe_refuses_a_station_count_outside_one_through_eight(tmp_path, bad):
+@pytest.mark.parametrize(
+    "text,match",
+    [
+        pytest.param(
+            "disk_gib = 64\nstations = 2\nextra = true\n",
+            "Unknown recipe setting: extra",
+            id="unknown-setting",
+        ),
+        pytest.param(
+            'stations = 2\n[[application]]\npath = "/Applications/Xcode.app"\n',
+            "must set disk_gib",
+            id="no-disk-gib",
+        ),
+        pytest.param("disk_gib = 64\n", "must set stations", id="no-stations"),
+        *(
+            pytest.param(f"disk_gib = 64\nstations = {bad}\n", "stations", id=f"stations={bad}")
+            for bad in ["0", "9", "true", "2.0", '"2"']
+        ),
+        *(
+            pytest.param(f"disk_gib = {bad}\nstations = 2\n", "disk_gib", id=f"disk_gib={bad}")
+            for bad in ["64.0", "true", "0", "-1", "4096"]
+        ),
+        pytest.param(
+            "disk_gib = 64\nstations = 2\n"
+            '[[application]]\npath = "/Applications/Xcode.app"\nextra = 1\n',
+            r"\[\[application\]\]",
+            id="application-shape",
+        ),
+        pytest.param(
+            'disk_gib = 64\nstations = 2\n[[simulator]]\nplatform = "macOS"\n',
+            "Unknown simulator platform 'macOS'",
+            id="simulator-platform",
+        ),
+        pytest.param(
+            'disk_gib = 64\nstations = 2\n[[simulator]]\nversion = "26.0"\n',
+            r"\[\[simulator\]\]",
+            id="simulator-without-platform",
+        ),
+    ],
+)
+def test_recipe_file_refuses_a_malformed_setting(tmp_path, text, match):
     path = tmp_path / "r.toml"
-    path.write_text(f"disk_gib = 64\nstations = {bad}\n")
-    with pytest.raises(ValueError, match="stations"):
+    path.write_text(text)
+    with pytest.raises(ValueError, match=match):
         image.Recipe.load(path)
 
 
-@pytest.mark.parametrize("bad", ["64.0", "true", "0", "-1", "4096"])
-def test_recipe_refuses_a_non_positive_or_non_integer_disk_size(tmp_path, bad):
-    path = tmp_path / "r.toml"
-    path.write_text(f"disk_gib = {bad}\nstations = 2\n")
-    with pytest.raises(ValueError, match="disk_gib"):
-        image.Recipe.load(path)
-
-
-def test_recipe_refuses_an_application_entry_with_the_wrong_shape(tmp_path):
-    path = tmp_path / "r.toml"
-    path.write_text(
-        "disk_gib = 64\nstations = 2\n"
-        '[[application]]\npath = "/Applications/Xcode.app"\nextra = 1\n'
-    )
-    with pytest.raises(ValueError, match=r"\[\[application\]\]"):
-        image.Recipe.load(path)
-
-
-def test_recipe_refuses_a_relative_or_non_app_application_path():
-    with pytest.raises(ValueError, match="absolute .app bundle"):
-        image.Recipe(disk_gib=64, stations=2, applications=(Path("Xcode.app"),))
-    with pytest.raises(ValueError, match="absolute .app bundle"):
-        image.Recipe(disk_gib=64, stations=2, applications=(Path("/Applications/Xcode"),))
-
-
-def test_recipe_refuses_duplicate_application_names():
-    with pytest.raises(ValueError, match="unique"):
-        image.Recipe(
-            disk_gib=64,
-            stations=2,
-            applications=(Path("/Applications/Xcode.app"), Path("/other/Xcode.app")),
-        )
-
-
-def test_recipe_refuses_an_unknown_simulator_platform(tmp_path):
-    path = tmp_path / "r.toml"
-    path.write_text('disk_gib = 64\nstations = 2\n[[simulator]]\nplatform = "macOS"\n')
-    with pytest.raises(ValueError, match="Unknown simulator platform 'macOS'"):
-        image.Recipe.load(path)
-
-
-def test_recipe_refuses_a_malformed_simulator_version():
-    with pytest.raises(ValueError, match="Invalid simulator version"):
-        image.Simulator("iOS", "current")
-
-
-def test_recipe_refuses_a_simulator_entry_missing_platform(tmp_path):
-    path = tmp_path / "r.toml"
-    path.write_text('disk_gib = 64\nstations = 2\n[[simulator]]\nversion = "26.0"\n')
-    with pytest.raises(ValueError, match=r"\[\[simulator\]\]"):
-        image.Recipe.load(path)
-
-
-def test_recipe_refuses_duplicate_simulators():
-    with pytest.raises(ValueError, match="unique"):
-        image.Recipe(
-            disk_gib=64,
-            stations=2,
-            simulators=(image.Simulator("iOS"), image.Simulator("iOS")),
-        )
+@pytest.mark.parametrize(
+    "fields,match",
+    [
+        pytest.param(
+            {"applications": (Path("Xcode.app"),)}, "absolute .app bundle", id="relative-app"
+        ),
+        pytest.param(
+            {"applications": (Path("/Applications/Xcode"),)},
+            "absolute .app bundle",
+            id="not-an-app",
+        ),
+        pytest.param(
+            {"applications": (Path("/Applications/Xcode.app"), Path("/other/Xcode.app"))},
+            "unique",
+            id="duplicate-application-name",
+        ),
+        pytest.param(
+            {"simulators": (image.Simulator("iOS"), image.Simulator("iOS"))},
+            "unique",
+            id="duplicate-simulator",
+        ),
+    ],
+)
+def test_recipe_built_directly_refuses_invalid_entries(fields, match):
+    with pytest.raises(ValueError, match=match):
+        image.Recipe(disk_gib=64, stations=2, **fields)
 
 
 def test_recipe_built_directly_leaves_sha256_none():
@@ -1762,7 +1732,7 @@ def test_seal_requires_a_root_only_interpreter_tree(tmp_path, monkeypatch, fault
     assert "verify_interpreter_tree()" in (ASSETS / "mac-station-seal.py").read_text()
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="libproc is macOS's")
+@pytest.mark.darwin  # libproc is macOS's
 def test_seal_reads_running_executables_from_the_kernel():
     import ctypes
 

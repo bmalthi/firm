@@ -1,7 +1,7 @@
 import hashlib
 
 import pytest
-from linux_guest_sim import local_runner
+from runtime_test_support import local_runner
 
 from firm_runtime.errors import FirmError
 from firm_runtime.runtime import Runtime

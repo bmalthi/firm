@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from linux_guest_sim import local_runner
+from runtime_test_support import local_runner
 
 import firm_runtime.sandbox_dispatcher as sandbox_dispatcher
 from firm_runtime import foreground
@@ -775,9 +775,13 @@ def test_detached_launcher_returns_reconnects_and_keeps_child_output_alive(tmp_p
     )
     assert first["reused"] is False
     assert first["unlock_url"].endswith("/unlock/" + "A" * 43)
-    wall_time.sleep(0.7)
+    # The child writes after the launcher returned; a write that killed it never logs.
+    log = durable / foreground.HOST_LOG
+    deadline = wall_time.monotonic() + 10
+    while "child-owned bounded log" not in (log.read_text() if log.exists() else ""):
+        assert wall_time.monotonic() < deadline, "the detached child never wrote its log"
+        wall_time.sleep(0.05)
     assert os.kill(first["pid"], 0) is None
-    assert "child-owned bounded log" in (durable / foreground.HOST_LOG).read_text()
     second = foreground.launch_local_host(
         directory,
         sandbox_config=directory / "sandbox.toml",

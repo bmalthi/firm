@@ -2,8 +2,10 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from runtime_test_support import make_runtime
 
 from firm_runtime.errors import AuthError, FirmError
+from firm_runtime.lifecycle import FOUNDER_ID
 from firm_runtime.role_output import person, render_tool_result
 from firm_runtime.runtime import Runtime
 from firm_runtime.simulation import ControlledExecutor, SimulationDispatcher
@@ -13,19 +15,8 @@ from firm_runtime.store import OWNER, Store, encoded
 @pytest.fixture
 def system(tmp_path):
     now = [1000.0]
-    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3", clock=lambda: now[0]))
-    result = runtime.lifecycle.initialize(
-        "test",
-        "Build useful things.",
-        {
-            "max_active": 2,
-            "staffing": False,
-            "founder_profile": "default",
-            "profiles": {"default": {}},
-        },
-    )
-    founder = result["founder"]["employee_id"]
-    return runtime, founder, now
+    runtime = make_runtime(tmp_path, clock=lambda: now[0])
+    return runtime, FOUNDER_ID, now
 
 
 def run(runtime):
@@ -1640,3 +1631,74 @@ def test_prestart_interrupted_idle_review_does_not_escalate_when_firm_busy(syste
     assert reopened is not None
     assert reopened.employee_id == founder
     assert reopened.context.get("idle_inbox_review") is True
+
+
+def test_acknowledging_opportunities_takes_exactly_this_roles_due_ones_once(system):
+    from firm_runtime.scheduling import acknowledge_opportunities
+
+    runtime, founder, now = system
+    analyst = runtime.lifecycle.hire(
+        founder, "analyst", "Analyze.", "default", request_id="hire-analyst"
+    )["employee_id"]
+    quiet = runtime.lifecycle.hire(
+        founder, "quiet", "Wait.", "default", request_id="hire-quiet"
+    )["employee_id"]
+    for index in range(4):
+        runtime.owner.send_mail(OWNER, [founder], f"Note {index}", request_id=f"note-{index}")
+    runtime.owner.send_mail(OWNER, [analyst], "Other", request_id="other")
+    with runtime.store.transaction() as db:
+        db.execute("DELETE FROM execution_requests")
+        mine = [
+            row[0]
+            for row in db.execute(
+                "SELECT d.message_id FROM message_deliveries d JOIN messages m USING(message_id) "
+                "WHERE d.employee_id=? ORDER BY m.sequence",
+                (founder,),
+            )
+        ]
+        # Due before, due exactly now, due just after, and already read.
+        for message_id, ready in zip(mine, (999.0, 1000.0, 1000.001, 999.0), strict=True):
+            db.execute(
+                "UPDATE message_deliveries SET scheduling_ready_at=? WHERE message_id=?",
+                (ready, message_id),
+            )
+        db.execute(
+            "UPDATE message_deliveries SET disposition='read' WHERE message_id=?", (mine[3],)
+        )
+        db.execute(
+            "UPDATE message_deliveries SET scheduling_ready_at=999 WHERE employee_id=?",
+            (analyst,),
+        )
+        db.executemany(
+            "INSERT INTO execution_requests(employee_id,reason,priority,ready_at,created_at) "
+            "VALUES(?,'recovery',0,?,900)",
+            [(founder, 1000.0), (founder, 1000.5), (analyst, 900.0)],
+        )
+
+    def queue():
+        with runtime.store.read() as db:
+            deliveries = db.execute(
+                "SELECT message_id,employee_id,disposition,scheduling_ready_at "
+                "FROM message_deliveries ORDER BY message_id,employee_id"
+            ).fetchall()
+            requests = db.execute(
+                "SELECT employee_id,ready_at FROM execution_requests ORDER BY request_id"
+            ).fetchall()
+        return [tuple(row) for row in deliveries], [tuple(row) for row in requests]
+
+    with runtime.store.transaction() as db:
+        acknowledge_opportunities(db, founder, now[0])
+    deliveries, requests = queue()
+    ready = {
+        message_id: at for message_id, employee, _, at in deliveries if employee == founder
+    }
+    assert [ready[message_id] for message_id in mine] == [None, None, 1000.001, 999.0]
+    assert [at for _, employee, _, at in deliveries if employee == analyst] == [999.0]
+    assert requests == [(founder, 1000.5), (analyst, 900.0)]
+
+    # Acknowledging again, or for a role with nothing queued, changes nothing.
+    settled = (deliveries, requests)
+    with runtime.store.transaction() as db:
+        acknowledge_opportunities(db, founder, now[0])
+        acknowledge_opportunities(db, quiet, now[0])
+    assert queue() == settled

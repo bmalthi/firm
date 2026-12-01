@@ -248,7 +248,7 @@ def test_a_file_is_never_moved_over_a_directory(tmp_path: Path, cross_volume):
     assert source.read_text() == "metadata"
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="fcopyfile is Darwin's")
+@pytest.mark.darwin  # fcopyfile is Darwin's
 def test_a_sparse_disk_stays_sparse_across_volumes(tmp_path: Path, cross_volume):
     source = tmp_path / "instance"
     source.mkdir(mode=0o700)

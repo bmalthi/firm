@@ -415,12 +415,15 @@ class AnalysisObserver:
 
     def sample(self):
         try:
-            from .analysis import AnalysisReader
+            # Imported here: readiness reads requests, which records through this module.
+            from .analysis_readiness import readiness
 
-            reader = AnalysisReader(self.store.path, clock=self.store.clock)
             # Internal sampling visits all roles; public responses are paged.
-            with reader.snapshot() as (db, now):
-                rows = reader.readiness(db, now)
+            with self.store.read() as db:
+                # Establish the SQLite snapshot before capturing its observation time.
+                db.execute("SELECT firm_id FROM firm").fetchone()
+                now = self.store.clock()
+                rows = readiness(db, now)
             with self.store.transaction() as db:
                 if self.failed:
                     record(db, now, "analysis.gap", epoch=self.epoch)

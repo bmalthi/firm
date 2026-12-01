@@ -454,7 +454,7 @@ def test_session_ready_requires_the_vm_session_contract(account, field, value):
     assert guest.session_ready(account, state) is False
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS access control lists")
+@pytest.mark.darwin  # macOS access control lists
 def test_a_credential_file_with_an_access_control_list_is_refused(tmp_path, monkeypatch):
     # Mode 0600 says nothing about an ACL entry that lets another account read the file.
     path = tmp_path / "password"
