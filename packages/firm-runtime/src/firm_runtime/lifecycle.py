@@ -222,35 +222,43 @@ class Lifecycle:
     def revise_mandate(
         self,
         actor_id: str,
-        employee_id: str,
+        employee_id: str | None,
         expected_revision: int,
         mandate: str,
         *,
+        address: str | None = None,
         reason: str = "",
         request_id: str,
     ) -> dict:
         """Append an authorized mandate revision with optimistic concurrency."""
+        if (address is None) == (employee_id is None):
+            raise FirmError("supply exactly one of address or employee_id")
         _require_revision(expected_revision)
         _require_mandate(mandate)
         _require_reason(reason, required=False)
         payload = {
-            "employee_id": employee_id,
+            **({"role": address} if address is not None else {"employee_id": employee_id}),
             "expected_revision": expected_revision,
             "mandate": mandate,
             "reason": reason,
         }
         with self.store.transaction() as db:
             self.store.require_actor(db, actor_id)
-            target = self.store.role(db, employee_id)
-            if target["employment"] == "retired":
-                raise FirmError("cannot revise a retired employee's mandate")
-            owner_revision = actor_id == OWNER and employee_id == FOUNDER_ID
-            manager_revision = target["manager_id"] == actor_id and actor_id != OWNER
-            if not owner_revision and not manager_revision:
-                raise FirmError("only the direct manager may revise this mandate")
 
             def revise() -> dict:
-                current = _mandate(db, employee_id)
+                target = (
+                    self.store.current_role(db, address)
+                    if address is not None
+                    else self.store.role(db, employee_id)
+                )
+                target_id = target["employee_id"]
+                if target["employment"] == "retired":
+                    raise FirmError("cannot revise a retired employee's mandate")
+                owner_revision = actor_id == OWNER and target_id == FOUNDER_ID
+                manager_revision = target["manager_id"] == actor_id and actor_id != OWNER
+                if not owner_revision and not manager_revision:
+                    raise FirmError("only the direct manager may revise this mandate")
+                current = _mandate(db, target_id)
                 if current["revision"] != expected_revision:
                     raise FirmError(
                         "mandate revision conflict: "
@@ -260,11 +268,11 @@ class Lifecycle:
                 db.execute(
                     "INSERT INTO mandates(employee_id,revision,author_id,body,reason,created_at) "
                     "VALUES(?,?,?,?,?,?)",
-                    (employee_id, revision, actor_id, mandate, reason, self.store.clock()),
+                    (target_id, revision, actor_id, mandate, reason, self.store.clock()),
                 )
                 if self.store.config(db).get("staffing"):
-                    guidance.request_reassessment(db, employee_id, revision)
-                role = self.store.role(db, employee_id)
+                    guidance.request_reassessment(db, target_id, revision)
+                role = self.store.role(db, target_id)
                 result = {
                     **self._role_view(db, role, include_public_text=False),
                     "status": "updated",
@@ -275,7 +283,7 @@ class Lifecycle:
                     )
                     self.messaging.notice(
                         db,
-                        [employee_id],
+                        [target_id],
                         render(
                             "notices",
                             "owner_mandate_revision_body",
@@ -301,8 +309,9 @@ class Lifecycle:
     def fire(
         self,
         actor_id: str,
-        employee_id: str,
+        employee_id: str | None = None,
         *,
+        address: str | None = None,
         reason: str,
         request_id: str,
     ) -> dict:
@@ -311,17 +320,27 @@ class Lifecycle:
         Retirement stops new admissions and stops a work period already running, as the
         owner's stop-role does; pending reminders and requests end now.
         """
+        if (address is None) == (employee_id is None):
+            raise FirmError("supply exactly one of address or employee_id")
         _require_reason(reason, required=True)
-        payload = {"employee_id": employee_id, "reason": reason}
+        payload = {
+            **({"role": address} if address is not None else {"employee_id": employee_id}),
+            "reason": reason,
+        }
         with self.store.transaction() as db:
             self.store.require_actor(db, actor_id)
-            target = self.store.role(db, employee_id)
-            if employee_id == FOUNDER_ID:
-                raise FirmError("the founder cannot be fired")
-            if target["manager_id"] != actor_id:
-                raise FirmError("only the direct manager may fire this employee")
 
             def retire() -> dict:
+                target = (
+                    self.store.current_role(db, address)
+                    if address is not None
+                    else self.store.role(db, employee_id)
+                )
+                target_id = target["employee_id"]
+                if target_id == FOUNDER_ID:
+                    raise FirmError("the founder cannot be fired")
+                if target["manager_id"] != actor_id:
+                    raise FirmError("only the direct manager may fire this employee")
                 if target["employment"] != "retired":
                     descendant = db.execute(
                         """WITH RECURSIVE descendants(employee_id,employment) AS (
@@ -332,21 +351,21 @@ class Lifecycle:
                            )
                            SELECT employee_id FROM descendants
                            WHERE employment!='retired' LIMIT 1""",
-                        (employee_id,),
+                        (target_id,),
                     ).fetchone()
                     if descendant is not None:
                         raise FirmError("cannot fire an employee with live descendants")
                     db.execute(
                         "UPDATE roles SET employment='retired',hold_reason=NULL,retry_at=NULL "
                         "WHERE employee_id=?",
-                        (employee_id,),
+                        (target_id,),
                     )
                     # A retired role has no Firm tools or credential refresh, so its open
                     # run is stopped the way stop-role stops one; the dispatcher ends it.
                     for (activation_id,) in db.execute(
                         "SELECT activation_id FROM activations WHERE employee_id=? "
                         "AND state IN ('admitted','running')",
-                        (employee_id,),
+                        (target_id,),
                     ).fetchall():
                         db.execute(
                             "UPDATE activations SET token_hash=NULL WHERE activation_id=?",
@@ -357,12 +376,12 @@ class Lifecycle:
                             "WHERE activation_id=? AND stop_cause IS NULL",
                             (activation_id,),
                         )
-                    db.execute("DELETE FROM execution_requests WHERE employee_id=?", (employee_id,))
-                    cancel_for_role(db, employee_id, self.store.clock())
-                    self.messaging.retire(db, employee_id)
-                    withdraw_role(db, self.store.clock(), employee_id)
-                    analysis_history.role_changed(db, self.store.clock(), target, employee_id)
-                role = self.store.role(db, employee_id)
+                    db.execute("DELETE FROM execution_requests WHERE employee_id=?", (target_id,))
+                    cancel_for_role(db, target_id, self.store.clock())
+                    self.messaging.retire(db, target_id)
+                    withdraw_role(db, self.store.clock(), target_id)
+                    analysis_history.role_changed(db, self.store.clock(), target, target_id)
+                role = self.store.role(db, target_id)
                 return {
                     "employee_id": role["employee_id"],
                     "address": role["address"],

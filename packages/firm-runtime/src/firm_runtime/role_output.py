@@ -387,13 +387,13 @@ def render_tool_result(name: str, result: dict) -> str:
         lines = [render("results", "retired", person=person(result))]
     elif name in {"renew_temporary", "promote"}:
         if result["kind"] == "durable":
-            lines = [render("results", "permanent_appointment", employee_id=result["employee_id"])]
+            lines = [render("results", "permanent_appointment", person=person(result))]
         else:
             lines = [
                 render(
                     "results",
                     "temporary_remaining",
-                    employee_id=result["employee_id"],
+                    person=person(result),
                     remaining_periods=result["remaining_periods"],
                 )
             ]
@@ -433,7 +433,7 @@ def render_tool_result(name: str, result: dict) -> str:
             render(
                 "results",
                 "retry_queued",
-                employee_id=result["employee_id"],
+                person=person(result),
                 recovery_episode=result["recovery_episode"],
             )
         ]

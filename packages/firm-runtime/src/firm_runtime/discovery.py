@@ -360,12 +360,7 @@ class Discovery:
     ) -> dict:
         """The current role at an address, or any role by employee ID."""
         if address is not None:
-            row = db.execute(
-                "SELECT * FROM roles WHERE address=? AND employment!='retired'", (address,)
-            ).fetchone()
-            if row is None:
-                raise FirmError("unknown current role address")
-            return dict(row)
+            return self.store.current_role(db, address)
         return self.store.role(db, employee_id or "")
 
     @staticmethod
@@ -638,10 +633,7 @@ class Discovery:
             if root is None:
                 root_role = next((row for row in rows if row["address"] == "founder"), None)
             else:
-                root_role = next(
-                    (row for row in rows if row["address"] == root or row["employee_id"] == root),
-                    None,
-                )
+                root_role = next((row for row in rows if row["address"] == root), None)
             if root_role is None:
                 raise FirmError("unknown or retired organization root")
             children: dict[str, list[dict]] = {}

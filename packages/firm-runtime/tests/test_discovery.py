@@ -114,12 +114,16 @@ def test_get_role_address_vs_exact_retired_id_and_actual_invocation_grants(tmp_p
         "path": "/home/firmrole/drive/org/founder/finance/work",
         "access": "read_write",
     }
-    historical = tools.get_role(role=old["employee_id"])
+    historical = runtime.discovery.get_role(
+        FOUNDER_ID, employee_id=old["employee_id"], activation_id=invocation.activation_id
+    )
     assert historical["role"]["employment"] == "retired"
     assert historical["role"]["accepts_mail"] is False
     assert historical["documents"]["profile"]["label"] == "last_recorded"
     assert historical["workspace"]["path"] is None
-    with pytest.raises(FirmError, match="unknown employee or current role address"):
+    with pytest.raises(FirmError, match="unknown current role address"):
+        tools.get_role(role=old["employee_id"])
+    with pytest.raises(FirmError, match="unknown current role address"):
         tools.get_role(role="founder/missing")
 
 
@@ -161,7 +165,7 @@ def test_get_role_shows_workspaces_only_within_the_callers_reporting_line(tmp_pa
     _set_profile(runtime, child["employee_id"], "API lead\n[record](track-record.md)")
     _set_profile(runtime, cousin["employee_id"], "Audit\n[record](track-record.md)")
     tools = runtime.tools(active.token)
-    report = tools.get_role(child["employee_id"])
+    report = tools.get_role(child["address"])
     assert report["workspace"] == {
         "path": "/home/firmrole/drive/org/founder/engineering/api/work",
         "access": "read_write",
@@ -169,12 +173,12 @@ def test_get_role_shows_workspaces_only_within_the_callers_reporting_line(tmp_pa
     assert "Workspace: /home/firmrole/drive/org/founder/engineering/api/work (read/write)" in (
         render_tool_result("get_role", report)
     )
-    assert tools.get_role(FOUNDER_ID)["workspace"] == {
+    assert tools.get_role("founder")["workspace"] == {
         "path": "/home/firmrole/drive/org/founder/work",
         "access": "read_only",
     }
     for outside in (peer, cousin):
-        result = tools.get_role(outside["employee_id"])
+        result = tools.get_role(outside["address"])
         assert result["workspace"] == {
             "path": None,
             "access": None,
@@ -338,11 +342,13 @@ def test_org_tree_depth_order_counts_paging_and_current_membership(tmp_path):
     assert second["continuation"] is None
     assert len(encoded(second).encode()) <= MAX_LIST_BYTES
 
-    scoped = tools.org_tree(root=alpha["employee_id"], depth=1)
+    scoped = tools.org_tree(root=alpha["address"], depth=1)
     assert [item["employee_id"] for item in scoped["breadcrumb"]] == [FOUNDER_ID]
     assert [item["employee_id"] for item in scoped["nodes"]] == [deep["employee_id"]]
     with pytest.raises(FirmError, match="unknown or retired"):
-        tools.org_tree(root=retired["employee_id"])
+        tools.org_tree(root=retired["address"])
+    with pytest.raises(FirmError, match="unknown or retired"):
+        tools.org_tree(root=alpha["employee_id"])
 
 
 def test_short_continuations_are_scoped_to_work_period_and_validate_original_view(tmp_path):
@@ -393,11 +399,16 @@ def test_short_document_continuation_cannot_retarget_reused_role_address(tmp_pat
     tools = runtime.tools(first.token)
     page = tools.get_role("founder/delivery")
     assert page["continuation"]
-    tools.fire(old["employee_id"], "Replace", "retire")
+    raw_cursor = runtime.discovery.resolve_continuation(first.activation_id, page["continuation"])
+    tools.fire("founder/delivery", "Replace", "retire")
     new = tools.hire("delivery", "New work", "replace")
     assert new["employee_id"] != old["employee_id"]
     with pytest.raises(FirmError, match="no longer matches"):
         tools.get_role("founder/delivery", cursor=page["continuation"])
-    # Exact retired identity still retrieves the original document, never the replacement.
-    continuation = tools.get_role(old["employee_id"], cursor=page["continuation"])
+    with pytest.raises(FirmError, match="unknown current role address"):
+        tools.get_role(old["employee_id"], cursor=page["continuation"])
+    # Exact retired identity at the discovery layer still retrieves the original document.
+    continuation = runtime.discovery.get_role(
+        FOUNDER_ID, employee_id=old["employee_id"], cursor=raw_cursor
+    )
     assert continuation["role"]["employee_id"] == old["employee_id"]

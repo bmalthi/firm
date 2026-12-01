@@ -52,8 +52,12 @@ def test_birth_orientation_has_manager_reports_and_top_level_with_honest_referen
     rendered = encoded(orientation)
     assert len(rendered.encode()) <= MAX_ORIENTATION_BYTES
     assert "org_tree" in rendered
-    assert orientation["direct_reports"][0]["inspect"].startswith("get_role(role=")
-    assert orientation["references"]["organization_browse"].startswith("org_tree(")
+    assert orientation["direct_reports"][0]["inspect"] == f'get_role(role="{report["address"]}")'
+    assert orientation["references"]["inspect_known_role"] == 'get_role(role="<role-address>")'
+    assert (
+        orientation["references"]["organization_browse"]
+        == 'org_tree(root="<role-address>", depth=2)'
+    )
 
 
 def test_orientation_combines_report_and_top_level_limits_with_omission_counts(tmp_path):

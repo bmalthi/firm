@@ -334,7 +334,7 @@ def test_expired_appointment_disposes_once_keeps_identity_and_can_expire_again(
             role = runtime.store.role(db, analyst.employee_id)
             assert role["employment"] == "active" and role["session_id"] == analyst.session_id
             assert runtime.appointments.terms(db, analyst.employee_id)["remaining_periods"] == 0
-        assert tools.renew_temporary(analyst.employee_id, 1, "renew")["employee_id"] == (
+        assert tools.renew_temporary(hired["address"], 1, "renew")["employee_id"] == (
             analyst.employee_id)
         (next_period,) = dispatcher.tick()
         assert next_period.session_id == analyst.session_id
@@ -379,7 +379,7 @@ def test_expiry_disposal_requires_latest_finished_periods_own_result(
         box.complete(sandbox_run_id(first.activation_id))
         assert dispatcher.tick() == []
         assert box.disposals == []
-        tools.send([first.employee_id], [], "Next period")
+        tools.send(["founder/analyst"], [], "Next period")
         final = launch(dispatcher, runtime)
         runtime.finish(final.activation_id, outcome, category=category)
         with runtime.store.transaction() as db:
@@ -403,7 +403,7 @@ def test_durable_or_renewed_during_final_period_does_not_expire(system, temporar
         tools.hire("analyst", "Work", "hire", temporary_periods=1 if temporary else None)
         analyst = launch(dispatcher, runtime)
         if temporary:
-            tools.renew_temporary(analyst.employee_id, 1, "renew")
+            tools.renew_temporary("founder/analyst", 1, "renew")
         box.complete(sandbox_run_id(analyst.activation_id))
         dispatcher.tick()
         assert box.disposals == [] and box.retirements == []
@@ -437,7 +437,7 @@ def test_expiry_exception_backs_off_and_does_not_add_next_launch_fallback(system
         assert attempts == [role_id, role_id]
         with runtime.store.read() as db:
             assert runtime.activation(db, analyst.activation_id)["cleaned_up_at"] is None
-        tools.renew_temporary(analyst.employee_id, 1, "renew")
+        tools.renew_temporary("founder/analyst", 1, "renew")
         (next_period,) = dispatcher.tick()
         assert launched_spec(dispatcher, box, next_period).clean_up is False
         assert attempts == [role_id, role_id]
@@ -486,7 +486,7 @@ def test_renewal_after_expiry_selection_skips_disposal(system, monkeypatch):
         retired_roles = box.file_server.retired_roles
 
         def renew_after_selection():
-            tools.renew_temporary(analyst.employee_id, 1, "renew")
+            tools.renew_temporary("founder/analyst", 1, "renew")
             return retired_roles()
 
         monkeypatch.setattr(box.file_server, "retired_roles", renew_after_selection)

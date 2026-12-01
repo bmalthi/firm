@@ -5,7 +5,6 @@ from typing import Annotated, Literal, TypedDict
 
 from pydantic import ConfigDict, Field
 
-from .errors import FirmError
 from .store import encoded
 
 # Modifier keys the helper holds down while it posts an event.
@@ -60,7 +59,7 @@ class RoleTools:
                 [actor["activation_id"], operation, arguments]
             ).encode("utf-8")).hexdigest()
             # Messaging says whether it replayed, from the transaction that decided it.
-            kwargs = dict(arguments, request_id=request_id, report_replay=True)
+            kwargs = dict(arguments, request_id=request_id, report_replay=True, address_only=True)
             if operation != "introduce":
                 result = getattr(self.runtime.messaging, operation)(actor["employee_id"], **kwargs)
             else:
@@ -70,11 +69,11 @@ class RoleTools:
         return self.runtime.present_controls(actor["activation_id"], result)
 
     def send(
-        self, to_action: list[str], to_fyi: list[str], body: str,
+        self, action: list[str], fyi: list[str], body: str,
         subject: Annotated[str, Field(min_length=1, max_length=80)] | None = None,
         attachments: Annotated[list[str], Field(max_length=10)] | None = None,
     ) -> dict:
-        return self._mail("send", dict(to_action=to_action, to_fyi=to_fyi, body=body,
+        return self._mail("send", dict(action=action, fyi=fyi, body=body,
                                        subject=subject, attachments=attachments))
 
     def reply(
@@ -122,11 +121,11 @@ class RoleTools:
     def cancel_reminder(self, reminder_id: str, request_id: str) -> dict:
         return self._call(self.runtime.reminders.cancel, reminder_id, request_id)
 
-    def renew_temporary(self, employee: str, periods: int, request_id: str) -> dict:
-        return self._call(self.runtime.appointments.renew, employee, periods, request_id)
+    def renew_temporary(self, role: str, periods: int, request_id: str) -> dict:
+        return self._call(self.runtime.appointments.renew, None, periods, request_id, address=role)
 
-    def promote(self, employee: str, request_id: str) -> dict:
-        return self._call(self.runtime.appointments.promote, employee, request_id)
+    def promote(self, role: str, request_id: str) -> dict:
+        return self._call(self.runtime.appointments.promote, None, request_id, address=role)
 
     def hire(
         self,
@@ -149,21 +148,14 @@ class RoleTools:
         section: str = "all",
         cursor: str | None = None,
     ) -> dict:
-        # Resolve once inside authorization, preserving an exact retired identity.
-        with self.runtime.authorized(self.token) as actor:
-            with self.runtime.store.read() as db:
-                selected = self.runtime.store.resolve(db, role)
-            if selected is None:
-                raise FirmError("unknown employee or current role address")
-            result = self.runtime.discovery.get_role(
-                actor["employee_id"],
-                employee_id=selected["employee_id"],
-                section=section,
-                cursor=self.runtime.discovery.resolve_continuation(actor["activation_id"], cursor),
-                activation_id=actor["activation_id"],
-            )
-            result = self.runtime.discovery.present_continuation(actor["activation_id"], result)
-            return self.runtime.present_controls(actor["activation_id"], result)
+        return self._call(
+            self.runtime.discovery.get_role,
+            address=role,
+            section=section,
+            cursor=cursor,
+            with_activation=True,
+            discovery=True,
+        )
 
     def find_roles(self, query: str = "", limit: int = 10, cursor: str | None = None) -> dict:
         return self._call(
@@ -192,7 +184,7 @@ class RoleTools:
 
     def revise_mandate(
         self,
-        employee: str,
+        role: str,
         expected_revision: int,
         mandate: str,
         request_id: str,
@@ -200,20 +192,21 @@ class RoleTools:
     ) -> dict:
         return self._call(
             self.runtime.lifecycle.revise_mandate,
-            employee,
+            None,
             expected_revision,
             mandate,
+            address=role,
             reason=reason,
             request_id=request_id,
         )
 
-    def fire(self, employee: str, reason: str, request_id: str) -> dict:
+    def fire(self, role: str, reason: str, request_id: str) -> dict:
         return self._call(
-            self.runtime.lifecycle.fire, employee, reason=reason, request_id=request_id
+            self.runtime.lifecycle.fire, None, address=role, reason=reason, request_id=request_id
         )
 
-    def retry(self, employee: str, episode: str, request_id: str) -> dict:
-        return self._call(self.runtime.retry, employee, episode, request_id)
+    def retry(self, role: str, episode: str, request_id: str) -> dict:
+        return self._call(self.runtime.retry, None, episode, request_id, address=role)
 
     def handoff(
         self, notes: str, next: str, request_id: str,

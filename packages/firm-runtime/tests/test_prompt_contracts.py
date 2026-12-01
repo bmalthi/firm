@@ -261,7 +261,7 @@ def test_removing_final_report_updates_retained_context(tmp_path):
     has_report = runtime.admit()
     assert employee == has_report.context["orientation"]["direct_reports"][0]["employee_id"]
     runtime.mark_started(has_report.activation_id)
-    runtime.tools(has_report.token).fire(employee, "Done", "retire")
+    runtime.tools(has_report.token).fire("founder/report", "Done", "retire")
     runtime.finish(has_report.activation_id)
     runtime.owner.send_mail(OWNER, [first.employee_id], "Continue", request_id="wake")
     empty = runtime.admit()

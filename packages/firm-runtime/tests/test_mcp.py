@@ -65,7 +65,7 @@ def test_mcp_authentication_and_real_tool_call(tmp_path):
         mail_names = {"send", "reply", "introduce", "peek", "read", "dismiss", "clear"}
         assert not {"claim", "messages", "context"} & by_name.keys()
         expected = {
-            "send": {"to_action", "to_fyi", "body", "subject", "attachments"},
+            "send": {"action", "fyi", "body", "subject", "attachments"},
             "reply": {"message_id", "action", "body", "attachments"},
             "introduce": {"message_id", "add", "action", "summarize", "body"},
             "peek": set(),
@@ -153,3 +153,60 @@ def test_mcp_authentication_and_real_tool_call(tmp_path):
             await server.call_tool("peek", {})
 
     asyncio.run(asyncio.wait_for(check(), timeout=20))
+
+
+def test_role_and_recipient_tools_pin_unified_schema_and_descriptions(tmp_path, marked_prompts):
+    from firm_runtime.tool_catalog import TOOL_DESCRIPTIONS
+
+    runtime = Runtime(Store.scratch(tmp_path / "firm.sqlite3"))
+    runtime.lifecycle.initialize(
+        "test",
+        "Build",
+        {
+            "max_active": 1,
+            "staffing": False,
+            "founder_profile": "default",
+            "profiles": {"default": {}},
+        },
+    )
+    runtime.start()
+    invocation = runtime.admit()
+    runtime.mark_started(invocation.activation_id)
+
+    async def inspect():
+        server = build_server(runtime, invocation.token)
+        return await server.list_tools()
+
+    definitions = asyncio.run(asyncio.wait_for(inspect(), timeout=20))
+    by_name = {tool.name: tool for tool in definitions}
+
+    for tool in definitions:
+        props = set(tool.inputSchema.get("properties", {}))
+        assert not {"employee", "employee_id", "to_action", "to_fyi"} & props
+
+    single_role_tools = (
+        "get_role", "renew_temporary", "promote", "revise_mandate", "fire", "retry",
+    )
+    for name in single_role_tools:
+        schema = by_name[name].inputSchema
+        assert "role" in schema["properties"]
+        assert "role" in schema["required"]
+        assert schema["additionalProperties"] is False
+
+    assert {"action", "fyi"} <= set(by_name["send"].inputSchema["required"])
+    assert "action" in by_name["reply"].inputSchema["required"]
+    assert {"add", "action"} <= set(by_name["introduce"].inputSchema["required"])
+    assert "root" in by_name["org_tree"].inputSchema["properties"]
+    assert "slug" in by_name["hire"].inputSchema["properties"]
+
+    all_descriptions = "\n".join(TOOL_DESCRIPTIONS.values())
+    for legacy in ("to_action", "to_fyi", "employee ID", "employee identity"):
+        assert legacy not in all_descriptions
+
+    for name in ("renew_temporary", "promote", "revise_mandate", "fire", "retry"):
+        assert "role" in marked_prompts.identifiers(TOOL_DESCRIPTIONS[name])
+    assert {"action", "fyi"} <= marked_prompts.identifiers(TOOL_DESCRIPTIONS["send"])
+    assert "action" in marked_prompts.identifiers(TOOL_DESCRIPTIONS["reply"])
+    assert {"add", "action"} <= marked_prompts.identifiers(TOOL_DESCRIPTIONS["introduce"])
+    assert "root" in marked_prompts.identifiers(TOOL_DESCRIPTIONS["org_tree"])
+    assert "slug" in marked_prompts.identifiers(TOOL_DESCRIPTIONS["hire"])

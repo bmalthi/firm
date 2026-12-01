@@ -93,7 +93,7 @@ def test_full_hire_mail_handoff_drain_restart(system):
         tools = runtime.tools(first.token)
         child = tools.hire("finance", "Own invoices and receivables.", "hire")
         employee = child["employee_id"]
-        sent = tools.send([employee], [], "Please prepare the invoice.")
+        sent = tools.send([child["address"]], [], "Please prepare the invoice.")
         (analyst,) = dispatcher.tick()
         analyst_tools = runtime.tools(analyst.token)
         analyst_tools.read(sent["message_id"])
@@ -499,7 +499,7 @@ def test_longer_provider_delay_wins_and_interrupted_retiree_has_no_wake(system):
     resumed = run(runtime)
     analyst = runtime.tools(resumed.token).hire("analyst", "Do work", "hire")
     child = run(runtime)
-    runtime.tools(resumed.token).fire(analyst["employee_id"], "No longer needed", "fire")
+    runtime.tools(resumed.token).fire(analyst["address"], "No longer needed", "fire")
     runtime.finish(child.activation_id, "interrupted", category="owner_stop")
     with runtime.store.read() as db:
         assert not db.execute(
@@ -747,7 +747,7 @@ def test_mail_notice_orders_owner_operations_manager_then_oldest(system):
     runtime.owner.send_mail(OWNER, [child], "Owner note", request_id="owner")
     runtime.owner.send_mail(OWNER, [child], "Owner again", request_id="owner-again")
     before = pending(runtime, child)
-    shown = runtime.tools(activation.token).get_role(role=child)
+    shown = runtime.tools(activation.token).get_role(role="founder/analyst")
     # The kickoff mail came with the wake update, so it is not a new arrival.
     assert labelled(shown) == [
         ("Owner", 2),
@@ -1270,7 +1270,7 @@ def test_chained_account_notices_take_normal_priority_before_idle_commit(system,
 def test_role_mail_retry_key_is_exact_and_scoped_to_work_period(system, operation, monkeypatch):
     runtime, founder, _ = system
     peer = runtime.lifecycle.hire(founder, "peer", "Help", "default",
-                                  request_id="peer")["employee_id"]
+                                  request_id="peer")["address"]
     source = runtime.owner.send_mail(OWNER, [founder], "Source", subject="Topic",
                                      request_id="source")
     runtime.start()
@@ -1319,7 +1319,7 @@ def test_role_mail_retry_key_is_exact_and_scoped_to_work_period(system, operatio
 def test_concurrent_identical_introduce_reports_its_replay_authoritatively(system, monkeypatch):
     runtime, founder, _ = system
     peer = runtime.lifecycle.hire(founder, "peer", "Help", "default",
-                                  request_id="peer")["employee_id"]
+                                  request_id="peer")["address"]
     source = runtime.owner.send_mail(OWNER, [founder], "Source", subject="Topic",
                                      request_id="source")
     runtime.start()
@@ -1541,7 +1541,7 @@ def test_summary_cannot_write_after_its_work_period_ends(system, monkeypatch, op
     runtime.start()
     first = run(runtime)
     peer = runtime.lifecycle.hire(founder, "peer", "Help", "default",
-                                  request_id="peer")["employee_id"]
+                                  request_id="peer")["address"]
     before = count(runtime, "messages")
 
     def summarize(snapshot, session_id):
@@ -1739,7 +1739,7 @@ def test_firing_a_running_report_stops_its_run_frees_the_slot_and_allows_a_rehir
         report = launch(dispatcher)
         assert report.employee_id == hired["employee_id"]
 
-        tools.fire(report.employee_id, "No longer needed", "fire")
+        tools.fire(hired["address"], "No longer needed", "fire")
         with runtime.store.read() as db:
             assert runtime.activation(db, report.activation_id)["token_hash"] is None
         with pytest.raises(AuthError):

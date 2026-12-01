@@ -1001,8 +1001,8 @@ notices have no Reply action: notices about the same incident are grouped togeth
 request notices appear with the decision they refer to. Their status follows the current
 incident or request record; the message text stays unchanged.
 
-Every role message states who is asked to act and who is FYI. `send` takes `to_action`
-and `to_fyi`, and `reply` and `introduce` take `action`; the lists may not overlap, and a
+Every role message states who is asked to act and who is FYI. `send` takes `action`
+and `fyi`, and `reply` and `introduce` take `action`; the lists may not overlap, and a
 `send` needs at least one recipient. Everyone still receives the message; body mentions
 have no scheduling effect. The choice belongs to that one message and is never inherited
 from the thread or an earlier message. Receipts label each recipient Action or FYI; a

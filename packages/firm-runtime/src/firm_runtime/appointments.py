@@ -37,31 +37,43 @@ class Appointments:
 
         analysis_history.appointment_started(db, self.store.clock(), employee_id)
 
-    def renew(self, actor_id, employee_id, periods, request_id):
+    def renew(self, actor_id, employee_id, periods, request_id, *, address: str | None = None):
         validate_periods(periods)
-        return self._change(actor_id, employee_id, request_id, periods)
+        return self._change(actor_id, employee_id, request_id, periods, address=address)
 
-    def promote(self, actor_id, employee_id, request_id):
-        return self._change(actor_id, employee_id, request_id, None)
+    def promote(self, actor_id, employee_id, request_id, *, address: str | None = None):
+        return self._change(actor_id, employee_id, request_id, None, address=address)
 
-    def _change(self, actor_id, employee_id, request_id, periods):
+    def _change(self, actor_id, employee_id, request_id, periods, *, address: str | None = None):
+        if (address is None) == (employee_id is None):
+            raise FirmError("supply exactly one of address or employee_id")
         operation = "promote" if periods is None else "renew_temporary"
+        payload = (
+            {"role": address, "periods": periods}
+            if address is not None
+            else {"employee_id": employee_id, "periods": periods}
+        )
         with self.store.transaction() as db:
             self.store.require_actor(db, actor_id)
 
             def change():
-                role = self.store.role(db, employee_id)
+                role = (
+                    self.store.current_role(db, address)
+                    if address is not None
+                    else self.store.role(db, employee_id)
+                )
+                target_id = role["employee_id"]
                 if role["manager_id"] != actor_id:
                     raise FirmError("only the direct manager may renew or promote this employee")
                 if role["employment"] == "retired":
                     raise FirmError("retired employees cannot be renewed or promoted")
-                terms = self.terms(db, employee_id)
+                terms = self.terms(db, target_id)
                 if terms["kind"] != "temporary":
                     raise FirmError("employee is already durable")
                 if periods is None:
                     db.execute(
                         "UPDATE appointments SET kind='durable' WHERE employee_id=?",
-                        (employee_id,),
+                        (target_id,),
                     )
                 else:
                     if terms["remaining_periods"] + periods > 1000:
@@ -69,20 +81,21 @@ class Appointments:
                     db.execute(
                         "UPDATE appointments SET remaining_periods=remaining_periods+? "
                         "WHERE employee_id=?",
-                        (periods, employee_id),
+                        (periods, target_id),
                     )
                 if terms["remaining_periods"] == 0:
-                    self.store.request_execution(db, employee_id, operation)
+                    self.store.request_execution(db, target_id, operation)
                 analysis_history.record(
                     db,
                     self.store.clock(),
                     "appointment.promoted" if periods is None else "appointment.renewed",
-                    employee_id,
+                    target_id,
                     before=terms,
                     added_periods=periods,
                 )
                 return {
-                    **self.terms(db, employee_id),
+                    **self.terms(db, target_id),
+                    "address": role["address"],
                     "status": "updated",
                     "identity_and_context": "preserved",
                     "other_holds": "preserved",
@@ -93,6 +106,6 @@ class Appointments:
                 actor_id,
                 request_id,
                 operation,
-                {"employee_id": employee_id, "periods": periods},
+                payload,
                 change,
             )

@@ -2,7 +2,7 @@
 
 > **TL;DR — How Messaging Works**
 > * **Threads, Addressed by Message ID:** Each set of people shares one conversation with no subject. A `send` with a subject starts a separate named thread. Roles never handle a thread ID: any message ID (`m4a`) selects its thread.
-> * **Action or FYI, Stated on Every Message:** `send` takes `to_action` and `to_fyi`; `reply` and `introduce` take `action`. Only recipients asked to act get a work period for that message.
+> * **Action or FYI, Stated on Every Message:** `send` takes `action` and `fyi`; `reply` and `introduce` take `action`. Only recipients asked to act get a work period for that message.
 > * **Unread Changes Only by `read`, `dismiss` or `clear`:** Sending, replying and introducing never touch the sender's inbox, and reading notifies no one.
 > * **Boundaries Are Messages, Not Clocks:** `read`, `dismiss` and `clear` act on unread mail up to and including the message named, so mail that arrives afterwards is never read or set aside unseen.
 > * **Mid-Turn Mail Hints:** New mail does not interrupt a running turn; tool responses append a `mail_waiting` summary of senders and counts so the role can `peek` before finishing.
@@ -35,7 +35,7 @@ Each message is stored once with a short base-36 ID (`m1`, `m2`, …). Threads h
 
 Every message records, per recipient, whether it asks that recipient to act.
 
-* **`send(to_action, to_fyi, body, subject=None, attachments=None)`:** both lists are given every time, may not overlap (compared by resolved person), and may not both be empty. The rule is the same for one recipient and for many.
+* **`send(action, fyi, body, subject=None, attachments=None)`:** both lists are given every time, may not overlap (compared by resolved person), and may not both be empty. The rule is the same for one recipient and for many.
 * **`reply(message_id, action, body, attachments=None)`:** `action` names who is asked to act, chosen from the thread's other participants. Everyone else receives the reply as FYI; `[]` makes it FYI for all.
 * **`introduce(message_id, add, action, body, summarize=False)`:** `action` may name anyone in the larger group.
 

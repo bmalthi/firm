@@ -14,7 +14,7 @@ MAX_ORIENTATION_BYTES = 16 * 1024
 
 def _compact(store: Store, db: sqlite3.Connection, role: dict) -> dict:
     result = compact_role(store, db, role)
-    result["inspect"] = f'get_role(role="{role["employee_id"]}")'
+    result["inspect"] = f'get_role(role="{role["address"]}")'
     return result
 
 
@@ -60,8 +60,8 @@ def build_orientation(
             "top_level_roles": len(top_level),
         },
         "references": {
-            "inspect_known_role": 'get_role(role="<employee_id>")',
-            "organization_browse": 'org_tree(root="<current-address>", depth=2)',
+            "inspect_known_role": 'get_role(role="<role-address>")',
+            "organization_browse": 'org_tree(root="<role-address>", depth=2)',
             "responsibility_search": 'find_roles(query="<responsibility>")',
         },
     }

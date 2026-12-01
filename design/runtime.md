@@ -184,7 +184,7 @@ Scheduling is a deterministic SQLite projection (`scheduling_opportunities`) com
 | **Ordinary** | `0` | Colleague mail, due reminders, and `handoff(next="continue")`. |
 
 * **Oldest-ready wins within a priority class:** Multiple pending triggers for the same role coalesce into a single activation at the role's highest due priority.
-* **Per-message action targets:** Every message states, for each recipient, whether it asks them to act (`to_action`, `action`) or is FYI (`to_fyi`). Queued recipients persist `action_required`; only designated role deliveries get `scheduling_ready_at`. Operations notices retain explicit internal wake control.
+* **Per-message action targets:** Every message states, for each recipient, whether it asks them to act (`action`) or is FYI (`fyi`). Queued recipients persist `action_required`; only designated role deliveries get `scheduling_ready_at`. Operations notices retain explicit internal wake control.
 * **No recurring wake from ignored mail:** Admission clears `scheduling_ready_at` on due deliveries when the work period starts. If a role leaves a message unread in its inbox without reading or dismissing it, that old message will **not** endlessly re-wake the role after completion.
 * **Reminders:** Roles can schedule future wakes with `set_reminder(due_at, note, request_id)` (up to 100 pending reminders per role). When due, a reminder becomes an ordinary Operations message and wake.
 

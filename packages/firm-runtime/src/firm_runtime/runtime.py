@@ -996,20 +996,32 @@ class Runtime:
                     )
 
     def retry(
-        self, actor_id: str, employee_id: str, episode: str, request_id: str,
-        *, immediate: bool = False,
+        self, actor_id: str, employee_id: str | None, episode: str, request_id: str,
+        *, address: str | None = None, immediate: bool = False,
     ) -> dict:
+        if (address is None) == (employee_id is None):
+            raise FirmError("supply exactly one of address or employee_id")
         if type(immediate) is not bool:
             raise FirmError("immediate must be a boolean")
         if immediate and actor_id != OWNER:
             raise FirmError("only the owner may retry during timed backoff")
+        payload = {
+            **({"role": address} if address is not None else {"employee_id": employee_id}),
+            "episode": episode,
+            **({"immediate": True} if immediate else {}),
+        }
         with self.store.transaction() as db:
             self.store.require_actor(db, actor_id)
-            role = self.store.role(db, employee_id)
-            if actor_id != OWNER and role["manager_id"] != actor_id:
-                raise FirmError("only the current direct manager or owner can retry this role")
 
             def action():
+                role = (
+                    self.store.current_role(db, address)
+                    if address is not None
+                    else self.store.role(db, employee_id)
+                )
+                target_id = role["employee_id"]
+                if actor_id != OWNER and role["manager_id"] != actor_id:
+                    raise FirmError("only the current direct manager or owner can retry this role")
                 if role["employment"] == "retired":
                     raise FirmError("retired employees cannot be retried")
                 if role["recovery_episode"] != episode:
@@ -1019,7 +1031,7 @@ class Runtime:
                         raise FirmError("role is not waiting for a timed retry")
                     if db.execute(
                         "SELECT 1 FROM activations WHERE employee_id=? "
-                        "AND state IN ('admitted','running')", (employee_id,),
+                        "AND state IN ('admitted','running')", (target_id,),
                     ).fetchone():
                         raise FirmError("role already has an active execution")
                 elif role["hold_reason"] not in {"attempts_exhausted", "refusal"}:
@@ -1028,40 +1040,33 @@ class Runtime:
                 db.execute(
                     "UPDATE roles SET hold_reason=NULL,retry_at=NULL,attempt_count=?,"
                     "recovery_episode=? WHERE employee_id=?",
-                    (role["attempt_count"] if immediate else 0, new_episode, employee_id),
+                    (role["attempt_count"] if immediate else 0, new_episode, target_id),
                 )
                 db.execute(
                     "DELETE FROM execution_requests WHERE employee_id=? AND reason='recovery'",
-                    (employee_id,),
+                    (target_id,),
                 )
-                self.store.request_execution(db, employee_id, "authorized_retry")
+                self.store.request_execution(db, target_id, "authorized_retry")
                 analysis_history.record(
                     db,
                     self.store.clock(),
                     "role.retry_authorized",
-                    employee_id,
+                    target_id,
                     previous_episode=episode,
                     recovery_episode=new_episode,
                     immediate=immediate,
                 )
                 return {
                     "status": "queued",
-                    "employee_id": employee_id,
+                    "employee_id": target_id,
+                    "address": role["address"],
                     "recovery_episode": new_episode,
                     # Read-only: answering a retry must not change account routing.
                     "execution_dependency_blocked": self.accounts.enabled(db)
-                    and self.accounts.is_role_blocked(db, self.store.role(db, employee_id)),
+                    and self.accounts.is_role_blocked(db, self.store.role(db, target_id)),
                 }
 
-            return self.store.request(
-                db,
-                actor_id,
-                request_id,
-                "retry",
-                {"employee_id": employee_id, "episode": episode,
-                 **({"immediate": True} if immediate else {})},
-                action,
-            )
+            return self.store.request(db, actor_id, request_id, "retry", payload, action)
 
     def tools(self, token: str):
         return RoleTools(self, token)

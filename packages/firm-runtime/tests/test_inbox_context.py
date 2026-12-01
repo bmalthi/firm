@@ -74,7 +74,7 @@ def test_temporary_admitted_running_final_and_finished_are_distinct(tmp_path):
     runtime.finish(analyst.activation_id)
     assert facts()["activity"] == "idle"
     assert facts()["temporary_periods"]["final_work_period_running"] is False
-    tools.renew_temporary(analyst.employee_id, 5, "renew")
+    tools.renew_temporary(child["address"], 5, "renew")
     assert tools.peek()["context"]["direct_reports"] == []
     assert tools.peek()["context"]["other_direct_reports"] == 1
 

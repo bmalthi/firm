@@ -269,6 +269,16 @@ class Store:
             raise FirmError("unknown employee identity")
         return dict(row)
 
+    def current_role(self, db: sqlite3.Connection, address: str) -> dict:
+        if not isinstance(address, str) or not address:
+            raise FirmError("unknown current role address")
+        row = db.execute(
+            "SELECT * FROM roles WHERE address=? AND employment!='retired'", (address,)
+        ).fetchone()
+        if row is None:
+            raise FirmError("unknown current role address")
+        return dict(row)
+
     def resolve(self, db: sqlite3.Connection, reference: str) -> dict | None:
         if reference in {OWNER, OPERATIONS}:
             return {
@@ -282,6 +292,19 @@ class Store:
             row = db.execute(
                 "SELECT * FROM roles WHERE address=? AND employment!='retired'", (reference,)
             ).fetchone()
+        return dict(row) if row is not None else None
+
+    def resolve_address(self, db: sqlite3.Connection, reference: str) -> dict | None:
+        if reference in {OWNER, OPERATIONS}:
+            return {
+                "employee_id": reference,
+                "address": reference,
+                "identity": "Owner" if reference == OWNER else "Operations",
+                "employment": "active",
+            }
+        row = db.execute(
+            "SELECT * FROM roles WHERE address=? AND employment!='retired'", (reference,)
+        ).fetchone()
         return dict(row) if row is not None else None
 
     def require_actor(self, db: sqlite3.Connection, actor_id: str) -> dict:
