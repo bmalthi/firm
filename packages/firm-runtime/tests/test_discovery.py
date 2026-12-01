@@ -412,3 +412,17 @@ def test_short_document_continuation_cannot_retarget_reused_role_address(tmp_pat
         FOUNDER_ID, employee_id=old["employee_id"], cursor=raw_cursor
     )
     assert continuation["role"]["employee_id"] == old["employee_id"]
+
+
+def test_get_role_includes_mandate_author_address_and_renders_without_storage_id(tmp_path):
+    from firm_runtime.role_output import render_tool_result
+
+    runtime = _runtime(tmp_path)
+    lead = _hire(runtime, FOUNDER_ID, "lead")
+    eng = _hire(runtime, lead["employee_id"], "eng")
+    founder_act = _activate(runtime, colleagues=(lead["employee_id"], eng["employee_id"]))
+    result = runtime.tools(founder_act.token).get_role("founder/lead/eng")
+    assert result["documents"]["mandate"]["author_address"] == "founder/lead"
+    rendered = render_tool_result("get_role", result)
+    assert "delegated by founder/lead" in rendered
+    assert lead["employee_id"] not in rendered and eng["employee_id"] not in rendered

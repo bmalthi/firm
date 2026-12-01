@@ -111,7 +111,7 @@ def test_missing_ancestor_account_is_skipped_until_it_exists():
     assert all("f-eng" not in command for command in commands(grants))
 
 
-def test_vacated_work_is_read_only_to_the_current_line_of_its_address():
+def test_vacated_work_is_writable_by_ancestors_and_read_only_at_or_below_address():
     archive = ("founder/eng/api", "org/.retired/r-api")
     members = without("founder/eng/api")
     grants = firm(members) + vacated_grants(*archive, members)
@@ -119,11 +119,15 @@ def test_vacated_work_is_read_only_to_the_current_line_of_its_address():
     work = "org/.retired/r-api/work"
     for address, account in members.items():
         assert can(table, account, work, "r") == in_line("founder/eng/api", address), address
-        assert not can(table, account, work, "w")
+        assert (
+            can(table, account, work, "w") == "founder/eng/api".startswith(address + "/")
+        ), address
     assert not can(table, "f-eng", "org/.retired", "r")
     # A replacement at the address reads its predecessor's archive through its own grants.
     replaced = {**members, "founder/eng/api": "f-api2"}
     hired = role_grants("f-api2", Organization("founder/eng/api"), replaced, [archive])
-    assert can(effective(grants + hired), "f-api2", work, "r")
+    replaced_table = effective(grants + hired)
+    assert can(replaced_table, "f-api2", work, "r")
+    assert not can(replaced_table, "f-api2", work, "w")
     assert effective(firm(replaced, [archive])) == effective(firm(members) + vacated_grants(
         *archive, members) + hired)

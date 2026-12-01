@@ -136,12 +136,37 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "retire", help="revoke a stopped role's access; its data is retained"
     ).add_argument("role")
+    purge = sub.add_parser(
+        "purge",
+        help="permanently purge a retired role's workspace and private home/Docker data",
+        description=(
+            "Permanently purge a retired role's drive workspace and/or private Linux home "
+            "(work, .firm) and unused Docker assets. Defaults to purging both."
+        ),
+    )
+    purge.add_argument("role")
+    purge_target = purge.add_mutually_exclusive_group()
+    purge_target.add_argument(
+        "--home",
+        action="store_true",
+        help="purge only the retired role's Linux home (work, .firm) and all unused Docker assets",
+    )
+    purge_target.add_argument(
+        "--workspace",
+        action="store_true",
+        help="purge only the retired or archived role's drive workspace directory tree",
+    )
     sub.add_parser(
-        "dispose", help="empty a stopped role's scratch and remove its stopped containers, "
-        "dangling images and build cache (tagged images and volumes stay)"
+        "dispose",
+        help="empty a stopped role's scratch and remove its stopped containers, "
+        "dangling images and build cache (tagged images, volumes, work and .firm stay)",
+        description=(
+            "Empty a stopped role's scratch and remove its stopped containers, "
+            "dangling images and build cache (tagged images, volumes, work and .firm stay)."
+        ),
     ).add_argument("role")
     sub.add_parser(
-        "storage", help="measure scratch and Docker usage per role, read-only: "
+        "storage", help="measure scratch, docker, work and .firm usage per role, read-only: "
         "du estimates share a 60s request budget",
         description="Read-only du estimates. Both forms share 60s across sorted roles "
         "and categories. "
@@ -340,6 +365,12 @@ def _cmd_retire(sandbox, args):
     sandbox.retire(args.role)
 
 
+def _cmd_purge(sandbox, args):
+    home = args.home or not args.workspace
+    workspace = args.workspace or not args.home
+    return sandbox.purge(args.role, home=home, workspace=workspace)
+
+
 def _cmd_role_run(sandbox, args):
     """``stop``, ``logs``, ``wait`` and ``remove``: one of a role's runs, the current one
     unless ``logs --run-id`` names a retained one."""
@@ -415,6 +446,7 @@ _SANDBOX_COMMANDS = {
     "storage": _cmd_storage,
     "dispose": _cmd_dispose,
     "retire": _cmd_retire,
+    "purge": _cmd_purge,
     "stop": _cmd_role_run,
     "logs": _cmd_role_run,
     "wait": _cmd_role_run,

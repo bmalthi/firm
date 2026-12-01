@@ -276,7 +276,9 @@ class Messaging:
         source, _, audience = self._thread(db, OWNER, message_id)
         if source["author_id"] == OPERATIONS:
             raise FirmError("a runtime notice takes no reply; mark it done instead")
-        others = [p for p in audience if p["employee_id"] != OWNER]
+        # Retired participants receive nothing, so they do not turn a sole addressee into a group.
+        others = [p for p in audience if p["employee_id"] != OWNER
+                  and (not p["employee_id"] or self._is_deliverable(db, p["employee_id"]))]
         actions = action_recipients
         if actions is None:
             actions = [p["employee_id"] for p in others] if len(others) == 1 else []
@@ -296,7 +298,7 @@ class Messaging:
             db, actor_id, source, thread["conversation_id"], audience, [], action, body,
             attachments, address_only=address_only,
         )
-        if actor_id == OWNER:
+        if actor_id == OWNER and result["queued"]:
             self._write_disposition(db, actor_id, [message_id], "dismissed")
         return result
 
@@ -350,13 +352,14 @@ class Messaging:
         accepted, failed = self._resolve_recipients(
             db, self._validate_recipients(add), address_only=address_only
         )
-        current_ids = {p["employee_id"] for p in current}
+        live_current = [p for p in current if self._is_deliverable(db, p["employee_id"])]
+        current_ids = {p["employee_id"] for p in live_current}
         if not any(p["employee_id"] not in current_ids for p in accepted):
             if failed:
                 names = ", ".join(p.get("reference", p.get("address", "")) for p in failed)
                 raise FirmError("no deliverable new participants; unknown or retired: " + names)
             raise FirmError("everyone is already in this thread; use reply")
-        audience = _sorted_audience([*current, *accepted])
+        audience = _sorted_audience([*live_current, *accepted])
         if len(audience) > MAX_PARTICIPANTS:
             raise FirmError(f"a thread may contain at most {MAX_PARTICIPANTS} people")
         return source, thread, audience, failed
@@ -388,15 +391,16 @@ class Messaging:
         author = _identity(self.store.require_actor(db, actor_id))
         intended = [p for p in audience if p["employee_id"] != actor_id]
         actions = self._normalize_actions(db, action, intended, address_only=address_only)
-        accepted = []
+        accepted = [p for p in intended if self._is_deliverable(db, p["employee_id"])]
         failed = list(failed)
         for person in intended:
-            if self._is_deliverable(db, person["employee_id"]):
-                accepted.append(person)
-            else:
+            if not self._is_deliverable(db, person["employee_id"]) and (
+                self._participant_key(person) in actions or not accepted
+            ):
                 failed.append({**person, "reason": NO_RECIPIENT})
+        participants = self._intended_participants(author, [*accepted, *failed], failed)
         new_id = self._accept(
-            db, author, accepted, failed, self._intended_participants(author, audience, failed),
+            db, author, accepted, failed, participants,
             body, source["subject"], conversation_id=conversation_id,
             reply_to=source["message_id"], summary=summary, attachments=attached,
             priority=OWNER_PRIORITY if actor_id == OWNER else ORDINARY_PRIORITY,
@@ -774,8 +778,9 @@ class Messaging:
                     if row["subject"] is None else {})} for row in rows]
 
     def retire(self, db: sqlite3.Connection, employee_id: str) -> dict:
+        address = self.store.role(db, employee_id)["address"]
         pending = db.execute(
-            "SELECT d.message_id,m.author_id,m.subject FROM message_deliveries d "
+            "SELECT d.message_id,m.author_id,d.action_required FROM message_deliveries d "
             "JOIN messages m USING(message_id) WHERE d.employee_id=? AND d.disposition='pending' "
             "ORDER BY m.sequence",
             (employee_id,),
@@ -786,39 +791,59 @@ class Messaging:
             "failure_reason='recipient retired' WHERE employee_id=? AND disposition='pending'",
             (now, employee_id),
         )
-        bounces: list[str] = []
+        by_author: dict[str, list[str]] = {}
         for delivery in pending:
             author_id = delivery["author_id"]
-            if author_id == OPERATIONS or not self._is_deliverable(db, author_id):
+            if (
+                not delivery["action_required"]
+                or author_id == OPERATIONS
+                or not self._is_deliverable(db, author_id)
+            ):
                 continue
-            prior = db.execute(
-                "SELECT bounce_message_id FROM delivery_bounces "
-                "WHERE original_message_id=? AND recipient_id=?",
-                (delivery["message_id"], employee_id),
-            ).fetchone()
-            if prior is not None:
-                bounces.append(prior["bounce_message_id"])
+            by_author.setdefault(author_id, []).append(delivery["message_id"])
+        bounces: list[str] = []
+        for author_id, message_ids in by_author.items():
+            unbounced: list[str] = []
+            for message_id in message_ids:
+                prior = db.execute(
+                    "SELECT bounce_message_id FROM delivery_bounces "
+                    "WHERE original_message_id=? AND recipient_id=?",
+                    (message_id, employee_id),
+                ).fetchone()
+                if prior is not None:
+                    if prior["bounce_message_id"] not in bounces:
+                        bounces.append(prior["bounce_message_id"])
+                else:
+                    unbounced.append(message_id)
+            if not unbounced:
                 continue
-            body = render(
-                "notices",
-                "delivery_bounce",
-                message_id=delivery["message_id"],
-                employee_id=employee_id,
-            )
+            if len(unbounced) == 1:
+                body = render(
+                    "notices",
+                    "delivery_bounce",
+                    message_id=unbounced[0],
+                    address=address,
+                )
+            else:
+                body = render(
+                    "notices",
+                    "delivery_bounce_many",
+                    message_ids=", ".join(unbounced),
+                    address=address,
+                )
             bounce = self.notice(
                 db,
                 [author_id],
                 body,
-                subject=render(
-                    "notices", "delivery_bounce_subject", message_id=delivery["message_id"]
-                ),
+                subject=render("notices", "delivery_bounce_subject", address=address),
             )
             bounce_id = bounce["message_id"]
-            db.execute(
-                "INSERT INTO delivery_bounces(original_message_id,recipient_id,bounce_message_id) "
-                "VALUES(?,?,?)",
-                (delivery["message_id"], employee_id, bounce_id),
-            )
+            for message_id in unbounced:
+                db.execute(
+                    "INSERT INTO delivery_bounces(original_message_id,recipient_id,"
+                    "bounce_message_id) VALUES(?,?,?)",
+                    (message_id, employee_id, bounce_id),
+                )
             bounces.append(bounce_id)
         return {"employee_id": employee_id, "undeliverable": len(pending), "bounces": bounces}
 

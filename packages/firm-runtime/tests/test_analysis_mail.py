@@ -118,6 +118,7 @@ def test_owner_inbox_lists_pending_mail_with_bodies_and_author_labels(system):
     assert data["role_labels"][analyst] == {
         "address": "founder/analyst",
         "identity": "Wren Calloway",
+        "employment": "active",
     }
     # Waiting mail is current, so a window that starts after it was sent still reports it.
     later = reader.read("inbox", from_at=1250, until=1400)

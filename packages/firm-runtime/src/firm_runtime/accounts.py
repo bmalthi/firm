@@ -805,15 +805,16 @@ class Accounts:
             until = None
         incident_id = self.hold(db, scope, key, category, until, code=code)
         role = self.store.role(db, binding["employee_id"])
-        if category in {"auth", "config"}:
-            self._pin_role(db, role, incident_id)
-        else:
-            incident = dict(
-                db.execute(
-                    "SELECT * FROM execution_incidents WHERE incident_id=?", (incident_id,)
-                ).fetchone()
-            )
-            self._notify_block(db, role, incident)
+        if role["employment"] != "retired":
+            if category in {"auth", "config"}:
+                self._pin_role(db, role, incident_id)
+            else:
+                incident = dict(
+                    db.execute(
+                        "SELECT * FROM execution_incidents WHERE incident_id=?", (incident_id,)
+                    ).fetchone()
+                )
+                self._notify_block(db, role, incident)
         return incident_id
 
     def report_llm_setup(self, db, provider, model, code):

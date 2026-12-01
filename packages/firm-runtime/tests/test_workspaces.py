@@ -123,6 +123,124 @@ def test_hierarchy_authority_cannot_drift_from_manager_relationship(firm):
         ensure_runtime_role(runtime.store, firm[1], analyst, files=runtime.discovery.files)
 
 
+def test_rehire_rewrites_archived_attachment_paths_only_for_archived_prefix(firm):
+    import json
+
+    runtime, _ = firm
+    runtime.start()
+    eng = hire(runtime, "founder", "engineering")
+    inv = runtime.admit()
+    assert inv.employee_id == "founder"
+    runtime.mark_started(inv.activation_id)
+    eng_inv = runtime.admit()
+    assert eng_inv.employee_id == eng
+    runtime.mark_started(eng_inv.activation_id)
+
+    m_arch = runtime.messaging.send(
+        "founder", [eng], [], "See archived files", request_id="m-arch-msg"
+    )["message_id"]
+    m_keep = runtime.messaging.send(
+        "founder", [eng], [], "See unrelated files", request_id="m-keep-msg"
+    )["message_id"]
+    with runtime.store.transaction() as db:
+        db.execute(
+            "UPDATE messages SET attachments_json=? WHERE message_id=?",
+            (
+                json.dumps(
+                    [
+                        {"path": "org/founder/engineering/work/spec.md", "name": "spec.md"},
+                        {"path": "org/founder/engineering", "name": "root"},
+                    ]
+                ),
+                m_arch,
+            ),
+        )
+        db.execute(
+            "UPDATE messages SET attachments_json=? WHERE message_id=?",
+            (
+                json.dumps(
+                    [
+                        {"path": "org/founder/engineering-two/work/keep.md", "name": "keep.md"},
+                        {"path": "shared/deliverable.txt", "name": "deliverable.txt"},
+                    ]
+                ),
+                m_keep,
+            ),
+        )
+
+    runtime.lifecycle.fire("founder", eng, reason="Replaced", request_id="fire-eng")
+    runtime.finish(eng_inv.activation_id, "completed")
+    runtime.lifecycle.hire("founder", "engineering", "Replacement work", request_id="rehire-eng")
+    prev_sandbox = sandbox_role_id(eng)
+    with runtime.store.read() as db:
+        arch = json.loads(
+            db.execute(
+                "SELECT attachments_json FROM messages WHERE message_id=?", (m_arch,)
+            ).fetchone()[0]
+        )
+        keep = json.loads(
+            db.execute(
+                "SELECT attachments_json FROM messages WHERE message_id=?", (m_keep,)
+            ).fetchone()[0]
+        )
+    assert arch == [
+        {"path": f"org/.retired/{prev_sandbox}/work/spec.md", "name": "spec.md"},
+        {"path": f"org/.retired/{prev_sandbox}", "name": "root"},
+    ]
+    assert keep == [
+        {"path": "org/founder/engineering-two/work/keep.md", "name": "keep.md"},
+        {"path": "shared/deliverable.txt", "name": "deliverable.txt"},
+    ]
+
+
+def test_rehire_heals_archived_attachments_after_rolled_back_hire_retry(firm):
+    import json
+
+    runtime, _ = firm
+    runtime.start()
+    eng = hire(runtime, "founder", "engineering")
+    inv = runtime.admit()
+    assert inv.employee_id == "founder"
+    runtime.mark_started(inv.activation_id)
+    eng_inv = runtime.admit()
+    assert eng_inv.employee_id == eng
+    runtime.mark_started(eng_inv.activation_id)
+
+    msg = runtime.messaging.send(
+        "founder", [eng], [], "See archived files", request_id="m-retry-arch"
+    )["message_id"]
+    with runtime.store.transaction() as db:
+        db.execute(
+            "UPDATE messages SET attachments_json=? WHERE message_id=?",
+            (
+                json.dumps(
+                    [{"path": "org/founder/engineering/work/spec.md", "name": "spec.md"}]
+                ),
+                msg,
+            ),
+        )
+
+    runtime.lifecycle.fire("founder", eng, reason="Replaced", request_id="fire-eng-retry")
+    runtime.finish(eng_inv.activation_id, "completed")
+    with pytest.raises(RuntimeError, match="rollback"):
+        with runtime.store.transaction():
+            runtime.lifecycle.hire(
+                "founder", "engineering", "First replacement attempt", request_id="rehire-fail"
+            )
+            raise RuntimeError("rollback")
+
+    runtime.lifecycle.hire(
+        "founder", "engineering", "Retried replacement", request_id="rehire-ok"
+    )
+    prev_sandbox = sandbox_role_id(eng)
+    with runtime.store.read() as db:
+        raw = db.execute(
+            "SELECT attachments_json FROM messages WHERE message_id=?", (msg,)
+        ).fetchone()[0]
+        arch = json.loads(raw)
+    assert arch == [{"path": f"org/.retired/{prev_sandbox}/work/spec.md", "name": "spec.md"}]
+
+
 def test_ready_workspace_reuse_needs_no_writer_guest_call_or_file_lock(firm, monkeypatch):
     runtime, root = firm
     files = runtime.discovery.files

@@ -1,5 +1,5 @@
 // Observations only. No runtime commands or provider-backed summaries.
-import {bytes, codeLabel, humanise, machineName, number, roleHandle, seconds, time, mailTitle, mailText, parseJsonSafe} from "./format.js";
+import {bytes, codeLabel, humanise, machineName, number, retiredTitle, roleHandle, seconds, time, mailTitle, mailText, parseJsonSafe} from "./format.js";
 import {createDom, exactTime, writeText} from "./dom.js";
 
 // Build the Diagnostics panel over a window-like env (document, fetch, timers, Node).
@@ -36,7 +36,10 @@ export function createAnalysis(env = globalThis) {
   // Providers, models, accounts and work types are identities: an unrecorded one is Unknown.
   const identity = (value) => value || "Unknown";
   function rememberNames(data) {
-    for (const [id, role] of Object.entries(data.role_labels || {})) names.set(id, role);
+    // A retired role keeps its path, marked, so a reused address is not mistaken for its new holder.
+    for (const [id, role] of Object.entries(data.role_labels || {})) {
+      names.set(id, role.employment === "retired" ? retiredTitle(role) : role);
+    }
   }
   function status(text, error = false) {
     writeText($("#analysis-status"), viewError || text);

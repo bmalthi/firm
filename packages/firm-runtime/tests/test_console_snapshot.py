@@ -242,6 +242,7 @@ def test_github_repositories_requested_grants_and_revocations_are_listed(tmp_pat
         "repositories": [
             {
                 "repository": "firmery/test-app",
+                "employee_id": "founder",
                 "address": "founder",
                 "purpose": "The web app",
                 "created_at": 5,

@@ -700,3 +700,55 @@ def test_readiness_occupancy_matches_the_accounts_slot_count(
     founder = next(r for r in rows if r["employee_id"] == "founder")
     option = next(o for o in founder["account_options"] if o["account_id"] == account)
     assert option["occupied"] == expected
+
+
+def test_readiness_short_circuits_retired_roles_with_no_false_blockers(system):
+    runtime, now, _ = system
+    first = start(runtime)
+    worker = runtime.lifecycle.hire(
+        "founder", "worker", "Temporary work.", temporary_periods=1, request_id="hire-w"
+    )["employee_id"]
+    worker_act = start(runtime)
+    assert worker_act.employee_id == worker
+    runtime.lifecycle.fire("founder", worker, reason="Finished", request_id="fire-w")
+
+    with runtime.store.transaction() as db:
+        draining = next(
+            r for r in analysis_readiness.readiness(db, now[0]) if r["employee_id"] == worker
+        )
+    assert draining["activity"] == "retired"
+    assert draining["reasons"] == ["retired", "running", "exit_pending"]
+    assert draining["actionable_by"] is None
+    assert draining["next_check_at"] is None
+    assert draining["pending_mail"] is None
+    assert draining["account_options"] == []
+
+    runtime.finish(worker_act.activation_id, "completed")
+    runtime.finish(first.activation_id, "completed")
+    runtime.stop()
+    with runtime.store.transaction() as db:
+        db.execute(
+            "INSERT INTO execution_incidents(incident_id,scope,dependency,kind,created_at) "
+            "VALUES('inc-ret','profile','main','auth',900.0)"
+        )
+        db.execute(
+            "INSERT INTO role_dependencies(employee_id,incident_id) VALUES(?,'inc-ret')",
+            (worker,),
+        )
+        db.execute(
+            "UPDATE roles SET hold_reason='refusal',retry_at=1100 WHERE employee_id=?", (worker,)
+        )
+        db.execute("UPDATE appointments SET remaining_periods=0 WHERE employee_id=?", (worker,))
+        retired = next(
+            r for r in analysis_readiness.readiness(db, now[0]) if r["employee_id"] == worker
+        )
+    assert retired["activity"] == "retired"
+    assert retired["reasons"] == ["retired"]
+    assert retired["actionable_by"] is None
+    assert retired["next_check_at"] is None
+    assert retired["pending_mail"] is None
+    assert retired["account_options"] == []
+
+    with runtime.store.read() as db:
+        ids = [row["employee_id"] for row in analysis_readiness.readiness(db, now[0])]
+    assert ids.index("founder") < ids.index(worker)

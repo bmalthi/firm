@@ -375,8 +375,8 @@ class FileServer:
                 steps = [self._retire_step(entry)]
                 record = ledger["roles"].get(role_id)
                 if record is not None and not record["archived"]:
-                    # Its reporting line keeps reading the work it leaves and stops writing
-                    # it: every entry that let anyone write there goes first.
+                    # Strict ancestors keep write access to curate or clean up vacated work;
+                    # every other prior write entry is stripped first.
                     work = record["directory"] + "/work"
                     grants = [
                         strip(f"{TREE}/{work}"),
@@ -460,17 +460,67 @@ class FileServer:
         """Current owner-visible workspaces plus shared deliverables, from the file ledger."""
         ledger = self._load()
         roots = [{"path": "shared", "label": "Shared deliverables", "address": None}]
-        for _role_id, record in sorted(
-            ledger["roles"].items(), key=lambda item: item[1]["address"]
-        ):
-            roots.append(
-                {
-                    "path": record["directory"] + "/work",
-                    "label": record["address"],
-                    "address": record["address"],
-                }
+        entries = []
+        for role_id, record in ledger["roles"].items():
+            account = ledger["accounts"].get(role_id) or {}
+            retired = bool(account.get("retired") or account.get("retiring"))
+            archived = bool(record["archived"])
+            if archived:
+                label = f"{record['address']} (archived {role_id})"
+            elif retired:
+                label = f"{record['address']} (retired)"
+            else:
+                label = record["address"]
+            entries.append(
+                (
+                    (1 if (retired or archived) else 0, record["address"], role_id),
+                    {
+                        "path": record["directory"] + "/work",
+                        "label": label,
+                        "address": record["address"],
+                        "role_id": role_id,
+                        "retired": retired,
+                        "archived": archived,
+                    },
+                )
             )
+        entries.sort(key=lambda item: item[0])
+        roots.extend(item[1] for item in entries)
         return roots
+
+    def purge_workspace(self, role_id: str) -> dict:
+        """Delete a retired or archived role's workspace tree on the file server."""
+        identifier(role_id)
+        with self._lock():
+            self._ready_roles.discard(role_id)
+            ledger = self._load()
+            if ledger["port"] is None:
+                raise SandboxUnavailable("Start the file server before purging workspaces")
+            if ledger["pending_archive"] is not None:
+                raise RequestRefused(
+                    "An organization replacement must finish before purging workspaces"
+                )
+            account = ledger["accounts"].get(role_id) or {}
+            record = ledger["roles"].get(role_id)
+            if not (account.get("retired") or (record and record["archived"])):
+                raise RequestRefused("Retire a role before purging its workspace")
+            if record is None:
+                return {"role_id": role_id, "purged": False, "path": None}
+            prefix = record["directory"] + "/"
+            if any(
+                other_id != role_id and other["directory"].startswith(prefix)
+                for other_id, other in ledger["roles"].items()
+            ):
+                raise RequestRefused("Purge child workspaces before purging this workspace")
+            work = record["directory"] + "/work"
+            (reply,) = self._remote(
+                {"action": "purge", "work": work, "directory": record["directory"]}
+            )
+            del ledger["roles"][role_id]
+            if ledger["addresses"].get(record["address"]) == role_id:
+                del ledger["addresses"][record["address"]]
+            self._save(ledger)
+            return {"role_id": role_id, "purged": bool(reply.get("purged")), "path": work}
 
     def _browse_path(self, path: str) -> str:
         """The owner's or a role's path, refused (``INVALID_PATH``) unless it is one."""
@@ -685,10 +735,11 @@ class FileServer:
 
     def profiles(self) -> dict[str, dict]:
         """Every current role's bounded ``profile.md``, keyed by role ID."""
+        ledger = self._load()
         paths = {
             role_id: record["directory"] + "/work"
-            for role_id, record in self._load()["roles"].items()
-            if not record["archived"]
+            for role_id, record in ledger["roles"].items()
+            if not record["archived"] and self._login(ledger["accounts"].get(role_id))
         }
         if not paths:
             return {}

@@ -1428,3 +1428,23 @@ def test_unverified_release_leaves_diagnostics_to_the_owner(environment, caplog,
     assert "private status error" not in str(released)
     assert "private read error" in caplog.text
     assert tools.mac_acquire()["reason"] == "mac_release_unverified"
+
+
+def test_refresh_releases_mac_lease_for_retired_or_stopped_run(environment):
+    runtime, _, macs = environment
+    first = hire_and_start(runtime, "first")
+    second = hire_and_start(runtime, "second")
+    runtime.tools(first.token).mac_acquire()
+    runtime.tools(second.token).mac_acquire()
+    with runtime.store.transaction() as db:
+        db.execute(
+            "UPDATE roles SET employment='retired' WHERE employee_id=?", (first.employee_id,)
+        )
+        db.execute(
+            "INSERT INTO sandbox_runs(activation_id,role_id,run_id,execution_profile,"
+            "deadline,idle_timeout,stop_cause) VALUES(?,?,?,?,0,1800,'interrupted')",
+            (second.activation_id, second.employee_id, "run-second", "default"),
+        )
+    runtime.mac.refresh()
+    assert all(station.record is None for station in macs.stations)
+    assert [row["outcome"] for row in leases(runtime)] == ["released", "released"]

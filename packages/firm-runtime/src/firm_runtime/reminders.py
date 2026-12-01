@@ -121,7 +121,9 @@ class Reminders:
         now = self.store.clock()
         due = db.execute(
             "SELECT m.* FROM reminders m JOIN roles r USING(employee_id) "
+            "LEFT JOIN appointments a USING(employee_id) "
             "WHERE m.state='pending' AND m.due_at<=? AND r.employment='active' "
+            "AND (a.kind IS NULL OR a.kind!='temporary' OR a.remaining_periods>0) "
             "ORDER BY m.due_at,m.reminder_id LIMIT 100",
             (now,),
         ).fetchall()

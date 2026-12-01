@@ -341,6 +341,11 @@ class GuestControl:
         return self._rpc("dispose", role_id=role_id)
 
     @lifecycle()
+    def purge(self, role_id):
+        """Permanently purge a retired role's private home data and all unused Docker state."""
+        return self._rpc("purge", timeout=180, role_id=role_id)
+
+    @lifecycle()
     def info(self):
         """Read the VM identity and its guest's state; lifecycle state belongs to Sandbox."""
         state = self._state()

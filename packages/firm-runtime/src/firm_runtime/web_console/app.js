@@ -1,5 +1,5 @@
 // Owner console application shell and polling loop.
-import {age, time, findRole, roleHandle, roleName, firmMenuLabel, needsYou, pageTitle, resultHref, fileReplyMatches, replyActionSelection, parseJsonSafe, operationFor} from "./format.js";
+import {age, time, findRole, isRetiredRole, roleHandle, roleName, firmMenuLabel, needsYou, pageTitle, resultHref, fileReplyMatches, replyActionSelection, parseJsonSafe, operationFor} from "./format.js";
 import {createDom, exactTime, writeText} from "./dom.js";
 import {createOverview} from "./overview.js";
 import {createInbox} from "./inbox.js";
@@ -127,7 +127,8 @@ export function createApp(env = globalThis) {
     for (const node of document.querySelectorAll("[data-mutation]")) {
       const controlAction = node.dataset.control;
       const allowed = !controlAction || controlAllowed(controlAction);
-      node.disabled = !connected || !allowed || node.dataset.busy === "true" || (node.closest("#send-form") && sending);
+      const sendDisabled = node.closest("#send-form") && (sending || (node.type === "submit" && Boolean(replyTarget) && !replyAudience.length));
+      node.disabled = !connected || !allowed || node.dataset.busy === "true" || Boolean(sendDisabled);
       node.title = !connected ? "Can't reach the firm. Actions are off until the connection returns." : !allowed ? "Unavailable in the current firm state." : "";
       if (!connected) node.setAttribute("aria-describedby", "banner"); else node.removeAttribute("aria-describedby");
     }
@@ -199,8 +200,18 @@ export function createApp(env = globalThis) {
   }
   function selectRecipient(id) {
     const select = $("#send-recipients");
-    if (![...select.options].some((option) => option.value === id)) select.append(recipientOption(findRole(snapshot, {employee_id: id})));
-    select.value = id;
+    // Accepts an employee id or an address. Once a snapshot is loaded, only a role it lists can be
+    // chosen, and a retired role never is; before then the id is kept as given.
+    const role = findRole(snapshot, {employee_id: id, address: id});
+    const listed = (rows) => (rows || []).some((row) => row.employee_id === role.employee_id);
+    const known = !snapshot || listed(snapshot.readiness?.rows) || listed(snapshot.roles);
+    if (!known || isRetiredRole(role)) {
+      select.value = select.options[0]?.value || "";
+      recipientLabel();
+      return;
+    }
+    if (![...select.options].some((option) => option.value === role.employee_id)) select.append(recipientOption(role));
+    select.value = role.employee_id;
     recipientLabel();
   }
   function recipientLabel() {
@@ -222,13 +233,15 @@ export function createApp(env = globalThis) {
     const selection = replyActionSelection(audience, selected);
     replyAudience = selection.recipients;
     const defaults = selection.selected;
-    $("#reply-action-options").replaceChildren(...replyAudience.map((person) => {
-      const label = element("label", "switch-label");
-      const input = document.createElement("input"); input.type = "checkbox";
-      input.value = person.employee_id || person.reference; input.checked = defaults.includes(input.value);
-      label.append(input, document.createTextNode(person.address || person.reference || person.employee_id));
-      return label;
-    }));
+    $("#reply-action-options").replaceChildren(...(replyAudience.length
+      ? replyAudience.map((person) => {
+        const label = element("label", "switch-label");
+        const input = document.createElement("input"); input.type = "checkbox";
+        input.value = person.employee_id || person.reference; input.checked = defaults.includes(input.value);
+        label.append(input, document.createTextNode(person.address || person.reference || person.employee_id));
+        return label;
+      })
+      : [element("p", "role-meta", "All other participants have retired; reply cannot be delivered.")]));
     $("#reply-actions").hidden = false;
   }
   function selectedReplyActions() {
@@ -279,6 +292,7 @@ export function createApp(env = globalThis) {
     $("#reader-follow-up").hidden = Boolean(inReader);
     $("#send-attachment").hidden = !replyAttachments.length;
     $("#send-attachment").textContent = replyAttachments.length ? `Attached: ${replyAttachments.map((item) => item.name).join(", ")}` : "";
+    updateActions();
   }
   function cancelReply() {
     if (sending || uncertainDraft()) return;
@@ -337,8 +351,9 @@ export function createApp(env = globalThis) {
           subject: $("#send-subject").value.trim() || null,
           body: $("#send-body").value,
         };
+      let result;
       try {
-        await post(isReply ? "/api/messages/reply" : "/api/messages/send", payload, composerKey());
+        result = await post(isReply ? "/api/messages/reply" : "/api/messages/send", payload, composerKey());
       } catch (error) {
         // The draft, its reply target and its attachment stay, so an unchanged
         // resubmission is the same operation and cannot send twice.
@@ -351,8 +366,15 @@ export function createApp(env = globalThis) {
         return;
       }
       resetComposer();
-      status.textContent = isReply && marksDone ? "Sent. This message is marked done." : "Sent.";
-      if (attached && route === "results") notice("Follow-up sent with the file attached. The delivering message is marked done.");
+      if (result?.failed?.length) {
+        status.textContent = result.queued?.length
+          ? "Sent; unavailable recipients were skipped."
+          : "Not delivered: recipient retired.";
+        notice(status.textContent, !result.queued?.length);
+      } else {
+        status.textContent = isReply && marksDone ? "Sent. This message is marked done." : "Sent.";
+        if (attached && route === "results") notice("Follow-up sent with the file attached. The delivering message is marked done.");
+      }
     } finally {
       sending = false; placeComposer(); updateActions();
       await refresh(true);

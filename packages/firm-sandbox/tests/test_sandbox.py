@@ -993,6 +993,45 @@ def test_retirement_revokes_the_guest_account_and_the_file_server_login(booted):
     assert requests(box, "retire") == [{"role_id": "analyst"}]
 
 
+@pytest.mark.parametrize("flag", ["running", "unresolved"])
+def test_purge_refuses_running_or_unresolved_runs_and_delegates_scopes(booted, monkeypatch, flag):
+    box = booted
+    box.file_server.provision("analyst", Organization("founder/analyst"))
+    run = started(box, "analyst")
+    finish(box, run)
+    tree = box.linux.guest.tree / "srv/firm"
+    home = next((box.linux.guest.tree / "home").iterdir())
+    (tree / "org/founder/analyst/work/note.txt").write_text("hi")
+    (home / "work/private.txt").write_text("secret")
+    box.retire("analyst")
+
+    with pytest.raises(ValueError, match="Select at least one of"):
+        box.purge("analyst", home=False, workspace=False)
+
+    monkeypatch.setattr(box, "states", lambda: [{"role_id": "analyst", flag: True}])
+    with pytest.raises(RequestRefused, match="Stop and resolve.*purging"):
+        box.purge("analyst")
+
+    monkeypatch.setattr(box, "states", lambda: [])
+    ws_only = box.purge("analyst", home=False, workspace=True)
+    assert ws_only == {
+        "role_id": "analyst",
+        "workspace": {"role_id": "analyst", "purged": True, "path": "org/founder/analyst/work"},
+    }
+    assert not (tree / "org/founder/analyst").exists()
+    assert (home / "work/private.txt").exists()
+
+    home_only = box.purge("analyst", home=True, workspace=False)
+    assert home_only["role_id"] == "analyst"
+    assert set(home_only) == {"role_id", "home"}
+    assert home_only["home"]["purged"] == "analyst"
+    assert not (home / "work").exists()
+
+    both = box.purge("analyst")
+    assert both["workspace"] == {"role_id": "analyst", "purged": False, "path": None}
+    assert both["home"]["purged"] == "analyst"
+
+
 def test_data_status_names_the_owner_mount(booted):
     box = booted
     status = box.data_status()

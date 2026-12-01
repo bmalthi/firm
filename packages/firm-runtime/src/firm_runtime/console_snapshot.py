@@ -320,7 +320,7 @@ def _github_view(db) -> dict:
         "repositories": [
             dict(row)
             for row in db.execute(
-                "SELECT g.repository,r.address,g.purpose,g.created_at "
+                "SELECT g.repository,g.employee_id,r.address,g.purpose,g.created_at "
                 "FROM github_repositories g JOIN roles r USING(employee_id) "
                 "ORDER BY g.created_at"
             )

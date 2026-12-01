@@ -3,8 +3,8 @@ import test from "node:test";
 import {
   age, authCause, authLabel, authRecovery, bytes, clockTime, decisionState, decisionStatus, fileDeliveries, fileFolder,
   filePreviewable, fileReplyMatches, firmMenuLabel, inboxGroups, inboxWindow, incidentStatus, incidentTitle,
-  machineName, mailText, mailTitle, measurements, missionSentence, needsYou, number, operationFor, ownerMailState, pageTitle, parseJsonSafe,
-  findRole, humanise, readinessPhrase, readinessTime, codeLabel, incidentKindLabel, waitingUntil, recipientDesignation, roleHandle, roleName, replyActionSelection, resultHref, runtimeState, seconds, statusHeadline,
+  isRetiredRole, machineName, mailText, mailTitle, measurements, missionSentence, needsYou, number, operationFor, ownerMailState, pageTitle, parseJsonSafe,
+  findRole, humanise, readinessPhrase, retiredTitle, readinessTime, codeLabel, incidentKindLabel, waitingUntil, recipientDesignation, roleHandle, roleName, replyActionSelection, resultHref, runtimeState, seconds, statusHeadline,
   statusSentence, subscriptionQuotaDetail, time, vmState,
 } from "../../src/firm_runtime/web_console/format.js";
 
@@ -550,6 +550,20 @@ test("an external recipient without an employee id is keyed by its reference", (
   assert.deepEqual(replyActionSelection([{employee_id: "owner"}, guest]), {recipients: [guest], selected: ["mailto:guest"]});
 });
 
+test("replyActionSelection filters out retired participants", () => {
+  const owner = {employee_id: "owner"};
+  const active = {employee_id: "e1", address: "founder/alice", employment: "active"};
+  const retired = {employee_id: "e2", address: "founder/bob", employment: "retired"};
+  assert.deepEqual(replyActionSelection([owner, active, retired]), {
+    recipients: [active],
+    selected: ["e1"],
+  });
+  assert.deepEqual(replyActionSelection([owner, retired]), {
+    recipients: [],
+    selected: [],
+  });
+});
+
 test("conditional idle mail review has a truthful readiness explanation", () => {
   const value = sample([row("idle_inbox_review_available")]);
   assert.equal(statusHeadline(value), "Mail awaiting idle review");
@@ -598,4 +612,35 @@ test("owner mail labels distinguish read receipt from a dismissed message", () =
   assert.equal(ownerMailState({owner_delivery: {disposition: "future"}}), "future");
   assert.equal(ownerMailState({author: {employee_id: "owner"}}), "Sent");
   assert.equal(ownerMailState({author: {employee_id: "e1"}}), "Between roles");
+});
+
+test("isRetiredRole and findRole check both activity and employment with active preference", () => {
+  assert.equal(isRetiredRole(null), false);
+  assert.equal(isRetiredRole({activity: "retired"}), true);
+  assert.equal(isRetiredRole({employment: "retired"}), true);
+  assert.equal(isRetiredRole({activity: "idle", employment: "active"}), false);
+
+  const snapshot = {
+    readiness: {
+      rows: [
+        {employee_id: "e1", address: "founder/lead", activity: "retired", identity: "Old Lead"},
+      ],
+    },
+    roles: [
+      {employee_id: "e1", address: "founder/lead", employment: "retired", identity: "Old Lead"},
+      {employee_id: "e2", address: "founder/lead", employment: "active", identity: "New Lead"},
+    ],
+  };
+  assert.equal(findRole(snapshot, {employee_id: "e1"}).identity, "Old Lead");
+  assert.equal(findRole(snapshot, {address: "founder/lead"}).employee_id, "e2");
+  assert.equal(findRole(snapshot, {employee_id: "e2"}).employee_id, "e2");
+  assert.deepEqual(findRole(snapshot, {employee_id: "missing"}), {employee_id: "missing"});
+  // Only the stable retired mark is carried, never live activity.
+  assert.equal(findRole(snapshot, {employee_id: "e1"}).employment, "retired");
+  assert.equal("activity" in findRole(snapshot, {employee_id: "e2"}), false);
+  assert.deepEqual(retiredTitle({employee_id: "e1", address: "founder/a", identity: "founder/a", employment: "retired"}),
+    {employee_id: "e1", address: "founder/a [retired]", employment: "retired"});
+  assert.equal(retiredTitle({employee_id: "e1", address: "founder/a", identity: "Ada", employment: "retired"}).identity, "Ada");
+  const active = {employee_id: "e2", address: "founder/a"};
+  assert.equal(retiredTitle(active), active);
 });

@@ -473,7 +473,9 @@ def test_linux_owner_disk_mail_hysteresis_and_reentry(system):
         "role's scratch and remove its containers, dangling images and build cache, "
         "run `firm-sandbox --config /firm/sandbox.toml dispose ROLE` with that ID while the "
         "role is not in a work period; the role is not told, so anything it kept in scratch "
-        "is gone."
+        "is gone. To reclaim an already-retired role's drive workspace, private `work` and "
+        "`.firm` dirs, tagged images and volumes, run `firm-sandbox --config /firm/sandbox.toml "
+        "purge ROLE` (or pass `--home` or `--workspace`)."
     )
     assert recovery["body"] == (
         "Linux disk recovered\n\n"

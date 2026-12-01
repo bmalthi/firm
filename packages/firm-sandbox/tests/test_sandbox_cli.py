@@ -578,6 +578,57 @@ def test_cli_dispose_prints_guest_receipt(tmp_path, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out) == receipt
 
 
+@pytest.mark.parametrize(
+    ("extra_args", "expected_kwargs"),
+    [
+        ([], {"home": True, "workspace": True}),
+        (["--home"], {"home": True, "workspace": False}),
+        (["--workspace"], {"home": False, "workspace": True}),
+    ],
+)
+def test_cli_purge_forwards_scope_flags_and_prints_receipt(
+    tmp_path, monkeypatch, capsys, extra_args, expected_kwargs
+):
+    config = config_file(tmp_path)
+    config.write_text('[firm]\nid = "test-firm"\n')
+    calls = []
+    receipt = {"role_id": "analyst", "home": {"purged": "analyst"}}
+
+    def purge(role, **kwargs):
+        calls.append((role, kwargs))
+        return receipt
+
+    monkeypatch.setattr(cli, "Sandbox", lambda _: SimpleNamespace(purge=purge))
+    monkeypatch.setattr(
+        sys, "argv", ["firm-sandbox", "--config", str(config), "purge", *extra_args, "analyst"]
+    )
+    cli.main()
+    assert calls == [("analyst", expected_kwargs)]
+    assert json.loads(capsys.readouterr().out) == receipt
+
+
+def test_cli_purge_rejects_home_and_workspace_together(tmp_path, monkeypatch):
+    config = config_file(tmp_path)
+    config.write_text('[firm]\nid = "test-firm"\n')
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["firm-sandbox", "--config", str(config), "purge", "--home", "--workspace", "analyst"],
+    )
+    with pytest.raises(SystemExit) as result:
+        cli.main()
+    assert result.value.code == 2
+
+
+def test_dispose_help_states_private_and_workspace_data_stay(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["firm-sandbox", "dispose", "--help"])
+    with pytest.raises(SystemExit) as result:
+        cli.main()
+    assert result.value.code == 0
+    out = capsys.readouterr().out
+    assert "tagged images, volumes, work and .firm stay" in out
+
+
 @pytest.mark.parametrize("role", [None, "analyst"])
 def test_cli_storage_prints_role_measurements(tmp_path, monkeypatch, capsys, role):
     config = config_file(tmp_path)

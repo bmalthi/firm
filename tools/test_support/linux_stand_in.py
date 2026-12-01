@@ -145,7 +145,11 @@ class SimulatedGuest(guest.Privileged):
 
     def reclaim_worker(self, request, timeout):
         return guest.reclaim_scratch(
-            request["info"], request["deadline"], entire_home=request["entire_home"]
+            request["info"],
+            request["deadline"],
+            entire_home=request["entire_home"],
+            target=request.get("target", "scratch"),
+            recreate=request.get("recreate", True),
         )
 
     def wait_for_socket(self, path, deadline):
@@ -214,12 +218,17 @@ def local_runner(root: Path):
     root = Path(root)
     recorder = SimulatedGuest(root)
     state = root.with_name(f".{root.name}-controller")
+    proc = state / "proc"
+    (proc / "self").mkdir(parents=True, exist_ok=True)
+    (proc / "self/mountinfo").write_text("")
 
     def controller(argv, *, stdin, **_options):
         raw = json.dumps({**json.loads(stdin.read()), "root": str(root)}).encode()
 
         def answer():
-            with _swapped(privileged=recorder, SMB_CONF=root / "smb.conf", STATE=state):
+            with _swapped(
+                privileged=recorder, SMB_CONF=root / "smb.conf", STATE=state, PROC=proc
+            ):
                 return _serve(raw)
 
         return ControllerProcess(answer)

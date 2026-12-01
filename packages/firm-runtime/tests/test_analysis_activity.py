@@ -35,7 +35,7 @@ def test_usage_and_timeline_label_sessions_with_current_public_names(system):
     for section in ("usage", "timeline"):
         data = read(reader, section)
         assert data["role_labels"] == {
-            "founder": {"address": "founder", "identity": "Wren Calloway"}
+            "founder": {"address": "founder", "identity": "Wren Calloway", "employment": "active"}
         }
         assert "Private profile detail" not in json.dumps(data)
         if section == "usage":

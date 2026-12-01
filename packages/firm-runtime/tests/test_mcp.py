@@ -125,7 +125,8 @@ def test_mcp_authentication_and_real_tool_call(tmp_path):
                 },
             )
             assert not hired.isError
-            assert "founder/tester (e1)" in hired.content[0].text
+            assert "Hired founder/tester." in hired.content[0].text
+            assert "(e1)" not in hired.content[0].text
             assert "No kickoff message is needed" in hired.content[0].text
             assert "execution_profile" not in hired.content[0].text
             result = await session.call_tool(

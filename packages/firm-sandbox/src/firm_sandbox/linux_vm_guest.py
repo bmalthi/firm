@@ -840,11 +840,13 @@ def docker_request(info, endpoint, deadline, method="POST"):
     )
 
 
-def reclaim_docker(info, deadline):
+def reclaim_docker(info, deadline, *, purge_all=False):
     """The daemon's prune API gives exact byte counts without parsing CLI prose.
 
-    Stop running containers first; never prune volumes, networks or `all` images/cache.
-    A request that times out can still be in flight until the slice is stopped below.
+    Stop running containers first; active/expiring roles never prune volumes, networks or
+    `all` images/cache, whereas an already-retired role purges unused images, cache and
+    volumes too. A request that times out can still be in flight until the slice is
+    stopped below.
     """
     stop_failed = False
     # The replies come from the role's own daemon, so they are read with strict_json.
@@ -866,16 +868,30 @@ def reclaim_docker(info, deadline):
             docker_request(info, f"containers/{container_id}/stop?t=2", deadline)
         except (ValueError, OSError, subprocess.SubprocessError):
             stop_failed = True
-    categories = {}
-    for category, endpoint, field in (
+    prunes = [
         ("docker_containers", "containers/prune", "ContainersDeleted"),
         (
             "docker_image_deletion_records",
-            "images/prune?filters=" + quote('{"dangling":["true"]}'),
+            "images/prune?filters="
+            + quote('{"dangling":["false"]}' if purge_all else '{"dangling":["true"]}'),
             "ImagesDeleted",
         ),
-        ("docker_build_cache", "build/prune?all=false", "CachesDeleted"),
-    ):
+        (
+            "docker_build_cache",
+            "build/prune?all=true" if purge_all else "build/prune?all=false",
+            "CachesDeleted",
+        ),
+    ]
+    if purge_all:
+        prunes.append(
+            (
+                "docker_volumes",
+                "volumes/prune?filters=" + quote('{"all":["true"]}'),
+                "VolumesDeleted",
+            )
+        )
+    categories = {}
+    for category, endpoint, field in prunes:
         timeout = deadline - time.monotonic()
         if timeout <= 0:
             categories[category] = reclaim_skipped("deadline", timed_out=True)
@@ -911,91 +927,110 @@ def reclaim_docker(info, deadline):
     return categories
 
 
-def reclaim_scratch(info, deadline, *, entire_home=False):
+def _clear_tree_fd(
+    parent,
+    name,
+    device,
+    *,
+    check_deadline=lambda: None,
+    on_unlink=lambda _entry: None,
+    on_rmdir=lambda: None,
+    mount_error=lambda: OSError("mount"),
+):
+    """Iteratively remove ``name`` under ``parent`` without following links or mounts."""
+    check_deadline()
+    entry = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if entry.st_dev != device:
+        raise mount_error()
+    if not stat.S_ISDIR(entry.st_mode):
+        os.unlink(name, dir_fd=parent)
+        on_unlink(entry)
+        return
+
+    def open_directory(dir_parent, dir_name):
+        fd = os.open(dir_name, DIRECTORY_FLAGS, dir_fd=dir_parent)
+        try:
+            return dir_name, fd, os.scandir(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    stack = [open_directory(parent, name)]
+    promoted = False
+    try:
+        while stack:
+            check_deadline()
+            current, fd, children = stack[-1]
+            child = next(children, None)
+            if child is None:
+                if len(stack) == 1 and promoted:
+                    # Directory iteration need not see names added during this pass.
+                    children.close()
+                    stack[-1] = current, fd, os.scandir(fd)
+                    promoted = False
+                    continue
+                children.close()
+                os.close(fd)
+                stack.pop()
+                os.rmdir(current, dir_fd=stack[-1][1] if stack else parent)
+                on_rmdir()
+                continue
+            entry = os.stat(child.name, dir_fd=fd, follow_symlinks=False)
+            if entry.st_dev != device:
+                raise mount_error()
+            if not stat.S_ISDIR(entry.st_mode):
+                os.unlink(child.name, dir_fd=fd)
+                on_unlink(entry)
+            elif len(stack) < SCRATCH_MAX_DEPTH:
+                stack.append(open_directory(fd, child.name))
+            else:
+                # No writers remain. Lift the subtree within the root so even an
+                # interrupted attempt reduces depth, without opening more fds.
+                root_fd = stack[0][1]
+                while True:
+                    check_deadline()
+                    fresh = ".firm-reclaim-" + os.urandom(16).hex()
+                    try:
+                        os.stat(fresh, dir_fd=root_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        break
+                os.rename(child.name, fresh, src_dir_fd=fd, dst_dir_fd=root_fd)
+                promoted = True
+    finally:
+        for _, fd, children in reversed(stack):
+            children.close()
+            os.close(fd)
+
+
+def reclaim_scratch(info, deadline, *, entire_home=False, target="scratch", recreate=True):
     """Wipe scratch, or an explicitly selected whole tree, without links or mounts.
 
     The slice is empty. Root can remove files a container wrote with subordinate IDs;
     descriptor-relative traversal keeps that authority inside the named category.
     Stateless cleanup selects the entire home or per-role run root, then verifies
-    emptiness before reuse. The recreated directory belongs to the execution account.
+    emptiness before reuse. When ``recreate`` is true, the directory is recreated as the
+    execution account; retired cleanup clears ``work`` and ``.firm`` without recreating.
     """
+    if not entire_home and target not in {"scratch", "work", ".firm"}:
+        raise ValueError("Invalid reclaim target")
     counts = reclaim_counts()
     home = Path(info["home"])
     parent = home.parent if entire_home else home
-    name = home.name if entire_home else "scratch"
+    name = home.name if entire_home else target
 
     def check_deadline():
         if time.monotonic() >= deadline:
             counts["timed_out"] = True
             raise TimeoutError
 
-    def unlink(parent, name, entry):
-        os.unlink(name, dir_fd=parent)
+    def on_unlink(entry):
         # Unlinking a hard link does not reclaim its other names' bytes.
         if entry.st_nlink == 1:
             counts["bytes"] += entry.st_size
         counts["count"] += 1
 
-    def open_directory(parent, name):
-        fd = os.open(name, DIRECTORY_FLAGS, dir_fd=parent)
-        try:
-            return name, fd, os.scandir(fd)
-        except BaseException:
-            os.close(fd)
-            raise
-
-    def clear(parent, name, device):
-        check_deadline()
-        entry = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        if entry.st_dev != device:
-            raise OSError("mount")
-        if not stat.S_ISDIR(entry.st_mode):
-            unlink(parent, name, entry)
-            return
-        stack = [open_directory(parent, name)]
-        promoted = False
-        try:
-            while stack:
-                check_deadline()
-                current, fd, children = stack[-1]
-                child = next(children, None)
-                if child is None:
-                    if len(stack) == 1 and promoted:
-                        # Directory iteration need not see names added during this pass.
-                        children.close()
-                        stack[-1] = current, fd, os.scandir(fd)
-                        promoted = False
-                        continue
-                    children.close()
-                    os.close(fd)
-                    stack.pop()
-                    os.rmdir(current, dir_fd=stack[-1][1] if stack else parent)
-                    counts["count"] += 1
-                    continue
-                entry = os.stat(child.name, dir_fd=fd, follow_symlinks=False)
-                if entry.st_dev != device:
-                    raise OSError("mount")
-                if not stat.S_ISDIR(entry.st_mode):
-                    unlink(fd, child.name, entry)
-                elif len(stack) < SCRATCH_MAX_DEPTH:
-                    stack.append(open_directory(fd, child.name))
-                else:
-                    # No writers remain. Lift the subtree within scratch so even an
-                    # interrupted attempt reduces depth, without opening more fds.
-                    root = stack[0][1]
-                    while True:
-                        check_deadline()
-                        fresh = ".firm-reclaim-" + os.urandom(16).hex()
-                        try:
-                            os.stat(fresh, dir_fd=root, follow_symlinks=False)
-                        except FileNotFoundError:
-                            break
-                    os.rename(child.name, fresh, src_dir_fd=fd, dst_dir_fd=root)
-                    promoted = True
-        finally:
-            for _, fd, children in reversed(stack):
-                children.close()
-                os.close(fd)
+    def on_rmdir():
+        counts["count"] += 1
 
     try:
         # st_dev alone misses bind mounts on the same filesystem.
@@ -1010,15 +1045,23 @@ def reclaim_scratch(info, deadline, *, entire_home=False):
                     counts["skipped"]["mount"] = 1
                     return counts
             try:
-                clear(fd, name, os.fstat(fd).st_dev)
+                _clear_tree_fd(
+                    fd,
+                    name,
+                    os.fstat(fd).st_dev,
+                    check_deadline=check_deadline,
+                    on_unlink=on_unlink,
+                    on_rmdir=on_rmdir,
+                )
             except FileNotFoundError:
                 pass
-            os.mkdir(name, mode=0o700, dir_fd=fd)
-            child = os.open(name, DIRECTORY_FLAGS, dir_fd=fd)
-            try:
-                privileged.chown(child, info["uid"], info["gid"])
-            finally:
-                os.close(child)
+            if recreate:
+                os.mkdir(name, mode=0o700, dir_fd=fd)
+                child = os.open(name, DIRECTORY_FLAGS, dir_fd=fd)
+                try:
+                    privileged.chown(child, info["uid"], info["gid"])
+                finally:
+                    os.close(child)
         finally:
             os.close(fd)
         counts["completed"] = True
@@ -1029,14 +1072,20 @@ def reclaim_scratch(info, deadline, *, entire_home=False):
     return counts
 
 
-def scratch_worker(info, deadline, *, entire_home=False):
+def scratch_worker(info, deadline, *, entire_home=False, target="scratch", recreate=True):
     worker_deadline = deadline - SCRATCH_REPORT_MARGIN
     timeout = worker_deadline - time.monotonic()
     if timeout <= 0:
         return reclaim_skipped("deadline", timed_out=True)
     try:
         return privileged.reclaim_worker(
-            {"info": info, "deadline": worker_deadline - 0.1, "entire_home": entire_home},
+            {
+                "info": info,
+                "deadline": worker_deadline - 0.1,
+                "entire_home": entire_home,
+                "target": target,
+                "recreate": recreate,
+            },
             timeout,
         )
     except subprocess.TimeoutExpired:
@@ -1061,7 +1110,12 @@ def storage(role_id=None):
         if "uid" not in info:
             continue
         row = {"retired": bool(info.get("retired"))}
-        for category, relative in (("scratch", "scratch"), ("docker", ".local/share/docker")):
+        for category, relative in (
+            ("scratch", "scratch"),
+            ("docker", ".local/share/docker"),
+            ("work", "work"),
+            ("firm", ".firm"),
+        ):
             remaining = deadline - time.monotonic()
             row[category] = storage_unknown("deadline", timed_out=True)
             if remaining <= 0:
@@ -1081,6 +1135,8 @@ def storage(role_id=None):
                 row[category] = {"bytes": total, "completed": measured.returncode == 0,
                                  "timed_out": False,
                                  "skipped": {} if measured.returncode == 0 else {"du_error": 1}}
+            except FileNotFoundError:
+                row[category] = {"bytes": 0, "completed": True, "timed_out": False, "skipped": {}}
             except subprocess.TimeoutExpired:
                 pass
             except (OSError, ValueError, IndexError):
@@ -1089,15 +1145,21 @@ def storage(role_id=None):
     return {"roles": result}
 
 
-def settle(info, *, reclaim=None):
+def settle(info, *, reclaim=None, purge=False):
     """Stop everything of the role and confirm its slice is empty.
 
     The daemon stop may fail; the slice stop is what kills the containers. A slice
     still holding processes after the timeout leaves the run unresolved.
     """
+    purge_retired = bool(purge) and bool(info.get("retired")) and not info.get("stateless")
     if reclaim is not None:
-        reclaim["categories"] = reclaim_docker(info, time.monotonic() + DOCKER_PRUNE_BUDGET)
+        reclaim["categories"] = reclaim_docker(
+            info, time.monotonic() + DOCKER_PRUNE_BUDGET, purge_all=purge_retired
+        )
         reclaim["categories"]["scratch"] = reclaim_skipped("slice_not_empty")
+        if purge_retired:
+            reclaim["categories"]["work"] = reclaim_skipped("slice_not_empty")
+            reclaim["categories"]["firm"] = reclaim_skipped("slice_not_empty")
     deadline = time.monotonic() + SETTLE_TIMEOUT
     if not info.get("stateless"):
         try:
@@ -1120,7 +1182,21 @@ def settle(info, *, reclaim=None):
         if slice_empty(info["uid"]):
             if reclaim is not None:
                 reclaim["categories"]["scratch"] = scratch_worker(
-                    info, time.monotonic() + DISPOSE_SCRATCH_TIMEOUT)
+                    info, time.monotonic() + DISPOSE_SCRATCH_TIMEOUT
+                )
+                if purge_retired:
+                    reclaim["categories"]["work"] = scratch_worker(
+                        info,
+                        time.monotonic() + DISPOSE_SCRATCH_TIMEOUT,
+                        target="work",
+                        recreate=False,
+                    )
+                    reclaim["categories"]["firm"] = scratch_worker(
+                        info,
+                        time.monotonic() + DISPOSE_SCRATCH_TIMEOUT,
+                        target=".firm",
+                        recreate=False,
+                    )
             return
         time.sleep(min(0.05, max(0, deadline - time.monotonic())))
     raise Unsettled("Role slice emptiness could not be confirmed")
@@ -2009,7 +2085,7 @@ def retire_role(role_id):
     return {"retired": role_id, "private_retained": True}
 
 
-def dispose_account(info):
+def dispose_account(info, *, purge=False):
     """Explicit disposal under the controller global lock."""
     receipt = {}
     if info is not None and info.get("stateless"):
@@ -2024,7 +2100,7 @@ def dispose_account(info):
             privileged.wait_for_socket(Path(f"/run/user/{info['uid']}/docker.sock"), deadline)
         except (OSError, subprocess.SubprocessError):
             pass  # The prune API reports docker_unavailable; scratch still clears.
-        settle(info, reclaim=receipt)
+        settle(info, reclaim=receipt, purge=purge)
     else:
         receipt["categories"] = {}
     return receipt
@@ -2037,6 +2113,20 @@ def dispose_role(role_id):
     ):
         raise Refused("Stop and resolve a role's runs before disposal")
     return {"disposed": role_id, "reclaim": dispose_account(database()["roles"].get(role_id))}
+
+
+def purge_role(role_id):
+    """Permanently purge a retired role's private home dirs and all unused Docker assets."""
+    identifier(role_id)
+    if any(
+        (run.get("running") or run.get("unresolved")) and run["role_id"] == role_id
+        for run in runs()
+    ):
+        raise Refused("Stop and resolve a role's runs before purging its private data")
+    info = database()["roles"].get(role_id)
+    if info is None or not info.get("retired"):
+        raise Refused("Retire a role before purging its private data")
+    return {"purged": role_id, "reclaim": dispose_account(info, purge=True)}
 
 
 # ---- resource sampling -----------------------------------------------------------------
@@ -2273,6 +2363,66 @@ def write_new_file(root, directory, name, data):
         os.close(fd)
 
 
+def _purge_workspace_tree(root, work_relative, dir_relative):
+    work_parts = relative_parts(work_relative)
+    dir_parts = relative_parts(dir_relative)
+    if (
+        work_parts[0] != "org"
+        or work_parts[-1] != "work"
+        or len(work_parts) < 3
+        or dir_parts != work_parts[:-1]
+    ):
+        raise Refused("Invalid workspace purge path")
+    root_path = Path(root)
+    dir_path = root_path.joinpath(*dir_parts)
+    work_path = root_path.joinpath(*work_parts)
+    for mount in mount_points():
+        path = Path(mount)
+        if path == dir_path or path == work_path or work_path in path.parents:
+            raise Refused("Workspace tree crosses a mount")
+    try:
+        parent_fd = _open_relative_dir(root, dir_parts, same_device=True)
+    except FileNotFoundError:
+        return {"purged": False, "removed_directory": False}
+    purged = False
+    try:
+        device = os.fstat(parent_fd).st_dev
+        try:
+            entry = os.stat("work", dir_fd=parent_fd, follow_symlinks=False)
+            if entry.st_dev != device:
+                raise Refused("Workspace tree crosses a mount")
+            if not stat.S_ISDIR(entry.st_mode):
+                raise Refused("Invalid workspace tree")
+            _clear_tree_fd(
+                parent_fd,
+                "work",
+                device,
+                mount_error=lambda: Refused("Workspace tree crosses a mount"),
+            )
+            purged = True
+        except FileNotFoundError:
+            purged = False
+    finally:
+        os.close(parent_fd)
+    removed_directory = False
+    try:
+        os.rmdir(dir_path)
+        removed_directory = True
+    except FileNotFoundError:
+        removed_directory = True
+    except OSError as exc:
+        if dir_path.exists():
+            raise Refused("Workspace directory is not empty") from exc
+        removed_directory = True
+    stop_depth = 3 if dir_parts[:2] == ["org", ".retired"] else 2
+    for depth in range(len(dir_parts) - 1, stop_depth - 1, -1):
+        try:
+            os.rmdir(os.path.join(root, *dir_parts[:depth]))
+        except OSError:
+            break
+    return {"purged": purged, "removed_directory": removed_directory}
+
+
 def file_step(root, item):
     reply, action = {}, item["action"]
     if action == "setup":
@@ -2349,6 +2499,8 @@ def file_step(root, item):
             reply = {"archived": True}
         else:
             raise Refused("Organization archive source and destination are inconsistent")
+    elif action == "purge":
+        reply = _purge_workspace_tree(root, item["work"], item["directory"])
     elif action == "write":
         data = base64.b64decode(item["data"], validate=True)
         reply = {"name": write_new_file(root, item["directory"], item["name"], data)}
@@ -2685,6 +2837,8 @@ def dispatch(request):
         return storage(request.get("role_id"))
     if operation == "dispose":
         return dispose_role(request["role_id"])
+    if operation == "purge":
+        return purge_role(request["role_id"])
     if operation == "retire":
         return retire_role(request["role_id"])
     if operation == "files":
@@ -2724,7 +2878,11 @@ def main():
     if sys.argv[1:] == ["--reclaim-scratch"]:
         request = json.load(sys.stdin)
         print(json.dumps(reclaim_scratch(
-            request["info"], request["deadline"], entire_home=request.get("entire_home", False)
+            request["info"],
+            request["deadline"],
+            entire_home=request.get("entire_home", False),
+            target=request.get("target", "scratch"),
+            recreate=request.get("recreate", True),
         )))
         return
     serve(sys.stdin.buffer, sys.stdout.buffer)
